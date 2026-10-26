@@ -1,0 +1,30 @@
+# financeBot dead-man's-switch timer (SPEC-W1-13).
+#
+# Every 5 minutes: the guarantee that "no [telemetry] for 30 min" is detected
+# within one tick + one window, i.e. well inside the documented alert budget.
+# `Persistent=true` makes a run missed while the host was rebooting/asleep fire
+# immediately on the next boot instead of silently skipping the window.
+#
+# Install:
+#   sudo cp deploy/financebot-watchdog.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now financebot-watchdog.timer
+# Verify:
+#   systemctl list-timers financebot-watchdog.timer
+#   journalctl -u financebot-watchdog.service -n 20
+
+[Unit]
+Description=Run the financeBot dead-man's-switch every 5 minutes
+Documentation=file:///opt/financebot/OPERATIONS.md
+
+[Timer]
+# Deterministic 5-minute cadence (:00, :05, :10 ...). The `*:0/5` calendar
+# expression keeps ticks aligned to the clock so the operator can predict them
+# from the journal (`journalctl -u financebot-watchdog.service`).
+OnCalendar=*:0/5
+AccuracySec=30s
+RandomizedDelaySec=15
+Persistent=true
+Unit=financebot-watchdog.service
+
+[Install]
+WantedBy=timers.target

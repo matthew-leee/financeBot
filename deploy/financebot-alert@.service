@@ -1,0 +1,58 @@
+# financeBot alert target for `OnFailure=` (SPEC-W1-13).
+#
+# Instances: any unit whose own failure must page a human, e.g.
+#   financebot.service                      -> financebot-alert@financebot.service.service
+#   financebot-watchdog.service             -> financebot-alert@financebot-watchdog.service.service
+# `%i` is the failing unit's name as recorded by the instantiating `OnFailure=`.
+#
+# Guarantees (invariant I6 -- alerting works with no paid SaaS):
+#   1. A structured `[ALERT] ...` line is ALWAYS written to the journal.
+#      `systemd-cat` tags it `financebot-alert` so `journalctl -t financebot-alert`
+#      is the one command an operator needs.
+#   2. The webhook POST is OPTIONAL: skipped when FINANCEBOT_ALERT_WEBHOOK is unset
+#      or `curl` is absent, bounded by `--max-time 5`, and `-` in front of the
+#      ExecStart makes any failure (timeout, DNS, 5xx) non-fatal. A broken webhook
+#      can never turn one alert into a retry storm.
+#
+# Install:
+#   sudo cp deploy/financebot-alert@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+# Drill (safe, real):
+#   sudo systemctl start financebot-alert@drill.service
+#   journalctl -t financebot-alert -n 5
+#
+# Hardening note: this unit only writes to the journal and makes one outbound
+# request, so it runs with the smallest useful footprint.
+
+[Unit]
+Description=financeBot alert for failed unit %i (SPEC-W1-13)
+Documentation=file:///opt/financebot/OPERATIONS.md
+# Never let alerting itself become the outage: rate-limit the unit and do NOT
+# give it an OnFailure= hook.
+StartLimitIntervalSec=600
+StartLimitBurst=20
+
+[Service]
+Type=oneshot
+User=financebot
+Group=financebot
+WorkingDirectory=/opt/financebot
+EnvironmentFile=-/etc/financebot.env
+# 1. Journal entry of record. `$$` is a literal `$` for systemd, so the webhook URL
+#    is expanded by the shell at runtime and never appears in this unit's argv.
+ExecStart=/bin/sh -c 'printf "%s\n" "[ALERT] unit=%i severity=critical source=financebot-alert signal=unit-failed-or-tripped inspect=journalctl -u %i -n 200" | systemd-cat -t financebot-alert -p err'
+# 2. Optional webhook (bounded, never fatal).
+#    The URL must look like a URL before we touch curl, so an unset variable -- or
+#    a mistyped `$` escape -- silently skips the POST instead of sending a request
+#    to a nonsense address. `|| exit 0` + the leading `-` mean a timeout (28), a
+#    DNS failure or a 5xx can never fail this unit or trigger a retry storm.
+ExecStart=-/bin/sh -c 'case "$$FINANCEBOT_ALERT_WEBHOOK" in http://*|https://*) ;; *) exit 0 ;; esac; command -v curl >/dev/null 2>&1 || exit 0; curl --silent --show-error --fail --max-time 5 --retry 0 -X POST -H "Content-Type: application/json" --data "{\"source\":\"financebot-alert\",\"severity\":\"critical\",\"unit\":\"%i\",\"text\":\"[ALERT] financeBot unit %i failed or tripped; see journalctl -u %i -n 200\"}" "$$FINANCEBOT_ALERT_WEBHOOK" || exit 0'
+TimeoutStartSec=60
+MemoryMax=64M
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=financebot-alert

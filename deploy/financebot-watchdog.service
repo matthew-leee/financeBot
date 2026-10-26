@@ -1,0 +1,73 @@
+# financeBot dead-man's-switch unit (SPEC-W1-13).
+#
+# Install:
+#   sudo cp deploy/financebot-watchdog.service deploy/financebot-watchdog.timer \
+#           deploy/financebot-alert@.service /etc/systemd/system/
+#   sudo cp deploy/journald-financebot.conf /etc/systemd/journald.conf.d/50-financebot.conf
+#   sudo usermod -aG systemd-journal financebot   # or the watchdog is blind by design
+#   sudo systemctl daemon-reload && sudo systemctl restart systemd-journald
+#   sudo systemctl enable --now financebot-watchdog.timer
+#
+# The journal read is deliberate: `journalctl -u financebot` as the unprivileged
+# bot user needs journal read access. Without it the watchdog reports
+# critical/cannot_read_journal every tick (loud, never a silent green) -- so grant
+# the group once above instead of widening the unit's privileges.
+#
+# Why a *separate* unit + timer: invariant I4. The monitor must be independent of
+# the bot process, so it cannot be starved by the bot's MemoryMax=2G and cannot
+# be taken down by the bot's own crash loop. The timer is the loop; this unit is
+# the single evaluation pass.
+#
+# Exit-code contract (see ops/watchdog.py): 0 = ok, 1 = warn, 2 = critical.
+# A non-zero exit puts this unit in `failed`, which is what fires
+# OnFailure=financebot-alert@%n.service below. `%n` expands to this unit's full
+# name, so the alert instance is `financebot-watchdog.service` -- that is
+# intentional (it keeps every failing unit distinguishable in the alert name).
+#
+# Optional second belt on critical: append --trigger-systemd-alert to ExecStart so
+# the watchdog also runs `systemctl start financebot-alert@watchdog.service`
+# itself (idempotent; harmless if the bot user lacks polkit rights for it, the
+# OnFailure= hook above still fires).
+#
+# After any change run the drill documented in OPERATIONS.md:
+#   python ops/watchdog.py --once --simulate-silence 31m ; echo "exit=$?"   # expect 2
+
+[Unit]
+Description=financeBot dead-man's-switch watchdog (SPEC-W1-13)
+Documentation=file:///opt/financebot/OPERATIONS.md
+# The alert unit is triggered by this unit failing (non-zero exit = warn/critical).
+OnFailure=financebot-alert@%n.service
+# A watchdog that cannot run is itself an outage. The timer fires every 5 min, so
+# the burst budget below only trips on genuine sustained failure (24 ticks).
+StartLimitIntervalSec=3600
+StartLimitBurst=24
+
+[Service]
+Type=oneshot
+User=financebot
+Group=financebot
+WorkingDirectory=/opt/financebot
+# `-` prefix: a missing env file must not stop the monitor (secrets are optional
+# here; the webhook lives in FINANCEBOT_ALERT_WEBHOOK when configured).
+EnvironmentFile=-/etc/financebot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/ops/watchdog.py --once
+# Bounded run: journalctl + systemctl + webhook each have their own timeout, this
+# is the outer stop so a pathological host cannot wedge the timer.
+TimeoutStartSec=120
+
+# Own hard cap, independent of the bot's 2G: the monitor must stay schedulable
+# while the bot is thrashing memory.
+MemoryMax=256M
+CPUQuota=50%
+Nice=0
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=true
+
+# Verdict + alert lines go to the journal; persistence/size caps come from
+# /etc/systemd/journald.conf.d/50-financebot.conf (deploy/journald-financebot.conf).
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=financebot-watchdog

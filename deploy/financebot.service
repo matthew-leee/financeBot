@@ -13,18 +13,34 @@
 #   FINANCEBOT_RISK_PROFILE=micro_live
 #   FINANCEBOT_UNIVERSE_STRICT=true
 #
-# Restart policy notes:
+# Restart policy notes (SPEC-W1-13 & SPEC-W1-14):
 #   - The bot exits with code 1 on INTENTIONAL kill-states (circuit breaker,
-#     KILL_PROCESS). on-failure restarts are acceptable because every state
-#     machine reloads persisted state at boot -- but pair this unit with an
-#     alert on repeated exits (journalctl -u financebot -g "Exited").
+#     KILL_PROCESS). `Restart=on-failure` is retained because restarts are safe
+#     NOW for a reason that did not exist before: durable breaker quarantine
+#     (SPEC-W1-14) persists the tripped pre-exit state, so a restart loop can
+#     never silently re-arm `growth_live` (the 2026-10-14 crash loop re-armed it
+#     five times and re-tripped five times until StartLimitBurst parked the unit
+#     in `failed`).
+#   - The restart is *not* treated as harmless on its own: every failure fires
+#     `OnFailure=financebot-alert@%n.service` (paged, journal-always), and
+#     `financebot-watchdog.timer` independently catches the failure mode that
+#     `Restart=on-failure` can never see -- a process that is still running but
+#     has stopped making progress (no [telemetry] for > 30 min). That is what
+#     turned the 2026-10-14 crash into a 9-day silent outage.
+#   - NEVER use `Restart=always`: it would mask a deliberate KILL_PROCESS / user
+#     stop and erase the operator's ability to park a tripped bot.
 #   - MemoryMax caps the bot so co-located workloads (e.g. hermes) can never
 #     starve it mid-position; OOM inside the service beats account-blind death.
+#     The watchdog lives in its own unit with its own MemoryMax, so it stays
+#     schedulable even while this one is thrashing (invariant I4).
 
 [Unit]
 Description=financeBot algo trading loop (alpaca paper)
 After=network-online.target time-sync.target
 Wants=network-online.target time-sync.target
+# Every failure of this unit pages a human (SPEC-W1-13). `%n` expands to this
+# unit's full name, so the alert instance is `financebot-alert@financebot.service.service`.
+OnFailure=financebot-alert@%n.service
 # Rate-limit restart storms (must live in [Unit], not [Service]).
 StartLimitIntervalSec=1800
 StartLimitBurst=5
