@@ -151,6 +151,20 @@ releases start being cut. Until then each entry maps to a push to `master`.
   validity.
 
 ### Changed
+- **Ops units installed on the live host (2026-10-26)** — no longer repo-only.
+  `/etc/systemd/journald.conf.d/50-financebot.conf` is the effective journald
+  config (`Storage=persistent`, `SystemMaxUse=2G`, 30-day retention; the host now
+  reports `1.7G` and retains three boots), `financebot-watchdog.timer` is
+  `enabled` and `financebot-watchdog.service` ticks `healthy=true exit=0`
+  (`ExecMainStatus=0`) against the running legacy loop, `ops/watchdog.py` is
+  deployed at `/opt/financebot/ops/` (`financebot:financebot`), and
+  `OnFailure=financebot-alert@financebot.service.service` is active on
+  `financebot.service`. The hook was installed as the drop-in
+  `financebot.service.d/10-onfailure.conf` so **no restart was needed** —
+  `NRestarts=0` and `ActiveEnterTimestamp` unchanged (`2026-10-24 23:57:02`).
+  The watchdog's legacy-host fallback (see Fixed below) is what makes the tick
+  green instead of a permanent `missing_market_data` warn. Verbatim transcript:
+  `OPERATIONS.md` §3.
 - **Macro availability is truthful to the fetch**: every FRED/BLS record is
   stamped `available_at = max(observation_date + publication_lag,
   retrieved_at)` (previously `observation_date + lag`). A fetch that happens
@@ -278,7 +292,63 @@ releases start being cut. Until then each entry maps to a push to `master`.
   is closed instead of queueing stale-price fills.
 
 ### Fixed
+- **`deploy/financebot-alert@.service` journals the real `[ALERT] …` payload.**
+  `ExecStart` used `printf "%s\n"`, and a single `%` opens a **systemd
+  specifier** — `%s` is the user's shell — so the expanded argv became
+  `printf "/bin/bash\n" …` (proven with
+  `systemctl show -p ExecStart financebot-alert@drill.service`): the drill
+  exited `0` with `Result=success` and the correct `systemd-cat` tag, but the
+  page carried no diagnosable text. The format string is now `printf "%%s\n"`,
+  the unit is reinstalled on the reference VPS (`/etc/systemd/system/`), and
+  `systemctl daemon-reload && systemctl start financebot-alert@drill.service`
+  ends with
+  `[ALERT] unit=drill severity=critical source=financebot-alert signal=unit-failed-or-tripped inspect=journalctl -u drill -n 200`
+  in `journalctl -t financebot-alert -n 5`. New regression guard:
+  `tests/test_watchdog.py::test_unit_files_contain_required_directives` rejects
+  an unescaped `%s` in any active directive of the unit (the shell-level test
+  could not catch it — it feeds the snippet straight to `/bin/sh` and bypasses
+  specifier expansion). Verbatim outputs: `OPERATIONS.md` §3 item 4.
+- **`tests/test_run_loop.py` fixtures now seed a completed 24h anchor** — the
+  suite is **950 passed, 0 failed, 0 errors, 0 skipped** (was `948 passed,
+  2 failed`). `test_run_loop_pivots_to_hedge_on_weak_sentiment` and
+  `test_run_loop_direct_buy_on_strong_sentiment` assert one order per pass but
+  `_wire_loop` pointed `config.STATE_PATH` at a temp file with no anchor, so the
+  (correct) `SPEC-W1-10` rule "incomplete 24h window ⇒ deny new exposure"
+  blocked those buys. `_wire_loop` now writes
+  `{"anchor_ts": <now − 25h>, "anchor_equity": 10000.0}` (a documented scalar
+  anchor candidate in `guardrails._window_candidates`), which completes the
+  window and keeps the anchor equity a *gain* against the stub's 100k — the
+  gate was never relaxed, only fed. No production code changed for this.
+- **Post-audit closure batch `1E-1` / `1E-2` / `1E-3`** (full suite green —
+  950/950):
+  * `1E-1` — `assert_validation_gate` (`src/validation.py`) now checks **all ten
+    numeric fold metrics** for finiteness (`n_train`, `n_test`, `rank_ic`,
+    `hit_rate`, `mean_return`, `turnover`, `max_drawdown`, `net_sharpe`,
+    `cost_adjusted_pnl`, `n_return_windows`), rejecting `NaN` **and** `±inf`, and
+    rejects negative/boolean sample counts. It walks the `ValidationMetrics`
+    dataclass, so a new numeric field cannot escape the gate. `n_return_windows`
+    is the evidence `G7` leans on and a `NaN` `n_test` denies that anything
+    out-of-sample was scored, so both were silent holes before.
+  * `1E-2` — `ModelRegistry.load()` / `predict()` enforce
+    `_ROLE_ESTIMATOR_CONTRACT` **before any booster is read**, and
+    `registry.json` entries are validated when the registry is opened. A
+    classifier registered under `expected_return` can no longer be loaded on any
+    path; previously `load()` dispatched on `art.estimator_type` alone, so a
+    caller that never ran `verify()` got `{0,1}` classifier labels where the
+    strategist expects a return.
+  * `1E-3` — `PointInTimeFeatureStore(resolution='daily')` isolates interday
+    features and 5-day labels from hourly intraday bars (`ret_20` is 20 **days**,
+    `horizon=5` is 5 **days** even with 48 hourly bars in the store) while
+    intraday snapshots still see every bar; the legacy 24h rolling-PnL breaker
+    evaluates against the **nearest-earlier 24h anchor before rotating**, so a
+    25h-old anchor breach is never erased (it used to reset first, compute PnL 0
+    and keep buying); partial windows are evaluated and deny new entries, and no
+    history at all means unknown PnL and is denied too; `models/bot_state.json`
+    gains per-pass `last_broker_truth_at` / `last_market_data_at` heartbeats and
+    the loop's `[telemetry]` equity/positions and `[loop]` price journal lines
+    feed the dead-man's switch on a legacy host.
 - **Reviewer audit on ops + docs (`SPEC-W1-12`, `SPEC-W1-13`)**:
+  `ops/watchdog.py` no longer translates an unavailable/failed `systemctl` into
   `ops/watchdog.py` no longer translates an unavailable/failed `systemctl` into
   `service_active=True` (which could report green over a stopped unit), no
   longer ignores a missing `market_data_last`, and no longer treats an
@@ -401,6 +471,18 @@ releases start being cut. Until then each entry maps to a push to `master`.
   periodic returns, with a zero-variance and short-series fail-safe. The
   existing trade-level `compute_metrics()["sharpe"]` is unchanged and now
   documented as a trade ratio, not a portfolio Sharpe.
+
+### Notes
+- **No known open defects in this release.** The two issues reported on
+  2026-10-26 are fixed and verified, not deferred: the alert unit's `%s`
+  systemd-specifier expansion (`printf "%%s\n"`, reinstalled + re-drilled,
+  now regression-pinned in `tests/test_watchdog.py`) and the two
+  `tests/test_run_loop.py` fixtures that starved the `SPEC-W1-10` 24h window
+  (fixture-only seed, suite 950/950). Operational evidence lives in
+  `OPERATIONS.md` §3 item 4 and §5b.
+- Profitability is still **unproven**: green tests prove the risk and
+  observability floor, not an edge (see `README_SIMPLE.md` and the
+  pre-registered kill criteria in `OPERATIONS.md` §7).
 
 ## [0.1.0] - 2026-08-25
 

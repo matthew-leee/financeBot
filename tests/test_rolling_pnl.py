@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import config
-from src.guardrails import RiskLimits, RiskState, RiskStateMachine
+from src.guardrails import RiskLimits, RiskPolicy, RiskState, RiskStateMachine
 from src.strategist import AllocationMatrix
 from src.tactical_executor import TacticalExecutor
 from tests.conftest import MockBroker
@@ -688,3 +688,96 @@ def test_build_risk_metrics_passes_rolling_fields(tmp_path) -> None:
 
     assert metrics.rolling_24h_pnl == pytest.approx(40.0)
     assert metrics.rolling_window_complete is True
+
+
+# ---------------------------------------------------------------------------
+# Legacy engine (bot_state.json): the 24h boundary must never erase a breach
+# ---------------------------------------------------------------------------
+
+class _LegacySnapshot:
+    """Minimal broker snapshot for ``execution._enforce_circuit_breaker``."""
+
+    def __init__(self, equity, *, equity_ok: bool = True) -> None:
+        self.equity = equity
+        self.equity_ok = equity_ok
+        self.positions_ok = True
+        self.open_orders_ok = True
+        self.positions: list = []
+        self.open_orders: list = []
+
+
+class _LegacyBroker:
+    def __init__(self) -> None:
+        self.cancel_all_called = 0
+
+    def cancel_all_open_orders(self) -> None:
+        self.cancel_all_called += 1
+
+
+def _legacy_policy(**overrides) -> RiskPolicy:
+    data = dict(
+        profile="test",
+        max_position_pct=None,
+        max_gross_exposure_pct=None,
+        daily_loss_pct=None,
+        max_position_size_abs=5.0,
+        daily_loss_limit_abs=50.0,
+        max_open_positions=3,
+    )
+    data.update(overrides)
+    return RiskPolicy(**data)
+
+
+def _write_legacy_anchor(tmp_path, *, age: timedelta, equity: float):
+    """Fixture in the shape an older deployment (or a test) leaves on disk."""
+    now = datetime.now(timezone.utc)
+    (tmp_path / "bot_state.json").write_text(
+        json.dumps(
+            {
+                "anchor_ts": (now - age).isoformat(),
+                "anchor_equity": float(equity),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return now
+
+
+def test_legacy_stale_25h_anchor_breach_trips_before_reset(tmp_path, monkeypatch) -> None:
+    """SPEC-W1-10 reviewer finding 1: rotating the anchor first hid the breach.
+
+    With a 25h-old ``1000`` anchor and equity ``900`` the true 24h PnL is
+    ``-100``. The legacy engine used to reset the anchor to ``900`` *before*
+    comparing, compute ``PnL = 0`` and keep trading straight through a real
+    breach at the window boundary.
+    """
+    from src import execution, guardrails
+
+    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
+    now = _write_legacy_anchor(tmp_path, age=timedelta(hours=25), equity=1000.0)
+
+    # A scalar anchor older than the window IS the nearest-earlier 24h anchor:
+    # the window is complete, not a fresh one.
+    assert guardrails.load_equity_window(now=now) == (1000.0, True)
+
+    with pytest.raises(SystemExit) as legacy_exit:
+        guardrails.check_circuit_breaker(900.0, loss_limit=-50.0, now=now)
+
+    assert legacy_exit.value.code == 1
+    # The breach fired BEFORE any rotation: the persisted anchor is untouched.
+    persisted = json.loads((tmp_path / "bot_state.json").read_text(encoding="utf-8"))
+    assert persisted["anchor_equity"] == pytest.approx(1000.0)
+    assert guardrails.load_equity_window(now=now) == (1000.0, True)
+
+    # Same ordering guarantee on the hardened per-pass entry point.
+    broker = _LegacyBroker()
+    with pytest.raises(SystemExit) as hardened_exit:
+        execution._enforce_circuit_breaker(
+            broker, _legacy_policy(), _LegacySnapshot(900.0)
+        )
+
+    assert hardened_exit.value.code == 1
+    assert broker.cancel_all_called == 1
+    persisted = json.loads((tmp_path / "bot_state.json").read_text(encoding="utf-8"))
+    assert persisted["anchor_equity"] == pytest.approx(1000.0)
+    assert "equity_samples" not in persisted  # no sample was appended

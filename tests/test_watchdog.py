@@ -25,6 +25,10 @@ Reviewer-audit fail-closed cases (SPEC-W1-13 gaps):
   unavailable/timeout => ``critical/cannot_determine_service_state``, exit 2
 * ``::test_missing_market_data_warns_when_flat_and_critical_with_positions``
 * ``::test_unreadable_position_state_reports_unknown_exposure_and_escalates``
+* ``::test_journal_telemetry_equity_and_loop_price_lines_supply_live_legacy_timestamps``
+  -- the live pre-Wave-1 host journals its broker/market heartbeats every pass
+  while ``models/bot_state.json`` only moves once a day; those journal lines must
+  freshen both channels instead of paging ``stale_broker_truth``/``stale_market_data``
 
 Documentation contract (SPEC-W1-12 reviewer audit):
 
@@ -678,6 +682,24 @@ def test_unit_files_contain_required_directives():
     webhook_leg = [line for line in alert_exec_lines if "FINANCEBOT_ALERT_WEBHOOK" in line]
     assert len(alert_exec_lines) == 2
     assert journal_leg and "[ALERT]" in journal_leg[0] and "%i" in journal_leg[0]
+    # A single `%` opens a systemd *specifier*: `%s` expands to the user's shell,
+    # so an unescaped `printf "%s\n"` silently journals `/bin/bash` instead of the
+    # alert payload (observed live via `systemctl show -p ExecStart`). Any literal
+    # percent handed to the shell must therefore be doubled. The shell-level test
+    # above cannot catch this because it feeds the snippet straight to /bin/sh,
+    # bypassing specifier expansion -- hence this source-level assertion. Systemd
+    # only expands specifiers in directive *values* (`#` comment lines are inert),
+    # so the check is scoped to the active directives.
+    alert_directives = "\n".join(
+        line for line in alert.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "%%s" in alert_directives, (
+        "deploy/financebot-alert@.service must escape its printf format as %%s"
+    )
+    assert "%s" not in alert_directives.replace("%%s", ""), (
+        "unescaped `%s` in a unit directive is expanded by systemd to the user shell "
+        "(`/bin/bash`), so the journal entry loses the [ALERT] payload"
+    )
     # The webhook is optional and bounded; a leading `-` keeps any failure
     # (unset URL, DNS, timeout, 5xx) from failing the alert unit.
     assert webhook_leg and "--max-time 5" in webhook_leg[0]
@@ -1215,3 +1237,236 @@ def test_healthy_bot_emits_no_alert(tmp_path, monkeypatch, capsys):
     assert payload["severity"] == "ok"
     assert payload["alert"] is None
     assert journal_lines == []
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-13: the legacy engine's per-pass heartbeat (models/bot_state.json)
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_bot_state_heartbeat_produces_healthy_tick(tmp_path, monkeypatch, capsys):
+    """A healthy legacy host must report ok/0, not a permanent missing signal.
+
+    The legacy engine (``src/execution.run``) writes no
+    ``models/portfolio_state.json`` and no ``data/feature_store``: its only
+    per-pass broker-truth / market-data artifacts are the ISO stamps
+    ``_record_watchdog_heartbeat`` puts in ``models/bot_state.json``. Without
+    that fallback the watchdog warned ``missing_market_data`` on every tick of a
+    perfectly healthy legacy host.
+    """
+    models = tmp_path / "models"
+    models.mkdir()
+    fresh = datetime.now(timezone.utc) - timedelta(minutes=2)
+    (models / "bot_state.json").write_text(
+        json.dumps(
+            {
+                "anchor_equity": 10_000.0,
+                "anchor_ts": fresh.isoformat(),
+                "equity_samples": [{"ts": fresh.isoformat(), "equity": 10_000.0}],
+                "last_broker_truth_at": fresh.isoformat(),
+                "last_market_data_at": fresh.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # No feature store on a legacy host: point the default discovery at a path
+    # that genuinely does not exist so the bot_state fallback is what answers.
+    monkeypatch.setattr(
+        watchdog, "DEFAULT_MARKET_DATA_PATHS", (tmp_path / "no_feature_store",)
+    )
+
+    reading = watchdog.read_state_files(models_dir=models)
+    assert reading.positions_source == "absent"  # flat, provably (no book written)
+    assert reading.broker_truth_last is not None
+    assert reading.market_data_last is not None
+    assert abs((reading.broker_truth_last - fresh).total_seconds()) < 1.0
+    assert abs((reading.market_data_last - fresh).total_seconds()) < 1.0
+    assert any("bot_state.json:last_broker_truth_at" in item for item in reading.detail)
+    assert any("bot_state.json:last_market_data_at" in item for item in reading.detail)
+
+    line = json.dumps(
+        {
+            "MESSAGE": "[telemetry] elapsed=1.0s",
+            "__REALTIME_TIMESTAMP": str(int(fresh.timestamp() * 1e6)),
+        }
+    )
+    monkeypatch.setattr(
+        watchdog,
+        "_run",
+        lambda argv, **kwargs: (
+            watchdog.CommandResult(0, line, "", None)
+            if str(argv[0]).endswith("journalctl")
+            else watchdog.CommandResult(0, "active\n", "", None)
+        ),
+    )
+
+    code = watchdog.main(["--once", "--models-dir", str(models), "--no-alert"])
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    assert code == 0
+    assert payload["severity"] == "ok"
+    assert payload["healthy"] is True
+    assert payload["reasons"] == ["healthy"]
+    assert payload["snapshot"]["broker_truth_last"] is not None
+    assert payload["snapshot"]["market_data_last"] is not None
+
+
+def test_journal_telemetry_equity_and_loop_price_lines_supply_live_legacy_timestamps(tmp_path, monkeypatch, capsys):
+    """The live legacy host's journal lines are per-pass broker/market truth.
+
+    The pre-Wave-1 ``/opt/financebot`` build journals, every 150 s pass::
+
+        [telemetry] pass start: equity=24500.00 positions=2
+        [loop] AAPL: P(up)=0.510 price=344.35 action=hold
+
+    but only rewrites ``models/bot_state.json`` once per 24 h (breaker anchor),
+    and writes no feature store at all. Before this rule the watchdog read that
+    24-h-old state file and paged ``stale_broker_truth`` on a perfectly healthy,
+    fully progressing loop. The journal candidates must win by ``max`` -- never
+    by lowering a threshold -- so the same host reports ``ok``/``0``.
+    """
+    models = tmp_path / "models"
+    models.mkdir()
+    now = datetime.now(timezone.utc)
+    stale = now - timedelta(hours=20)
+    # Pre-Wave-1 bot_state.json: only the 24h breaker anchor, no heartbeat keys.
+    state_path = models / "bot_state.json"
+    state_path.write_text(
+        json.dumps({"anchor_ts": stale.isoformat(), "anchor_equity": 24_500.0}),
+        encoding="utf-8",
+    )
+    os.utime(state_path, (stale.timestamp(), stale.timestamp()))
+    # The host holds inventory, so the strict holding thresholds apply.
+    (models / "inventory_state.json").write_text(
+        json.dumps({"AAPL": [[1.5, 190.0]]}), encoding="utf-8"
+    )
+    # No feature store on the legacy host: the default discovery must miss.
+    monkeypatch.setattr(watchdog, "DEFAULT_MARKET_DATA_PATHS", (tmp_path / "no_feature_store",))
+
+    telemetry_stamp = now - timedelta(minutes=2, seconds=30)
+    loop_stamp = now - timedelta(minutes=2)
+    lines = [
+        json.dumps(
+            {
+                "MESSAGE": "[telemetry] pass start: equity=24500.00 positions=2",
+                "__REALTIME_TIMESTAMP": str(int(telemetry_stamp.timestamp() * 1e6)),
+            }
+        ),
+        json.dumps(
+            {
+                "MESSAGE": "[loop] AAPL: P(up)=0.510 price=344.35 action=hold",
+                "__REALTIME_TIMESTAMP": str(int(loop_stamp.timestamp() * 1e6)),
+            }
+        ),
+    ]
+    monkeypatch.setattr(
+        watchdog,
+        "_run",
+        lambda argv, **kwargs: (
+            watchdog.CommandResult(0, "\n".join(lines), "", None)
+            if str(argv[0]).endswith("journalctl")
+            else watchdog.CommandResult(0, "active\n", "", None)
+        ),
+    )
+
+    # The scrape itself: one candidate per channel, newest per channel wins.
+    reading = watchdog.read_journal_telemetry(unit="financebot")
+    assert reading.readable is True
+    assert reading.marker_hits == 1
+    assert reading.broker_truth_hits == 1
+    assert reading.market_data_hits == 1
+    assert abs((reading.broker_truth_last - telemetry_stamp).total_seconds()) < 1.0
+    assert abs((reading.market_data_last - loop_stamp).total_seconds()) < 1.0
+
+    # The state file still ages truthfully -- nothing was rewritten to fake it.
+    assert abs((watchdog.read_state_files(models_dir=models).broker_truth_last - stale).total_seconds()) < 1.0
+
+    code = watchdog.main(["--once", "--models-dir", str(models), "--no-alert"])
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    assert code == 0
+    assert payload["healthy"] is True
+    assert payload["severity"] == "ok"
+    assert payload["exit_code"] == 0
+    assert payload["reasons"] == ["healthy"]
+    assert abs(
+        (datetime.fromisoformat(payload["snapshot"]["broker_truth_last"]) - telemetry_stamp).total_seconds()
+    ) < 1.0
+    assert abs(
+        (datetime.fromisoformat(payload["snapshot"]["market_data_last"]) - loop_stamp).total_seconds()
+    ) < 1.0
+    # Provenance is auditable: journal supplied the fresh stamps, state did not.
+    assert payload["diagnostics"]["journal_broker_truth_hits"] == 1
+    assert payload["diagnostics"]["journal_market_data_hits"] == 1
+    stale_state = datetime.fromisoformat(payload["diagnostics"]["state_broker_truth_last"])
+    assert abs((stale_state - stale).total_seconds()) < 1.0
+
+    # Backward compatibility: the synthetic ``[telemetry] pass=1`` line from the
+    # other tests proves nothing about either channel, so it supplies no stamp
+    # (that is the difference between a real heartbeat and a bare marker).
+    monkeypatch.setattr(
+        watchdog,
+        "_run",
+        lambda argv, **kwargs: watchdog.CommandResult(
+            0,
+            json.dumps(
+                {
+                    "MESSAGE": "[telemetry] pass=1",
+                    "__REALTIME_TIMESTAMP": str(int(telemetry_stamp.timestamp() * 1e6)),
+                }
+            ),
+            "",
+            None,
+        ),
+    )
+    bare = watchdog.read_journal_telemetry(unit="financebot")
+    assert bare.last_telemetry is not None
+    assert bare.broker_truth_last is None
+    assert bare.market_data_last is None
+
+
+def test_legacy_bot_state_mtime_is_the_last_resort_heartbeat(tmp_path, monkeypatch):
+    """Without the ISO keys the file mtime still ages truthfully (never greener)."""
+    models = tmp_path / "models"
+    models.mkdir()
+    state_path = models / "bot_state.json"
+    state_path.write_text(json.dumps({"anchor_equity": 1000.0}), encoding="utf-8")
+    stale = (NOW - timedelta(hours=2)).timestamp()
+    os.utime(state_path, (stale, stale))
+    monkeypatch.setattr(
+        watchdog, "DEFAULT_MARKET_DATA_PATHS", (tmp_path / "no_feature_store",)
+    )
+
+    reading = watchdog.read_state_files(models_dir=models)
+
+    assert abs((reading.broker_truth_last - (NOW - timedelta(hours=2))).total_seconds()) < 1.0
+    assert abs((reading.market_data_last - (NOW - timedelta(hours=2))).total_seconds()) < 1.0
+    assert any("bot_state.json:mtime" in item for item in reading.detail)
+
+    # Stale beats missing, and it is still never "ok" while holding nothing.
+    verdict = watchdog.evaluate_health(
+        _snap(
+            broker_truth_last=reading.broker_truth_last,
+            market_data_last=reading.market_data_last,
+        )
+    )
+    assert verdict.healthy is False
+    assert verdict.severity == "critical"
+    assert "stale_broker_truth" in verdict.reasons
+
+
+def test_explicit_broker_truth_path_disables_the_legacy_fallback(tmp_path):
+    """An operator-supplied artifact is authoritative: no silent substitution."""
+    models = tmp_path / "models"
+    models.mkdir()
+    fresh = datetime.now(timezone.utc)
+    (models / "bot_state.json").write_text(
+        json.dumps({"last_broker_truth_at": fresh.isoformat()}), encoding="utf-8"
+    )
+    explicit = models / "operator_truth.json"  # deliberately absent
+
+    reading = watchdog.read_state_files(
+        models_dir=models, broker_truth_path=explicit
+    )
+
+    assert reading.broker_truth_last is None

@@ -341,3 +341,135 @@ def test_unfilled_sell_ack_does_not_release_gross_headroom(monkeypatch) -> None:
     execution.process_symbol_hardened("MSFT", Model(0.99), after,
                                       _ctx(snapshot=snap, policy=policy, active=("MSFT",)))
     assert after.orders == []
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-10 reviewer finding 1/5: the rolling 24h window is a precondition
+# ---------------------------------------------------------------------------
+
+def test_incomplete_window_pass_denies_buys_and_allows_exits(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """A window shorter than 24h freezes new exposure -- it never blocks exits.
+
+    A freshly created anchor used to make the breach check compare equity with
+    itself (PnL = 0) and let the very same pass place new buys. The breaker now
+    reports the partial window, the pass is marked degraded, and only
+    exposure-increasing orders are refused.
+    """
+    from src import guardrails
+
+    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+    policy = _policy(daily_loss_limit_abs=10.0)
+    snap = _snap(equity=1000.0, positions=[_pos("AAPL", qty=1.0, market_value=100.0)])
+    ctx = _ctx(snapshot=snap, policy=policy)
+
+    reason = execution._enforce_circuit_breaker(Broker(), policy, snap, ctx)
+
+    assert reason is not None and "window_incomplete=true" in reason
+    assert ctx.rolling_window_complete is False
+    assert ctx.rolling_pnl_unknown is True  # no anchor existed before this pass
+    assert (
+        "[risk] rolling 24h window incomplete (window_incomplete=true); "
+        "denying new entries"
+    ) in capsys.readouterr().out
+
+    # The window is genuinely persisted now, but it is still partial: an anchor
+    # (and thus a sample) exists, so the PnL is known while the window is not.
+    anchor, complete = guardrails.load_equity_window()
+    assert anchor == pytest.approx(1000.0)
+    assert complete is False
+
+    ctx.mark_degraded(reason)
+    buy_broker = Broker()
+    execution.process_symbol_hardened("AAPL", Model(0.99), buy_broker, ctx)
+    assert buy_broker.orders == []
+    assert ctx.telemetry.skipped.get("degraded_breaker_pass") == 1
+
+    # Reducing exposure must still work: a degraded pass may not trap capital.
+    sell_ctx = _ctx(snapshot=snap, policy=policy)
+    sell_ctx.mark_degraded(reason)
+    sell_broker = Broker()
+    execution.process_symbol_hardened("AAPL", Model(0.01), sell_broker, sell_ctx)
+    assert sell_broker.orders == [("AAPL", 1.0, "sell")]
+
+
+def test_complete_window_pass_is_not_degraded(tmp_path, monkeypatch) -> None:
+    """Guard against over-blocking: 25h of persisted history keeps trading."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+    now = datetime.now(timezone.utc)
+    (tmp_path / "bot_state.json").write_text(
+        json.dumps(
+            {
+                "equity_samples": [
+                    {"ts": (now - timedelta(hours=25)).isoformat(), "equity": 1000.0}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    policy = _policy(daily_loss_limit_abs=10.0)
+    snap = _snap(equity=1000.0)
+    ctx = _ctx(snapshot=snap, policy=policy)
+
+    assert execution._enforce_circuit_breaker(Broker(), policy, snap, ctx) is None
+    assert ctx.rolling_window_complete is True
+    assert ctx.rolling_pnl_unknown is False
+
+    broker = Broker()
+    execution.process_symbol_hardened("AAPL", Model(0.99), broker, ctx)
+    assert len(broker.orders) == 1 and broker.orders[0][2] == "buy"
+
+
+def test_watchdog_heartbeat_records_broker_truth_and_market_data(
+    tmp_path, monkeypatch
+) -> None:
+    """SPEC-W1-13: the legacy loop leaves per-pass heartbeats in bot_state.json."""
+    import json
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+    stamp = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+    snap = _snap(equity=1000.0)
+    execution._build_pass_context(
+        policy=_policy(),
+        snapshot=snap,
+        market_open=True,
+        sentiment={},
+        active_target_keys={"AAPL"},
+        now=stamp,
+    )
+    state = json.loads((tmp_path / "bot_state.json").read_text(encoding="utf-8"))
+    assert state["last_broker_truth_at"] == stamp.isoformat()
+
+    class _LegacyBroker(Broker):
+        def get_position_qty(self, ticker: str) -> float:
+            return 0.0
+
+        def get_open_positions(self) -> list:
+            return []
+
+    # ``process_symbol`` (the legacy per-symbol path) stamps the data heartbeat.
+    execution.process_symbol("AAPL", Model(0.99), _LegacyBroker(), {})
+    state = json.loads((tmp_path / "bot_state.json").read_text(encoding="utf-8"))
+    assert "last_market_data_at" in state
+    assert datetime.fromisoformat(state["last_market_data_at"]).tzinfo is not None
+
+    # An untrusted snapshot is never a broker-truth heartbeat.
+    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "no_truth.json"))
+    execution._build_pass_context(
+        policy=_policy(),
+        snapshot=_snap(equity=None, equity_ok=False),
+        market_open=True,
+        sentiment={},
+        active_target_keys={"AAPL"},
+        now=stamp,
+    )
+    assert not (tmp_path / "no_truth.json").exists()

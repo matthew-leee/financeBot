@@ -446,6 +446,43 @@ class PointInTimeRecord:
     confidence: float = 1.0
 
 
+# How a requested series resolves daily closes vs. per-bar intraday records.
+#   'any'      -- every eligible record (legacy behaviour; intraday snapshot)
+#   'daily'    -- at most ONE observation per UTC calendar date (interday path)
+#   'intraday' -- per-bar series only (a daily close can never price a bar)
+BarResolution = Literal["any", "daily", "intraday"]
+
+
+def _is_intraday_bar_record(rec: PointInTimeRecord) -> bool:
+    """
+    True when ``rec`` is a per-bar intraday record rather than a daily close.
+
+    ``_intraday_bar_records`` and ``_daily_bar_records`` (src/macro.py) both
+    emit ``source='alpaca'``, ``field='close'`` records, so a series built from
+    the raw store mixed 48 hourly bars into the same daily close line. Interday
+    features then meant "20 HOURS" (``ret_20``) and ``horizon=5`` labels meant
+    "5 HOURS" instead of 5 trading days -- a silent unit change in the labels
+    the model is trained on.
+
+    The two record kinds differ ONLY by revision id:
+
+      * intraday bar: ``f"{symbol}:{bar_start.isoformat()}"`` -> has a ``'T'``
+      * daily close:  ``event_time.date().isoformat()`` -> ``'YYYY-MM-DD'``
+
+    Every non-alpaca source (fred yields, filings, ...) is treated as
+    non-intraday: those providers do not emit hourly bars for a symbol.
+    """
+    if rec.source != "alpaca":
+        return False
+    revision = rec.revision_id
+    if not revision:
+        return False
+    text = str(revision).strip()
+    prefix = f"{rec.entity_id}:"
+    suffix = text[len(prefix):] if text.startswith(prefix) else text
+    return "T" in suffix
+
+
 @dataclass(frozen=True)
 class NewsEvent:
     """Entity-linked news / filing / alt-data text event with an embedding."""
@@ -796,10 +833,20 @@ class PointInTimeFeatureStore:
         fields: set[str] | None,
         as_of: datetime,
         lookback: timedelta | None,
+        resolution: BarResolution = "any",
     ) -> list[PointInTimeRecord]:
+        """Point-in-time eligible records, optionally resolved to one bar kind.
+
+        ``resolution='daily'`` prefers the daily-close records for an
+        (entity, field) and only falls back to intraday bars when the entity has
+        no daily record inside the window at all (a symbol ingested on the
+        intraday feed only). ``_series`` then collapses that fallback to one
+        observation per UTC date, so a daily series can never be hourly.
+        """
         as_of_utc = _to_utc(as_of)
         floor = as_of_utc - lookback if lookback is not None else None
         out: list[PointInTimeRecord] = []
+        has_daily: dict[tuple[str, str], bool] = {}
         for rec in self._by_key.values():
             if rec.available_at > as_of_utc:
                 continue
@@ -809,7 +856,21 @@ class PointInTimeFeatureStore:
                 continue
             if floor is not None and rec.event_time < floor:
                 continue
+            intraday = _is_intraday_bar_record(rec)
+            if resolution == "intraday":
+                if intraday:
+                    out.append(rec)
+                continue
             out.append(rec)
+            if resolution == "daily" and not intraday:
+                has_daily[(rec.entity_id, rec.field)] = True
+        if resolution == "daily" and has_daily:
+            out = [
+                rec
+                for rec in out
+                if not _is_intraday_bar_record(rec)
+                or not has_daily.get((rec.entity_id, rec.field), False)
+            ]
         return out
 
     def _series(
@@ -819,10 +880,24 @@ class PointInTimeFeatureStore:
         field: str,
         as_of: datetime,
         lookback: timedelta | None = None,
+        resolution: BarResolution = "any",
     ) -> pd.Series:
-        """Point-in-time value series for one entity/field (latest vintage per event)."""
+        """Point-in-time value series for one entity/field (latest vintage per event).
+
+        ``resolution='daily'`` guarantees AT MOST ONE observation per UTC
+        calendar date (the latest event_time of that date wins). That is the
+        contract interday features and forward labels depend on: ``ret_20`` must
+        be a 20-DAY return and ``horizon=5`` a 5-DAY label, even when the store
+        also holds 48 hourly bars for the same symbol. ``resolution='any'``
+        returns every eligible record and remains the fallback for a store that
+        has no hourly bars yet.
+        """
         recs = self._eligible(
-            entity_ids={entity_id}, fields={field}, as_of=as_of, lookback=lookback
+            entity_ids={entity_id},
+            fields={field},
+            as_of=as_of,
+            lookback=lookback,
+            resolution=resolution,
         )
         # Per event_time, keep the latest available vintage as of as_of.
         by_event: dict[datetime, PointInTimeRecord] = {}
@@ -832,7 +907,19 @@ class PointInTimeFeatureStore:
                 by_event[rec.event_time] = rec
         if not by_event:
             return pd.Series(dtype="float64")
-        items = sorted(by_event.items(), key=lambda kv: kv[0])
+        if resolution == "daily":
+            # Defense in depth: even a same-day daily revision pair (or an
+            # intraday-only fallback) collapses to a single close per UTC date,
+            # so a daily series can never contain two rows for one day.
+            per_calendar_date: dict[object, tuple[datetime, PointInTimeRecord]] = {}
+            for event_time, rec in by_event.items():
+                day = _to_utc(event_time).date()
+                current = per_calendar_date.get(day)
+                if current is None or event_time > current[0]:
+                    per_calendar_date[day] = (event_time, rec)
+            items = sorted(per_calendar_date.values(), key=lambda pair: pair[0])
+        else:
+            items = sorted(by_event.items(), key=lambda kv: kv[0])
         idx = [k for k, _ in items]
         vals = [pd.to_numeric(v.value, errors="coerce") for _, v in items]
         return pd.Series(vals, index=pd.DatetimeIndex(idx), dtype="float64")
@@ -902,11 +989,15 @@ class PointInTimeFeatureStore:
 
         rows: dict[str, dict[str, float]] = {}
         for symbol in universe:
+            # resolution='daily': interday features (ret_20, vol_63, drawdown)
+            # are DAILY statistics. Without it a store holding hourly bars made
+            # ret_20 a 20-hour return.
             close = self._series(
                 entity_id=symbol,
                 field="close",
                 as_of=as_of_utc,
                 lookback=price_lookback,
+                resolution="daily",
             ).dropna()
             feats: dict[str, float] = {}
             if not close.empty:
@@ -1010,6 +1101,13 @@ class PointInTimeFeatureStore:
         same bounded window the platform ingests and advertises -- never an
         unbounded amount of history.
 
+        Bar series are resolved with ``resolution='intraday'`` (hourly bars
+        only), so a same-day DAILY close record can never outrank a fresher
+        hourly bar and mix a daily price with a bar range. When the store holds
+        no hourly bars at all (first run, ingest failure) the resolution falls
+        back to every close vintage, so the snapshot still reports a
+        ``last_price`` instead of NaN.
+
         Derived bar features (all optional, all NaN-safe):
           * ``last_price``         close of the most recent eligible bar.
           * ``ret_1m``/``ret_5m``  close[-1]/close[-k] - 1 (k=2 resp. k=6; with
@@ -1047,28 +1145,40 @@ class PointInTimeFeatureStore:
                 return series.iloc[-max_bars:]
             return series
 
+        def _bar_series(symbol: str, field: str) -> "pd.Series":
+            """Hourly bars first, daily closes only as a fallback.
+
+            ``resolution='intraday'`` keeps the snapshot priced off BAR closes:
+            with ``'any'`` a same-day daily close (stamped at the session's last
+            bar completion) outranked the newest hourly bar, so
+            ``last_price``/``ret_1m``/``bar_range_bps`` could mix a daily value
+            with a bar range. A store with no hourly bars yet (first run, or an
+            intraday ingest failure) still degrades to the daily close instead
+            of returning NaN.
+            """
+            series = self._series(
+                entity_id=symbol,
+                field=field,
+                as_of=as_of_utc,
+                lookback=lookback,
+                resolution="intraday",
+            ).dropna()
+            if series.empty:
+                series = self._series(
+                    entity_id=symbol,
+                    field=field,
+                    as_of=as_of_utc,
+                    lookback=lookback,
+                    resolution="any",
+                ).dropna()
+            return _cap(series)
+
         rows: dict[str, dict[str, float]] = {}
         for symbol in symbols:
-            close = _cap(
-                self._series(
-                    entity_id=symbol, field="close", as_of=as_of_utc, lookback=lookback
-                ).dropna()
-            )
-            high = _cap(
-                self._series(
-                    entity_id=symbol, field="high", as_of=as_of_utc, lookback=lookback
-                ).dropna()
-            )
-            low = _cap(
-                self._series(
-                    entity_id=symbol, field="low", as_of=as_of_utc, lookback=lookback
-                ).dropna()
-            )
-            volume = _cap(
-                self._series(
-                    entity_id=symbol, field="volume", as_of=as_of_utc, lookback=lookback
-                ).dropna()
-            )
+            close = _bar_series(symbol, "close")
+            high = _bar_series(symbol, "high")
+            low = _bar_series(symbol, "low")
+            volume = _bar_series(symbol, "volume")
             vwap = self._latest_value(symbol=symbol, field="vwap", as_of=as_of_utc)
             bid = self._latest_value(symbol=symbol, field="bid", as_of=as_of_utc)
             ask = self._latest_value(symbol=symbol, field="ask", as_of=as_of_utc)
@@ -1130,7 +1240,14 @@ class PointInTimeFeatureStore:
                 float("nan") if order_flow is None else order_flow
             )
 
+            # The age must describe the SAME record that priced the snapshot:
+            # prefer the newest hourly bar, fall back to any close vintage.
             latest_bar = self._latest_bar(
+                symbol=symbol,
+                as_of=as_of_utc,
+                lookback=lookback,
+                resolution="intraday",
+            ) or self._latest_bar(
                 symbol=symbol, as_of=as_of_utc, lookback=lookback
             )
             if latest_bar is not None:
@@ -1154,11 +1271,25 @@ class PointInTimeFeatureStore:
     # -- small point-in-time helpers ----------------------------------------
 
     def _latest_bar(
-        self, *, symbol: str, as_of: datetime, lookback: timedelta | None = None
+        self,
+        *,
+        symbol: str,
+        as_of: datetime,
+        lookback: timedelta | None = None,
+        resolution: BarResolution = "any",
     ) -> PointInTimeRecord | None:
-        """Newest eligible close record (bar) for one symbol, or None."""
+        """Newest eligible close record (bar) for one symbol, or None.
+
+        ``resolution='intraday'`` restricts the answer to hourly bars, which is
+        what ``price_age_seconds`` must report when the snapshot was priced off
+        bars.
+        """
         recs = self._eligible(
-            entity_ids={symbol}, fields={"close"}, as_of=as_of, lookback=lookback
+            entity_ids={symbol},
+            fields={"close"},
+            as_of=as_of,
+            lookback=lookback,
+            resolution=resolution,
         )
         if not recs:
             return None
@@ -1255,11 +1386,14 @@ class PointInTimeFeatureStore:
         """Wide point-in-time daily-return panel (columns=symbols) up to as_of."""
         cols: dict[str, pd.Series] = {}
         for symbol in universe:
+            # resolution='daily': a return PANEL is daily; hourly bars in the
+            # store must never turn a 1-day return into a 1-hour return.
             close = self._series(
                 entity_id=symbol,
                 field="close",
                 as_of=as_of,
                 lookback=timedelta(days=lookback_days),
+                resolution="daily",
             ).dropna()
             if not close.empty:
                 cols[symbol] = close.pct_change().dropna()
@@ -1279,14 +1413,25 @@ class PointInTimeFeatureStore:
 
         This is the label-building input: every row respects
         available_at <= end so training labels can never see revised prices.
+
+        Exactly ONE row per (symbol, UTC calendar date), because the series is
+        resolved with ``resolution='daily'``: a store that also holds hourly
+        intraday bars can therefore not turn
+        ``build_forward_return_labels(horizon=5)`` into a 5-HOUR label. A symbol
+        ingested only on the intraday feed is resampled to its last completed
+        bar per UTC date instead of being dropped.
         """
         rows: list[pd.DataFrame] = []
         for symbol in universe:
+            # resolution='daily': this frame feeds build_forward_return_labels,
+            # where horizon=5 must mean 5 TRADING DAYS. Hourly bars leaking in
+            # here made it 5 hours (a 5x-too-short label the model overfits).
             close = self._series(
                 entity_id=symbol,
                 field="close",
                 as_of=_to_utc(end),
                 lookback=timedelta(days=int(lookback_days)),
+                resolution="daily",
             ).dropna()
             if close.empty:
                 continue

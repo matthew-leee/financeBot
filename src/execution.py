@@ -142,7 +142,12 @@ def process_symbol(
     sentiment_report = sentiment_report if sentiment_report is not None else {}
 
     bars = fetch_bars(symbol, lookback_days=30)
-    if bars.empty or len(bars) < 30:
+    # SPEC-W1-13: a real (non-empty) bar read is this pass's market-data
+    # heartbeat, so the watchdog has something to age on a legacy host instead
+    # of reporting ``missing_market_data`` every tick.
+    if bars is not None and not bars.empty:
+        _record_watchdog_heartbeat(market_data_at=datetime.now(timezone.utc))
+    if bars is None or bars.empty or len(bars) < 30:
         print(f"[loop] {symbol}: insufficient data, skipping.")
         return
 
@@ -501,10 +506,27 @@ class _Pass:
         # SPEC-W1-10 gap 4: a pass whose rolling 24h breaker could not be
         # evaluated may never increase exposure.
         self.degraded = degraded
+        # SPEC-W1-10 / SPEC-W1-13 rolling-window telemetry for this pass. The
+        # breaker overwrites both before any symbol is processed; the defaults
+        # are the conservative side so a harness-built pass can never *claim* a
+        # complete window it did not verify (``rolling_pnl_unknown`` = no
+        # evidence yet) while still permitting the harness's own explicit flows.
+        self.rolling_window_complete: bool = True
+        self.rolling_pnl_unknown: bool = True
         self.ledger = _ProjectedLedger(snapshot, policy, degraded=degraded)
         self.telemetry = _PassTelemetry()
         self._bar_cache: dict[str, object] = {}
         self._pending_sell_qty: dict[str, float] = {}
+
+    def mark_degraded(self, reason: str | None) -> None:
+        """Attach a degraded reason mid-pass: deny every increasing order.
+
+        Used by the circuit breaker, which evaluates the rolling 24h window
+        immediately after the pass context exists (a fresh anchor must never
+        enable new buys) but may ``sys.exit(1)`` before the pass runs.
+        """
+        self.degraded = reason
+        self.ledger.degraded = reason
 
     def pending_sell_qty(self, symbol: str) -> float:
         """SELL quantity reserved by earlier decisions in this same pass."""
@@ -1797,9 +1819,99 @@ def _mark_pass_degraded(reason: str) -> str:
     return text
 
 
-def _enforce_circuit_breaker(broker, policy, snapshot) -> str | None:
+def _iso_utc(moment: datetime) -> str:
+    """ISO-8601 UTC stamp for the ops heartbeat keys (always timezone-aware)."""
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).isoformat()
+
+
+def _record_watchdog_heartbeat(
+    *,
+    market_data_at: datetime | None = None,
+    broker_truth_at: datetime | None = None,
+) -> None:
+    """Stamp the per-pass watchdog heartbeats in ``config.STATE_PATH``.
+
+    SPEC-W1-13: the legacy engine writes neither ``models/portfolio_state.json``
+    nor ``data/feature_store``, so the dead-man's-switch had no broker-truth or
+    market-data artifact to age and warned ``missing_market_data`` on every tick
+    of an otherwise healthy legacy host. Stamping ``last_broker_truth_at`` (when
+    the broker snapshot is trusted) and ``last_market_data_at`` (when a bar read
+    returned data) gives the watchdog a genuine per-pass signal.
+
+    Observability must never become a trade gate or a crash path: an
+    unreadable/unwritable state file is logged and skipped. A corrupt state file
+    is never overwritten here -- it is preserved for forensics and the breaker's
+    own fail-closed path decides what happens next.
+
+    Single-writer assumption: one bot process per account, like the rest of
+    ``bot_state.json``. The write is temp-file + fsync + ``os.replace``, so the
+    watchdog can never read a torn timestamp.
     """
-    Dynamic rolling-24h circuit breaker using the persisted anchor equity.
+    if market_data_at is None and broker_truth_at is None:
+        return
+    try:
+        state = guardrails._load_state()
+    except Exception as exc:  # noqa: BLE001 -- heartbeat is best effort only
+        print(f"[ops] watchdog heartbeat skipped: state file unreadable ({exc})")
+        return
+    payload = dict(state)
+    if broker_truth_at is not None:
+        payload["last_broker_truth_at"] = _iso_utc(broker_truth_at)
+    if market_data_at is not None:
+        payload["last_market_data_at"] = _iso_utc(market_data_at)
+    try:
+        guardrails._atomic_write_json(config.STATE_PATH, payload)
+    except Exception as exc:  # noqa: BLE001 -- never fail a pass on telemetry
+        print(
+            f"[ops] watchdog heartbeat write failed for {config.STATE_PATH}: {exc}"
+        )
+
+
+def _build_pass_context(
+    *,
+    policy,
+    snapshot,
+    market_open,
+    sentiment,
+    active_target_keys,
+    now: datetime | None = None,
+    degraded: str | None = None,
+) -> "_Pass":
+    """Build the once-per-pass context and stamp the ops broker-truth heartbeat.
+
+    ``_Pass`` construction is pure (it only reads the snapshot), so it can happen
+    before the circuit breaker runs -- the breaker then attaches its rolling 24h
+    window telemetry (and any degraded reason) to the same object, instead of the
+    pass having to be rebuilt after a possible ``sys.exit()``.
+
+    SPEC-W1-13: a trusted snapshot (``equity_ok`` and ``positions_ok``) is this
+    pass's broker-truth heartbeat for the watchdog.
+    """
+    moment = now or datetime.now(timezone.utc)
+    if getattr(snapshot, "equity_ok", False) and getattr(snapshot, "positions_ok", False):
+        _record_watchdog_heartbeat(broker_truth_at=moment)
+    return _Pass(
+        policy=policy,
+        snapshot=snapshot,
+        market_open=market_open,
+        sentiment=sentiment,
+        active_target_keys=active_target_keys,
+        now=moment,
+        degraded=degraded,
+    )
+
+
+def _enforce_circuit_breaker(broker, policy, snapshot, pass_ctx=None) -> str | None:
+    """
+    Dynamic rolling-24h circuit breaker using the persisted equity series.
+
+    Ordering is part of the contract (SPEC-W1-10): the anchor is resolved from
+    the persisted samples FIRST, the loss limit is evaluated against it -- for a
+    complete *and* a partial window -- and only then is today's sample appended.
+    Rotating the anchor first is what used to turn a 25h-old ``1000`` anchor into
+    a fresh ``900 -> 900`` window and let the pass keep buying through a breach.
 
     On breach: persist the trip (trip_count + escalating quarantine + the PnL and
     limit that fired) so a ``Restart=on-failure`` boot cannot re-arm a bigger
@@ -1809,59 +1921,80 @@ def _enforce_circuit_breaker(broker, policy, snapshot) -> str | None:
     Unknown equity is NOT silently fine: the loss limit cannot be evaluated at
     all, so the pass is marked degraded (returned reason) and every
     exposure-increasing order is denied (SPEC-W1-10 gap 4). The same applies when
-    the persisted anchor cannot be read or written. Reducing/exit orders are
-    never blocked here.
+    the persisted anchor cannot be read or written. A pass whose 24h window is
+    incomplete (including the very first pass, when no anchor exists yet) is also
+    denied new exposure: a freshly created anchor is not evidence of a flat 24h.
+    Reducing/exit orders are never blocked here.
 
     Returns the degraded reason for the caller to attach to the pass, or ``None``
-    when the breaker was fully evaluated on trustworthy inputs.
+    when the breaker was fully evaluated on trustworthy, complete-window inputs.
     """
     if not snapshot.equity_ok or snapshot.equity is None:
         return _mark_pass_degraded(
             "equity unknown: the rolling 24h loss limit cannot be evaluated"
         )
     equity = float(snapshot.equity)
+    now = datetime.now(timezone.utc)
     try:
-        guardrails.record_equity_anchor(equity)
-        state = guardrails._load_state()
+        anchor, window_complete = guardrails.load_equity_window(now=now)
+    except (guardrails.LegacyStateFileError, OSError, ValueError, TypeError) as exc:
+        return _mark_pass_degraded(
+            f"rolling 24h anchor at {config.STATE_PATH} unreadable ({exc})"
+        )
+    if anchor is not None:
+        threshold = resolve_daily_loss_threshold(policy, anchor)
+        pnl = equity - float(anchor)
+        if pnl <= threshold:
+            print(
+                f"[CIRCUIT BREAKER] 24h PnL {pnl:.2f} <= limit {threshold:.2f}. "
+                "Shutting down."
+            )
+            # 1) The trip must be DURABLE before the process exits (invariant
+            #    I1). It is written to the risk state AND the independent breaker
+            #    latch; a RuntimeError here means NEITHER copy could be written
+            #    (the trip is then only protected by the emergency sentinel).
+            try:
+                breaker = guardrails.persist_breaker_trip(pnl=pnl, limit=threshold)
+                print(
+                    f"[risk] breaker trip #{breaker.get('trip_count')} persisted "
+                    f"to {config.RISK_STATE_PATH} and "
+                    f"{config.BREAKER_STATE_PATH} "
+                    f"(quarantine_until={breaker.get('quarantine_until')}, "
+                    f"profile -> {breaker.get('step_down_profile')})."
+                )
+            except Exception as exc:  # noqa: BLE001 -- the stop order still stands
+                print(
+                    f"[CIRCUIT BREAKER] WARNING: breaker trip state NOT persisted "
+                    f"({exc}); the next boot cannot be quarantined from disk."
+                )
+            # 2) Best-effort cancellation, then stop the process.
+            try:
+                broker.cancel_all_open_orders()
+            except Exception as exc:  # noqa: BLE001 -- cancellation must not block exit
+                print(f"[CIRCUIT BREAKER] cancel_all_open_orders failed: {exc}")
+            sys.exit(1)
+
+    # The limit held (or there is no anchor yet): advance the rolling series.
+    try:
+        guardrails.record_equity_sample(equity, now=now)
     except (guardrails.LegacyStateFileError, OSError, ValueError, TypeError) as exc:
         return _mark_pass_degraded(
             f"rolling 24h anchor at {config.STATE_PATH} unreadable/unwritable ({exc})"
         )
-    anchor = state.get("anchor_equity")
-    if anchor is None:
-        # A fresh anchor was just written, so this pass is genuinely a new
-        # window: PnL versus the anchor is 0 by construction.
-        return None
-    threshold = resolve_daily_loss_threshold(policy, anchor)
-    pnl = equity - float(anchor)
-    if pnl <= threshold:
-        print(
-            f"[CIRCUIT BREAKER] 24h PnL {pnl:.2f} <= limit {threshold:.2f}. "
-            "Shutting down."
+
+    if pass_ctx is not None:
+        pass_ctx.rolling_window_complete = bool(window_complete)
+        pass_ctx.rolling_pnl_unknown = anchor is None
+
+    if not window_complete:
+        # A partial window may still trip the breaker above, but it may not open
+        # new exposure: an incomplete 24h baseline cannot prove the loss limit.
+        reason = (
+            "rolling 24h window incomplete (window_incomplete=true); "
+            "denying new entries"
         )
-        # 1) The trip must be DURABLE before the process exits (invariant I1).
-        #    It is written to the risk state AND the independent breaker latch;
-        #    a RuntimeError here means NEITHER copy could be written (the trip
-        #    is then only protected by the emergency sentinel).
-        try:
-            breaker = guardrails.persist_breaker_trip(pnl=pnl, limit=threshold)
-            print(
-                f"[risk] breaker trip #{breaker.get('trip_count')} persisted to "
-                f"{config.RISK_STATE_PATH} and {config.BREAKER_STATE_PATH} "
-                f"(quarantine_until={breaker.get('quarantine_until')}, "
-                f"profile -> {breaker.get('step_down_profile')})."
-            )
-        except Exception as exc:  # noqa: BLE001 -- the stop order still stands
-            print(
-                f"[CIRCUIT BREAKER] WARNING: breaker trip state NOT persisted "
-                f"({exc}); the next boot cannot be quarantined from disk."
-            )
-        # 2) Best-effort cancellation, then stop the process.
-        try:
-            broker.cancel_all_open_orders()
-        except Exception as exc:  # noqa: BLE001 -- cancellation must not block exit
-            print(f"[CIRCUIT BREAKER] cancel_all_open_orders failed: {exc}")
-        sys.exit(1)
+        print(f"[risk] {reason}")
+        return reason
     return None
 
 
@@ -1941,11 +2074,30 @@ def run() -> None:
         market_open = broker.get_equity_market_open()
         snapshot = broker.get_risk_snapshot()
 
+        sentiment_report = load_sentiment()
+
+        fifo_inv = FIFOInventory.load(config.INVENTORY_STATE_PATH)
+        processing = build_processing_universe(active_targets, snapshot, fifo_inv)
+
+        # The pass context is pure (snapshot in, ledger out), so it is built
+        # BEFORE the breaker: the breaker records this pass's broker-truth
+        # heartbeat and attaches the rolling 24h window telemetry (SPEC-W1-10 /
+        # SPEC-W1-13) to the very pass it may then deny.
+        pass_ctx = _build_pass_context(
+            policy=policy,
+            snapshot=snapshot,
+            market_open=market_open,
+            sentiment=sentiment_report,
+            active_target_keys=active_target_keys,
+        )
+
         # 1) Safety first: dynamic circuit breaker may cancel orders + sys.exit(),
         #    and returns a degraded reason when the 24h loss limit cannot be
-        #    evaluated (unknown equity / unreadable anchor) so the pass opens no
-        #    new exposure half-blind.
-        degraded_reason = _enforce_circuit_breaker(broker, policy, snapshot)
+        #    evaluated (unknown equity / unreadable anchor / incomplete window)
+        #    so the pass opens no new exposure half-blind.
+        degraded_reason = _enforce_circuit_breaker(broker, policy, snapshot, pass_ctx)
+        if degraded_reason is not None:
+            pass_ctx.mark_degraded(degraded_reason)
 
         # Degraded-truth handling: cannot safely submit new orders this pass.
         if not (snapshot.positions_ok and snapshot.open_orders_ok):
@@ -1954,21 +2106,6 @@ def run() -> None:
                 broker.cancel_all_open_orders()
             except Exception as exc:  # noqa: BLE001
                 print(f"[loop] cancel_all_open_orders failed: {exc}")
-
-        sentiment_report = load_sentiment()
-
-        fifo_inv = FIFOInventory.load(config.INVENTORY_STATE_PATH)
-        processing = build_processing_universe(active_targets, snapshot, fifo_inv)
-
-        pass_ctx = _Pass(
-            policy=policy,
-            snapshot=snapshot,
-            market_open=market_open,
-            sentiment=sentiment_report,
-            active_target_keys=active_target_keys,
-            now=datetime.now(timezone.utc),
-            degraded=degraded_reason,
-        )
 
         for symbol in processing:
             try:

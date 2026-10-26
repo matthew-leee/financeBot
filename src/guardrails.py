@@ -13,7 +13,7 @@ import math
 import os
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import config
 
@@ -113,15 +113,43 @@ def _parse_anchor_ts(value: object) -> datetime:
     return parsed
 
 
+# SPEC-W1-10: the legacy window is a *rolling series* of equity samples, not a
+# single scalar that gets reset the moment it turns 24h old. A reset-before-check
+# ordering silently discarded a real breach exactly at the window boundary.
+LEGACY_WINDOW = timedelta(hours=24)
+# Retention floor: samples older than 25h are pruned, except the one anchoring
+# the live window (pruning must never move the anchor, invariant I3).
+LEGACY_SAMPLE_FLOOR = timedelta(hours=25)
+
+
+def _as_utc(moment: datetime | None) -> datetime:
+    """Return ``moment`` as an aware UTC datetime (``None`` = now, naive = UTC)."""
+    if moment is None:
+        return datetime.now(timezone.utc)
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _coerce_equity(value: object) -> float | None:
+    """Return ``value`` as a finite float, or ``None`` when it is unusable."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _load_state() -> dict:
     """Read ``config.STATE_PATH``; never silently degrade a corrupt file.
 
     Returns ``{}`` only when the file genuinely does not exist (a fresh boot
     where an anchor is legitimately written for the first time). An existing
     file that is unreadable, not valid JSON, not a JSON object, or that carries
-    a non-numeric/non-finite ``anchor_equity`` / unparseable ``anchor_ts`` raises
-    :class:`LegacyStateFileError` so the breaker fails closed instead of
-    restarting the loss window from today's equity.
+    a non-numeric/non-finite ``anchor_equity``, an unparseable ``anchor_ts``, or
+    a malformed ``equity_samples`` series raises :class:`LegacyStateFileError`
+    so the breaker fails closed instead of restarting the loss window from
+    today's equity.
     """
     path = config.STATE_PATH
     if not os.path.exists(path):
@@ -160,6 +188,30 @@ def _load_state() -> dict:
             raise LegacyStateFileError(
                 f"{path} has an invalid anchor_ts: {raw_ts!r}"
             ) from exc
+    raw_samples = data.get("equity_samples")
+    if raw_samples is not None:
+        if not isinstance(raw_samples, list):
+            raise LegacyStateFileError(
+                f"{path} has a non-list equity_samples: "
+                f"{type(raw_samples).__name__}"
+            )
+        for index, item in enumerate(raw_samples):
+            if not isinstance(item, dict):
+                raise LegacyStateFileError(
+                    f"{path} equity_samples[{index}] is not an object: {item!r}"
+                )
+            try:
+                _parse_anchor_ts(item.get("ts"))
+            except (TypeError, ValueError) as exc:
+                raise LegacyStateFileError(
+                    f"{path} equity_samples[{index}] has an invalid ts: "
+                    f"{item.get('ts')!r}"
+                ) from exc
+            if _coerce_equity(item.get("equity")) is None:
+                raise LegacyStateFileError(
+                    f"{path} equity_samples[{index}] has a non-finite equity: "
+                    f"{item.get('equity')!r}"
+                )
     return data
 
 
@@ -172,39 +224,201 @@ def _save_state(state: dict) -> None:
     _atomic_write_json(config.STATE_PATH, state)
 
 
-def record_equity_anchor(current_equity: float) -> None:
-    """
-    Store the account equity that anchors the rolling 24h window. Reset the
-    anchor whenever the stored one is older than 24h.
+def _equity_samples(state: dict) -> list[dict]:
+    """Copy of the persisted rolling samples (never mutate the loaded state)."""
+    raw = state.get("equity_samples")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
 
-    Raises :class:`LegacyStateFileError` when the persisted anchor file exists
-    but is corrupt (the file is left untouched for forensics), and propagates any
-    write failure. Callers must fail closed: an anchor that cannot be read or
-    written means the 24h loss limit cannot be evaluated at all.
+
+def _sample_ts(item: object) -> datetime | None:
+    """Parse one persisted sample's timestamp (``None`` when unusable)."""
+    if not isinstance(item, dict):
+        return None
+    try:
+        return _as_utc(_parse_anchor_ts(item.get("ts")))
+    except (TypeError, ValueError):
+        return None
+
+
+def _window_candidates(state: dict) -> list[tuple[datetime, float]]:
+    """Every persisted ``(ts, equity)`` pair the 24h window may anchor on.
+
+    Both the rolling ``equity_samples`` series and the scalar
+    ``anchor_ts``/``anchor_equity`` pair are candidates: a fixture (or an older
+    deployment) that only wrote the scalar anchor must still anchor the window
+    correctly, and a fixture that only wrote samples works the same way.
     """
-    now = datetime.now(timezone.utc)
+    candidates: list[tuple[datetime, float]] = []
+    for item in _equity_samples(state):
+        ts = _sample_ts(item)
+        equity = _coerce_equity(item.get("equity"))
+        if ts is not None and equity is not None:
+            candidates.append((ts, equity))
+    raw_ts = state.get("anchor_ts")
+    if raw_ts is not None:
+        try:
+            anchor_ts = _as_utc(_parse_anchor_ts(raw_ts))
+        except (TypeError, ValueError):
+            anchor_ts = None
+        anchor_equity = _coerce_equity(state.get("anchor_equity"))
+        if anchor_ts is not None and anchor_equity is not None:
+            candidates.append((anchor_ts, anchor_equity))
+    return candidates
+
+
+def _select_anchor(
+    state: dict, now: datetime
+) -> tuple[datetime, float, bool] | None:
+    """Return ``(anchor_ts, anchor_equity, window_complete)`` for ``now``.
+
+    Contract (SPEC-W1-10, identical to the dual engine):
+
+    * the GREATEST sample with ``ts <= now - 24h`` -> complete window;
+    * else the OLDEST sample with ``now - 24h < ts <= now`` -> partial window
+      (``window_complete=False``: the loss limit is still evaluated, but the
+      pass may not open new exposure);
+    * else ``None`` -> no history at all, so there is nothing to compare
+      against and new entries must be denied.
+
+    Samples stamped in the future (a backwards clock step) are ignored rather
+    than trusted, so skew can never fabricate a complete window.
+    """
+    cutoff = now - LEGACY_WINDOW
+    prior = [pair for pair in _window_candidates(state) if pair[0] <= now]
+    at_or_before_cutoff = [pair for pair in prior if pair[0] <= cutoff]
+    if at_or_before_cutoff:
+        ts, equity = max(at_or_before_cutoff, key=lambda pair: pair[0])
+        return ts, equity, True
+    if prior:
+        ts, equity = min(prior, key=lambda pair: pair[0])
+        return ts, equity, False
+    return None
+
+
+def resolve_window_anchor(state: dict, now: datetime) -> tuple[float | None, bool]:
+    """Resolve ``(anchor_equity, window_complete)`` from loaded state."""
+    selected = _select_anchor(state, now)
+    if selected is None:
+        return None, False
+    return float(selected[1]), selected[2]
+
+
+def load_equity_window(*, now: datetime | None = None) -> tuple[float | None, bool]:
+    """Load ``config.STATE_PATH`` and resolve the 24h anchor WITHOUT writing.
+
+    This is the SPEC-W1-10 ordering fix: callers must evaluate the loss limit
+    against the anchor returned here *before* :func:`record_equity_sample`
+    advances the series. Rotating the anchor first is what used to turn a real
+    ``1000 -> 900`` breach at a 25h-old anchor into ``PnL = 0``.
+
+    Raises :class:`LegacyStateFileError` when the artifact is corrupt (fail
+    closed) and ``OSError``/``ValueError``/``TypeError`` for any other read
+    failure; callers must treat all of them as "the limit cannot be evaluated".
+    """
+    return resolve_window_anchor(_load_state(), _as_utc(now))
+
+
+def record_equity_sample(current_equity: float, *, now: datetime | None = None) -> None:
+    """Append the current equity to the rolling series and advance the anchor.
+
+    Called only AFTER the 24h loss limit has been evaluated
+    (:func:`check_circuit_breaker`, ``execution._enforce_circuit_breaker``), so
+    advancing the window can never erase a breach.
+
+    Samples older than 25h are pruned, except the sample that anchors the live
+    window, which is always kept so pruning can never lengthen or void the
+    window (invariant I3). A sample already stored at exactly ``now`` is
+    replaced (a retried loop pass), so retries cannot fabricate history.
+
+    Raises :class:`LegacyStateFileError` when the persisted file exists but is
+    corrupt (the file is left untouched for forensics) and propagates any write
+    failure. Callers must fail closed: an anchor that cannot be read or written
+    means the 24h loss limit cannot be evaluated at all.
+    """
+    moment = _as_utc(now)
+    equity = _coerce_equity(current_equity)
     state = _load_state()
+    samples = _equity_samples(state)
 
-    anchor_ts = state.get("anchor_ts")
-    needs_reset = True
-    if anchor_ts is not None:
-        age = now - _parse_anchor_ts(anchor_ts)
-        needs_reset = age.total_seconds() >= 24 * 3600
+    if equity is not None:
+        stamp = moment.isoformat()
+        samples = [item for item in samples if _sample_ts(item) != moment]
+        samples.append({"ts": stamp, "equity": equity})
 
-    if needs_reset:
-        state["anchor_ts"] = now.isoformat()
-        state["anchor_equity"] = float(current_equity)
-        _save_state(state)
+    stamped: list[tuple[datetime, dict]] = []
+    for item in samples:
+        ts = _sample_ts(item)
+        if ts is not None:  # unusable entries are dropped, never trusted
+            stamped.append((ts, item))
+    stamped.sort(key=lambda pair: pair[0])
+
+    merged = dict(state)
+    merged["equity_samples"] = [item for _ts, item in stamped]
+    selected = _select_anchor(merged, moment)
+    anchor_ts = None if selected is None else selected[0]
+
+    floor = moment - LEGACY_SAMPLE_FLOOR
+    kept = [
+        item
+        for ts, item in stamped
+        if ts >= floor or (anchor_ts is not None and ts == anchor_ts)
+    ]
+    merged["equity_samples"] = kept
+    if selected is not None:
+        # Keep the scalar pair in sync for operators/backwards compatibility: it
+        # mirrors the sample the next evaluation will anchor on, never a freshly
+        # invented "today" anchor that would hide a loss.
+        merged["anchor_ts"] = selected[0].isoformat()
+        merged["anchor_equity"] = float(selected[1])
+    _save_state(merged)
+
+
+def record_equity_anchor(current_equity: float) -> None:
+    """Record one equity sample and (re)anchor the rolling 24h window.
+
+    Legacy entry point kept for existing callers/tests. It no longer blindly
+    resets a 24h-old anchor: it appends to the rolling series
+    (:func:`record_equity_sample`), so repeated calls build real history and a
+    window boundary can never erase a breach.
+    """
+    record_equity_sample(current_equity)
+
+
+def _persist_trip_before_exit(
+    pnl: float | None, limit: float, *, reason: str | None = None
+) -> None:
+    """Durably persist a breaker trip, then ``sys.exit(1)`` (SPEC-W1-14 I1).
+
+    A persistence failure must never block the stop order: if neither the
+    primary risk state nor the companion latch could be written, the emergency
+    sentinel remains, and the exit still happens.
+    """
+    try:
+        breaker = persist_breaker_trip(pnl=pnl, limit=limit, trip_reason=reason)
+        print(
+            f"[risk] breaker trip #{breaker.get('trip_count')} persisted "
+            f"(quarantine_until={breaker.get('quarantine_until')}, "
+            f"profile -> {breaker.get('step_down_profile')})."
+        )
+    except Exception as exc:  # noqa: BLE001 -- never block the stop order
+        print(
+            f"[CIRCUIT BREAKER] WARNING: breaker trip state NOT persisted "
+            f"({exc}); quarantine cannot be guaranteed for the next boot."
+        )
+    sys.exit(1)
 
 
 def check_circuit_breaker(
     current_equity: float,
     *,
     loss_limit: float | None = None,
+    now: datetime | None = None,
 ) -> None:
     """
-    Compare current equity to the 24h anchor. If the drawdown breaches the loss
-    limit, shut the whole process down immediately.
+    Compare current equity to the rolling 24h anchor. If the drawdown breaches
+    the loss limit, shut the whole process down immediately.
 
     sys.exit() is intentional and required by the guardrail spec: a tripped
     breaker means "stop trading NOW", not "log and keep going".
@@ -212,64 +426,61 @@ def check_circuit_breaker(
     ``loss_limit`` is an additive override (a NEGATIVE threshold). Omitting it
     preserves the legacy ``config.DAILY_LOSS_LIMIT`` behavior exactly. The
     hardened live loop passes a dynamically resolved, anchor-relative threshold.
+    ``now`` is injectable so the 24h boundary can be tested deterministically.
+
+    Ordering is part of the contract (SPEC-W1-10):
+
+    1. load the persisted state and resolve the comparison anchor FIRST;
+    2. evaluate the limit against it -- for a complete *and* a partial window;
+    3. only then append today's sample and advance the anchor.
+
+    Doing (3) first is what used to rotate a 25h-old ``1000`` anchor into a
+    fresh ``900 -> 900`` "no loss" window, letting the process keep trading
+    straight through a real breach at the boundary.
 
     A corrupt/unreadable anchor file is NOT a fresh window: the trip is
     persisted (so the next boot stays quarantined) and the process exits.
     """
     limit = config.DAILY_LOSS_LIMIT if loss_limit is None else float(loss_limit)
+    moment = _as_utc(now)
+
     try:
-        record_equity_anchor(current_equity)
-        state = _load_state()
+        anchor_equity, _window_complete = load_equity_window(now=moment)
     except (LegacyStateFileError, OSError, ValueError, TypeError) as exc:
         print(
             f"[CIRCUIT BREAKER] legacy anchor state at {config.STATE_PATH} cannot "
             f"be trusted ({exc}). The rolling 24h loss limit cannot be evaluated, "
             f"so this is treated as a breach. Shutting down."
         )
-        try:
-            breaker = persist_breaker_trip(
-                pnl=None,
-                limit=limit,
-                trip_reason=f"legacy anchor state unreadable/corrupt: {exc}",
-            )
-            print(
-                f"[risk] breaker trip #{breaker.get('trip_count')} persisted "
-                f"(quarantine_until={breaker.get('quarantine_until')}, "
-                f"profile -> {breaker.get('step_down_profile')})."
-            )
-        except Exception as trip_exc:  # noqa: BLE001 -- never block the stop order
-            print(
-                f"[CIRCUIT BREAKER] WARNING: breaker trip state NOT persisted "
-                f"({trip_exc}); quarantine cannot be guaranteed for the next boot."
-            )
-        sys.exit(1)
-
-    anchor_equity = state.get("anchor_equity")
-    if anchor_equity is None:
-        return
-
-    pnl = float(current_equity) - float(anchor_equity)
-    if pnl <= limit:
-        print(
-            f"[CIRCUIT BREAKER] 24h PnL {pnl:.2f} <= limit "
-            f"{limit:.2f}. Shutting down."
+        _persist_trip_before_exit(
+            None, limit, reason=f"legacy anchor state unreadable/corrupt: {exc}"
         )
-        # SPEC-W1-14 / invariant I1: the trip is DURABLE before the process dies.
-        # Without this the deploy unit's ``Restart=on-failure`` re-arms the same
-        # profile on every boot and the account re-trips in a loop.
-        try:
-            breaker = persist_breaker_trip(pnl=pnl, limit=limit)
+
+    if anchor_equity is not None:
+        pnl = float(current_equity) - float(anchor_equity)
+        if pnl <= limit:
             print(
-                f"[risk] breaker trip #{breaker.get('trip_count')} persisted "
-                f"(quarantine_until={breaker.get('quarantine_until')}, "
-                f"profile -> {breaker.get('step_down_profile')})."
+                f"[CIRCUIT BREAKER] 24h PnL {pnl:.2f} <= limit "
+                f"{limit:.2f}. Shutting down."
             )
-        except Exception as exc:  # noqa: BLE001 -- never block the stop order
-            print(
-                f"[CIRCUIT BREAKER] WARNING: breaker trip state NOT persisted "
-                f"({exc}); quarantine cannot be guaranteed for the next boot."
-            )
-        sys.exit(1)
+            # SPEC-W1-14 / invariant I1: the trip is DURABLE before the process
+            # dies. Without this the deploy unit's ``Restart=on-failure`` re-arms
+            # the same profile on every boot and the account re-trips in a loop.
+            _persist_trip_before_exit(pnl, limit)
+
+    # The limit held (or no anchor exists yet): advance the rolling series.
+    try:
+        record_equity_sample(current_equity, now=moment)
+    except (LegacyStateFileError, OSError, ValueError, TypeError) as exc:
+        # A window that cannot be advanced is a window the NEXT pass cannot
+        # evaluate either: fail closed now instead of trading on a frozen anchor.
+        print(
+            f"[CIRCUIT BREAKER] rolling 24h anchor state at {config.STATE_PATH} "
+            f"cannot be advanced ({exc}). Shutting down."
+        )
+        _persist_trip_before_exit(
+            None, limit, reason=f"legacy anchor state unwritable: {exc}"
+        )
 
 
 # ===========================================================================
@@ -294,6 +505,15 @@ class RiskState(str, Enum):
     REDUCE_RISK = "REDUCE_RISK"
     LIQUIDATE_ONLY = "LIQUIDATE_ONLY"
     KILL_PROCESS = "KILL_PROCESS"
+
+    # SPEC-W1-10: a named "halt trading" posture for "the 24h loss limit cannot
+    # be evaluated at all" (no PnL history and no trustworthy equity). It is an
+    # ALIAS of LIQUIDATE_ONLY on purpose: the same permission matrix applies
+    # (no new entries, no exposure increases, reductions always allowed), and
+    # keeping one value means persisted states, the severity ladder and every
+    # existing comparison stay valid. ``RiskState.HALT_TRADING is
+    # RiskState.LIQUIDATE_ONLY`` -> True.
+    HALT_TRADING = "LIQUIDATE_ONLY"
 
 
 # Severity order used for escalation and one-step-at-a-time recovery.
@@ -1636,7 +1856,29 @@ class RiskStateMachine:
         except (TypeError, ValueError):
             pnl_known = False
         if not pnl_known:
-            return RiskState.FREEZE_NEW_ENTRIES, "rolling 24h PnL unknown"
+            # SPEC-W1-10: ``rolling_pnl is None`` (no history/equity) => deny new
+            # entries, ``HALT_TRADING`` when the loss limit cannot be evaluated
+            # at all, and never NORMAL. The limit is anchor-relative, so a
+            # zero/unknown equity means there is nothing to evaluate: that is a
+            # halt (LIQUIDATE_ONLY -- reductions stay allowed), not merely a
+            # freeze. This is a FLOOR, not a ceiling: every worse signal above
+            # (drawdown, reconciliation) already returned before reaching here.
+            try:
+                equity_value = None if m.equity is None else float(m.equity)
+            except (TypeError, ValueError):
+                equity_value = None
+            if (
+                equity_value is None
+                or not math.isfinite(equity_value)
+                or equity_value <= 0
+            ):
+                return RiskState.HALT_TRADING, (
+                    "HALT_TRADING: rolling 24h PnL and equity unknown; "
+                    "loss limit cannot be evaluated"
+                )
+            return RiskState.FREEZE_NEW_ENTRIES, (
+                "HALT_TRADING (freeze new entries): rolling 24h PnL unknown"
+            )
         if getattr(m, "rolling_window_complete", True) is False:
             return RiskState.FREEZE_NEW_ENTRIES, "rolling 24h window incomplete"
 

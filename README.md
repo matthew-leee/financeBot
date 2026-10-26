@@ -1328,23 +1328,51 @@ Or run it as a service with restart policy, memory cap, and env-file:
     sudo cp deploy/financebot.service /etc/systemd/system/
     sudo systemctl daemon-reload && sudo systemctl enable --now financebot
 
+On a bot that is **already running**, install the `OnFailure=` hook as a drop-in
+instead of replacing the unit — installing an outage detector must never require
+an outage:
+
+    sudo mkdir -p /etc/systemd/system/financebot.service.d
+    printf '[Unit]\nOnFailure=financebot-alert@%%n.service\n' | sudo tee \
+      /etc/systemd/system/financebot.service.d/10-onfailure.conf
+    sudo systemctl daemon-reload
+    systemctl show financebot -p OnFailure   # financebot-alert@financebot.service.service
+
 `Restart=on-failure` is safe **because** a breaker trip is persisted before the
 exit (`SPEC-W1-14`): the restart boots into the quarantine / `soak` step-down and
 `>= 3` trips refuse to start without `models/breaker_clear.json`. Alerting on a
-silent or failed bot (`SPEC-W1-13`): `deploy/financebot.service` carries
-`OnFailure=financebot-alert@%n.service`, `deploy/financebot-alert@.service` always
-writes a journal `[ALERT]` line (optional webhook via
-`FINANCEBOT_ALERT_WEBHOOK`, never fatal), `financebot-watchdog.timer` runs
-`ops/watchdog.py` every 5 minutes (exit 0 ok / 1 warn / 2 critical) and
-`deploy/journald-financebot.conf` makes the journal persistent
-(`Storage=persistent`, `SystemMaxUse=2G`, 30-day retention). Install with:
+silent or failed bot (`SPEC-W1-13`): `OnFailure=financebot-alert@%n.service`,
+`deploy/financebot-alert@.service` is the alert target that journals the
+`[ALERT] unit=<name> …` line (drill-verified, `OPERATIONS.md` §3), with an
+optional never-fatal webhook via `FINANCEBOT_ALERT_WEBHOOK`,
+`financebot-watchdog.timer` runs `ops/watchdog.py` every 5 minutes (exit 0 ok /
+1 warn / 2 critical) and `deploy/journald-financebot.conf` makes the journal
+persistent (`Storage=persistent`, `SystemMaxUse=2G`, 30-day retention).
 
-    sudo cp deploy/financebot-alert@.service deploy/financebot-watchdog.service \
-            deploy/financebot-watchdog.timer /etc/systemd/system/
+These units and the drop-in are **installed on the reference VPS** (2026-10-26)
+with the loop left running (`NRestarts=0`); the full verbatim install/verify
+transcript is `OPERATIONS.md` §3. Install with:
+
+    sudo install -m 0644 deploy/financebot-alert@.service \
+            deploy/financebot-watchdog.service deploy/financebot-watchdog.timer \
+            /etc/systemd/system/
     sudo install -D -m 0644 deploy/journald-financebot.conf \
          /etc/systemd/journald.conf.d/50-financebot.conf
     sudo systemctl daemon-reload && sudo systemctl restart systemd-journald
     sudo systemctl enable --now financebot-watchdog.timer
+    sudo systemctl start financebot-watchdog.service    # one immediate tick
+
+**Percent signs in a unit file must be doubled.** `ExecStart` uses
+`printf "%%s\n"` because a single `%` opens a *systemd specifier* and `%s`
+expands to the user's shell — the original `printf "%s\n"` logged `/bin/bash`
+instead of `[ALERT] …` while still exiting `0` (proved with
+`systemctl show -p ExecStart`). The escape is applied, reinstalled on the
+reference VPS and re-drilled; `tests/test_watchdog.py::test_unit_files_contain_required_directives`
+now rejects an unescaped `%s` in any active directive, and
+`OPERATIONS.md` §3 item 4 has both raw outputs. Verify a drill with **both**
+channels:
+
+    journalctl -t financebot-alert -t financebot-watchdog --since '1 hour ago' | grep ALERT
 
 Drill (expect `exit=2`):
 
@@ -1362,10 +1390,21 @@ Drill (expect `exit=2`):
 Corruption of a *present* position artifact is never downgraded to "flat", and a
 completely absent one (a host that never traded) is still a verified-flat book.
 `systemctl` blindness used to be converted into `service_active=True`; it is now
-`critical`, so a monitor that cannot inspect the unit cannot report green. On a
-legacy-engine host with no `data/feature_store/`, set
-`FINANCEBOT_WATCHDOG_MARKET_DATA_PATH` in `/etc/financebot.env` to an artifact the
-engine actually refreshes, or the tick warns by design (`OPERATIONS.md` §3).
+`critical`, so a monitor that cannot inspect the unit cannot report green.
+
+Broker-truth and market-data freshness are taken as the **newest** of two
+independent channels (a `max`, never a lowered threshold): state artifacts
+(`models/portfolio_state.json`, `models/inventory_state.json`,
+`data/feature_store/records.jsonl`, and `models/bot_state.json` with its
+per-pass `last_broker_truth_at` / `last_market_data_at` stamps) **and** the
+bot's own journal lines (`[telemetry] pass start: equity=… positions=…` for
+broker truth, `[loop] <SYM>: … price=…` for market data). That is why a
+legacy-engine host with no `data/feature_store/` now ticks `healthy=true`
+against a bot that is provably alive, instead of warning
+`missing_market_data` forever. If your engine refreshes a different per-pass
+artifact, point `FINANCEBOT_WATCHDOG_MARKET_DATA_PATH` (colon-separated) in
+`/etc/financebot.env` at it; an explicitly supplied path is authoritative and
+disables the `bot_state.json` fallback (`OPERATIONS.md` §3).
 
 Full procedure in `OPERATIONS.md` §3. Never set `Restart=always` and never delete
 `models/risk_state.json` to "clear" a trip.
@@ -1394,6 +1433,56 @@ Ollama for simple Gemma/Qwen deployment, or vLLM on a GPU VPS). Give it
 read-only access to logs/state by default and route any mutation through a
 human-approved command layer.
 
+## Wave-1 post-audit closure (`1E-1` … `1E-3`)
+
+The Wave 1 audit left three gate-level holes that would have let bad evidence or a
+mis-typed model through a *green* pipeline. Each is closed in code and pinned by a
+regression test:
+
+### `1E-1` — the validation gate checks every numeric fold metric
+
+`src/validation.py::assert_validation_gate` now validates **all ten numeric
+`ValidationMetrics` fields** for finiteness:
+`n_train`, `n_test`, `rank_ic`, `hit_rate`, `mean_return`, `turnover`,
+`max_drawdown`, `net_sharpe`, `cost_adjusted_pnl`, `n_return_windows` — rejecting
+`NaN` **and** `±inf` — and also rejects negative or boolean sample counts (a
+`n_train=True` is one row only to a truthiness bug). The sample counts matter
+because `n_return_windows` is the evidence `G7` relies on and a `NaN` `n_test`
+denies that anything out-of-sample was scored. The check walks the dataclass, so
+a newly added numeric field cannot silently escape the gate.
+
+### `1E-2` — no path can load a role↔estimator mismatch
+
+`ModelRegistry.load()` / `predict()` now enforce `_ROLE_ESTIMATOR_CONTRACT`
+**before any booster file is read**, and `registry.json` is validated when the
+registry is opened, so a hand-edited registry that maps `expected_return` to a
+`binary:logistic` classifier can neither be opened nor loaded. Previously
+`load()` dispatched purely on `art.estimator_type`, so a caller that never ran
+`verify()` received hard `{0,1}` labels where the strategist expects a return.
+
+### `1E-3` — daily semantics, a breach-proof 24h window, and real heartbeats
+
+- **`resolution='daily'`** on `PointInTimeFeatureStore` keeps interday features
+  and forward labels daily when the same store also holds hourly bars:
+  `ret_20` is a 20-**day** return and `horizon=5` is a 5-**day** label, while
+  intraday snapshots still see every hourly bar. Before this split, a store that
+  had ingested intraday bars silently turned the model's labels into 5-hour
+  labels.
+- **Legacy 24h rolling PnL** resolves the anchor from the persisted samples and
+  evaluates the loss limit against the **nearest-earlier 24h anchor *before***
+  rotating/appending today's sample. A 25h-old `1000` anchor with `900` equity is
+  a `-100` window and trips; it used to reset the anchor first, compute `0`, and
+  keep buying through a real breach. A *partial* window (anchor younger than
+  24h) is still evaluated and denies new exposure; no history at all means
+  unknown PnL and is also denied.
+- **Heartbeats:** the legacy loop stamps `last_broker_truth_at` (trusted broker
+  snapshot) and `last_market_data_at` (non-empty bar read) in
+  `models/bot_state.json` every pass, alongside its `[telemetry]`
+  equity/positions and `[loop]` price journal lines — the signal the dead-man's
+  switch ages. Host installation of the persistent journal, the watchdog timer
+  and the `OnFailure=` hook is done and verified, including the alert unit's
+  `[ALERT]` journal payload (`OPERATIONS.md` §3).
+
 ## Determinism
 
 - Training pins `random_state`; the live path is a pure function of the latest
@@ -1404,6 +1493,17 @@ human-approved command layer.
 ## Testing
 
     python -m pytest -q
+
+Current state (2026-10-26): **`950 passed, 0 failed, 0 errors, 0 skipped`**
+(one benign `websockets.legacy` `DeprecationWarning`). The two
+tests that were red —
+`tests/test_run_loop.py::test_run_loop_pivots_to_hedge_on_weak_sentiment` and
+`::test_run_loop_direct_buy_on_strong_sentiment` — were fixed **at the fixture,
+not by relaxing the gate**: their `_wire_loop` harness now seeds a completed 24h
+anchor (`anchor_ts` = now − 25h, `anchor_equity` = 10000.0) in its temp
+`config.STATE_PATH`, so the correct `SPEC-W1-10` rule "incomplete 24h window ⇒
+deny new exposure" no longer starves the routing assertions. The gate still
+fails closed on an incomplete window; see `OPERATIONS.md` §5b.
 
 - All Alpaca market-data/order calls and Streamlit/Plotly UI are mocked; the
   suite never hits the network (per AGENTS.md).

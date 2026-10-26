@@ -14,6 +14,9 @@ This permanently guards the Active Pivot routing against regressions:
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timedelta, timezone
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -120,6 +123,25 @@ def _wire_loop(monkeypatch, tmp_path, *, sentiment, universe, prob_up):
     monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory.json"))
     monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(tmp_path / "order_acks_log.csv"))
     monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
+    # Seed a COMPLETED 24h rolling-PnL window (SPEC-W1-10). Without an anchor at
+    # least 24h old the hardened risk gate correctly classifies the pass as
+    # ``window_incomplete`` and denies ANY new exposure, so the routing
+    # assertions below would observe zero orders. The anchor is a scalar
+    # ``anchor_ts``/``anchor_equity`` pair -- a documented candidate for the
+    # window (see ``guardrails._window_candidates``) -- and 10_000.0 against the
+    # stub's 100_000 equity is a GAIN, so the daily loss limit stays satisfied
+    # and only the routing under test varies.
+    (tmp_path / "bot_state.json").write_text(
+        json.dumps(
+            {
+                "anchor_ts": (
+                    datetime.now(timezone.utc) - timedelta(hours=25)
+                ).isoformat(),
+                "anchor_equity": 10_000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
     # Hermetic model artifacts: run() fail-fasts on missing files before
     # reaching the stubbed load_model(), so point it at tiny placeholders.
     model_path = tmp_path / "model.json"

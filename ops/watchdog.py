@@ -50,10 +50,19 @@ signal                        source (override)
 ``telemetry_last``            newest ``[telemetry]`` line in ``journalctl -u
                               financebot`` (``--journal-since``, ``--journalctl``)
 ``service_active``            ``systemctl is-active financebot`` (``--unit``)
-``broker_truth_last``         mtime of ``models/portfolio_state.json``, else
-                              ``models/account_ledger.db`` (``--broker-truth-path``)
-``market_data_last``          mtime of ``data/feature_store/records.jsonl``, else
-                              the ``data/feature_store`` dir
+``broker_truth_last``         newest broker-evidence line in ``journalctl -u
+                              financebot`` (a ``[telemetry]`` line carrying
+                              ``equity=``/``positions=``/``broker_truth``, or
+                              the deployed pass summary), else mtime of
+                              ``models/portfolio_state.json``, else
+                              ``models/account_ledger.db``, else the legacy
+                              ``models/bot_state.json`` heartbeat
+                              (``--broker-truth-path``)
+``market_data_last``          newest ``[loop] ... price=`` line in
+                              ``journalctl -u financebot``, else mtime of
+                              ``data/feature_store/records.jsonl``, else the
+                              ``data/feature_store`` dir, else the legacy
+                              ``models/bot_state.json`` heartbeat
                               (``--market-data-path``)
 ``positions_open``            ``models/inventory_state.json`` /
                               ``portfolio_state.json`` FIFO lots (unreadable or
@@ -88,6 +97,35 @@ Operating notes
   inventory and writes no truth artifact is therefore critical by design -- point
   ``--broker-truth-path`` at the artifact that host does write (or wire
   ``src/account_sync``, OPERATIONS.md decision queue #3) instead of muting it.
+* **Legacy per-pass heartbeat.** The legacy engine writes no
+  ``portfolio_state.json`` and no feature store, so it stamps
+  ``last_broker_truth_at`` / ``last_market_data_at`` into
+  ``models/bot_state.json`` on every pass (``src/execution.py``
+  ``_record_watchdog_heartbeat``). When the primary artifacts are absent the
+  watchdog reads those keys, falling back to the file mtime (the legacy loop also
+  advances that every pass), so a healthy legacy host reports ``ok`` instead of a
+  permanent ``missing_market_data``. Only *absent* defaults are substituted: an
+  explicitly supplied ``--broker-truth-path`` / ``--market-data-path`` is never
+  overridden.
+* **Journal heartbeats beat a stale state file.** ``models/bot_state.json`` on
+  the pre-Wave-1 build is only rewritten by the 24h breaker anchor, while the
+  loop journals *every* pass. The journal is therefore a second candidate source
+  for the two data channels, and each channel reports the **newer of state file
+  and journal** (a later stamp wins; nothing is ever made staler):
+
+  * a ``[telemetry]`` line that carries broker evidence -- ``equity=``,
+    ``positions=``, ``broker_truth``, or the deployed pass-summary fields
+    ``submitted=``/``api_error_rate=`` (printed after the per-pass
+    ``broker.get_risk_snapshot()``) -- is a ``broker_truth_last`` candidate;
+  * a ``[loop] <SYM>: P(up)=... price=... action=...`` line is a
+    ``market_data_last`` candidate, because that is the only live price the
+    legacy build journals.
+
+  A line that proves nothing about a channel (``[telemetry] pass=1``,
+  ``[loop] unrelated``) is ignored, so the journal can only ever *freshen* the
+  channel it actually evidences. The journal lookback is bounded by
+  ``--journal-since`` (default 240 min), so this cannot resurrect an ancient
+  heartbeat.
 * **Trading windows.** ``--active-window HH:MM-HH:MM`` (UTC, ``end < start``
   wraps midnight) suppresses *everything* outside the window, so a deliberately
   parked equities-only engine does not page anyone overnight. Leave it unset for
@@ -145,6 +183,25 @@ __all__ = [
 # The bot prints exactly one of these per loop pass (src/execution.py); its
 # absence is the heartbeat failure this watchdog exists to catch.
 TELEMETRY_MARKER = "[telemetry]"
+# The legacy engine also journals one ``[loop] <SYM>: P(up)=... price=...
+# action=...`` line per processed symbol; that ``price=`` is the only live price
+# a build without a feature store ever writes down.
+LOOP_MARKER = "[loop]"
+MARKET_DATA_TOKEN = "price="
+# Fields that make a ``[telemetry]`` pass summary evidence of a broker read.
+# ``equity=``/``positions=``/``broker_truth`` are the canonical pass-start
+# fields. The deployed legacy build prints
+# ``[telemetry] elapsed=... targets=... processed=... submitted=...
+# market_open=... api_error_rate=...`` *after* fetching the trusted broker
+# snapshot at the top of the pass, so those counters evidence the same per-pass
+# broker cycle on a host whose ``models/bot_state.json`` only moves once a day.
+BROKER_TRUTH_TOKENS: tuple[str, ...] = (
+    "equity=",
+    "positions=",
+    "broker_truth",
+    "submitted=",
+    "api_error_rate=",
+)
 
 DEFAULT_UNIT = "financebot"
 WATCHDOG_TAG = "financebot-watchdog"
@@ -166,6 +223,12 @@ DEFAULT_MODELS_DIR = _REPO_ROOT / "models"
 DEFAULT_BROKER_TRUTH_FILE = "portfolio_state.json"
 DEFAULT_INVENTORY_FILE = "inventory_state.json"
 ACCOUNT_LEDGER_FILE = "account_ledger.db"
+# Legacy-engine per-pass heartbeats (SPEC-W1-13): the legacy loop stamps these
+# ISO-8601 UTC keys into ``models/bot_state.json`` because it writes neither a
+# broker-truth artifact nor a feature store.
+DEFAULT_BOT_STATE_FILE = "bot_state.json"
+BOT_STATE_BROKER_KEY = "last_broker_truth_at"
+BOT_STATE_MARKET_KEY = "last_market_data_at"
 # Market-data freshness has no per-loop heartbeat artifact today, so the watchdog
 # falls back to the newest point-in-time store file (see OPERATIONS.md).
 DEFAULT_MARKET_DATA_PATHS: tuple[Path, ...] = (
@@ -491,13 +554,24 @@ def _run(argv: Sequence[str], *, timeout: float = DEFAULT_COMMAND_TIMEOUT, stdin
 
 @dataclass(frozen=True)
 class JournalReading:
-    """Result of looking for the heartbeat marker in the journal."""
+    """Result of looking for the live heartbeats in the journal.
+
+    ``last_telemetry`` is the newest ``[telemetry]`` line (the liveness signal).
+    ``broker_truth_last`` / ``market_data_last`` are *candidate* per-pass
+    timestamps scraped from the same window (see ``read_journal_telemetry``);
+    ``collect_snapshot`` merges them with the state-file stamps by taking the
+    newer value, so a stale 24h state file cannot mask a progressing loop.
+    """
 
     readable: bool
     last_telemetry: datetime | None
     entries_scanned: int = 0
     marker_hits: int = 0
     detail: str = ""
+    broker_truth_last: datetime | None = None
+    market_data_last: datetime | None = None
+    broker_truth_hits: int = 0
+    market_data_hits: int = 0
 
 
 def _coerce_journal_text(value: object) -> str:
@@ -512,6 +586,27 @@ def _coerce_journal_text(value: object) -> str:
         except (ValueError, TypeError):
             return ""
     return ""
+
+
+def _newest(current: datetime | None, candidate: datetime | None) -> datetime | None:
+    """Return the later of two optional stamps (``None`` never wins)."""
+    if current is None:
+        return candidate
+    if candidate is None:
+        return current
+    return candidate if candidate > current else current
+
+
+def _carries_broker_truth(message: str, *, marker: str = TELEMETRY_MARKER) -> bool:
+    """True when a ``[telemetry]`` line evidences a per-pass broker read."""
+    if marker not in message:
+        return False
+    return any(token in message for token in BROKER_TRUTH_TOKENS)
+
+
+def _carries_market_data(message: str) -> bool:
+    """True when a ``[loop] ... price=...`` line evidences a live price read."""
+    return LOOP_MARKER in message and MARKET_DATA_TOKEN in message
 
 
 def _journal_timestamp(value: object) -> datetime | None:
@@ -540,7 +635,22 @@ def read_journal_telemetry(
     timeout: float = DEFAULT_COMMAND_TIMEOUT,
     marker: str = TELEMETRY_MARKER,
 ) -> JournalReading:
-    """Find the newest ``[telemetry]`` line for ``unit`` in the journal.
+    """Find the live per-pass heartbeats for ``unit`` in the journal.
+
+    Three independent candidates come out of one scan of the same bounded
+    window:
+
+    * ``last_telemetry`` -- the newest ``[telemetry]`` line (liveness).
+    * ``broker_truth_last`` -- the newest ``[telemetry]`` line that carries
+      broker evidence (``equity=``/``positions=``/``broker_truth`` or the
+      deployed ``submitted=``/``api_error_rate=`` pass summary).
+    * ``market_data_last`` -- the newest ``[loop] ... price=...`` line.
+
+    The legacy engine's ``models/bot_state.json`` only moves on the 24h breaker
+    anchor, so on a pre-Wave-1 host these journal line types are the only live
+    broker/market timestamps available. A line that does not evidence a channel
+    (``[telemetry] pass=1``) leaves that channel untouched -- the scrape never
+    invents a heartbeat.
 
     A journal that cannot be read (binary missing, permission denied, timeout) is
     reported as ``readable=False`` -- callers must treat that as *unknown*, never
@@ -564,8 +674,12 @@ def read_journal_telemetry(
         return JournalReading(readable=False, last_telemetry=None, detail=detail)
 
     last: datetime | None = None
+    broker_last: datetime | None = None
+    market_last: datetime | None = None
     scanned = 0
     hits = 0
+    broker_hits = 0
+    market_hits = 0
     for line in result.stdout.splitlines():
         line = line.strip()
         if not line:
@@ -577,16 +691,36 @@ def read_journal_telemetry(
         if not isinstance(entry, dict):
             continue
         scanned += 1
-        if marker not in _coerce_journal_text(entry.get("MESSAGE")):
+        message = _coerce_journal_text(entry.get("MESSAGE"))
+        if marker not in message and LOOP_MARKER not in message:
             continue
         stamp = _journal_timestamp(entry.get("__REALTIME_TIMESTAMP"))
         if stamp is None:
             continue
-        hits += 1
-        if last is None or stamp > last:
-            last = stamp
-    detail = f"scanned={scanned} marker_hits={hits} window={window_minutes}min"
-    return JournalReading(readable=True, last_telemetry=last, entries_scanned=scanned, marker_hits=hits, detail=detail)
+        if marker in message:
+            hits += 1
+            last = _newest(last, stamp)
+        if _carries_broker_truth(message, marker=marker):
+            broker_hits += 1
+            broker_last = _newest(broker_last, stamp)
+        if _carries_market_data(message):
+            market_hits += 1
+            market_last = _newest(market_last, stamp)
+    detail = (
+        f"scanned={scanned} marker_hits={hits} broker_truth_hits={broker_hits} "
+        f"market_data_hits={market_hits} window={window_minutes}min"
+    )
+    return JournalReading(
+        readable=True,
+        last_telemetry=last,
+        entries_scanned=scanned,
+        marker_hits=hits,
+        detail=detail,
+        broker_truth_last=broker_last,
+        market_data_last=market_last,
+        broker_truth_hits=broker_hits,
+        market_data_hits=market_hits,
+    )
 
 
 _ACTIVE_STATES = frozenset({"active", "activating", "reloading", "refreshing"})
@@ -636,6 +770,59 @@ def _load_json(path: Path) -> object | None:
 
 def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _parse_stamp(value: object) -> datetime | None:
+    """Parse an ISO-8601 heartbeat timestamp; ``None`` when absent/unusable.
+
+    Naive timestamps are read as UTC rather than rejected: the heartbeat is
+    written by our own loop, and a missing timezone must not make a healthy host
+    look dead (a *stale* value still fails the age rules).
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _bot_state_heartbeat(
+    path: Path, key: str, *, label: str, detail: list[str]
+) -> datetime | None:
+    """Read one legacy per-pass heartbeat from ``models/bot_state.json``.
+
+    The legacy engine writes neither ``portfolio_state.json`` nor the feature
+    store, so its only truthful per-pass signals are the keys
+    ``src/execution._record_watchdog_heartbeat`` stamps on every pass. The parsed
+    key wins; when the key is absent/unparseable the file mtime is used instead,
+    because the legacy loop atomically rewrites this file every pass too (a hung
+    bot writes nothing, so a fresh mtime cannot be a false heartbeat, while a
+    stale one still pages).
+
+    Returns ``None`` when the file is absent or gives no usable timestamp -- the
+    caller must then keep reporting the artifact as missing, never invent one.
+    """
+    try:
+        present = path.exists()
+    except OSError:  # pragma: no cover - defensive: broken path component
+        present = False
+    if not present:
+        return None
+
+    data = _load_json(path)
+    source = f"{path}:{key}"
+    stamp = _parse_stamp(data.get(key)) if isinstance(data, dict) else None
+    if stamp is None:
+        stamp = _mtime(path)
+        source = f"{path}:mtime"
+    if stamp is None:
+        return None
+    detail.append(f"{label}={source}")
+    return stamp
 
 
 def _has_open_lots(value: object) -> bool:
@@ -765,6 +952,15 @@ def read_state_files(
             broker_truth_last = stamp
             detail.append(f"broker_truth={candidate}")
             break
+    if broker_truth_last is None and broker_truth_path is None:
+        # SPEC-W1-13: a legacy host has no ``portfolio_state.json``; its
+        # per-pass heartbeat in ``bot_state.json`` is the real broker truth.
+        broker_truth_last = _bot_state_heartbeat(
+            models / DEFAULT_BOT_STATE_FILE,
+            BOT_STATE_BROKER_KEY,
+            label="broker_truth",
+            detail=detail,
+        )
 
     market_candidates = [Path(item) for item in (market_data_paths or DEFAULT_MARKET_DATA_PATHS)]
     market_data_last: datetime | None = None
@@ -774,6 +970,14 @@ def read_state_files(
             market_data_last = stamp
             detail.append(f"market_data={candidate}")
             break
+    if market_data_last is None and market_data_paths is None:
+        # Same fallback for market data: a legacy host writes no feature store.
+        market_data_last = _bot_state_heartbeat(
+            models / DEFAULT_BOT_STATE_FILE,
+            BOT_STATE_MARKET_KEY,
+            label="market_data",
+            detail=detail,
+        )
 
     position_paths: list[Path] = [models / DEFAULT_INVENTORY_FILE, models / DEFAULT_BROKER_TRUTH_FILE]
     if broker_truth_path:
@@ -848,11 +1052,18 @@ def collect_snapshot(
         journalctl=journalctl,
     )
     active, service_detail = read_service_active(unit=unit, systemctl=systemctl)
+    # SPEC-W1-13: the monitored unit's own journal lines are per-pass evidence.
+    # Take the newer of state file and journal for each channel: a legacy host
+    # whose ``bot_state.json`` only moves once a day then reads as alive instead
+    # of ``stale_broker_truth``, while a silent bot still ages out (the journal
+    # has no fresh line to offer) and the scrape can never make a channel staler.
+    broker_truth_last = _newest(state.broker_truth_last, journal.broker_truth_last)
+    market_data_last = _newest(state.market_data_last, journal.market_data_last)
     snapshot = HealthSnapshot(
         now=moment,
         telemetry_last=journal.last_telemetry,
-        broker_truth_last=state.broker_truth_last,
-        market_data_last=state.market_data_last,
+        broker_truth_last=broker_truth_last,
+        market_data_last=market_data_last,
         # Undeterminable service state stays ``None`` (fail closed): the verdict
         # becomes ``critical/cannot_determine_service_state`` instead of the old
         # silent assumption that an unreadable unit is active.
@@ -865,6 +1076,12 @@ def collect_snapshot(
         "journal_detail": journal.detail,
         "journal_entries_scanned": journal.entries_scanned,
         "journal_marker_hits": journal.marker_hits,
+        "journal_broker_truth_hits": journal.broker_truth_hits,
+        "journal_market_data_hits": journal.market_data_hits,
+        "journal_broker_truth_last": _iso(journal.broker_truth_last),
+        "journal_market_data_last": _iso(journal.market_data_last),
+        "state_broker_truth_last": _iso(state.broker_truth_last),
+        "state_market_data_last": _iso(state.market_data_last),
         "service_state": "unknown" if active is None else ("active" if active else "inactive"),
         "service_detail": service_detail,
         "positions_source": state.positions_source,

@@ -9,6 +9,7 @@ when the operator asked for it explicitly (twice: gate flag + save flag).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import sys
@@ -411,14 +412,82 @@ def test_non_finite_performance_folds_raises_gate_error(bad_count) -> None:
     assert "performance_folds" in str(exc.value)
 
 
-def test_nan_fold_metric_blocks_registration() -> None:
-    folds = [_fold(1), _fold(2, rank_ic=math.nan), _fold(3)]
+# Every numeric ``ValidationMetrics`` field: the four sample/ratio metrics used
+# to be the only ones checked, so a NaN ``n_train``/``n_test``/``n_return_windows``
+# (which denies that anything was scored, and denies the performance evidence G7
+# relies on) slipped straight through the gate.
+NON_FINITE_USER_FOLD_FIELDS: tuple[str, ...] = (
+    "n_train",
+    "n_test",
+    "rank_ic",
+    "hit_rate",
+    "mean_return",
+    "turnover",
+    "max_drawdown",
+    "net_sharpe",
+    "cost_adjusted_pnl",
+    "n_return_windows",
+)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [math.nan, math.inf, -math.inf],
+    ids=["nan", "pos_inf", "neg_inf"],
+)
+@pytest.mark.parametrize("field_name", NON_FINITE_USER_FOLD_FIELDS)
+def test_nan_fold_metric_blocks_registration(field_name, bad_value) -> None:
+    """G6: every numeric fold field is gated for NaN AND +/-inf."""
+    folds = [_fold(1), _fold(2, **{field_name: bad_value}), _fold(3)]
     report = _report(folds=3, performance_folds=2, metrics_by_fold=folds)
     with pytest.raises(ValidationGateError) as exc:
         assert_validation_gate(report)
     message = str(exc.value)
     assert "fold 2" in message
-    assert "rank_ic" in message
+    assert f"'{field_name}'" in message
+
+
+@pytest.mark.parametrize("field_name", ["n_train", "n_test", "n_return_windows"])
+@pytest.mark.parametrize("bad_count", [-1, -25], ids=["minus_one", "minus_25"])
+def test_negative_fold_counts_block_registration(field_name, bad_count) -> None:
+    """A negative sample count is not evidence; G6 names the field."""
+    folds = [_fold(1), _fold(2, **{field_name: bad_count}), _fold(3)]
+    with pytest.raises(ValidationGateError) as exc:
+        assert_validation_gate(_report(folds=3, metrics_by_fold=folds))
+    message = str(exc.value)
+    assert f"'{field_name}'" in message
+    assert "negative" in message
+
+
+@pytest.mark.parametrize("field_name", ["n_train", "n_test", "n_return_windows"])
+def test_boolean_fold_counts_block_registration(field_name) -> None:
+    """``n_train=True`` is one training row only to a truthiness bug."""
+    folds = [_fold(1), _fold(2, **{field_name: True}), _fold(3)]
+    with pytest.raises(ValidationGateError) as exc:
+        assert_validation_gate(_report(folds=3, metrics_by_fold=folds))
+    message = str(exc.value)
+    assert f"'{field_name}'" in message
+    assert "bool" in message
+
+
+def test_every_numeric_validation_metric_field_is_gated_dynamically() -> None:
+    """Defense-in-depth: the gate probes the dataclass, not a frozen list.
+
+    A new numeric ``ValidationMetrics`` field must not silently escape G6, so
+    this walks the dataclass itself (independent of the parametrization above)
+    and requires NaN to be blocked for each numeric field.
+    """
+    numeric_fields = [
+        field.name
+        for field in dataclasses.fields(ValidationMetrics)
+        if field.name not in ("fold_id", "performance_status")
+    ]
+    assert set(NON_FINITE_USER_FOLD_FIELDS) <= set(numeric_fields)
+    for field_name in numeric_fields:
+        folds = [_fold(1), _fold(2, **{field_name: math.nan}), _fold(3)]
+        with pytest.raises(ValidationGateError) as exc:
+            assert_validation_gate(_report(folds=3, metrics_by_fold=folds))
+        assert f"'{field_name}'" in str(exc.value)
 
 
 def test_none_fold_metrics_are_tolerated_but_infinite_are_not() -> None:

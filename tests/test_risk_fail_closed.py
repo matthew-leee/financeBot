@@ -15,7 +15,7 @@ from __future__ import annotations
 import builtins
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -379,3 +379,182 @@ def test_known_complete_window_still_trades(tmp_path):
     assert decision.state is RiskState.NORMAL
     assert decision.allow_new_entries is True
     assert decision.reason == "all clear"
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-10 reviewer finding 2: unknown PnL/equity => HALT_TRADING, never NORMAL
+# ---------------------------------------------------------------------------
+
+def test_halt_trading_alias_is_a_liquidate_only_posture():
+    """``RiskState.HALT_TRADING`` exists and denies all new/increased exposure."""
+    assert RiskState.HALT_TRADING is RiskState.LIQUIDATE_ONLY
+    assert RiskState.HALT_TRADING.value == "LIQUIDATE_ONLY"
+
+
+def test_unknown_pnl_and_equity_halts_trading(tmp_path):
+    """A loss limit that cannot be evaluated at all is a halt, not a warning."""
+    for unevaluable in (
+        _metrics(
+            rolling_24h_pnl=None,
+            equity=0.0,
+            high_watermark_equity=0.0,
+            drawdown=0.0,
+        ),
+        _metrics(
+            rolling_24h_pnl=float("nan"),
+            equity=float("nan"),
+            high_watermark_equity=0.0,
+            drawdown=0.0,
+        ),
+    ):
+        machine = _machine(tmp_path, name=f"risk_{unevaluable.equity!r}.json")
+        decision = machine.evaluate(unevaluable)
+
+        assert decision.state is RiskState.HALT_TRADING
+        assert decision.allow_new_entries is False
+        assert decision.allow_increase_exposure is False
+        assert decision.allow_reduce_exposure is True
+        assert "HALT_TRADING" in decision.reason
+        assert "loss limit cannot be evaluated" in decision.reason
+        assert machine.is_order_allowed(
+            state=decision.state,
+            current_weight=0.1,
+            target_weight_after=0.2,
+            side="buy",
+            reduce_only=False,
+        ) is False
+
+
+def test_unknown_pnl_with_known_equity_freezes_new_entries(tmp_path):
+    """With equity known the limit is *partially* evaluable: freeze, not halt."""
+    machine = _machine(tmp_path)
+    decision = machine.evaluate(_metrics(rolling_24h_pnl=None, equity=1000.0))
+
+    assert decision.state is RiskState.FREEZE_NEW_ENTRIES
+    assert decision.reason == (
+        "HALT_TRADING (freeze new entries): rolling 24h PnL unknown"
+    )
+    assert decision.allow_new_entries is False
+    assert decision.allow_reduce_exposure is True
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-10 reviewer finding 1/5: the legacy per-pass 24h window
+# ---------------------------------------------------------------------------
+
+class _LegacySnapshot:
+    """Minimal broker snapshot for ``execution._enforce_circuit_breaker``."""
+
+    def __init__(self, equity, *, equity_ok: bool = True) -> None:
+        self.equity = equity
+        self.equity_ok = equity_ok
+        self.positions_ok = True
+        self.open_orders_ok = True
+        self.positions: list = []
+        self.open_orders: list = []
+
+
+class _LegacyBroker:
+    def __init__(self) -> None:
+        self.cancel_all_called = 0
+
+    def cancel_all_open_orders(self) -> None:
+        self.cancel_all_called += 1
+
+
+def _legacy_policy(**overrides) -> guardrails.RiskPolicy:
+    data = dict(
+        profile="test",
+        max_position_pct=None,
+        max_gross_exposure_pct=None,
+        daily_loss_pct=None,
+        max_position_size_abs=5.0,
+        daily_loss_limit_abs=50.0,
+        max_open_positions=3,
+    )
+    data.update(overrides)
+    return guardrails.RiskPolicy(**data)
+
+
+def _write_legacy_anchor(path, *, age, equity: float) -> datetime:
+    now = datetime.now(timezone.utc)
+    path.write_text(
+        json.dumps(
+            {"anchor_ts": (now - age).isoformat(), "anchor_equity": float(equity)}
+        ),
+        encoding="utf-8",
+    )
+    return now
+
+
+def test_legacy_incomplete_window_blocks_new_entries_and_evaluates_partial_breach(
+    tmp_path, monkeypatch, capsys
+):
+    """A partial window still evaluates the limit AND denies new exposure.
+
+    SPEC-W1-10 reviewer findings 1/5: (a) a 2h-old anchor is a *partial* window,
+    and the limit is still evaluated against it -- ``1000 -> 900`` is a breach,
+    not a fresh ``PnL = 0`` window; (b) when the limit holds, the pass reports
+    ``window_incomplete=true`` and may not open new exposure; (c) with no anchor
+    at all the PnL is unknown and the pass is denied the same way.
+    """
+    from src import execution
+
+    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
+    now = _write_legacy_anchor(
+        tmp_path / "bot_state.json", age=timedelta(hours=2), equity=1000.0
+    )
+    policy = _legacy_policy()
+    broker = _LegacyBroker()
+
+    assert guardrails.load_equity_window(now=now) == (1000.0, False)
+
+    # (a) The partial window is evaluated -- and a breach is still a breach.
+    with pytest.raises(SystemExit) as breach:
+        execution._enforce_circuit_breaker(
+            broker, policy, _LegacySnapshot(900.0), None
+        )
+    assert breach.value.code == 1
+    assert broker.cancel_all_called == 1
+
+    # (b) Inside the limit: the same incomplete window denies new entries.
+    pass_ctx = execution._Pass(
+        policy=policy,
+        snapshot=_LegacySnapshot(990.0),
+        market_open=True,
+        sentiment={},
+        active_target_keys={"AAA"},
+    )
+    reason = execution._enforce_circuit_breaker(
+        broker, policy, pass_ctx.snapshot, pass_ctx
+    )
+    assert reason is not None and "window_incomplete=true" in reason
+    assert pass_ctx.rolling_window_complete is False
+    assert pass_ctx.rolling_pnl_unknown is False  # an anchor does exist
+    assert (
+        "[risk] rolling 24h window incomplete (window_incomplete=true); "
+        "denying new entries"
+    ) in capsys.readouterr().out
+
+    # (c) No history at all: unknown PnL is flagged and denied identically.
+    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "fresh_state.json"))
+    fresh_ctx = execution._Pass(
+        policy=policy,
+        snapshot=_LegacySnapshot(990.0),
+        market_open=True,
+        sentiment={},
+        active_target_keys={"AAA"},
+    )
+    fresh_reason = execution._enforce_circuit_breaker(
+        broker, policy, fresh_ctx.snapshot, fresh_ctx
+    )
+    assert fresh_reason is not None and "window_incomplete=true" in fresh_reason
+    assert fresh_ctx.rolling_window_complete is False
+    assert fresh_ctx.rolling_pnl_unknown is True
+
+    # The caller (``run``) attaches the reason, which blocks every buy while
+    # still allowing exits -- the pass context is the enforcement point.
+    fresh_ctx.mark_degraded(fresh_reason)
+    assert fresh_ctx.degraded == fresh_reason
+    assert fresh_ctx.ledger.degraded == fresh_reason
+    assert fresh_ctx.ledger.check_buy("AAA", 10.0, 100.0)[0] is False

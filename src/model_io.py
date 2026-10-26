@@ -458,6 +458,46 @@ def _resolve_estimator_contract(
     return resolved_type, resolved_objective
 
 
+def _role_contract_problem(role: str, art: ModelArtifact) -> str | None:
+    """Return why ``art`` violates the role's pinned contract, or ``None``.
+
+    This is the ONE guard shared by every path that can produce a loaded model
+    (registry.json metadata load, in-memory ``register``, ``verify`` and
+    ``load``/``predict``), so a mismatch cannot survive on any single route.
+    It names the role, the expected estimator type and the actual one -- the
+    three facts an operator needs to repair registry.json.
+
+    Why it exists: ``load()`` used to dispatch solely on ``art.estimator_type``,
+    so a hand-edited registry.json mapping ``expected_return`` to a *classifier*
+    booster was loaded (and predicted {0,1} labels instead of a return) unless
+    the caller happened to call ``verify()`` first. SPEC-W1-06 I1 requires that
+    no code path can load ``expected_return`` as a classifier.
+    """
+    expected_type = _ROLE_ESTIMATOR_CONTRACT.get(role)
+    if expected_type is None:
+        return (
+            f"Model role '{role}' is not part of the estimator contract "
+            f"({sorted(_ROLE_ESTIMATOR_CONTRACT)}), so its estimator type "
+            f"cannot be validated (artifact declares "
+            f"'{getattr(art, 'estimator_type', '<unset>')}'); refusing to "
+            "assume one."
+        )
+    actual_type = getattr(art, "estimator_type", None)
+    if actual_type != expected_type:
+        return (
+            f"Model role '{role}' violates _ROLE_ESTIMATOR_CONTRACT: expected "
+            f"estimator type '{expected_type}' but the artifact declares "
+            f"'{actual_type}'; refusing to load a mismatched model."
+        )
+    if not str(getattr(art, "objective", "") or "").strip():
+        return (
+            f"Model role '{role}' declares an empty objective; the booster's "
+            "training objective is unknown, so its predictions cannot be "
+            "trusted."
+        )
+    return None
+
+
 class ModelRegistry:
     """
     Multi-model loader keyed by role.
@@ -547,7 +587,7 @@ class ModelRegistry:
                     "required 'objective' field. Remedy: re-run training "
                     "(train_dual.py) or add \"objective\" to the entry."
                 )
-            self._artifacts[role] = ModelArtifact(
+            artifact = ModelArtifact(
                 role=role,
                 model_path=model_path,
                 feature_columns=tuple(meta.get("feature_columns", ()) or ()),
@@ -557,6 +597,22 @@ class ModelRegistry:
                 estimator_type=estimator_type,  # type: ignore[arg-type]
                 objective=objective.strip(),
             )
+            # SPEC-W1-06 I1: the role's pinned estimator family is checked
+            # here, BEFORE the artifact is recorded and long before any code can
+            # construct a model from it. A hand-edited registry.json that maps
+            # `expected_return` to a classifier booster used to be loadable
+            # through load()/predict() without ever calling verify(); now such
+            # a registry cannot even be opened.
+            contract_problem = _role_contract_problem(role, artifact)
+            if contract_problem is not None:
+                raise ModelArtifactError(
+                    f"registry.json entry for role '{role}' "
+                    f"(model '{model_path or '<unset>'}', {path}) is invalid: "
+                    f"{contract_problem} Remedy: re-run training "
+                    "(train_dual.py) so the role is re-registered with its "
+                    "pinned estimator contract, or repair the entry."
+                )
+            self._artifacts[role] = artifact
 
     def register(
         self,
@@ -576,16 +632,20 @@ class ModelRegistry:
         ``XGBClassifier`` when omitted, and otherwise defaults to the role's
         pinned contract (``_ROLE_ESTIMATOR_CONTRACT``) so lightweight test
         doubles register cleanly without pretending to be a specific class.
+
+        The artifact is validated against the role's pinned contract BEFORE it
+        is stored or wrapped, so an in-memory registration can never create the
+        same role/estimator mismatch that registry.json is checked for.
         """
         resolved_type, resolved_objective = _resolve_estimator_contract(
             role,
             model,
             estimator_type=estimator_type,
             objective=objective,
-            require_known_role=False,
+            require_known_role=True,
         )
         columns = tuple(feature_columns)
-        self._artifacts[role] = ModelArtifact(
+        artifact = ModelArtifact(
             role=role,
             model_path="<in-memory>",
             feature_columns=columns,
@@ -595,6 +655,12 @@ class ModelRegistry:
             estimator_type=resolved_type,
             objective=resolved_objective,
         )
+        contract_problem = _role_contract_problem(role, artifact)
+        if contract_problem is not None:
+            raise ModelArtifactError(
+                f"Refusing to register role '{role}': {contract_problem}"
+            )
+        self._artifacts[role] = artifact
         self._loaded[role] = _OrderedModel(
             model, columns, estimator_type=resolved_type
         )
@@ -625,26 +691,13 @@ class ModelRegistry:
                 problems.append(f"  - Required model role is MISSING: '{role}'")
                 continue
 
-            expected_type = _ROLE_ESTIMATOR_CONTRACT.get(role)
-            if expected_type is None:
-                problems.append(
-                    f"  - Model role '{role}' is not part of the estimator "
-                    f"contract ({sorted(_ROLE_ESTIMATOR_CONTRACT)}); refusing to "
-                    "assume an estimator type."
-                )
-            elif art.estimator_type != expected_type:
-                problems.append(
-                    f"  - Model role '{role}' must be '{expected_type}' but its "
-                    f"artifact declares '{art.estimator_type}'."
-                )
+            contract_problem = _role_contract_problem(role, art)
+            if contract_problem is not None:
+                problems.append(f"  - {contract_problem}")
             if art.estimator_type not in _DEFAULT_OBJECTIVE:
                 problems.append(
                     f"  - Model role '{role}' declares unsupported "
                     f"estimator_type '{art.estimator_type}'."
-                )
-            if not str(art.objective or "").strip():
-                problems.append(
-                    f"  - Model role '{role}' declares an empty objective."
                 )
             if not art.feature_columns:
                 problems.append(
@@ -679,10 +732,34 @@ class ModelRegistry:
             )
 
     def load(self, role: ModelRole) -> _OrderedModel:
-        """Load a role model, enforcing feature-column order at inference."""
+        """Load a role model, enforcing the role's estimator contract first.
+
+        SPEC-W1-06 I1: the contract is re-checked on EVERY load, not only in
+        ``verify()``. ``load()``/``predict()`` are reachable without a verify
+        call (strategist hot paths, in-memory registrations), so verifying the
+        role↔estimator pair here is what makes 'no code path can load
+        expected_return as a classifier' true rather than aspirational. The
+        check runs BEFORE the booster file is touched.
+        """
         if role in self._loaded:
+            # ``_loaded`` is only populated by register()/load(), each of which
+            # validated the contract before storing, but the cached artifact is
+            # checked anyway so a future code path that mutates _artifacts (or
+            # _loaded) cannot bypass the guard.
+            art = self._artifacts.get(role)
+            if art is not None:
+                contract_problem = _role_contract_problem(role, art)
+                if contract_problem is not None:
+                    raise ModelArtifactError(
+                        f"Refusing to use model role '{role}': {contract_problem}"
+                    )
             return self._loaded[role]
         art = self.artifact(role)
+        contract_problem = _role_contract_problem(role, art)
+        if contract_problem is not None:
+            raise ModelArtifactError(
+                f"Refusing to load model role '{role}': {contract_problem}"
+            )
         model = _load_registry_model_file(
             art.model_path, estimator_type=art.estimator_type
         )

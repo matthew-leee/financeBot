@@ -231,9 +231,15 @@ def test_unknown_estimator_type_is_rejected(tmp_path) -> None:
 
 
 def test_verify_rejects_role_estimator_mismatch(tmp_path) -> None:
+    """A classifier declared for the regressor role is refused on EVERY path.
+
+    SPEC-W1-06 I1: opening the registry already fails (strongest), and a
+    registry object whose in-memory artifact was tampered with is still refused
+    by ``verify``/``load``/``predict`` -- so neither route can produce a model
+    that violates the pinned role↔estimator contract.
+    """
     model, features = _trained_regressor()
     _save_role(tmp_path, "expected_return", model, features.columns)
-    # A classifier declared for the regressor role must never verify.
     _rewrite_registry(
         tmp_path,
         lambda raw: raw["expected_return"].update(
@@ -241,13 +247,41 @@ def test_verify_rejects_role_estimator_mismatch(tmp_path) -> None:
         ),
     )
 
+    # 1) registry.json itself is rejected before any model can be constructed.
+    with pytest.raises(ModelArtifactError) as exc:
+        ModelRegistry(registry_dir=str(tmp_path))
+    message = str(exc.value)
+    assert "expected_return" in message
+    assert "regressor" in message
+    assert "classifier" in message
+
+    # 2) An artifact mutated in memory (the only way to reach verify() with a
+    #    mismatch once registry.json is validated) never verifies or loads.
+    _rewrite_registry(
+        tmp_path,
+        lambda raw: raw["expected_return"].update(
+            {"estimator_type": "regressor", "objective": "reg:squarederror"}
+        ),
+    )
     registry = ModelRegistry(registry_dir=str(tmp_path))
+    registry._artifacts["expected_return"] = dataclasses.replace(
+        registry.artifact("expected_return"),
+        estimator_type="classifier",
+        objective="binary:logistic",
+    )
     with pytest.raises(ModelArtifactError) as exc:
         registry.verify(("expected_return",))
     message = str(exc.value)
     assert "expected_return" in message
     assert "regressor" in message
     assert "classifier" in message
+
+    with pytest.raises(ModelArtifactError) as exc:
+        registry.load("expected_return")
+    assert "expected_return" in str(exc.value)
+
+    with pytest.raises(ModelArtifactError):
+        registry.predict("expected_return", features)
 
 
 def test_verify_rejects_empty_objective(tmp_path) -> None:
@@ -277,6 +311,35 @@ def test_verify_rejects_empty_objective(tmp_path) -> None:
 
 
 def test_unknown_role_is_rejected(tmp_path) -> None:
+    """A role outside ``_ROLE_ESTIMATOR_CONTRACT`` can never be verified/loaded.
+
+    The artifact is injected in memory here, because a registry.json entry for
+    such a role is already refused when the registry is opened (see
+    ``test_unknown_role_entry_in_registry_json_is_rejected_at_open``).
+    """
+    model, features = _trained_regressor()
+    path = _save_role(tmp_path, "expected_return", model, features.columns)
+    registry = ModelRegistry(registry_dir=str(tmp_path))
+    registry._artifacts["mystery_role"] = dataclasses.replace(
+        registry.artifact("expected_return"), role="mystery_role", model_path=path
+    )
+
+    with pytest.raises(ModelArtifactError) as exc:
+        registry.verify(("mystery_role",))
+    assert "mystery_role" in str(exc.value)
+    assert "contract" in str(exc.value)
+
+    with pytest.raises(ModelArtifactError) as exc:
+        registry.load("mystery_role")
+    message = str(exc.value)
+    assert "mystery_role" in message
+    assert "contract" in message
+
+
+# NOTE: entries for roles outside ``_ROLE_ESTIMATOR_CONTRACT`` are rejected while
+# registry.json is read (strengthened ``_load_metadata``), so this test pins the
+# fail-closed-at-open behaviour of a hand-written/extended registry.
+def test_unknown_role_entry_in_registry_json_is_rejected_at_open(tmp_path) -> None:
     model, features = _trained_regressor()
     _save_role(tmp_path, "expected_return", model, features.columns)
     _rewrite_registry(
@@ -296,11 +359,11 @@ def test_unknown_role_is_rejected(tmp_path) -> None:
         ),
     )
 
-    registry = ModelRegistry(registry_dir=str(tmp_path))
     with pytest.raises(ModelArtifactError) as exc:
-        registry.verify(("mystery_role",))
-    assert "mystery_role" in str(exc.value)
-    assert "contract" in str(exc.value)
+        ModelRegistry(registry_dir=str(tmp_path))
+    message = str(exc.value)
+    assert "mystery_role" in message
+    assert "contract" in message
 
 
 def test_corrupt_registry_json_raises_with_remedy(tmp_path) -> None:
@@ -367,18 +430,150 @@ def test_regressor_booster_cannot_be_loaded_as_classifier(tmp_path) -> None:
 
 
 def test_classifier_booster_cannot_be_loaded_as_regressor(tmp_path) -> None:
+    """A ``binary:logistic`` booster behind the regressor role fails at load.
+
+    The metadata is self-consistent here (``expected_return`` really is pinned to
+    ``regressor``), so this pins the SECOND, independent check: the on-disk
+    booster's own objective must agree with the declared estimator type.
+    """
     model, features = _trained_classifier()
-    _save_role(tmp_path, "regime", model, features.columns)
-    _rewrite_registry(
-        tmp_path,
-        lambda raw: raw["regime"].update(
-            {"estimator_type": "regressor", "objective": "reg:squarederror"}
+    model_path = tmp_path / "expected_return.json"
+    model.save_model(str(model_path))
+    stored = json.loads(model_path.read_text(encoding="utf-8"))
+    assert stored["learner"]["objective"]["name"] == "binary:logistic"
+
+    # The writer refuses to persist such a mismatch in the first place...
+    with pytest.raises(ModelArtifactError):
+        _save_role(
+            tmp_path / "writer",
+            "expected_return",
+            model,
+            features.columns,
+        )
+
+    # ...and a hand-written registry (writer bug or hand-edited file) is caught
+    # at load time, before any category label can reach the strategist.
+    (tmp_path / "registry.json").write_text(
+        json.dumps(
+            {
+                "expected_return": {
+                    "model_path": str(model_path),
+                    "feature_columns": list(features.columns),
+                    "horizon": "interday",
+                    "estimator_type": "regressor",
+                    "objective": "reg:squarederror",
+                    "validation": {},
+                    "trained_at": "2026-01-01T00:00:00+00:00",
+                }
+            }
         ),
+        encoding="utf-8",
     )
+    registry = ModelRegistry(registry_dir=str(tmp_path))
 
     with pytest.raises(ModelArtifactError) as exc:
-        ModelRegistry(registry_dir=str(tmp_path)).load("regime")
+        registry.load("expected_return")
     assert "binary:logistic" in str(exc.value)
+
+    with pytest.raises(ModelArtifactError) as exc:
+        registry.verify(("expected_return",))
+    assert "binary:logistic" in str(exc.value)
+
+
+def test_load_and_predict_reject_role_estimator_mismatch_even_with_valid_classifier_booster(
+    tmp_path, monkeypatch
+) -> None:
+    """SPEC-W1-06 I1 on the path that used to have NO guard.
+
+    The booster on disk is a perfectly valid ``XGBClassifier`` and registry.json
+    is internally consistent (``estimator_type='classifier'`` +
+    ``objective='binary:logistic'``) -- the ONLY thing wrong is that it is
+    registered under ``expected_return``, whose pinned estimator is a regressor.
+    ``load()`` used to dispatch purely on ``art.estimator_type``, so a caller
+    that never called ``verify()`` received hard {0,1} labels where the
+    strategist expects a return.
+
+    Pinned here:
+      1. a registry.json carrying that entry is refused when it is read;
+      2. if such an artifact reaches a live ``ModelRegistry`` object by any
+         other route (in-memory mutation, a future code path), ``load()`` and
+         ``predict()`` refuse it ON THEIR OWN -- ``verify()`` is never called
+         and the booster is never even read from disk.
+    """
+    classifier, cls_features = _trained_classifier()
+    booster_path = tmp_path / "expected_return.json"
+    classifier.save_model(str(booster_path))
+    stored = json.loads(booster_path.read_text(encoding="utf-8"))
+    assert stored["learner"]["objective"]["name"] == "binary:logistic"
+
+    mismatch_entry = {
+        "model_path": str(booster_path),
+        "feature_columns": list(cls_features.columns),
+        "horizon": "interday",
+        "estimator_type": "classifier",
+        "objective": "binary:logistic",
+        "validation": {},
+        "trained_at": "2026-01-01T00:00:00+00:00",
+    }
+
+    # 1) The mismatched registry.json is rejected as soon as it is read.
+    mismatch_dir = tmp_path / "mismatch"
+    mismatch_dir.mkdir()
+    (mismatch_dir / "registry.json").write_text(
+        json.dumps({"expected_return": mismatch_entry}), encoding="utf-8"
+    )
+    with pytest.raises(ModelArtifactError) as exc:
+        ModelRegistry(registry_dir=str(mismatch_dir))
+    message = str(exc.value)
+    assert "expected_return" in message
+    assert "regressor" in message  # expected estimator type
+    assert "classifier" in message  # actual estimator type
+    assert "Remedy" in message
+
+    # 2) load()/predict() guard the contract independently of verify().
+    good_dir = tmp_path / "good"
+    good_dir.mkdir()
+    regressor, features = _trained_regressor()
+    _save_role(good_dir, "expected_return", regressor, features.columns)
+
+    fresh_registry = ModelRegistry(registry_dir=str(good_dir))
+    cached_registry = ModelRegistry(registry_dir=str(good_dir))
+    cached_registry.load("expected_return")  # populate the _loaded cache
+
+    def _forbidden_verify(*_args, **_kwargs):
+        raise AssertionError("verify() must never be required by load()/predict()")
+
+    for registry in (fresh_registry, cached_registry):
+        registry._artifacts["expected_return"] = dataclasses.replace(
+            registry.artifact("expected_return"),
+            model_path=str(booster_path),
+            feature_columns=tuple(cls_features.columns),
+            estimator_type="classifier",
+            objective="binary:logistic",
+        )
+        registry.verify = _forbidden_verify  # type: ignore[method-assign]
+
+    booster_reads: list[tuple] = []
+
+    def _record_booster_read(*args, **kwargs):
+        booster_reads.append((args, kwargs))
+        raise AssertionError("a contract mismatch must be caught BEFORE loading")
+
+    monkeypatch.setattr("src.model_io._load_registry_model_file", _record_booster_read)
+
+    for registry in (fresh_registry, cached_registry):
+        with pytest.raises(ModelArtifactError) as exc:
+            registry.load("expected_return")
+        message = str(exc.value)
+        assert "expected_return" in message
+        assert "regressor" in message
+        assert "classifier" in message
+
+        with pytest.raises(ModelArtifactError) as exc:
+            registry.predict("expected_return", cls_features)
+        assert "expected_return" in str(exc.value)
+
+    assert booster_reads == []
 
 
 def test_truncated_artifact_fails_closed_in_verify_and_load(tmp_path) -> None:

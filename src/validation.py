@@ -365,6 +365,7 @@ def calendar_walk_forward_validate(
 # forward targets) by splitting on calendar time across all symbols at once.
 
 from dataclasses import dataclass as _dataclass
+from dataclasses import fields as _dataclass_fields
 from datetime import datetime, timedelta
 from typing import Callable, Literal, Protocol
 
@@ -835,8 +836,14 @@ _REQUIRED_IC_KEYS: tuple[str, ...] = ("mean_rank_ic", "mean_hit_rate")
 
 # Fold metrics that feed the promotion decision. ``None`` means "not computed"
 # (e.g. performance fields on an overlapping-label panel) and is tolerated;
-# NaN/inf means "computed but meaningless" and is not.
+# NaN/inf means "computed but meaningless" and is not. The sample COUNTS are
+# included deliberately: a fold whose ``n_train``/``n_test`` is NaN denies that
+# any out-of-sample rows were scored, and one whose ``n_return_windows`` is NaN
+# denies the performance evidence G7 relies on -- both used to slip through the
+# gate because only the ratio/pnl metrics were inspected.
 _FOLD_FINITE_FIELDS: tuple[str, ...] = (
+    "n_train",
+    "n_test",
     "rank_ic",
     "hit_rate",
     "mean_return",
@@ -844,7 +851,59 @@ _FOLD_FINITE_FIELDS: tuple[str, ...] = (
     "max_drawdown",
     "net_sharpe",
     "cost_adjusted_pnl",
+    "n_return_windows",
 )
+
+# Counts (not ratios): a negative sample count is never evidence, and a bool is
+# a type bug (``n_train=True`` is not one training row).
+_FOLD_COUNT_FIELDS: tuple[str, ...] = ("n_train", "n_test", "n_return_windows")
+
+# Every other ``ValidationMetrics`` field is descriptive text, not a measurement.
+_FOLD_NON_NUMERIC_FIELDS: frozenset[str] = frozenset(
+    {"fold_id", "performance_status"}
+)
+
+
+def _numeric_fold_fields() -> tuple[str, ...]:
+    """Every numeric ``ValidationMetrics`` field, probed from the dataclass.
+
+    Defense-in-depth for SPEC-W1-05 G6: ``_FOLD_FINITE_FIELDS`` is the explicit
+    list the promotion decision was designed around, while this probe makes a
+    NEWLY added numeric field (say ``n_skipped``) gated automatically instead of
+    silently escaping the finite check. Order is the declared field order and
+    ``_FOLD_FINITE_FIELDS`` comes first so problem messages stay stable.
+    """
+    probed = tuple(
+        name
+        for name in (f.name for f in _dataclass_fields(ValidationMetrics))
+        if name not in _FOLD_NON_NUMERIC_FIELDS
+    )
+    return tuple(dict.fromkeys(_FOLD_FINITE_FIELDS + probed))
+
+
+def _fold_metric_problems(metrics: object) -> list[str]:
+    """Return one problem string per bool/non-finite/negative fold metric (G6)."""
+    fold_id = getattr(metrics, "fold_id", "?")
+    problems: list[str] = []
+    for field_name in _numeric_fold_fields():
+        value = getattr(metrics, field_name, None)
+        if isinstance(value, bool):
+            problems.append(
+                f"fold {fold_id} metric '{field_name}' is a bool, not a number: "
+                f"{value!r}"
+            )
+            continue
+        if not _is_finite_or_none(value):
+            problems.append(
+                f"fold {fold_id} metric '{field_name}' is not finite: {value!r}"
+            )
+            continue
+        if field_name in _FOLD_COUNT_FIELDS and value is not None:
+            if float(value) < 0.0:
+                problems.append(
+                    f"fold {fold_id} metric '{field_name}' is negative: {value!r}"
+                )
+    return problems
 
 
 class ValidationGateError(RuntimeError):
@@ -912,7 +971,10 @@ def assert_validation_gate(
     G3 the four decisive leakage keys must be present (no defaults assumed);
     G4 out-of-sample IC evidence must exist (``mean_rank_ic``/``mean_hit_rate``);
     G5 every non-``None`` aggregate metric must be finite;
-    G6 every non-``None`` fold metric must be finite (names fold + field);
+    G6 every non-``None`` fold metric must be finite, and every fold count
+       (``n_train``/``n_test``/``n_return_windows``) must be a non-negative
+       number -- bools, NaN, +/-inf and negative counts are rejected (names
+       fold + field);
     G7 ``aggregate["performance_folds"] >= min_performance_folds``; only
        ``accept_ic_only=True`` bypasses this, and it stamps the artifact
        ``evidence_grade="ic_only"`` so downstream code can refuse it.
@@ -973,17 +1035,14 @@ def assert_validation_gate(
             problems.append(f"aggregate metric '{key}' is not finite: {value!r}")
     checks["aggregate_metrics_finite"] = aggregate_finite
 
-    # G6 -- per-fold metrics must be real numbers too.
+    # G6 -- per-fold metrics must be real numbers too. Every numeric dataclass
+    # field is probed (not just the historic explicit list) so a NaN/inf in a
+    # sample count or a stringly-typed metric cannot pass as evidence.
     fold_metrics_finite = True
     for metrics in folds:
-        fold_id = getattr(metrics, "fold_id", "?")
-        for field_name in _FOLD_FINITE_FIELDS:
-            value = getattr(metrics, field_name, None)
-            if not _is_finite_or_none(value):
-                fold_metrics_finite = False
-                problems.append(
-                    f"fold {fold_id} metric '{field_name}' is not finite: {value!r}"
-                )
+        for problem in _fold_metric_problems(metrics):
+            fold_metrics_finite = False
+            problems.append(problem)
     checks["fold_metrics_finite"] = fold_metrics_finite
 
     # G7 -- cost-adjusted performance evidence, bypassable only explicitly.

@@ -703,3 +703,206 @@ def test_populate_feature_store_bounds_intraday_window_and_fetches_once(
     assert len(daily_closes) >= 2  # 30 days of history
     assert len(intraday_closes) == len(intraday_bars)
     assert all(r.available_at == r.event_time for r in daily_closes)
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-08: daily vs. intraday resolution (mixed-store regression)
+# ---------------------------------------------------------------------------
+# ``_daily_bar_records`` and ``_intraday_bar_records`` both emit
+# source='alpaca', field='close'. ``_series`` used to merge every vintage for
+# (entity_id, field), so once hourly bars were in the store ``ret_20`` in
+# ``build_interday_snapshot`` became a 20-HOUR return and ``horizon=5`` in
+# ``build_forward_return_labels`` became a 5-HOUR label. These tests pin the
+# resolution split: interday features/labels are DAILY, intraday snapshots still
+# see every hourly bar.
+
+_MIXED_START = datetime(2026, 1, 1, tzinfo=UTC)  # 30 consecutive UTC days
+_MIXED_DAYS = 30
+_MIXED_BARS = 48  # config.MAX_INTRADAY_LOOKBACK_BARS
+
+
+def _mixed_daily_close_records(symbol: str = "AAPL", days: int = _MIXED_DAYS):
+    """Daily-close records laid out exactly like ``_daily_bar_records``.
+
+    event_time = last bar completion of the UTC date (20:00 UTC here) and
+    revision_id = the date only (``'YYYY-MM-DD'``), i.e. no ``'T'``: that is the
+    ONLY thing telling a daily close apart from an hourly bar.
+    """
+    records = []
+    for i in range(days):
+        day = _MIXED_START + timedelta(days=i)
+        stamp = day + timedelta(hours=20)
+        records.append(
+            PointInTimeRecord(
+                event_time=stamp,
+                available_at=stamp,
+                source="alpaca",
+                entity_id=symbol,
+                field="close",
+                value=100.0 + i,
+                revision_id=day.date().isoformat(),
+            )
+        )
+    return records
+
+
+def _mixed_intraday_bar_records(
+    symbol: str = "AAPL",
+    *,
+    as_of: datetime,
+    bars: int = _MIXED_BARS,
+):
+    """Hourly bars ending exactly at ``as_of`` (last bar's completion)."""
+    records: list[PointInTimeRecord] = []
+    for i in range(bars):
+        bar_start = as_of - timedelta(hours=bars - i)
+        close = 1000.0 + 0.5 * i
+        for field, value in (
+            ("close", close),
+            ("high", close + 2.0),
+            ("low", close - 2.0),
+            ("volume", 5000.0 + i),
+        ):
+            records.append(
+                PointInTimeRecord(
+                    event_time=bar_start,
+                    available_at=bar_start + timedelta(hours=1),
+                    source="alpaca",
+                    entity_id=symbol,
+                    field=field,
+                    value=value,
+                    revision_id=f"{symbol}:{bar_start.isoformat()}",
+                )
+            )
+    return records
+
+
+def test_mixed_daily_and_intraday_store_preserves_daily_interday_features_and_5day_labels() -> None:
+    """A store holding BOTH record kinds must keep interday semantics DAILY."""
+    from src.validation import build_forward_return_labels
+
+    as_of = _MIXED_START + timedelta(days=_MIXED_DAYS - 1, hours=20)
+    daily = _mixed_daily_close_records()
+    intraday = _mixed_intraday_bar_records(as_of=as_of)
+
+    daily_only_store = PointInTimeFeatureStore(":mem:")
+    _ingest(daily_only_store, daily)
+    mixed_store = PointInTimeFeatureStore(":mem:")
+    _ingest(mixed_store, daily + intraday)
+    assert mixed_store.record_count > daily_only_store.record_count
+
+    # (a) close_panel: exactly ONE row per (symbol, UTC calendar date) -- never
+    # hourly rows, and the daily close values win over any bar close.
+    panel = mixed_store.close_panel(universe=["AAPL"], end=as_of, lookback_days=400)
+    assert list(panel.columns) == ["timestamp", "symbol", "close"]
+    assert len(panel) == _MIXED_DAYS
+    calendar_dates = pd.to_datetime(panel["timestamp"], utc=True).dt.date
+    assert calendar_dates.nunique() == _MIXED_DAYS
+    assert not calendar_dates.duplicated().any()
+    assert panel["close"].to_numpy().tolist() == [100.0 + i for i in range(_MIXED_DAYS)]
+    # The last bar close (1023.5) must NOT become the last daily close.
+    assert float(panel["close"].iloc[-1]) == 129.0
+
+    # return_panel uses the same daily resolution (29 one-day returns).
+    returns = mixed_store.return_panel(universe=["AAPL"], as_of=as_of)
+    assert len(returns) == _MIXED_DAYS - 1
+    assert pd.DatetimeIndex(returns.index).date.tolist() == [
+        (_MIXED_START + timedelta(days=i + 1)).date() for i in range(_MIXED_DAYS - 1)
+    ]
+
+    # (b) build_interday_snapshot: ret_20 is the 20-DAY return, identical with
+    # and without the hourly bars present in the store.
+    mixed_snapshot = mixed_store.build_interday_snapshot(
+        universe=["AAPL"], as_of=as_of, news_tau=timedelta(days=7)
+    )
+    daily_snapshot = daily_only_store.build_interday_snapshot(
+        universe=["AAPL"], as_of=as_of, news_tau=timedelta(days=7)
+    )
+    expected_ret_20 = 129.0 / 109.0 - 1.0
+    assert mixed_snapshot.frame.loc["AAPL", "ret_20"] == pytest.approx(expected_ret_20)
+    assert mixed_snapshot.frame.loc["AAPL", "ret_20"] == pytest.approx(
+        daily_snapshot.frame.loc["AAPL", "ret_20"]
+    )
+    # Per-day volatility is equally unaffected by the extra hourly bars.
+    mixed_vol = mixed_snapshot.frame.loc["AAPL", "vol_20"]
+    assert np.isfinite(mixed_vol)
+    assert mixed_vol == pytest.approx(
+        daily_snapshot.frame.loc["AAPL", "vol_20"], rel=1e-12
+    )
+
+    # (c) horizon=5 spans 5 DAYS, never 5 hourly bars.
+    labels = build_forward_return_labels(panel, horizons=(5,), benchmark_symbol=None)
+    assert len(labels) == _MIXED_DAYS - 5  # 25 rows have a known future price
+    span = pd.to_datetime(labels["label_end_time_5"], utc=True) - pd.to_datetime(
+        labels["timestamp"], utc=True
+    )
+    assert (span == pd.Timedelta(days=5)).all()
+    first_close = float(panel["close"].iloc[0])
+    sixth_close = float(panel["close"].iloc[5])
+    assert float(labels["fwd_return_5"].iloc[0]) == pytest.approx(
+        sixth_close / first_close - 1.0
+    )
+
+    # (d) The intraday snapshot on the SAME store still sees every hourly bar.
+    intraday_features = mixed_store.build_intraday_snapshot(
+        symbols=["AAPL"], as_of=as_of, lookback_minutes=_MIXED_BARS * 60
+    ).frame.loc["AAPL"]
+    bar_closes = [1000.0 + 0.5 * i for i in range(_MIXED_BARS)]
+    assert intraday_features["last_price"] == pytest.approx(bar_closes[-1])
+    assert intraday_features["ret_1m"] == pytest.approx(
+        bar_closes[-1] / bar_closes[-2] - 1.0
+    )
+    assert intraday_features["ret_5m"] == pytest.approx(
+        bar_closes[-1] / bar_closes[-6] - 1.0
+    )
+    assert intraday_features["bar_range_bps"] == pytest.approx(
+        (bar_closes[-1] + 2.0 - (bar_closes[-1] - 2.0)) / bar_closes[-1] * 1e4
+    )
+    assert intraday_features["price_age_seconds"] == 0.0
+
+
+def test_intraday_only_symbol_is_resampled_to_one_close_per_utc_day() -> None:
+    """No daily record for a symbol => daily resolution collapses to 1 row/day.
+
+    The fallback must keep the symbol usable (last completed bar of each UTC
+    date) instead of dropping it, and it must still be ONE row per day.
+    """
+    as_of = _MIXED_START + timedelta(days=2, hours=19)
+    intraday = _mixed_intraday_bar_records(as_of=as_of, bars=48)  # 3 UTC dates
+
+    store = PointInTimeFeatureStore(":mem:")
+    _ingest(store, intraday)
+
+    panel = store.close_panel(universe=["AAPL"], end=as_of, lookback_days=10)
+    dates = pd.to_datetime(panel["timestamp"], utc=True).dt.date
+    assert len(panel) == 3
+    assert dates.nunique() == 3
+    assert not dates.duplicated().any()
+    # One observation per UTC date: the LAST COMPLETED bar of that date.
+    # 48 bars ending 2026-01-03T19:00 span 5 bars on Jan 1 (19:00-23:00), 24 on
+    # Jan 2 and 19 on Jan 3, so the retained bars are offsets 4, 28 and 47.
+    assert [float(v) for v in panel["close"]] == pytest.approx(
+        [1000.0 + 0.5 * 4, 1000.0 + 0.5 * 28, 1000.0 + 0.5 * 47]
+    )
+
+    # 'any' resolution still exposes every hourly bar (intraday contract).
+    raw = store._series(entity_id="AAPL", field="close", as_of=as_of)  # noqa: SLF001
+    assert len(raw) == 48
+    daily = store._series(  # noqa: SLF001
+        entity_id="AAPL", field="close", as_of=as_of, resolution="daily"
+    )
+    assert len(daily) == 3
+
+
+def test_intraday_snapshot_still_prices_off_daily_close_when_no_bars_exist() -> None:
+    """No hourly bars (first run / ingest failure): daily close is the fallback."""
+    store = PointInTimeFeatureStore(":mem:")
+    _ingest(store, _mixed_daily_close_records(days=3))
+
+    as_of = _MIXED_START + timedelta(days=2, hours=20)
+    features = store.build_intraday_snapshot(
+        symbols=["AAPL"], as_of=as_of, lookback_minutes=48 * 60
+    ).frame.loc["AAPL"]
+
+    assert features["last_price"] == pytest.approx(102.0)
+    assert features["price_age_seconds"] == 0.0

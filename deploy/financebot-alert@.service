@@ -38,9 +38,12 @@ User=financebot
 Group=financebot
 WorkingDirectory=/opt/financebot
 EnvironmentFile=-/etc/financebot.env
-# 1. Journal entry of record. `$$` is a literal `$` for systemd, so the webhook URL
-#    is expanded by the shell at runtime and never appears in this unit's argv.
-ExecStart=/bin/sh -c 'printf "%s\n" "[ALERT] unit=%i severity=critical source=financebot-alert signal=unit-failed-or-tripped inspect=journalctl -u %i -n 200" | systemd-cat -t financebot-alert -p err'
+# 1. Journal entry of record. `%%s` is a literal `%s` for systemd: a single `%`
+#    starts a specifier and `%s` means "the user's shell", so `printf "%s\n"`
+#    would log `/bin/bash` instead of the alert text. `$$` is likewise a literal
+#    `$` for systemd, so the webhook URL is expanded by the shell at runtime and
+#    never appears in this unit's argv.
+ExecStart=/bin/sh -c 'printf "%%s\n" "[ALERT] unit=%i severity=critical source=financebot-alert signal=unit-failed-or-tripped inspect=journalctl -u %i -n 200" | systemd-cat -t financebot-alert -p err'
 # 2. Optional webhook (bounded, never fatal).
 #    The URL must look like a URL before we touch curl, so an unset variable -- or
 #    a mistyped `$` escape -- silently skips the POST instead of sending a request
