@@ -14,11 +14,30 @@ Design guarantees:
   * A hedge is only kept if it clears a variance-reduction effectiveness bar.
   * Hedges that are no longer needed are emitted with target_weight 0 so the
     executor can exit them (fixes the orphaned-hedge bug).
+
+Role contracts (SPEC-W1-06 D2 / SPEC-W1-08 P0-A):
+  * `expected_return` is MODEL-BACKED whenever a registry is configured. A
+    load/predict failure is fail-closed: ERROR is logged, `model_artifact_errors`
+    / `model_failure_count` are incremented, and the strategist produces NO
+    usable expected returns (all-NaN, so the tactical edge gate refuses every
+    entry). The deterministic momentum estimate is used only when the strategist
+    was built without a registry (`model_registry is None`) or when
+    `ALLOW_MODEL_FALLBACK=true` was set explicitly (non-default, logged loudly).
+  * `regime` is DETERMINISTIC -- see `DETERMINISTIC_ROLE_CONTRACT`: the ladder in
+    `_classify_regime` is always computable from the interday feature frame and
+    never depends on an artifact. The registry's optional `regime` role is an
+    advisory override that only tightens gross exposure; when it is absent,
+    fails, or emits an unknown label the deterministic classifier is used.
+  * Every `TargetAllocation` carries `horizon_days` + `as_of` so the tactical layer
+    can compare a multi-day expected return against a per-day cost hurdle and
+    fail closed on a stale allocation. Both are REQUIRED (no silent
+    `horizon_days=1` default) and validated at construction.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -29,9 +48,56 @@ import pandas as pd
 
 import config
 
+# Re-exported so callers/tests can catch the fail-closed dispatch error from
+# either module, and so registry errors (same class) propagate unchanged.
+from src.model_io import ModelArtifactError
+
+__all__ = [
+    "AllocationMatrix",
+    "DETERMINISTIC_ROLE_CONTRACT",
+    "DirectionBias",
+    "InterdayStrategist",
+    "MODEL_BACKED_ROLES",
+    "ModelArtifactError",
+    "StrategistConfig",
+    "TargetAllocation",
+    "resolve_allow_model_fallback",
+]
+
 DirectionBias = Literal["long", "short", "flat", "hedge"]
 
 _EPS = 1e-12
+
+_LOGGER = logging.getLogger(__name__)
+
+# Auditable declaration of which strategist roles are deterministic (no artifact)
+# and exactly where the deterministic value comes from. Consumed by ops/audit
+# tooling; keep in sync with the implementation.
+DETERMINISTIC_ROLE_CONTRACT: dict[str, str] = {
+    "regime": "deterministic: src/strategist.py _classify_regime(features); no artifact",
+}
+
+# Roles that must come from a registry artifact when one is configured: these
+# may never be silently replaced by a heuristic estimate (SPEC-W1-06 D2).
+MODEL_BACKED_ROLES: tuple[str, ...] = ("expected_return",)
+
+# Regime labels understood by `enforce_portfolio_constraints`.
+_KNOWN_REGIMES: frozenset[str] = frozenset(
+    {"risk_on", "growth_slowdown", "inflation_shock", "liquidity_stress", "crisis"}
+)
+
+# Default holding horizon for the interday strategist. Deliberately explicit:
+# an interday expected return is a ~1 week estimate, not a 1 day estimate, so a
+# silent default of 1 would understate the required edge (SPEC-W1-08 P0-A).
+DEFAULT_HORIZON_DAYS = 5
+
+_TRUTHY_ENV = frozenset({"1", "true", "t", "yes", "y", "on"})
+_FALSY_ENV = frozenset({"0", "false", "f", "no", "n", "off"})
+
+
+def _nan_return_series(index: pd.Index) -> pd.Series:
+    """All-NaN expected returns: the fail-closed 'no usable edge' sentinel."""
+    return pd.Series(np.nan, index=index, dtype="float64")
 
 
 @dataclass(frozen=True)
@@ -56,6 +122,20 @@ class StrategistConfig:
     allow_core_shorts: bool = False
     use_max_sharpe: bool = bool(getattr(config, "USE_MAX_SHARPE_CORE", True))
     max_sharpe_iterations: int = 200
+    # Holding horizon of the expected-return estimate, propagated into every
+    # TargetAllocation so the tactical edge gate can scale its hurdle per day.
+    horizon_days: int = DEFAULT_HORIZON_DAYS
+
+    def __post_init__(self) -> None:
+        if isinstance(self.horizon_days, bool) or not isinstance(self.horizon_days, int):
+            raise TypeError(
+                "StrategistConfig.horizon_days must be an int (days), got "
+                f"{type(self.horizon_days).__name__}: {self.horizon_days!r}."
+            )
+        if self.horizon_days < 1:
+            raise ValueError(
+                f"StrategistConfig.horizon_days must be >= 1, got {self.horizon_days}."
+            )
 
     @classmethod
     def from_config(cls) -> "StrategistConfig":
@@ -77,12 +157,23 @@ class StrategistConfig:
             min_hedge_effectiveness=config.MIN_HEDGE_EFFECTIVENESS,
             news_tau_days=float(config.NEWS_TAU_DAYS),
             use_max_sharpe=bool(getattr(config, "USE_MAX_SHARPE_CORE", True)),
+            horizon_days=int(
+                getattr(config, "STRATEGIST_HORIZON_DAYS", DEFAULT_HORIZON_DAYS)
+            ),
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class TargetAllocation:
-    """One target allocation row (desired weight + intraday envelope)."""
+    """One target allocation row (desired weight + intraday envelope + horizon).
+
+    `horizon_days` and `as_of` are REQUIRED keyword-only fields (SPEC-W1-08 I7):
+    omitting either raises a `TypeError`, never a silent `horizon_days=1`. The
+    tactical executor needs the horizon to compare the expected return against a
+    per-day cost hurdle, and needs `as_of` to refuse a stale allocation.
+    Keyword-only construction also prevents a positional caller from silently
+    re-binding the older fields to the new ones.
+    """
 
     symbol: str
     target_weight: float
@@ -91,10 +182,37 @@ class TargetAllocation:
     direction_bias: DirectionBias
     volatility_ceiling: float
     rebalance_priority: float
+    horizon_days: int
+    as_of: datetime
     hedge_for: str | None = None
     hedge_ratio: float | None = None
     expected_return: float | None = None
     expected_volatility: float | None = None
+
+    def __post_init__(self) -> None:
+        horizon = self.horizon_days
+        if isinstance(horizon, bool) or not isinstance(horizon, int):
+            raise TypeError(
+                "TargetAllocation.horizon_days must be an int number of days, got "
+                f"{type(horizon).__name__}: {horizon!r} (SPEC-W1-08 I7: the horizon "
+                "drives the edge hurdle and may never be guessed)."
+            )
+        if horizon < 1:
+            raise ValueError(
+                f"TargetAllocation.horizon_days must be >= 1, got {horizon} "
+                "(SPEC-W1-08: a sub-day horizon has no per-day cost hurdle)."
+            )
+        if not isinstance(self.as_of, datetime):
+            raise TypeError(
+                "TargetAllocation.as_of must be a datetime, got "
+                f"{type(self.as_of).__name__}: {self.as_of!r} (SPEC-W1-08 I5: a "
+                "missing as_of cannot be staleness-checked)."
+            )
+        if self.as_of.tzinfo is None or self.as_of.utcoffset() is None:
+            raise ValueError(
+                "TargetAllocation.as_of must be timezone-aware (UTC) so staleness "
+                f"is comparable to the executor clock, got {self.as_of.isoformat()!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -133,6 +251,8 @@ class AllocationMatrix:
                     "direction_bias": r.direction_bias,
                     "volatility_ceiling": r.volatility_ceiling,
                     "rebalance_priority": r.rebalance_priority,
+                    "horizon_days": r.horizon_days,
+                    "as_of": r.as_of.isoformat(),
                     "hedge_for": r.hedge_for,
                     "hedge_ratio": r.hedge_ratio,
                     "expected_return": r.expected_return,
@@ -153,6 +273,80 @@ class ModelRegistryLike(Protocol):
     def predict(self, role: str, features: pd.DataFrame) -> pd.Series: ...
 
 
+def _parse_bool_env(name: str, raw: str) -> bool | None:
+    """Parse a boolean env flag; unparseable values fail closed (None -> default).
+
+    A typo such as `ALLOW_MODEL_FALLBACK=ture` must not enable a non-production
+    fallback, so it is reported loudly and treated as "not set" (default False).
+    """
+    value = str(raw).strip().lower()
+    if value in _TRUTHY_ENV:
+        return True
+    if value in _FALSY_ENV:
+        return False
+    message = (
+        f"[strategist] WARNING: ignoring unparseable {name}={raw!r}; expected one "
+        f"of {sorted(_TRUTHY_ENV | _FALSY_ENV)}. Failing closed to the default."
+    )
+    print(message)
+    _LOGGER.warning(message)
+    return None
+
+
+def resolve_allow_model_fallback(
+    explicit: bool | None,
+    config_obj: object | None = None,
+) -> bool:
+    """Resolve the `ALLOW_MODEL_FALLBACK` switch once, at construction.
+
+    Precedence (first match wins):
+      1. explicit constructor argument,
+      2. env `FINANCEBOT_ALLOW_MODEL_FALLBACK`,
+      3. env `ALLOW_MODEL_FALLBACK`,
+      4. `config.ALLOW_MODEL_FALLBACK` when the config module defines it,
+      5. `False`  <-- the production default (SPEC-W1-06 I7).
+    """
+    if explicit is not None:
+        if not isinstance(explicit, bool):
+            raise TypeError(
+                "allow_model_fallback must be a bool or None, got "
+                f"{type(explicit).__name__}: {explicit!r}."
+            )
+        return explicit
+
+    prefixed = os.environ.get("FINANCEBOT_ALLOW_MODEL_FALLBACK")
+    plain = os.environ.get("ALLOW_MODEL_FALLBACK")
+    prefixed_value = (
+        _parse_bool_env("FINANCEBOT_ALLOW_MODEL_FALLBACK", prefixed)
+        if prefixed is not None
+        else None
+    )
+    plain_value = (
+        _parse_bool_env("ALLOW_MODEL_FALLBACK", plain) if plain is not None else None
+    )
+    if (
+        prefixed_value is not None
+        and plain_value is not None
+        and prefixed_value != plain_value
+    ):
+        message = (
+            "[strategist] WARNING: FINANCEBOT_ALLOW_MODEL_FALLBACK "
+            f"({prefixed_value}) overrides ALLOW_MODEL_FALLBACK ({plain_value}); "
+            "set only one of them."
+        )
+        print(message)
+        _LOGGER.warning(message)
+    if prefixed_value is not None:
+        return prefixed_value
+    if plain_value is not None:
+        return plain_value
+
+    from_config = getattr(config_obj, "ALLOW_MODEL_FALLBACK", False)
+    if isinstance(from_config, bool):
+        return from_config
+    return False
+
+
 def _psd_floor(matrix: np.ndarray, eigen_floor: float) -> np.ndarray:
     """Symmetrize and floor eigenvalues so the matrix is positive semidefinite."""
     sym = (matrix + matrix.T) / 2.0
@@ -171,6 +365,7 @@ class InterdayStrategist:
         feature_store: FeatureStoreLike,
         model_registry: ModelRegistryLike | None = None,
         state_path: str = "models/strategist_state.json",
+        allow_model_fallback: bool | None = None,
     ) -> None:
         # No broker access belongs in this class.
         self.config = config
@@ -178,10 +373,47 @@ class InterdayStrategist:
         self.model_registry = model_registry
         self.state_path = state_path
 
+        # SPEC-W1-06 I7: read once at construction, default False, loud when on.
+        self.allow_model_fallback = resolve_allow_model_fallback(
+            allow_model_fallback, config
+        )
+
+        # Telemetry (SPEC-W1-06 I6): process-lifetime counters, never reset by a
+        # successful run, so an operator can detect a model that failed earlier.
+        # `model_artifact_errors` is the audited name from the spec; both counters
+        # track the same expected_return dispatch failures.
+        self.model_artifact_errors: int = 0
+        self.model_failure_count: int = 0
+        # Diagnostic provenance of the most recent expected-return computation.
+        self.last_expected_return_source: str = (
+            "deterministic_momentum" if model_registry is None else "registry_pending"
+        )
+
+        if self.allow_model_fallback:
+            message = (
+                "[strategist] WARNING: ALLOW_MODEL_FALLBACK=true -- an unavailable "
+                "or failing expected_return model will be replaced by the "
+                "deterministic momentum estimate. This is NOT the production "
+                "contract (SPEC-W1-06 I7): entries may be sized off a model that "
+                "is not the registered model. Unset ALLOW_MODEL_FALLBACK to fail "
+                "closed."
+            )
+            print(message)
+            _LOGGER.warning(message)
+
     # -- top-level entrypoint ------------------------------------------------
 
-    def generate_allocation(self, *, as_of: datetime) -> AllocationMatrix:
-        """Generate the daily target allocation matrix for `as_of`."""
+    def generate_allocation(
+        self, *, as_of: datetime, raise_on_model_error: bool = False
+    ) -> AllocationMatrix:
+        """Generate the daily target allocation matrix for `as_of`.
+
+        Fail-closed model dispatch (SPEC-W1-06): when a registry is configured and
+        the `expected_return` model fails, every row carries `expected_return=NaN`
+        so the tactical edge gate refuses entries, and the failure is counted +
+        logged. Pass `raise_on_model_error=True` (live startup / ops tooling) to
+        turn that into a hard `ModelArtifactError` instead of a NaN matrix.
+        """
         cfg = self.config
         universe = tuple(dict.fromkeys(cfg.core_universe + cfg.hedge_universe))
 
@@ -191,7 +423,9 @@ class InterdayStrategist:
             news_tau=timedelta(days=cfg.news_tau_days),
         )
 
-        mu = self.predict_expected_returns(snapshot.frame)
+        mu = self.predict_expected_returns(
+            snapshot.frame, strict=raise_on_model_error
+        )
         regime = self.predict_regime(snapshot.frame)
 
         returns = self._load_return_panel(universe, as_of)
@@ -218,7 +452,14 @@ class InterdayStrategist:
         combined = core_weights.add(hedge_weights, fill_value=0.0)
         combined = self.enforce_portfolio_constraints(combined, covariance, regime)
 
-        rows = self.build_target_rows(combined, mu, covariance, regime, hedge_weights)
+        rows = self.build_target_rows(
+            combined,
+            mu,
+            covariance,
+            regime,
+            hedge_weights,
+            as_of=snapshot.as_of,
+        )
 
         # Include zero-weight rows for previously active hedges no longer needed
         # so the executor can exit them (orphaned-hedge fix).
@@ -234,6 +475,8 @@ class InterdayStrategist:
                         direction_bias="flat",
                         volatility_ceiling=cfg.volatility_target,
                         rebalance_priority=1.0,
+                        horizon_days=cfg.horizon_days,
+                        as_of=snapshot.as_of,
                         hedge_for=None,
                         hedge_ratio=None,
                     )
@@ -249,6 +492,12 @@ class InterdayStrategist:
                 "n_hedge": float(int((hedge_weights.abs() > _EPS).sum())),
                 "gross_exposure": float(combined.abs().sum()),
                 "net_exposure": float(combined.sum()),
+                "horizon_days": float(cfg.horizon_days),
+                "expected_return_source": self.last_expected_return_source,
+                "model_artifact_errors": float(self.model_artifact_errors),
+                "allow_model_fallback": (
+                    "true" if self.allow_model_fallback else "false"
+                ),
             },
         )
 
@@ -263,26 +512,129 @@ class InterdayStrategist:
 
     # -- expected returns / regime ------------------------------------------
 
-    def predict_expected_returns(self, features: pd.DataFrame) -> pd.Series:
-        """Predict horizon-consistent expected return per symbol."""
+    def predict_expected_returns(
+        self, features: pd.DataFrame, *, strict: bool = False
+    ) -> pd.Series:
+        """Horizon-consistent expected return per symbol (fail-closed dispatch).
+
+        With `strict=False` (default, used by `generate_allocation`) a model
+        failure yields an all-`NaN` Series: the matrix still gets built, but every
+        row is unusable as an entry signal, so the tactical edge gate refuses
+        entries instead of trading a substitute model (SPEC-W1-06 I6).
+
+        With `strict=True` the `ModelArtifactError` propagates, which is what live
+        startup and ops tooling should use when they would rather abort.
+        """
+        try:
+            return self._expected_returns(features)
+        except ModelArtifactError:
+            if strict:
+                raise
+            self.last_expected_return_source = "fail_closed_nan"
+            return _nan_return_series(features.index)
+
+    def _expected_returns(self, features: pd.DataFrame) -> pd.Series:
+        """Compute expected returns, raising `ModelArtifactError` on model failure.
+
+        Never degrades to momentum when a registry is configured unless
+        `ALLOW_MODEL_FALLBACK=true` was explicitly enabled (SPEC-W1-06 D2).
+        """
         if features.empty:
             return pd.Series(dtype="float64")
 
-        raw: pd.Series | None = None
-        if self.model_registry is not None:
-            try:
-                raw = pd.Series(
-                    self.model_registry.predict("expected_return", features)
-                ).reindex(features.index)
-            except Exception:  # noqa: BLE001 -- fall back to deterministic estimate
-                raw = None
+        if self.model_registry is None:
+            # Deterministic path is legal ONLY without a registry (offline /
+            # unit-test / legacy construction).
+            self.last_expected_return_source = "deterministic_momentum"
+            raw = self._momentum_expected_returns(features)
+        else:
+            raw = self._predict_from_registry(features)
 
-        if raw is None:
-            # Deterministic fallback: risk-adjusted medium-horizon momentum.
-            ret_63 = features.get("ret_63", pd.Series(0.0, index=features.index))
-            ret_252 = features.get("ret_252", pd.Series(0.0, index=features.index))
-            raw = 0.6 * ret_63.fillna(0.0) + 0.4 * ret_252.fillna(0.0)
+        return self._finalize_expected_returns(raw, features)
 
+    def _momentum_expected_returns(self, features: pd.DataFrame) -> pd.Series:
+        """Deterministic risk-adjusted medium-horizon momentum estimate."""
+        ret_63 = features.get("ret_63", pd.Series(0.0, index=features.index))
+        ret_252 = features.get("ret_252", pd.Series(0.0, index=features.index))
+        return 0.6 * ret_63.fillna(0.0) + 0.4 * ret_252.fillna(0.0)
+
+    def _predict_from_registry(self, features: pd.DataFrame) -> pd.Series:
+        """Call the `expected_return` role and fail closed on any defect.
+
+        Every failure mode -- import/load error, corrupt booster, wrong feature
+        schema, empty or entirely non-finite output -- increments
+        `model_artifact_errors` + `model_failure_count` and raises
+        `ModelArtifactError`, unless `allow_model_fallback` was explicitly
+        enabled, in which case momentum is substituted behind a loud warning.
+        """
+        try:
+            predicted = self.model_registry.predict("expected_return", features)
+            raw = self._coerce_prediction(predicted, features)
+            finite = np.isfinite(raw.to_numpy(dtype="float64"))
+            if not finite.any():
+                raise ModelArtifactError(
+                    "expected_return model produced no finite prediction for "
+                    f"{len(features)} symbols (all NaN/inf)."
+                )
+        except Exception as exc:  # noqa: BLE001 -- every failure is fail-closed
+            self._record_model_failure(exc)
+            if not self.allow_model_fallback:
+                raise ModelArtifactError(
+                    "expected_return model failed while a model registry is "
+                    f"configured and ALLOW_MODEL_FALLBACK is false: {exc}. "
+                    "Refusing to substitute the deterministic momentum estimate; "
+                    "entries are blocked until the registry is repaired "
+                    "(SPEC-W1-06 D2/I6)."
+                ) from exc
+            message = (
+                "[strategist] WARNING: ALLOW_MODEL_FALLBACK=true -- substituting "
+                f"the deterministic momentum estimate after model failure: {exc}"
+            )
+            print(message)
+            _LOGGER.warning(message)
+            self.last_expected_return_source = "fallback_momentum"
+            return self._momentum_expected_returns(features)
+
+        if not bool(finite.all()):
+            message = (
+                "[strategist] WARNING: expected_return model returned "
+                f"{int((~finite).sum())}/{len(finite)} non-finite values; those "
+                "rows will carry no usable edge and are blocked at the edge gate."
+            )
+            print(message)
+            _LOGGER.warning(message)
+        self.last_expected_return_source = "registry"
+        return raw
+
+    @staticmethod
+    def _coerce_prediction(predicted: object, features: pd.DataFrame) -> pd.Series:
+        """Normalize a registry prediction to a float Series indexed by `features`."""
+        if isinstance(predicted, pd.Series):
+            raw = predicted.astype("float64")
+            if not raw.index.equals(features.index):
+                raw = raw.reindex(features.index)
+            return raw
+        values = np.asarray(predicted, dtype="float64")
+        if values.shape != (len(features),):
+            raise ModelArtifactError(
+                "expected_return model returned a prediction vector of shape "
+                f"{values.shape}, expected ({len(features)},)."
+            )
+        return pd.Series(values, index=features.index, dtype="float64")
+
+    def _record_model_failure(self, exc: BaseException) -> None:
+        """Count + log a model dispatch failure (SPEC-W1-06 I6 telemetry)."""
+        self.model_artifact_errors += 1
+        self.model_failure_count += 1
+        message = f"[strategist] ERROR: expected_return model failed: {exc}"
+        print(message)
+        _LOGGER.error(message)
+
+    @staticmethod
+    def _finalize_expected_returns(
+        raw: pd.Series, features: pd.DataFrame
+    ) -> pd.Series:
+        """Clip outliers and apply liquidity/staleness penalties."""
         raw = raw.astype("float64")
         # Clip extreme values to robust percentile bounds.
         if raw.notna().sum() >= 5:
@@ -297,9 +649,42 @@ class InterdayStrategist:
         return (raw - stale_penalty).fillna(0.0)
 
     def predict_regime(self, features: pd.DataFrame) -> str:
-        """Predict a coarse macro regime label from interday features.
+        """Coarse macro regime label; deterministic by contract.
 
-        Deterministic ladder, strictest first:
+        `DETERMINISTIC_ROLE_CONTRACT` pins this role to `_classify_regime(features)`.
+        A registry `regime` artifact is an advisory override only: it is ignored
+        when absent, when it raises, or when it emits a label outside the known
+        regime vocabulary, so exposure tightening can never be lost because a
+        classifier is missing or misconfigured.
+        """
+        deterministic = self._classify_regime(features)
+        if self.model_registry is None:
+            return deterministic
+        try:
+            pred = self.model_registry.predict("regime", features)
+            if len(pred) > 0:
+                label = str(pred.iloc[0])
+                if label in _KNOWN_REGIMES:
+                    return label
+                message = (
+                    f"[strategist] WARNING: regime model returned unknown label "
+                    f"{label!r}; using deterministic regime {deterministic!r}."
+                )
+                print(message)
+                _LOGGER.warning(message)
+        except Exception as exc:  # noqa: BLE001 -- regime is deterministic-first
+            message = (
+                "[strategist] WARNING: regime model unavailable "
+                f"({exc}); using deterministic regime {deterministic!r}."
+            )
+            print(message)
+            _LOGGER.warning(message)
+        return deterministic
+
+    def _classify_regime(self, features: pd.DataFrame) -> str:
+        """Deterministic regime ladder (the `regime` role contract).
+
+        Strictest first:
             crisis            -- deep drawdown
             liquidity_stress  -- elevated realized volatility
             inflation_shock   -- CPI YoY at/above shock level AND still rising
@@ -309,14 +694,6 @@ class InterdayStrategist:
         Macro columns (cpi_yoy, cpi_yoy_chg_3m, curve_10y_2y) are optional:
         when absent the classifier degrades to the legacy vol/drawdown rules.
         """
-        if self.model_registry is not None:
-            try:
-                pred = self.model_registry.predict("regime", features)
-                if len(pred) > 0:
-                    return str(pred.iloc[0])
-            except Exception:  # noqa: BLE001 -- deterministic fallback below
-                pass
-
         if features.empty:
             return "risk_on"
 
@@ -659,8 +1036,19 @@ class InterdayStrategist:
         covariance: pd.DataFrame,
         regime: str,
         hedge_weights: pd.Series,
+        *,
+        as_of: datetime,
     ) -> dict[str, TargetAllocation]:
+        """Assemble `TargetAllocation` rows carrying horizon + as_of metadata.
+
+        `horizon_days` and `as_of` are mandatory on every row so the tactical
+        edge gate can scale its cost hurdle per day and refuse a stale matrix
+        (SPEC-W1-08 P0-A). `mu` NaN (model dispatch failed closed) is propagated
+        as `expected_return=NaN` rather than coerced to 0, so the gate reason is
+        "no usable edge" instead of a fabricated zero edge.
+        """
         cfg = self.config
+        horizon_days = int(cfg.horizon_days)
         rows: dict[str, TargetAllocation] = {}
         for sym in combined.index:
             w = float(combined[sym])
@@ -703,6 +1091,8 @@ class InterdayStrategist:
                 direction_bias=bias,
                 volatility_ceiling=cfg.volatility_target,
                 rebalance_priority=abs(w),
+                horizon_days=horizon_days,
+                as_of=as_of,
                 hedge_for=hedge_for,
                 hedge_ratio=hedge_ratio,
                 expected_return=float(mu.get(sym, float("nan"))),

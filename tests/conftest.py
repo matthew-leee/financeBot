@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
+import shutil
+import socket
 import sys
 from pathlib import Path
 
@@ -151,20 +154,137 @@ def make_fill():
 
 
 # ===========================================================================
-# State isolation: every test gets fresh runtime-state files by default, so
-# pair-rotate / gardener / strategist verdict writes can never pollute the
-# repo's real state files or leak between tests. Tests that intentionally
-# set their own paths via monkeypatch still override these (last wins).
+# Test isolation: every test gets fresh runtime state/log paths, dummy
+# credentials, and a process-level guard against nonlocal sockets. Tests that
+# intentionally set their own paths still override these (last wins).
 # ===========================================================================
+_RUNTIME_PATHS = (
+    ("ACTIVE_UNIVERSE_PATH", "active_universe.json", True),
+    ("DAILY_SENTIMENT_PATH", "daily_sentiment.json", True),
+    ("HISTORICAL_SENTIMENT_PATH", "historical_sentiment.csv", True),
+    ("BACKTEST_RESULTS_PATH", "backtest_results.csv", False),
+    ("STATE_PATH", "bot_state.json", False),
+    ("INVENTORY_STATE_PATH", "inventory_state.json", False),
+    ("TRADES_LOG_PATH", "trades_log.csv", False),
+    ("HEDGE_PAIRS_PATH", "hedge_pairs.json", False),
+    ("STRATEGIST_VERDICTS_PATH", "strategist_verdicts.json", False),
+    ("RESIZE_STATE_PATH", "resize_state.json", False),
+    ("SIZING_LOG_PATH", "sizing_log.csv", False),
+    ("FEATURE_STORE_PATH", "feature_store", False),
+    ("MODEL_REGISTRY_DIR", "model_registry", False),
+    ("ALLOCATION_MATRIX_PATH", "allocation_matrix.json", False),
+    ("ORDERS_LOG_PATH", "orders_log.csv", False),
+    ("FILLS_LOG_PATH", "fills_log.csv", False),
+    ("PORTFOLIO_STATE_PATH", "portfolio_state.json", False),
+    ("RISK_STATE_PATH", "risk_state.json", False),
+    ("ACCOUNT_LEDGER_PATH", "account_ledger.db", False),
+    ("ORDER_ACK_PATH", "order_acks.jsonl", False),
+    ("ORDER_ACK_LOG_PATH", "order_acks_log.csv", False),
+    ("ORDER_ACKS_PATH", "order_acks.jsonl", False),
+    ("ACK_PATH", "order_acks.jsonl", False),
+    ("ACK_LOG_PATH", "order_acks.jsonl", False),
+)
+
+
+def _copy_preserved_fixture(source: Path, destination: Path) -> None:
+    if not source.exists():
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        shutil.copytree(source, destination, dirs_exist_ok=True)
+    else:
+        shutil.copy2(source, destination)
+
+
 @pytest.fixture(autouse=True)
 def _isolated_runtime_state(tmp_path, monkeypatch):
     import config
 
-    monkeypatch.setattr(config, "HEDGE_PAIRS_PATH", str(tmp_path / "hedge_pairs.json"))
-    monkeypatch.setattr(config, "STRATEGIST_VERDICTS_PATH", str(tmp_path / "strategist_verdicts.json"))
-    monkeypatch.setattr(config, "RESIZE_STATE_PATH", str(tmp_path / "resize_state.json"))
-    monkeypatch.setattr(config, "SIZING_LOG_PATH", str(tmp_path / "sizing_log.csv"))
-    monkeypatch.setattr(config, "TRADES_LOG_PATH", str(tmp_path / "trades_log.csv"))
-    monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory_state.json"))
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    for name, relative, copy_existing in _RUNTIME_PATHS:
+        if not hasattr(config, name):
+            continue
+        destination = runtime_root / relative
+        if copy_existing:
+            source = Path(getattr(config, name))
+            if not source.is_absolute():
+                source = PROJECT_ROOT / source
+            _copy_preserved_fixture(source, destination)
+        monkeypatch.setattr(config, name, str(destination))
+
     # Legacy-semantics tests run flat; the sizing suite opts into conviction_vol.
     monkeypatch.setattr(config, "SIZING_MODE", "flat")
+
+
+@pytest.fixture(autouse=True)
+def _dummy_test_credentials(monkeypatch):
+    import config
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
+    for env_name in (
+        getattr(config, "FRED_API_KEY_ENV", "FRED_API_KEY"),
+        getattr(config, "BLS_API_KEY_ENV", "BLS_API_KEY"),
+        getattr(config, "SEC_USER_AGENT_EMAIL_ENV", "SEC_CONTACT_EMAIL"),
+        getattr(config, "LLM_API_KEY_ENV", "OPENAI_API_KEY"),
+    ):
+        monkeypatch.setenv(env_name, "test-dummy-key")
+
+
+def _is_loopback_host(host: object) -> bool:
+    if not isinstance(host, str):
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _block_nonlocal_sockets(monkeypatch):
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    real_create_connection = socket.create_connection
+    real_sendto = socket.socket.sendto
+    real_sendmsg = socket.socket.sendmsg
+
+    def _check_remote(address):
+        if isinstance(address, tuple) and address and not _is_loopback_host(address[0]):
+            raise RuntimeError(f"nonlocal network access blocked in tests: {address!r}")
+
+    def guarded_connect(sock, address):
+        if sock.family != socket.AF_UNIX:
+            _check_remote(address)
+        return real_connect(sock, address)
+
+    def guarded_connect_ex(sock, address):
+        if sock.family != socket.AF_UNIX:
+            _check_remote(address)
+        return real_connect_ex(sock, address)
+
+    def guarded_create_connection(address, *args, **kwargs):
+        _check_remote(address)
+        return real_create_connection(address, *args, **kwargs)
+
+    def guarded_sendto(sock, data, *args, **kwargs):
+        address = args[-1] if args else kwargs.get("address")
+        if address is not None:
+            _check_remote(address)
+        return real_sendto(sock, data, *args, **kwargs)
+
+    def guarded_sendmsg(sock, buffers, *args, **kwargs):
+        address = kwargs.get("address")
+        if address is None and len(args) >= 3:
+            address = args[2]
+        if address is not None:
+            _check_remote(address)
+        return real_sendmsg(sock, buffers, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
+    monkeypatch.setattr(socket, "create_connection", guarded_create_connection)
+    monkeypatch.setattr(socket.socket, "sendto", guarded_sendto)
+    monkeypatch.setattr(socket.socket, "sendmsg", guarded_sendmsg)

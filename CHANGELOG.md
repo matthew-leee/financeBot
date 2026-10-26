@@ -7,6 +7,119 @@ releases start being cut. Until then each entry maps to a push to `master`.
 ## [Unreleased]
 
 ### Added
+- **Wave 1 core hardening (`FBOT-01`, `SPEC-W1-01`..`SPEC-W1-11`)** — code,
+  tests and docs, in independently tested pieces:
+  * `src/startup_contract.py` (`verify_live_startup_contract`,
+    `StartupContractReport`/`CoverageReport`) proves the live start **before**
+    any `Broker()` exists: `REQUIRED_LIVE_MODEL_ROLES = ('expected_return',)`
+    must be registered and loadable, and `MIN_PRICE_COVERAGE` /
+    `MIN_FEATURE_COVERAGE` (0.90) of the universe must carry a fresh price and
+    a complete interday feature row (no older than
+    `STARTUP_MAX_DATA_STALENESS_SECONDS`). `run_bot.run_dual()` now orders
+    feature-store load → registry → contract → `Broker()` → loop, and
+    `TacticalExecutor.__init__` re-verifies the same roles.
+  * `DETERMINISTIC_ROLE_CONTRACT`: `regime` is computed by
+    `src/strategist.py::_classify_regime(features)` and needs **no** model
+    artifact — declared so it is neither silently required (which would block
+    every live start) nor silently ignored.
+  * `order_acks_log.csv` as a first-class artifact:
+    `src/trade_log.append_order_ack()` writes exactly
+    `ORDER_ACK_LOG_COLUMNS` (never `pnl`) and counts write failures
+    (`ACK_WRITE_FAILURE_COUNT`/`get_ack_write_failure_count()`);
+    `trades_log.csv` remains fill truth.
+  * `src/macro.py::_intraday_bar_records()` emits one PIT record per (symbol,
+    bar, field) with `event_time = bar_start`,
+    `available_at = bar_start + bar_duration` and
+    `revision_id = f"{symbol}:{bar_start.isoformat()}"`;
+    `build_intraday_snapshot()` now fills `last_price` plus `bar_range_bps`,
+    `ret_1m`/`ret_5m`, `realized_vol_30m/60m`, `vwap_distance`,
+    `volume_percentile` and `price_age_seconds`.
+  * Vintage-safe macro revision IDs
+    (`{series_id}:{event_time}:{available_at}:{value_sha1}`): a revised value
+    appends a new vintage instead of overwriting the earlier one; ingestion
+    dedupes only identical `(event_time, revision_id)` pairs.
+  * `models/equity_curve.jsonl` with `ROLLING_PNL_WINDOW_HOURS` /
+    `EQUITY_CURVE_MAX_SAMPLES`: a genuine 24h rolling PnL from an append-only
+    equity curve (nearest-earlier anchor + `window_complete` flag).
+  * `AccountingLedger.trading_evidence()` (`TradingEvidence`): read-only,
+    Decimal, ledger-derived fill count / net realized PnL /
+    arrival-reference slippage p95 / unreconciled activities for promotion
+    evidence.
+  * Risk-state `schema_version: 2` with `equity_anchor` and `breaker` blocks,
+    atomic temp + `fsync` + `os.replace` writes, and a corrupt file that is
+    never overwritten until an operator clears it.
+  * `src/validation.py::assert_validation_gate()` (`ValidationGateResult`,
+    `ValidationGateError`) plus the `train_dual.py --accept-ic-only` opt-in that
+    stamps `evidence_grade="ic_only"`.
+  * Registry schema now carries `estimator_type` (`regressor`|`classifier`) +
+    `objective` + `evidence_grade` on every artifact, with role↔estimator
+    pinning in `_ROLE_ESTIMATOR_CONTRACT`.
+  * New regression tests: `test_startup_contract.py`, `test_tactical_contract.py`,
+    `test_intraday_pit.py`, `test_horizon_edge_gate.py`, `test_macro_vintage.py`,
+    `test_model_io_estimator.py`, `test_validation_gate.py`,
+    `test_risk_fail_closed.py`, `test_rolling_pnl.py`, `test_staleness.py`,
+    `test_promotion_evidence.py`, `test_trade_log.py`.
+- **Durable circuit-breaker quarantine (`SPEC-W1-14`)**:
+  `RiskStateMachine.record_breaker_trip()` / `breaker_status()` persist a
+  `breaker` block (`tripped_at`, `trip_count`, `last_pnl`, `last_limit`,
+  `quarantine_until`, `step_down_profile`, `last_trip_window_start`) with
+  `fsync` + `os.replace` **before** the breaker's `sys.exit(1)`. Quarantine
+  escalates 24h → 48h → 96h → 7d; a quarantined boot steps
+  `growth_live`/`small_live` down to `soak` (with
+  `FINANCEBOT_ALLOW_UNEARNED_PROMOTION` logged as ignored) and keeps
+  `KILL_PROCESS`; expiry steps down to `FREEZE_NEW_ENTRIES` (never `NORMAL`);
+  `>= 3` trips refuse to start **any** profile (including `soak`) until an
+  operator writes `models/breaker_clear.json` (`{cleared_at, operator, reason}`,
+  validated: ISO-8601 with a UTC offset, `>= tripped_at`, non-empty strings).
+  Wall-clock rollback (NTP) is measured from `max(tripped_at, state-file mtime)`
+  so a quarantine never shortens; a corrupt state file is copied to
+  `<path>.corrupt.<ts>` before the trip is written; a per-process trip is
+  idempotent while sequential trips increment the ladder. Config:
+  `BREAKER_QUARANTINE_SECONDS` (24h), `BREAKER_QUARANTINE_MULTIPLIER` (2.0),
+  `BREAKER_QUARANTINE_MAX_SECONDS` (7d), `BREAKER_TRIP_RESET_PATH`
+  (`models/breaker_clear.json`). New suite: `tests/test_breaker_quarantine.py`
+  (27 cases incl. the 5-iteration crash-loop, escalation/cap, expiry, operator
+  clear, wall-clock rollback, torn-temp-file, corrupt-state and failed-
+  `os.replace` adversarial paths).
+- **Ops/alerting (`SPEC-W1-13`)**: `deploy/financebot.service` now carries
+  `OnFailure=financebot-alert@%n.service`; `deploy/financebot-alert@.service`
+  always writes a journal `[ALERT]` line (tag `financebot-alert`) and optionally
+  POSTs to `FINANCEBOT_ALERT_WEBHOOK` with a 5 s bound that can never fail the
+  unit or cause a retry storm; `deploy/financebot-watchdog.service` + `.timer`
+  (every 5 min, own `MemoryMax`, loop `ops/watchdog.py`) flags a silent bot
+  (`[telemetry]` > 30 min), stale broker truth (> 15 min), missing or stale
+  market data (missing: warn when provably flat, critical with positions or
+  unknown exposure; stale > 15 min, critical > 60 min with positions), an
+  inactive or unknowable in-window service, unknown position exposure,
+  future-dated timestamps (warn) and an unreadable journal (critical, never
+  `ok`) with exit codes 0/1/2; and `deploy/journald-financebot.conf` makes the
+  journal persistent (`Storage=persistent`, `SystemMaxUse=2G`,
+  `SystemMaxFileSize=200M`, `MaxRetentionSec=30day`). `OPERATIONS.md` §3 documents
+  host install, the alert/watchdog guarantees and the silence drill
+  (`ops/watchdog.py --once --simulate-silence 31m` ⇒ `exit=2`;
+  `--simulate-silence 2m` ⇒ `exit=0`); `README.md` / `README_SIMPLE.md` carry the
+  operator-facing summary. Tests: `tests/test_watchdog.py`.
+- **Watchdog tri-state signals (`SPEC-W1-13`, reviewer audit)**:
+  `HealthSnapshot` carries `service_active: bool | None`,
+  `positions_open: bool | None` and `service_state_known`, and `evaluate_health()`
+  can no longer call an unknown signal healthy —
+  `cannot_determine_service_state` (critical, exit 2),
+  `missing_market_data` (critical when holding or exposure unknown, warn when
+  provably flat, exit 1) and `unknown_position_exposure` (at least warn,
+  escalated to critical by missing/stale market data or missing broker truth).
+  `detect_positions_open()` returns `None` for an unreadable/corrupt state
+  artifact instead of `False`, and a present-but-corrupt file beats a readable
+  flat sibling. New tests:
+  `test_unknown_service_state_is_critical`,
+  `test_missing_market_data_warns_when_flat_and_critical_with_positions`,
+  `test_unreadable_position_state_reports_unknown_exposure_and_escalates`
+  (plus live-collection coverage for `systemctl` failure).
+- `OPERATIONS.md`: live-run runbook and agent handoff — dev/live two-tree
+  deploy procedure, env/state file map, service & timer inventory, current
+  runtime posture (growth_live + promotion override), incident log (breaker
+  trip + 9-day silent outage, journald rotation, accounting gap), prioritized
+  decision queue with pre-registered kill criteria, and operator rules.
+  `AGENTS.md` now points every agent at it before live operation.
 - **The Gardener (continuous position sizing)**: every order and holding is
   sized by conviction (P up 0.58→0.60 … 0.70+→1.00), mood card (5→0.80 …
   10→1.00, missing→0.90), and inverse realized volatility (clamp 0.33–3.0
@@ -22,14 +135,60 @@ releases start being cut. Until then each entry maps to a push to `master`.
   through re-entry negotiation; blocks same-day Gardener top-ups).
 - Stale-exit/strategist review now covers hedges too (investment philosophy).
 - Test-state isolation: runtime state files are per-test tmp by default.
+- Read-only account dashboard: opens the Phase 1 broker-activity SQLite ledger
+  with `AccountingLedger.open_readonly`, shows account scope, ledger age, cash,
+  cost basis, fees, and persisted reconciliation state, and reports missing/
+  corrupt/unreconciled or unmarked data as unavailable. Legacy CSV/FIFO metrics
+  moved to an explicitly labeled estimates section.
 - Honest portfolio replay (`src/replay.py`): next-bar execution (a target decided
   on bar `t` fills at bar `t+1`'s open, so the last decision never trades),
   explicit `CostModel` commission/slippage, proportional `max_gross_exposure`
   clamping, stale-price fill skipping, and marked-to-market equity with a real
   portfolio-return Sharpe via `src.analytics.sharpe_from_returns`. Legacy
   `backtest.py::simulate` is untouched.
+- Legacy `backtest.py` now prints a concrete research limitation and points to
+  the offline cost-aware research replay CLI instead of implying production
+  validity.
 
 ### Changed
+- **Macro availability is truthful to the fetch**: every FRED/BLS record is
+  stamped `available_at = max(observation_date + publication_lag,
+  retrieved_at)` (previously `observation_date + lag`). A fetch that happens
+  later than the official lag cannot pretend the value was knowable earlier,
+  and `fredgraph.csv` current-vintage values can no longer leak a revision
+  backward. `retrieved_at` is an explicit, injectable per-fetch stamp (naive ⇒
+  UTC; `retrieved_at` before `event_time` ⇒ WARN and still
+  `>= event_time + lag`; `lag_days=0` ⇒ `max(event_time, retrieved_at)`).
+- SEC filings prefer `acceptanceDateTime` where present (`event_time =
+  available_at = acceptance_time`, `revision_id = accession_number`), falling
+  back to `filingDate + lag` only when it is absent or malformed.
+- `TargetAllocation` requires `horizon_days` and `as_of` (no silent
+  `horizon_days=1`). The tactical entry gate is horizon-compatible:
+  `required_edge_bps = max(MIN_TRADE_EDGE_BPS * horizon_days,
+  ESTIMATED_ROUND_TRIP_COST_BPS)`. A missing/invalid horizon, missing or stale
+  `as_of`, or a non-finite edge fails closed; reductions/exits are never gated.
+- Orders price off the freshest **completed** intraday bar (source reported in
+  telemetry). A daily close is only a fallback within
+  `MAX_DATA_STALENESS_SECONDS`; otherwise the order is refused with the
+  `stale_price` reason instead of trading yesterday's close.
+- `growth_live` promotion evidence is now computed from
+  `models/account_ledger.db` via `AccountingLedger.open_readonly` +
+  `trading_evidence()` (fills, Decimal net PnL, arrival-reference slippage p95,
+  unreconciled activities) instead of CSV rows. CSVs remain only an advisory
+  row-count cross-check, and an active breaker quarantine or a
+  corrupt/`KILL_PROCESS` risk state is never overridable.
+- `ALLOW_MODEL_FALLBACK` (`FINANCEBOT_ALLOW_MODEL_FALLBACK`) defaults to
+  `false`: with a registry present, a load/predict failure raises
+  `ModelArtifactError` (or yields an all-NaN series) instead of silently trading
+  a momentum substitute.
+- Docs batch for the above landed with the behaviour (`SPEC-W1-12`): `README.md`
+  (macro `available_at`, vintage IDs, order-ACK vs fill vs ledger truth,
+  registry `estimator_type`/`objective`/`evidence_grade`,
+  `ALLOW_MODEL_FALLBACK`, startup contract + deterministic `regime`, intraday
+  bars and horizon hurdle, risk-state schema/v2 + rolling PnL, ledger-based
+  promotion gate), `README_SIMPLE.md` (plain-language Wave 1 consequences) and
+  `OPERATIONS.md` §4 (truth chain, `equity_curve.jsonl`, `account_ledger.db`,
+  corrupt-`risk_state.json` operator procedure).
 - Default `SIZING_MODE=conviction_vol`; `flat` restores prior behavior.
 - systemd unit:: a same-day strategist DISCARD no longer means the
   short-horizon model is deaf for 24h. A direct BUY against a morning
@@ -85,8 +244,9 @@ releases start being cut. Until then each entry maps to a push to `master`.
   OpenAI-compatible LLM (default: `google/gemini-3.7-flash` via OpenRouter)
   once per morning; atomic, fail-closed writes of `daily_sentiment.json`.
   Scheduled weekdays 10:30 UTC via `financebot-sentiment.timer`.
-- Cost-aware dual-engine entry gate: exposure increases require modeled edge
-  >= max(`MIN_TRADE_EDGE_BPS`, `ESTIMATED_ROUND_TRIP_COST_BPS`).
+- Cost-aware dual-engine entry gate: exposure increases require the modeled edge
+  to clear `max(MIN_TRADE_EDGE_BPS * horizon_days,
+  ESTIMATED_ROUND_TRIP_COST_BPS)` — horizon-compatible, see `Changed`.
 - T+1 settled-funds gate on buys and cash-account turnover dampener for the
   dual executor (increases scaled/cooldown-limited; reductions never).
 - Political-economical PIT ingestion: FRED/BLS/SEC EDGAR connectors,
@@ -95,7 +255,6 @@ releases start being cut. Until then each entry maps to a push to `master`.
   dual-engine training path (`train_dual.py`).
 - `deploy/financebot.service` + `deploy/financebot-sentiment.{service,timer}`.
 
-### Changed
 - Default LLM switched to `z-ai/glm-5.3-flash` (OpenRouter): current-gen flash
   tier, ~14x cheaper than Gemini 3.7 Flash, with reasoning disabled in-request
   and `max_tokens` raised to 8000 -- fixes the Monday truncation class where
@@ -119,6 +278,98 @@ releases start being cut. Until then each entry maps to a push to `master`.
   is closed instead of queueing stale-price fills.
 
 ### Fixed
+- **Reviewer audit on ops + docs (`SPEC-W1-12`, `SPEC-W1-13`)**:
+  `ops/watchdog.py` no longer translates an unavailable/failed `systemctl` into
+  `service_active=True` (which could report green over a stopped unit), no
+  longer ignores a missing `market_data_last`, and no longer treats an
+  unreadable position artifact as a flat book; live collection now propagates
+  `service_active=None` so the verdict is
+  `critical/cannot_determine_service_state`. `.gitignore` blocks
+  `models/**/*.json`, `models/**/*.jsonl`, `models/**/*.db*`,
+  `models/**/*.bak*`, `models/**/*.tmp*`, `models/**/.registry.lock`,
+  `data/feature_store/`, `daily_sentiment.json`, `historical_sentiment.csv`,
+  `order_acks_log.csv`, `orders_log.csv`, `fills_log.csv` and `trades_log.csv`,
+  so no runtime data or model artifact can be staged. `OPERATIONS.md` now opens
+  with the verbatim `Vision.md` Final goal (operations work is a milestone, never
+  a paper-only destination); `README_SIMPLE.md` replaces "it can only ever lose
+  pennies" with the real per-profile caps ($5/$10 in `research`/`soak`; larger,
+  evidence-gated tiers above) and states plainly that profitability is unproven,
+  with the leak-free walk-forward → next-bar causal replay after costs → forward
+  paper evidence ladder. Docs also record the **dual breaker latch** (in-process
+  trip idempotency + the durable `breaker` block written before `sys.exit(1)` to
+  both `models/breaker_state.json` — latch first — and `models/risk_state.json`,
+  see the `SPEC-W1-14` entry below) and the requirement that a promotion fill
+  carry its arrival `reference_price` (unreferenced fills are excluded from p95
+  slippage evidence, never assumed 0 bps).
+- **Breaker re-arm loop (`SPEC-W1-14`)**: a trip no longer exits without
+  persisted state, so `Restart=on-failure` cannot re-arm `growth_live`
+  (2026-10-14: 5 restarts × −$1,502 against a −$750 limit).
+  `_enforce_circuit_breaker()` and the legacy `check_circuit_breaker()` persist
+  the trip before exiting; `resolve_risk_policy()` consults the quarantine on
+  every boot **before any `Broker()` exists**; and `verify_promotion_evidence()`
+  fails on an active quarantine, on a required operator clear, and on a
+  rejected/stale clear file — `FINANCEBOT_ALLOW_UNEARNED_PROMOTION=true`
+  bypasses none of them.
+- **Breaker trip durability: companion latch + emergency sentinel
+  (`SPEC-W1-14`, 1D-2/1D-3)**: `RiskStateMachine._persist_trip()` now writes the
+  trip to the independent companion latch `models/breaker_state.json` **first**
+  and to `models/risk_state.json` second, so a failing/corrupt primary write can
+  no longer lose the quarantine; boot merges both copies and keeps the stricter
+  one, so a latch-only trip still forces the `soak` step-down and still counts
+  toward the `>= 3`-trip operator-clear gate. When **neither** write succeeds it
+  writes `models/breaker_state.json.EMERGENCY` (plain `fsync`ed write, not an
+  atomic replace) carrying `state: KILL_PROCESS` + the `breaker` block, then
+  raises `RuntimeError` so the caller logs the failure before exiting. Every
+  boot, `resolve_risk_policy()` and `verify_promotion_evidence()` read that
+  sentinel as `KILL_PROCESS` + quarantine; the bot never auto-clears it. The
+  trip's success log line now names only the copies that actually landed (and
+  says so explicitly when it was just one). `verify_promotion_evidence()` also
+  consults `load_breaker_status()` for the sentinel and for a
+  `KILL_PROCESS`-only latch state that carries no `breaker` block, so the
+  fail-closed checks still run ahead of the `FINANCEBOT_ALLOW_UNEARNED_PROMOTION`
+  override. Regression coverage: `tests/test_breaker_quarantine.py`
+  (`test_latch_only_trip_resumes_the_ladder`,
+  `test_both_writes_failing_writes_emergency_sentinel`,
+  `test_enforce_circuit_breaker_primary_write_failure_still_quarantines`,
+  `test_legacy_check_circuit_breaker_primary_write_failure_still_quarantines`).
+- **F1 (`SPEC-W1-01`)**: the legacy `embargo_bars` path of
+  `calendar_walk_forward_validate` is reachable with `horizon=None` again;
+  `horizon` is only mandatory when `label_end_times` is supplied, so legacy
+  callers no longer fail on a horizon requirement they never opted into.
+- **F2 (`SPEC-W1-02`)**: `forward_label_end_times` returns a Series indexed
+  exactly like the input `DatetimeIndex` (same order/tz/name) instead of a
+  `RangeIndex`-labelled one, so `label_end_time` assignment can no longer align
+  to all-`NaT` and empty the frame.
+- **F4 (`SPEC-W1-04`)**: a submitted-but-unfilled order no longer writes a
+  `trades_log.csv` row carrying fabricated PnL — it writes an ACK row with
+  exactly `ORDER_ACK_LOG_COLUMNS` and no `pnl` field, and ACK write failures are
+  logged and counted instead of vanishing.
+- **D1 (`SPEC-W1-05`)**: `train_dual.py` can no longer fit and register an
+  artifact from zero folds, a failed leakage check, or NaN aggregate metrics —
+  `assert_validation_gate` runs first and stamps `evidence_grade` into the
+  registry entry.
+- **D2 (`SPEC-W1-06`)**: the `expected_return` regressor is deserialized as
+  `XGBRegressor` (previously always `XGBClassifier`: wrong objective, clipped or
+  rounded outputs), and the strategist no longer swallows load/predict errors
+  into a momentum fallback while a registry is present.
+- **D3 (`SPEC-W1-07`)**: the live role contract is `('expected_return',)` and
+  `regime` is declared deterministic instead of being a phantom required
+  artifact; any contract failure aborts before `Broker()` is constructed.
+- **P0-A (`SPEC-W1-08`)**: the tactical layer no longer silently never trades
+  (no intraday records ⇒ `last_price` NaN) and no longer prices orders off
+  yesterday's daily close.
+- **P0-B (`SPEC-W1-09`)**: a revised macro value can no longer overwrite the
+  earlier vintage, so a historical `available_at` never shifts and decisions
+  stay reconstructible from what was knowable then.
+- **P0-C (`SPEC-W1-10`)**: corrupt/unreadable risk state maps to `KILL_PROCESS`
+  (never `NORMAL`) and is never overwritten; missing timestamps count as stale
+  instead of fresh; unknown open-order count returns `-1` and unknown API error
+  rate `1.0` (never benign); and "rolling PnL" is a genuine 24h equity delta
+  (unknown ⇒ deny new entries, never `0.0`).
+- **P0-D (`SPEC-W1-11`)**: a fabricated `trades_log.csv` with positive `pnl` can
+  no longer pass the promotion gate; a missing/corrupt/schema-mismatched/
+  wrong-scope ledger, unreconciled activities, and clock-traveled fills all fail
+  closed.
 - **Sunday curation was silently ignored by the live loop**: the universe
   resolved exactly once at startup, so the weekly pool sat on disk while the
   bot kept trading the previous week's targets. Mid-run refresh now checks
@@ -136,15 +387,15 @@ releases start being cut. Until then each entry maps to a push to `master`.
   `models/inventory_state.json` to per-test tmp paths, so running the suite
   can no longer overwrite the live trades ledger or FIFO inventory state.
 - Hedge selection now FAILS CLOSED when no genuinely inverse candidate exists:
-  `select_hedge_asset()` rejects any ETF whose target correlation exceeds
+  `select_hedge_asset()` rejects any ETF whose target correlation is at or above
   `config.HEDGE_MAX_CORR` (default 0.0 = strictly negative) instead of silently
-  buying the least-positively-correlated name. New env knob
-  `FINANCEBOT_HEDGE_MAX_CORR`.
+  buying the least-positively-correlated name. The bound is resolved at call
+  time and the new `FINANCEBOT_HEDGE_MAX_CORR` env knob is parsed defensively
+  (a bad value falls back to 0.0 instead of killing startup).
 - `train.py` now validates walk-forward on CALENDAR TIME via the new
   `src.validation.calendar_walk_forward_validate()` (with label-horizon
   embargo), instead of splitting the stacked multi-symbol frame by row index.
 
-### Changed
 - Analytics exposes portfolio-level risk metrics: `portfolio_sharpe()` and
   `sharpe_from_returns()` compute an ANNUALIZED Sharpe from marked equity /
   periodic returns, with a zero-variance and short-series fail-safe. The

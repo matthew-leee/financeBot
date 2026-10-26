@@ -27,8 +27,24 @@ from typing import Literal
 
 import config
 from src.fifo import FIFOInventory
+from src.trade_log import TRADE_LOG_COLUMNS
 
 _DUST_THRESHOLD = 1e-6
+
+
+def _canonical_symbol(symbol: object) -> str:
+    """Canonicalize known crypto pairs only; leave equity tickers untouched."""
+    text = str(symbol or "").strip().upper()
+    if "/" in text:
+        return text
+    crypto_bases = set(config.CRYPTO_SYMBOLS) | {
+        str(sym).split("/", 1)[0].upper() for sym in config.CRYPTO_SYMBOLS
+    }
+    for quote in ("USD", "USDT", "USDC"):
+        separator = len(text) - len(quote)
+        if separator > 0 and text.endswith(quote) and text[:separator] in crypto_bases:
+            return f"{text[:separator]}/{quote}"
+    return text
 
 ORDERS_LOG_COLUMNS: list[str] = [
     "submitted_at",
@@ -147,12 +163,18 @@ class PortfolioManager:
         state_path: str | None = None,
         orders_log_path: str | None = None,
         fills_log_path: str | None = None,
+        trades_log_path: str | None = None,
     ) -> None:
         self.broker = broker
         self.fifo = fifo_inventory or FIFOInventory()
         self.state_path = state_path or config.PORTFOLIO_STATE_PATH
         self.orders_log_path = orders_log_path or config.ORDERS_LOG_PATH
         self.fills_log_path = fills_log_path or config.FILLS_LOG_PATH
+        # Fill-derived trade rows (``TRADE_LOG_COLUMNS``). Written by
+        # apply_fill() from ACTUAL broker fills -- never from a submitted
+        # order/ACK, and never through src.trade_log.append_trade(), which
+        # would consult (and mutate) a separate FIFO inventory file.
+        self.trades_log_path = trades_log_path or config.TRADES_LOG_PATH
 
         self.processed_fill_ids: set[str] = set()
         self.realized_pnl: float = 0.0
@@ -381,9 +403,13 @@ class PortfolioManager:
             print(f"[pm] Failed to list recent fills: {exc}")
             return []
 
+        fills = [self.normalize_broker_fill(raw) for raw in raw_fills]
+        # Alpaca activities arrive newest-first. FIFO must process oldest-first
+        # so realized PnL uses the correct lot order even across a poll batch.
+        fills.sort(key=lambda fill: (_to_utc(fill.filled_at), fill.fill_id))
+
         applied: list[BrokerFill] = []
-        for raw in raw_fills:
-            fill = self.normalize_broker_fill(raw)
+        for fill in fills:
             if fill.fill_id in self.processed_fill_ids:
                 continue  # idempotency: never double-count a replayed fill
             self.apply_fill(fill)
@@ -400,12 +426,22 @@ class PortfolioManager:
     def normalize_broker_fill(self, raw: object) -> BrokerFill:
         """Coerce a raw broker fill payload into a BrokerFill."""
         if isinstance(raw, BrokerFill):
-            return raw
+            return BrokerFill(
+                fill_id=raw.fill_id,
+                order_id=raw.order_id,
+                symbol=_canonical_symbol(raw.symbol),
+                side=raw.side,
+                filled_qty=raw.filled_qty,
+                filled_price=raw.filled_price,
+                filled_at=raw.filled_at,
+                fees=raw.fees,
+                liquidity_flag=raw.liquidity_flag,
+            )
         side = str(_get(raw, "side", "buy")).lower()
         return BrokerFill(
             fill_id=str(_get(raw, "fill_id") or _get(raw, "id")),
             order_id=str(_get(raw, "order_id") or _get(raw, "broker_order_id") or ""),
-            symbol=str(_get(raw, "symbol")),
+            symbol=_canonical_symbol(_get(raw, "symbol")),
             side="buy" if side == "buy" else "sell",
             filled_qty=float(_get(raw, "filled_qty") or _get(raw, "qty") or 0.0),
             filled_price=float(_get(raw, "filled_price") or _get(raw, "price") or 0.0),
@@ -415,7 +451,17 @@ class PortfolioManager:
         )
 
     def apply_fill(self, fill: BrokerFill) -> float:
-        """Apply an actual fill to FIFO, write the fill log, return realized PnL."""
+        """Apply an actual fill to FIFO, write the fill + trade logs, return PnL.
+
+        Two append-only artifacts are written from ONE authoritative event:
+
+        * ``fills_log.csv`` (``FILLS_LOG_COLUMNS``) -- the raw fill truth
+          including fees, slippage and liquidity flag;
+        * ``trades_log.csv`` (``TRADE_LOG_COLUMNS``) -- the human/dashboard
+          trade history. PnL is the FIFO realized amount already computed
+          here, so the fill path owns its own PnL instead of an external
+          caller having to replay the fill through ``append_trade()``.
+        """
         if fill.side == "buy":
             self.fifo.add_buy(fill.symbol, fill.filled_qty, fill.filled_price)
             realized_pnl = -fill.fees
@@ -454,6 +500,22 @@ class PortfolioManager:
                     else ""
                 ),
                 "liquidity_flag": fill.liquidity_flag or "",
+            },
+        )
+        # The trade row is a fill artifact: priced from the ACTUAL fill and
+        # carrying the FIFO PnL computed above. Written directly (not via
+        # append_trade()) because that helper re-derives PnL from a separate
+        # FIFO inventory file and would double-count this fill there.
+        self._append_row(
+            self.trades_log_path,
+            TRADE_LOG_COLUMNS,
+            {
+                "timestamp": _to_utc(fill.filled_at).isoformat(),
+                "ticker": fill.symbol,
+                "side": fill.side,
+                "price": round(fill.filled_price, 6),
+                "size": round(fill.filled_qty, 6),
+                "pnl": round(realized_pnl, 6),
             },
         )
         return realized_pnl
@@ -594,9 +656,16 @@ class PortfolioManager:
         out: dict[str, BrokerPosition] = {}
         for raw in raw_positions:
             if isinstance(raw, BrokerPosition):
-                out[raw.symbol] = raw
+                symbol = _canonical_symbol(raw.symbol)
+                out[symbol] = BrokerPosition(
+                    symbol=symbol,
+                    quantity=raw.quantity,
+                    market_value=raw.market_value,
+                    avg_entry_price=raw.avg_entry_price,
+                    unrealized_pnl=raw.unrealized_pnl,
+                )
                 continue
-            symbol = str(_get(raw, "symbol"))
+            symbol = _canonical_symbol(_get(raw, "symbol"))
             qty = float(_get(raw, "qty") or _get(raw, "quantity") or 0.0)
             market_value = float(
                 _get(raw, "market_value")

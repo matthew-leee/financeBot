@@ -8,7 +8,7 @@ import pandas as pd
 
 import config
 from src import execution
-from src.trade_log import TRADE_LOG_COLUMNS
+from src.trade_log import ORDER_ACK_LOG_COLUMNS
 
 
 class FakeModel:
@@ -84,7 +84,10 @@ def _install_mock_fetch(monkeypatch, universe: dict[str, pd.DataFrame]) -> None:
 
 
 def test_weak_sentiment_pivots_to_most_negatively_correlated_etf(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(config, "TRADES_LOG_PATH", str(tmp_path / "trades_log.csv"))
+    ack_path = tmp_path / "order_acks_log.csv"
+    trades_path = tmp_path / "trades_log.csv"
+    monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(ack_path))
+    monkeypatch.setattr(config, "TRADES_LOG_PATH", str(trades_path))
     monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory.json"))
     _install_mock_fetch(monkeypatch, _correlation_universe())
 
@@ -100,11 +103,20 @@ def test_weak_sentiment_pivots_to_most_negatively_correlated_etf(monkeypatch, tm
     assert ordered_ticker == "PSQ"
     assert side == "buy"
 
-    # FIFO log records the trade under the INVERSE ticker for dashboard accuracy.
-    logged = pd.read_csv(tmp_path / "trades_log.csv")
-    assert list(logged.columns) == TRADE_LOG_COLUMNS
-    assert logged.iloc[0]["ticker"] == "PSQ"
-    assert logged.iloc[0]["side"] == "buy"
+    # Submission truth: the ACK row is recorded under the EXECUTED (hedge)
+    # ticker, with the submission schema only -- reference price, never PnL.
+    assert ack_path.exists()
+    logged = pd.read_csv(ack_path)
+    assert list(logged.columns) == ORDER_ACK_LOG_COLUMNS
+    assert "pnl" not in logged.columns
+    assert len(logged) == 1
+    row = logged.iloc[0]
+    assert row["ticker"] == "PSQ"
+    assert row["side"] == "buy"
+    assert row["status"] == "accepted"
+
+    # A submitted order is not a fill: no trade/PnL row may be fabricated.
+    assert not trades_path.exists()
 
 
 def test_missing_sentiment_report_is_neutral_pass(monkeypatch, tmp_path) -> None:
@@ -138,7 +150,10 @@ def test_explicit_weak_sentiment_still_pivots(monkeypatch, tmp_path) -> None:
 
 
 def test_strong_sentiment_buys_target_directly(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(config, "TRADES_LOG_PATH", str(tmp_path / "trades_log.csv"))
+    ack_path = tmp_path / "order_acks_log.csv"
+    trades_path = tmp_path / "trades_log.csv"
+    monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(ack_path))
+    monkeypatch.setattr(config, "TRADES_LOG_PATH", str(trades_path))
     monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory.json"))
     _install_mock_fetch(monkeypatch, _correlation_universe())
 
@@ -152,8 +167,18 @@ def test_strong_sentiment_buys_target_directly(monkeypatch, tmp_path) -> None:
     assert broker.orders[0][0] == "AAPL"
     assert broker.orders[0][2] == "buy"
 
-    logged = pd.read_csv(tmp_path / "trades_log.csv")
-    assert logged.iloc[0]["ticker"] == "AAPL"
+    # Submission truth only: ACK schema, no PnL, and no fabricated fill row.
+    assert ack_path.exists()
+    logged = pd.read_csv(ack_path)
+    assert list(logged.columns) == ORDER_ACK_LOG_COLUMNS
+    assert "pnl" not in logged.columns
+    assert len(logged) == 1
+    row = logged.iloc[0]
+    assert row["ticker"] == "AAPL"
+    assert row["side"] == "buy"
+    assert row["status"] == "accepted"
+
+    assert not trades_path.exists()
 
 
 def test_pivot_declines_when_no_hedge_price_available(monkeypatch, tmp_path) -> None:

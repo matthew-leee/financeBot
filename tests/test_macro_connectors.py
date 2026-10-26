@@ -42,8 +42,16 @@ def test_fred_parses_csv_with_publication_lag() -> None:
         b"2025-03-01,.\n"  # missing observation must be skipped
     )
     sleeps, sleep_calls = _sleep_recorder()
+    # SPEC-W1-03: `available_at = max(event + lag, retrieved_at)`, so the test
+    # must inject a retrieval stamp INSIDE the lag window (lag dominates) —
+    # otherwise the (implicit) wall-clock retrieval stamp wins and the assertion
+    # is testing the clock, not the contract.
+    retrieved = datetime(2025, 1, 2, tzinfo=UTC)
     conn = FredConnector(
-        http_get=lambda **kw: csv_body, sleeper=sleeps, delay_seconds=0.001
+        http_get=lambda **kw: csv_body,
+        sleeper=sleeps,
+        delay_seconds=0.001,
+        retrieved_at=retrieved,
     )
     recs = conn.fetch_series(
         series_ids=("CPIAUCSL",),
@@ -118,6 +126,8 @@ def test_bls_parses_monthly_vintages_and_skips_annual_average() -> None:
             http_get=lambda **kw: json.dumps(payload).encode(),
             sleeper=lambda s: None,
             delay_seconds=0,
+            # Injected retrieval stamp (lag dominates => deterministic assert).
+            retrieved_at=datetime(2025, 5, 2, tzinfo=UTC),
             )
         recs = conn.fetch_series(
             series_ids=("UNRATE",),
@@ -265,3 +275,188 @@ def test_populate_feature_store_ingests_bars_and_macro(tmp_path, monkeypatch) ->
     assert summary["by_source"]["fred"] == 1
     assert summary["persisted"] == summary["records"]
     assert store.latest_available_at() is not None
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-03: available_at = max(event_time + lag, retrieved_at)
+# ---------------------------------------------------------------------------
+#
+# The connector computes `max(event_time + lag, retrieved_at)`; the retrieval
+# stamp is injectable so these tests are deterministic instead of testing the
+# wall clock. I1 (no look-ahead) and I2 (no fabricated back-history) both bind.
+
+_LAG_SERIES = "W1F3LAG30"
+
+
+def _fred_csv(event_date: str, value: str, sid: str = _LAG_SERIES) -> bytes:
+    return f"observation_date,{sid}\n{event_date},{value}\n".encode()
+
+
+def _with_fred_series(sid: str, entity: str, field: str, lag_days: float):
+    """Register a throwaway FRED series so lag values are explicit in the test."""
+
+    class _Guard:
+        def __enter__(self):
+            config.FRED_SERIES[sid] = (entity, field, lag_days)
+            return sid
+
+        def __exit__(self, *exc):
+            config.FRED_SERIES.pop(sid, None)
+            return False
+
+    return _Guard()
+
+
+def _fred_records(*, retrieved_at, event_date="2025-01-01", lag_days=30.0):
+    with _with_fred_series(_LAG_SERIES, "LAGENTITY", "lagfield", lag_days):
+        conn = FredConnector(
+            http_get=lambda **kw: _fred_csv(event_date, "1.5"),
+            sleeper=lambda s: None,
+            delay_seconds=0,
+            retrieved_at=retrieved_at,
+        )
+        recs = conn.fetch_series(
+            series_ids=(_LAG_SERIES,),
+            start=datetime(2024, 1, 1, tzinfo=UTC),
+            end=datetime(2026, 12, 31, tzinfo=UTC),
+        )
+    return conn, recs
+
+
+def test_fred_publication_lag_dominates_retrieval() -> None:
+    event = datetime(2025, 1, 1, tzinfo=UTC)
+    conn, recs = _fred_records(retrieved_at=event + timedelta(days=1), lag_days=30.0)
+
+    assert not conn.result.errors
+    assert len(recs) == 1
+    assert recs[0].event_time == event
+    assert recs[0].available_at == event + timedelta(days=30)
+
+
+def test_fred_retrieval_after_lag_stamps_retrieval() -> None:
+    event = datetime(2025, 1, 1, tzinfo=UTC)
+    retrieved = event + timedelta(days=100)
+    conn, recs = _fred_records(retrieved_at=retrieved, lag_days=30.0)
+
+    assert not conn.result.errors
+    assert recs[0].available_at == retrieved
+    # Sanity: the retrieval-stamped vintage is still never earlier than the lag.
+    assert recs[0].available_at >= event + timedelta(days=30)
+
+
+def _bls_payload(year: str, period: str, value: str, sid: str = "W1F3BLS") -> bytes:
+    return json.dumps(
+        {
+            "status": "REQUEST_SUCCEEDED",
+            "Results": {
+                "series": [
+                    {
+                        "seriesID": sid,
+                        "data": [
+                            {"year": year, "period": period, "value": value},
+                        ],
+                    }
+                ]
+            },
+        }
+    ).encode()
+
+
+def _bls_records(*, retrieved_at, lag_days=38.0):
+    sid = "W1F3BLS"
+    config.BLS_SERIES[sid] = ("BLSENTITY", "blsfield", lag_days)
+    try:
+        conn = BlsConnector(
+            http_get=lambda **kw: _bls_payload("2025", "M05", "4.0", sid),
+            sleeper=lambda s: None,
+            delay_seconds=0,
+            retrieved_at=retrieved_at,
+        )
+        recs = conn.fetch_series(
+            series_ids=(sid,),
+            start=datetime(2025, 1, 1, tzinfo=UTC),
+            end=datetime(2025, 12, 31, tzinfo=UTC),
+        )
+    finally:
+        config.BLS_SERIES.pop(sid, None)
+    return conn, recs
+
+
+def test_bls_publication_lag_dominates_retrieval() -> None:
+    event = datetime(2025, 5, 31, tzinfo=UTC)  # BLS period end for M05
+    conn, recs = _bls_records(retrieved_at=event + timedelta(days=1), lag_days=38.0)
+
+    assert not conn.result.errors
+    assert len(recs) == 1
+    assert recs[0].event_time == event
+    assert recs[0].available_at == event + timedelta(days=38)
+
+
+def test_bls_retrieval_after_lag_stamps_retrieval() -> None:
+    event = datetime(2025, 5, 31, tzinfo=UTC)
+    retrieved = event + timedelta(days=100)
+    conn, recs = _bls_records(retrieved_at=retrieved, lag_days=38.0)
+
+    assert not conn.result.errors
+    assert recs[0].available_at == retrieved
+
+
+def test_macro_record_invisible_before_available_at() -> None:
+    event = datetime(2025, 1, 1, tzinfo=UTC)
+    _conn, recs = _fred_records(retrieved_at=event + timedelta(days=1), lag_days=30.0)
+    record = recs[0]
+
+    store = PointInTimeFeatureStore(":mem:")
+    store.upsert_records([record])
+
+    before = store.query_asof(
+        entity_ids=["LAGENTITY"],
+        fields=["lagfield"],
+        as_of=record.available_at - timedelta(seconds=1),
+    )
+    assert len(before) == 1  # the symbol row exists ...
+    assert before.loc["LAGENTITY", "lagfield_missing"] == 1.0  # ... but has no value
+
+    at = store.query_asof(
+        entity_ids=["LAGENTITY"],
+        fields=["lagfield"],
+        as_of=record.available_at,
+    )
+    assert at.loc["LAGENTITY", "lagfield"] == 1.5
+    assert at.loc["LAGENTITY", "lagfield_missing"] == 0.0
+
+
+# --- negative / adversarial ------------------------------------------------
+
+
+def test_fred_naive_retrieval_is_treated_as_utc() -> None:
+    event = datetime(2025, 1, 1, tzinfo=UTC)
+    naive_retrieved = datetime(2025, 3, 15, 12, 0)  # no tzinfo on purpose
+    conn, recs = _fred_records(retrieved_at=naive_retrieved, lag_days=30.0)
+
+    assert not conn.result.errors
+    assert recs[0].available_at == naive_retrieved.replace(tzinfo=UTC)
+    assert recs[0].available_at.tzinfo is UTC
+
+
+def test_fred_retrieval_before_event_time_still_enforces_lag_and_warns(caplog) -> None:
+    event = datetime(2025, 1, 1, tzinfo=UTC)
+    with caplog.at_level("WARNING", logger="src.macro"):
+        conn, recs = _fred_records(
+            retrieved_at=event - timedelta(days=5),  # clock skew / fixture error
+            lag_days=30.0,
+        )
+
+    assert not conn.result.errors  # a WARN is not a hard failure
+    assert recs[0].available_at == event + timedelta(days=30)  # I1 still binds
+    assert recs[0].available_at >= event + timedelta(days=30)
+    assert any("precedes" in message for message in caplog.messages)
+
+
+def test_fred_zero_lag_uses_the_later_of_event_and_retrieval() -> None:
+    event = datetime(2025, 1, 1, tzinfo=UTC)
+    _conn, recs = _fred_records(retrieved_at=event + timedelta(days=2), lag_days=0.0)
+    assert recs[0].available_at == event + timedelta(days=2)
+
+    _conn2, recs2 = _fred_records(retrieved_at=event - timedelta(days=2), lag_days=0.0)
+    assert recs2[0].available_at == event  # max(event, retrieval) == event

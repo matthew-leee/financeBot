@@ -10,11 +10,19 @@ Pipeline:
     load persisted PIT store ──► historical interday snapshots (as_of grid)
         ──► leakage-safe panel (timestamp, symbol, features, label_end_time)
         ──► forward-return labels ──► walk-forward panel validation
-        ──► fit final regressor ──► save_registry_artifact("expected_return")
+        ──► MANDATORY validation gate ──► fit final regressor
+        ──► save_registry_artifact("expected_return")
+
+The validation gate (``src.validation.assert_validation_gate``) is a hard
+stopping point: a report with too few folds, a failed/missing leakage check, a
+non-finite metric, or no cost-adjusted performance evidence aborts the run with
+a non-zero exit code before anything is fitted or written. IC-only evidence can
+only be promoted by asking for it explicitly with ``--accept-ic-only``, which
+stamps ``evidence_grade="ic_only"`` into the registry entry.
 
 Prerequisite: python build_feature_store.py must have populated the store first.
 
-Run:  python train_dual.py [--date-step 3] [--horizon 5]
+Run:  python train_dual.py [--date-step 3] [--horizon 5] [--accept-ic-only]
 """
 
 from __future__ import annotations
@@ -123,6 +131,28 @@ def build_panel(
     return panel, feature_cols
 
 
+def default_model_factory():
+    """Build the expected_return regressor with the pinned objective.
+
+    Module-level so tests can substitute a fast equivalent without touching
+    production hyperparameters.
+    """
+    from xgboost import XGBRegressor
+
+    return XGBRegressor(
+        n_estimators=300,
+        max_depth=3,
+        learning_rate=0.03,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=2.0,
+        min_child_weight=5,
+        objective="reg:squarederror",
+        n_jobs=-1,
+        random_state=42,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--lookback-days", type=int, default=400)
@@ -131,11 +161,25 @@ def main() -> int:
     parser.add_argument("--horizon", type=int, default=5,
                         help="Forward return horizon in days for the label.")
     parser.add_argument("--n-splits", type=int, default=4)
+    parser.add_argument(
+        "--accept-ic-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow registration when the panel has IC evidence but no "
+            "cost-adjusted performance folds. Stamps evidence_grade='ic_only' "
+            "on the registry entry; default is to refuse such an artifact."
+        ),
+    )
     args = parser.parse_args()
 
     from src.data import PointInTimeFeatureStore
     from src.model_io import save_registry_artifact
-    from src.validation import walk_forward_validate_panel
+    from src.validation import (
+        ValidationGateError,
+        assert_validation_gate,
+        walk_forward_validate_panel,
+    )
 
     store = PointInTimeFeatureStore(config.FEATURE_STORE_PATH)
     loaded = store.load_from_disk()
@@ -157,22 +201,6 @@ def main() -> int:
     label_end_col = f"label_end_time_{args.horizon}"
     print(f"[train_dual] Panel: {len(panel)} rows x {len(feature_cols)} features.")
 
-    def model_factory():
-        from xgboost import XGBRegressor
-
-        return XGBRegressor(
-            n_estimators=300,
-            max_depth=3,
-            learning_rate=0.03,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            reg_lambda=2.0,
-            min_child_weight=5,
-            objective="reg:squarederror",
-            n_jobs=-1,
-            random_state=42,
-        )
-
     report = walk_forward_validate_panel(
         panel=panel,
         feature_cols=feature_cols,
@@ -180,7 +208,7 @@ def main() -> int:
         timestamp_col="timestamp",
         symbol_col="symbol",
         label_end_col=label_end_col,
-        model_factory=model_factory,
+        model_factory=default_model_factory,
         n_splits=args.n_splits,
         min_train_period=timedelta(days=90),
         test_period=timedelta(days=max(args.lookback_days // 8, 20)),
@@ -194,7 +222,25 @@ def main() -> int:
         for k, v in report.aggregate.items()
     })
 
-    final = model_factory()
+    # Hard gate (SPEC-W1-05): nothing below this line may run on a report that
+    # does not prove out-of-sample validity. No partial artifact is written.
+    try:
+        gate = assert_validation_gate(report, accept_ic_only=args.accept_ic_only)
+    except ValidationGateError as exc:
+        print("[train_dual] ABORT -- validation gate failed:", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"[train_dual]   - {problem}", file=sys.stderr)
+        return 1
+    print(
+        f"[train_dual] Validation gate passed (evidence_grade={gate.evidence_grade})."
+    )
+    if gate.evidence_grade != "performance":
+        print(
+            "[train_dual] WARNING: registering an IC-only artifact by explicit "
+            "--accept-ic-only request; it has no cost-adjusted performance evidence."
+        )
+
+    final = default_model_factory()
     final.fit(panel[feature_cols], panel[target_col])
 
     path = save_registry_artifact(
@@ -202,7 +248,14 @@ def main() -> int:
         final,
         feature_columns=feature_cols,
         horizon="interday",
-        validation={"panel": report.aggregate, "leakage": report.leakage_checks},
+        estimator_type="regressor",
+        objective="reg:squarederror",
+        allow_ic_only=args.accept_ic_only,
+        validation={
+            "panel": report.aggregate,
+            "leakage": report.leakage_checks,
+            "evidence_grade": gate.evidence_grade,
+        },
     )
     print(f"[train_dual] Registered expected_return artifact -> {path}")
     print("[train_dual] Done. The strategist will now use it automatically.")

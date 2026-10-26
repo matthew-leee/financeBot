@@ -9,6 +9,14 @@ Run:  python run_bot.py                 # engine from FINANCEBOT_ENGINE or legac
 Requires a trained model (run `python train.py` first) and the Windows env vars
 APCA_API_KEY_ID / APCA_API_SECRET_KEY.
 
+The dual engine additionally verifies the LIVE STARTUP CONTRACT before any
+broker is constructed (SPEC-W1-07): the required model role (`expected_return`)
+must be registered and loadable, and enough of the live universe must have a
+fresh price plus a complete interday feature row
+(`src/startup_contract.py`, thresholds in `config.py`). On failure it prints the
+remediation (`python build_feature_store.py`, `python train_dual.py`) and exits
+with `SystemExit(1)` before capital is ever reachable.
+
 The safe default remains the legacy engine unless FINANCEBOT_ENGINE=dual or
 --engine dual is provided. Paper trading remains the default unless
 FINANCEBOT_PAPER=false (or ALPACA_PAPER=false) is explicitly set.
@@ -17,7 +25,7 @@ FINANCEBOT_PAPER=false (or ALPACA_PAPER=false) is explicitly set.
 from __future__ import annotations
 
 import argparse
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import config
 from src.execution import run as run_legacy
@@ -29,8 +37,12 @@ def run_dual() -> None:
     from src.broker import Broker
     from src.data import PointInTimeFeatureStore
     from src.guardrails import RiskLimits, RiskStateMachine
-    from src.model_io import ModelRegistry
+    from src.model_io import ModelArtifactError, ModelRegistry
     from src.portfolio_manager import PortfolioManager
+    from src.startup_contract import (
+        StartupContractError,
+        verify_live_startup_contract,
+    )
     from src.strategist import InterdayStrategist, StrategistConfig
     from src.tactical_executor import TacticalExecutor
 
@@ -61,8 +73,39 @@ def run_dual() -> None:
         raise SystemExit(1)
     print(f"[startup] Dual engine: {loaded_records} PIT records loaded.")
 
+    # Fail closed BEFORE any capital is reachable: prove the required live model
+    # roles are registered/loadable AND that enough of the universe has a fresh
+    # price plus a complete interday feature row (SPEC-W1-07). Registry failures
+    # (missing/corrupt artifact, unreadable directory) and contract failures all
+    # abort here, while no Broker object exists yet.
+    try:
+        model_registry = ModelRegistry(config.MODEL_REGISTRY_DIR)
+        contract = verify_live_startup_contract(
+            feature_store=feature_store,
+            model_registry=model_registry,
+            symbols=list(config.CORE_UNIVERSE) + list(config.HEDGE_UNIVERSE),
+            as_of=datetime.now(timezone.utc),
+        )
+    except (StartupContractError, ModelArtifactError, OSError) as exc:
+        print(f"[startup] ABORT -- live startup contract failed: {exc}")
+        print(
+            "[startup] ABORT -- no broker was constructed and no order loop was "
+            "started. Remedy: run `python build_feature_store.py` (fresh "
+            "point-in-time data) and `python train_dual.py` (required model "
+            "roles), then re-run `python run_bot.py --engine dual`."
+        )
+        raise SystemExit(1)
+    coverage = contract.coverage
+    print(
+        "[startup] Live contract OK -- roles "
+        f"{list(contract.registry_roles)}; price coverage "
+        f"{coverage.price_coverage:.0%} "
+        f"({len(coverage.symbols_with_price)}/{len(coverage.symbols_required)}), "
+        f"feature coverage {coverage.feature_coverage:.0%}, stalest price "
+        f"{coverage.stalest_seconds:.0f}s."
+    )
+
     broker = Broker()
-    model_registry = ModelRegistry(config.MODEL_REGISTRY_DIR)
     strategist = InterdayStrategist(
         config=StrategistConfig.from_config(),
         feature_store=feature_store,

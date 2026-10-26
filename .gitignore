@@ -15,6 +15,46 @@ data/*.csv
 # Generated runtime artifacts
 trades_log.csv
 backtest_results.csv
+orders_log.csv
+fills_log.csv
+
+# Accounting ledger (broker-activity SQLite; rebuild with the sync CLI)
+accounting/*.db
+accounting/*.db-wal
+accounting/*.db-shm
+models/account_ledger*.db
+models/account_ledger*.db-wal
+models/account_ledger*.db-shm
+account_ledger*.db
+account_ledger*.db-wal
+account_ledger*.db-shm
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Runtime order-intent logs and generated research reports
+order_intents*.csv
+order_intents*.jsonl
+order_acks_log.csv
+reports/
+
+# SPEC-W1-12: no runtime data or model artifact may ever be staged.
+# `models/*.json` only covers the top level, so registries, backups, temp files,
+# sqlite sidecars and the point-in-time feature store need explicit patterns.
+models/**/*.json
+models/**/*.jsonl
+models/**/*.db*
+models/**/*.bak*
+models/**/*.tmp*
+models/**/.registry.lock
+data/feature_store/
+daily_sentiment.json
+historical_sentiment.csv
+order_acks_log.csv
+orders_log.csv
+fills_log.csv
+trades_log.csv
 
 # Operator-local live target universe (never commit; use active_universe.example.json)
 active_universe.json

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -15,20 +16,54 @@ from src.tactical_executor import (
     TacticalExecutor,
     convert_weight_delta_to_order_intent,
 )
-from tests.conftest import FakeBrokerPosition
+from tests.conftest import FakeBrokerPosition, MockBroker
 
 NOW = datetime(2026, 6, 1, tzinfo=timezone.utc)
+# A complete 24h window: the anchor sits exactly at now - ROLLING_PNL_WINDOW_HOURS.
+_ANCHOR_EQUITY = 1000.0
+
+
+class _TelemetryBroker(MockBroker):
+    """`MockBroker` + the risk telemetry the executor requires (SPEC-W1-10).
+
+    The executor fails closed on an UNKNOWN open-order count / API error rate,
+    so a broker double used for entry-path tests must report both honestly.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.open_order_count = 0
+        self.api_error_rate = 0.0
+
+
+@pytest.fixture
+def mock_broker() -> _TelemetryBroker:
+    return _TelemetryBroker()
 
 
 class _FakeIntradayStore:
-    def __init__(self, prices: dict[str, float]) -> None:
+    def __init__(
+        self,
+        prices: dict[str, float],
+        *,
+        price_age_seconds: float = 0.0,
+        records: list | None = None,
+    ) -> None:
         self._prices = prices
+        self._price_age_seconds = price_age_seconds
+        # Point-in-time records, keyed like the real store, so the daily-close
+        # fallback path can be exercised (`_by_key` is the store's contract).
+        self._by_key = {
+            (rec.source, rec.entity_id, rec.field, rec.event_time, rec.revision_id): rec
+            for rec in (records or [])
+        }
 
     def build_intraday_snapshot(self, *, symbols, as_of, lookback_minutes):
         rows = {}
         for sym in symbols:
             rows[sym] = {
                 "last_price": self._prices.get(sym, 100.0),
+                "price_age_seconds": self._price_age_seconds,
                 "spread_bps": 5.0,
                 "vwap_distance": 0.0,
                 "order_flow_imbalance": 0.0,
@@ -47,9 +82,29 @@ class _FakeStrategist:
         return self._matrix
 
 
+class _ValidRegistry:
+    """In-memory stand-in for ``ModelRegistry`` with a callable ``verify()``.
+
+    ``TacticalExecutor`` MANDATES a registry exposing ``verify()`` (SPEC-W1-07):
+    every construction site in these tests passes one.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, ...]] = []
+
+    def verify(self, required_roles) -> None:
+        self.calls.append(tuple(required_roles))
+
+
 class _FailingRegistry:
     def verify(self, required_roles):
         raise RuntimeError(f"missing roles: {required_roles}")
+
+
+def _write_curve(path: str, samples: list[tuple[datetime, float]]) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        for ts, equity in samples:
+            fh.write(json.dumps({"ts": ts.isoformat(), "equity": equity}) + "\n")
 
 
 def _alloc(rows: dict[str, TargetAllocation]) -> AllocationMatrix:
@@ -62,9 +117,16 @@ def _alloc(rows: dict[str, TargetAllocation]) -> AllocationMatrix:
     )
 
 
-def _target(symbol, w, *, expected_return: float | None = 0.05) -> TargetAllocation:
+def _target(
+    symbol,
+    w,
+    *,
+    expected_return: float | None = 0.05,
+    horizon_days: int = 1,
+    as_of: datetime | None = NOW,
+) -> TargetAllocation:
     # Healthy default edge (500bps) so entry-path tests exercise sizing/caps,
-    # not the cost-aware gate -- which gets its own dedicated tests below.
+    # not the horizon-scaled gate -- which gets its own dedicated tests below.
     band = max(abs(w) * 0.25, 0.005)
     return TargetAllocation(
         symbol=symbol,
@@ -74,11 +136,23 @@ def _target(symbol, w, *, expected_return: float | None = 0.05) -> TargetAllocat
         direction_bias="long" if w > 0 else "flat",
         volatility_ceiling=0.12,
         rebalance_priority=abs(w),
+        horizon_days=horizon_days,
+        as_of=as_of if as_of is not None else NOW,
         expected_return=expected_return,
     )
 
 
-def _executor(tmp_path, broker, matrix, prices, *, model_registry=None):
+def _executor(
+    tmp_path,
+    broker,
+    matrix,
+    prices,
+    *,
+    model_registry=None,
+    prime_telemetry: bool = True,
+    price_age_seconds: float = 0.0,
+    equity_curve_path: str | None = None,
+):
     pm = PortfolioManager(
         broker=broker,
         fifo_inventory=FIFOInventory(),
@@ -89,13 +163,28 @@ def _executor(tmp_path, broker, matrix, prices, *, model_registry=None):
     risk = RiskStateMachine(
         limits=RiskLimits.from_config(), state_path=str(tmp_path / "risk.json")
     )
-    return TacticalExecutor(
-        strategist=_FakeStrategist(matrix, model_registry=model_registry),
+    curve_path = equity_curve_path or str(tmp_path / "equity_curve.jsonl")
+    if equity_curve_path is None:
+        anchor_ts = NOW - timedelta(hours=config.ROLLING_PNL_WINDOW_HOURS)
+        _write_curve(curve_path, [(anchor_ts, _ANCHOR_EQUITY)])
+    executor = TacticalExecutor(
+        strategist=_FakeStrategist(
+            matrix,
+            model_registry=(
+                model_registry if model_registry is not None else _ValidRegistry()
+            ),
+        ),
         portfolio_manager=pm,
-        feature_store=_FakeIntradayStore(prices),
+        feature_store=_FakeIntradayStore(prices, price_age_seconds=price_age_seconds),
         risk_machine=risk,
         broker=broker,
-    ), pm, risk
+        equity_curve_path=curve_path,
+    )
+    if prime_telemetry:
+        # Exactly what `run_once` does before processing symbols: unknown
+        # telemetry (-> -1 / None) fails closed and would deny every entry.
+        executor.build_risk_metrics(pm.snapshot(), [], now=NOW)
+    return executor, pm, risk
 
 
 def test_orphaned_hedge_in_universe_and_exits(tmp_path, mock_broker) -> None:
@@ -168,16 +257,12 @@ def test_convert_weight_delta_hard_caps_notional() -> None:
 
 
 def test_kill_process_raises_system_exit(tmp_path, mock_broker) -> None:
-    import pytest
-
     matrix = _alloc({"AAA": _target("AAA", 0.1)})
     mock_broker.equity = 1000.0
     mock_broker.set_positions([])
     executor, pm, risk = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
 
     # Force the risk machine into KILL via a catastrophic metric on evaluate.
-    from src.guardrails import RiskMetrics
-
     def _kill_eval(metrics):
         return risk.permissions_for_state(RiskState.KILL_PROCESS)
 
@@ -185,6 +270,73 @@ def test_kill_process_raises_system_exit(tmp_path, mock_broker) -> None:
     with pytest.raises(SystemExit):
         executor.run_once(now=NOW)
     assert mock_broker.cancel_all_called == 1
+
+
+def test_kill_process_persists_the_breaker_trip_before_exit(tmp_path, mock_broker) -> None:
+    """SPEC-W1-14 I1: the trip must be durable BEFORE ``SystemExit``.
+
+    A restart loop (``Restart=on-failure``) may only be safe because the
+    quarantine is already on disk; exiting without recording it re-arms live
+    trading with no memory of the loss that tripped the breaker.
+    """
+    matrix = _alloc({"AAA": _target("AAA", 0.1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions([])
+    executor, _, risk = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
+
+    def _kill_eval(metrics):
+        return risk.permissions_for_state(RiskState.KILL_PROCESS)
+
+    risk.evaluate = _kill_eval  # type: ignore[assignment]
+    with pytest.raises(SystemExit):
+        executor.run_once(now=NOW)
+
+    persisted = json.loads((tmp_path / "risk.json").read_text(encoding="utf-8"))
+    assert persisted["state"] == RiskState.KILL_PROCESS.value
+    breaker = persisted["breaker"]
+    assert breaker["trip_count"] == 1
+    assert breaker["tripped_at"] == NOW.isoformat()
+    # The rolling 24h PnL the risk machine just evaluated (flat curve here).
+    assert breaker["last_pnl"] == pytest.approx(0.0)
+    assert breaker["last_limit"] == pytest.approx(float(config.DAILY_LOSS_LIMIT))
+    assert breaker["quarantine_until"] > breaker["tripped_at"]
+    # Orders are cancelled only after the trip is durable.
+    assert mock_broker.cancel_all_called == 1
+
+
+def test_kill_process_still_exits_when_the_trip_cannot_be_recorded(
+    tmp_path, mock_broker, capsys
+) -> None:
+    # A risk machine double with no durable trip API must not stop the exit.
+    matrix = _alloc({"AAA": _target("AAA", 0.1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions([])
+    executor, _, _ = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
+
+    class _NoTripMachine:
+        limits = None
+
+        def evaluate(self, metrics):
+            from src.guardrails import RiskDecision
+
+            return RiskDecision(
+                state=RiskState.KILL_PROCESS,
+                previous_state=RiskState.KILL_PROCESS,
+                reason="test kill",
+                allow_new_entries=False,
+                allow_increase_exposure=False,
+                allow_reduce_exposure=False,
+                force_liquidation=False,
+                kill_process=True,
+            )
+
+    executor.risk_machine = _NoTripMachine()
+
+    with pytest.raises(SystemExit):
+        executor.run_once(now=NOW)
+
+    assert mock_broker.cancel_all_called == 1
+    assert "record_breaker_trip" in capsys.readouterr().out
 
 
 def test_build_risk_metrics_uses_high_watermark_drawdown(tmp_path, mock_broker) -> None:
@@ -197,7 +349,28 @@ def test_build_risk_metrics_uses_high_watermark_drawdown(tmp_path, mock_broker) 
 
     assert metrics.high_watermark_equity == 1000.0
     assert metrics.drawdown == pytest.approx(-0.06)
-    assert metrics.rolling_24h_pnl == 0.0
+    # A real 24h window: 940 now vs the 1000 anchor 24h ago.
+    assert metrics.rolling_24h_pnl == pytest.approx(-60.0)
+    assert metrics.rolling_window_complete is True
+
+
+def test_build_risk_metrics_reports_unknown_pnl_without_history(tmp_path, mock_broker) -> None:
+    matrix = _alloc({"AAA": _target("AAA", 0.1)})
+    empty_curve = str(tmp_path / "empty_equity_curve.jsonl")
+    executor, pm, _ = _executor(
+        tmp_path,
+        mock_broker,
+        matrix,
+        {"AAA": 100.0},
+        equity_curve_path=empty_curve,
+        prime_telemetry=False,
+    )
+
+    metrics = executor.build_risk_metrics(pm.snapshot(), [], now=NOW)
+
+    assert metrics.rolling_24h_pnl is None  # never a silent 0.0
+    assert metrics.rolling_window_complete is False
+    assert executor._last_rolling_pnl_missing is True
 
 
 def test_build_risk_metrics_surfaces_stale_data(tmp_path, mock_broker) -> None:
@@ -219,13 +392,9 @@ def test_build_risk_metrics_surfaces_stale_data(tmp_path, mock_broker) -> None:
 def test_build_risk_metrics_checks_model_registry_and_broker_health(tmp_path, mock_broker) -> None:
     matrix = _alloc({"AAA": _target("AAA", 0.1)})
     mock_broker.broker_available = False
-    executor, pm, _ = _executor(
-        tmp_path,
-        mock_broker,
-        matrix,
-        {"AAA": 100.0},
-        model_registry=_FailingRegistry(),
-    )
+    executor, pm, _ = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
+    # Mid-run re-verification: the registry can go bad AFTER startup.
+    executor.model_registry = _FailingRegistry()
 
     metrics = executor.build_risk_metrics(pm.snapshot(), [], now=NOW)
 
@@ -239,7 +408,21 @@ def test_run_once_reduces_risk_from_live_drawdown_metrics(tmp_path, mock_broker)
     mock_broker.set_positions(
         [FakeBrokerPosition(symbol="AAA", qty=1.0, market_value=100.0, avg_entry_price=100.0)]
     )
-    executor, _, risk = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
+    # 24h window: 900 -> 940 is a PROFIT, so the rolling daily-loss breaker
+    # cannot fire and this test isolates the drawdown-driven REDUCE_RISK path
+    # (-6% from the 1000 high-watermark).
+    curve_path = str(tmp_path / "drawdown_curve.jsonl")
+    _write_curve(
+        curve_path,
+        [(NOW - timedelta(hours=config.ROLLING_PNL_WINDOW_HOURS), 900.0)],
+    )
+    executor, _, risk = _executor(
+        tmp_path,
+        mock_broker,
+        matrix,
+        {"AAA": 100.0},
+        equity_curve_path=curve_path,
+    )
     risk.high_watermark_equity = 1000.0
     executor.portfolio_manager.fifo.add_buy("AAA", 1.0, 100.0)
 
@@ -250,7 +433,89 @@ def test_run_once_reduces_risk_from_live_drawdown_metrics(tmp_path, mock_broker)
     assert risk.state == RiskState.REDUCE_RISK
 
 
-# --- cost-aware entry gate (MIN_TRADE_EDGE_BPS / ESTIMATED_ROUND_TRIP_COST_BPS)
+# --- frozen-by-default entry gate (SPEC-W1-10: unknown telemetry fails closed)
+
+def test_entry_denied_before_risk_telemetry_is_primed(tmp_path, mock_broker) -> None:
+    matrix = _alloc({"AAA": _target("AAA", 0.1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions([])
+    executor, _, _ = _executor(
+        tmp_path, mock_broker, matrix, {"AAA": 100.0}, prime_telemetry=False
+    )
+
+    decision = executor.risk_machine.permissions_for_state(RiskState.NORMAL)
+    intent = executor.process_symbol(
+        symbol="AAA", allocation=matrix, risk_decision=decision, now=NOW
+    )
+
+    assert intent is None  # open-order count is unknown (-1) until metrics run
+
+
+def test_reduction_allowed_before_risk_telemetry_is_primed(tmp_path, mock_broker) -> None:
+    # De-risking is never blocked by unknown telemetry or missing horizons.
+    matrix = _alloc({"AAA": _target("AAA", 0.0, horizon_days=1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions(
+        [FakeBrokerPosition(symbol="AAA", qty=1.0, market_value=100.0, avg_entry_price=100.0)]
+    )
+    executor, _, _ = _executor(
+        tmp_path, mock_broker, matrix, {"AAA": 100.0}, prime_telemetry=False
+    )
+
+    decision = executor.risk_machine.permissions_for_state(RiskState.NORMAL)
+    intent = executor.process_symbol(
+        symbol="AAA", allocation=matrix, risk_decision=decision, now=NOW
+    )
+
+    assert intent is not None and intent.side == "sell"
+
+
+# --- order price telemetry (SPEC-W1-08 I4)
+
+def test_price_telemetry_reports_intraday_close(tmp_path, mock_broker) -> None:
+    matrix = _alloc({"AAA": _target("AAA", 0.1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions([])
+    executor, _, _ = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
+
+    decision = executor.risk_machine.permissions_for_state(RiskState.NORMAL)
+    assert (
+        executor.process_symbol(
+            symbol="AAA", allocation=matrix, risk_decision=decision, now=NOW
+        )
+        is not None
+    )
+
+    telemetry = executor._last_price_telemetry["AAA"]
+    assert telemetry["price"] == 100.0
+    assert telemetry["price_source"] == "intraday_close"
+    assert telemetry["price_age_seconds"] == pytest.approx(0.0)
+    assert telemetry["stale"] is False
+
+
+def test_stale_intraday_price_blocks_entry(tmp_path, mock_broker, capsys) -> None:
+    matrix = _alloc({"AAA": _target("AAA", 0.1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions([])
+    executor, _, _ = _executor(
+        tmp_path,
+        mock_broker,
+        matrix,
+        {"AAA": 100.0},
+        price_age_seconds=config.MAX_DATA_STALENESS_SECONDS + 1.0,
+    )
+
+    decision = executor.risk_machine.permissions_for_state(RiskState.NORMAL)
+    intent = executor.process_symbol(
+        symbol="AAA", allocation=matrix, risk_decision=decision, now=NOW
+    )
+
+    assert intent is None
+    assert "stale_price" in capsys.readouterr().out
+    assert executor._last_price_telemetry["AAA"]["stale"] is True
+
+
+# --- horizon-compatible entry gate (MIN_TRADE_EDGE_BPS / ESTIMATED_ROUND_TRIP_COST_BPS)
 
 def test_entry_blocked_below_required_edge(tmp_path, mock_broker) -> None:
     # 5bps modeled edge < required max(MIN_TRADE_EDGE_BPS, COST_BPS) = 20bps.
@@ -308,8 +573,6 @@ def test_nan_edge_estimate_fails_closed(tmp_path, mock_broker) -> None:
 
 
 def test_reduction_exempt_from_edge_gate(tmp_path, mock_broker) -> None:
-    from tests.conftest import FakeBrokerPosition
-
     # Held AAA must be reducible even with NO edge estimate on its zero target.
     matrix = _alloc({"AAA": _target("AAA", 0.0, expected_return=None)})
     mock_broker.equity = 1000.0

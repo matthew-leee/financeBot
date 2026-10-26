@@ -87,3 +87,40 @@ def test_major_reconciliation_mismatch_flagged(tmp_path, mock_broker, make_fill)
     assert aapl.severity == "major"
     assert abs(aapl.qty_diff - 4.0) < 1e-9
     assert pm.major_break_count(diffs) == 1
+
+
+def test_fill_poll_sorts_newest_first_payload_chronologically(tmp_path, mock_broker, make_fill) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    start = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    mock_broker.set_fills(
+        [
+            make_fill(fill_id="later", symbol="AAPL", side="sell", qty=1.0, price=110.0, at=start + timedelta(days=2)),
+            make_fill(fill_id="earlier", symbol="AAPL", side="buy", qty=1.0, price=100.0, at=start),
+        ]
+    )
+    pm = _pm(tmp_path, mock_broker)
+
+    applied = pm.poll_and_apply_fills()
+
+    assert [fill.fill_id for fill in applied] == ["earlier", "later"]
+    assert abs(pm.realized_pnl - 10.0) < 1e-9
+
+
+def test_crypto_fill_and_position_symbols_normalize_to_slash_form(tmp_path, mock_broker, make_fill) -> None:
+    from tests.conftest import FakeBrokerPosition
+
+    mock_broker.set_fills(
+        [make_fill(fill_id="c1", symbol="BTCUSD", side="buy", qty=0.01, price=50000.0)]
+    )
+    mock_broker.set_positions(
+        [FakeBrokerPosition(symbol="BTCUSD", qty=0.01, market_value=500.0, avg_entry_price=50000.0)]
+    )
+    pm = _pm(tmp_path, mock_broker)
+
+    pm.poll_and_apply_fills()
+    diffs = pm.reconcile_with_broker()
+
+    assert pm.fifo.open_qty("BTC/USD") == 0.01
+    assert [d.symbol for d in diffs] == ["BTC/USD"]
+    assert diffs[0].severity == "none"

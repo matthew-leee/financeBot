@@ -11,11 +11,51 @@ subordinate to the strategist and the risk machine:
     can never widen the per-order notional guardrail.
   * Its processing universe always includes core, hedge, allocation, broker, and
     internal FIFO symbols, so orphaned hedges are always seen and exited.
+
+Live model-role contract (SPEC-W1-07):
+  * ``expected_return`` is the ONLY role that must come from a model artifact
+    (``REQUIRED_LIVE_MODEL_ROLES``). The registry is verified in ``__init__``,
+    so a direct (non-``run_bot``) construction cannot skip the contract (I7).
+  * A registry is MANDATORY and must expose a callable ``verify()``. There is no
+    "research path" that silently starts unverified: a missing registry (or one
+    without ``verify``) raises ``ModelArtifactError`` at construction, and the
+    mid-run re-check ``_model_artifacts_valid()`` reports ``False`` -- never
+    ``True`` -- for exactly the same condition (fail closed).
+  * ``regime`` is DETERMINISTIC -- see ``DETERMINISTIC_ROLE_CONTRACT``: it comes
+    from ``src/strategist.py::_classify_regime(features)`` computed off the
+    feature snapshot, needs no artifact, and is therefore never silently
+    required (or silently ignored) by the executor.
+
+Entry gates (SPEC-W1-08 + SPEC-W1-10). An entry -- ANY order that raises
+absolute exposure, which includes opening/adding to a LONG **and** opening/
+adding to a SHORT (plus every side flip) -- is refused unless ALL of these hold:
+
+  1. ``horizon_days`` is a real ``int`` >= 1 (never guess a horizon),
+  2. the allocation ``as_of`` is within ``config.ALLOCATION_STALE_SECONDS``,
+  3. the DIRECTIONAL ``expected_edge_bps`` -- ``expected_return * 1e4`` for a
+     long increase, negated for a short increase (a short profits when the
+     price falls) -- is finite and clears
+     ``max(MIN_TRADE_EDGE_BPS * horizon_days, ESTIMATED_ROUND_TRIP_COST_BPS)``,
+  4. the open-order count AND the rolling 24h PnL are both KNOWN (unknown
+     telemetry can never look healthy -- ``-1`` / ``None`` fail closed),
+  5. the order price is at most ``MAX_DATA_STALENESS_SECONDS`` old, and its
+     source (``intraday_close`` vs ``daily_close``) is reported.
+
+Pure REDUCTIONS toward zero (covering a short, trimming a long, a full exit) are
+never gated by 1-4: de-risking is always worth the trip. Both edge numbers are
+printed on every evaluation of the hurdle so the entry test is auditable (I6),
+and the price/age used for an order is recorded in telemetry (I4). A price whose
+age is UNKNOWN is treated as stale (never as freshly 0s old), and a missing
+quote spread falls back to the bar range instead of pretending a zero spread.
+An equity-curve sample cap never truncates the chain of samples around the 24h
+anchor, and a breaker trip is persisted before the process exits (SPEC-W1-14).
 """
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -25,13 +65,26 @@ import pandas as pd
 
 import config
 from src.guardrails import RiskState
+from src.model_io import ModelArtifactError
 from src.strategist import AllocationMatrix
 
 TacticalAction = Literal["buy", "sell", "hold"]
 OrderStyle = Literal["market", "limit", "notional"]
 
 _EPS = 1e-12
-_REQUIRED_LIVE_MODEL_ROLES = ("expected_return", "regime")
+
+# The only role that MUST be backed by a live model artifact (SPEC-W1-07 D3).
+REQUIRED_LIVE_MODEL_ROLES: tuple[str, ...] = ("expected_return",)
+# Backward-compatible private alias (older call sites / tests import this name).
+_REQUIRED_LIVE_MODEL_ROLES = REQUIRED_LIVE_MODEL_ROLES
+
+# Roles that are explicitly DETERMINISTIC: no artifact exists, none is required,
+# and none is silently ignored. Keep byte-identical to
+# ``src/strategist.py::DETERMINISTIC_ROLE_CONTRACT`` (single source of truth) and
+# to ``src/startup_contract.py`` so operators can audit the live contract.
+DETERMINISTIC_ROLE_CONTRACT: dict[str, str] = {
+    "regime": "deterministic: src/strategist.py _classify_regime(features); no artifact",
+}
 
 
 @dataclass(frozen=True)
@@ -64,6 +117,69 @@ def _sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(min(x, 50.0), -50.0)))
 
 
+def _edge_hurdle_bps(horizon_days: int) -> float:
+    """Horizon-compatible entry hurdle, in basis points.
+
+    The FULL round-trip cost is paid once regardless of how long the position is
+    held, so it can never be amortized below ``ESTIMATED_ROUND_TRIP_COST_BPS``.
+    The hard edge floor, however, is a PER-DAY requirement, so a multi-day
+    horizon must clear ``MIN_TRADE_EDGE_BPS * horizon_days``. This makes a
+    5-day expected return comparable to a one-trade cost hurdle instead of
+    comparing them as if both were the same horizon (SPEC-W1-08 P0-A).
+    """
+    days = int(horizon_days)
+    return max(
+        float(config.MIN_TRADE_EDGE_BPS) * days,
+        float(config.ESTIMATED_ROUND_TRIP_COST_BPS),
+    )
+
+
+def _expected_edge_bps(expected_return: float, horizon_days: int) -> float:
+    """Expected return (already over ``horizon_days``) expressed in bps.
+
+    The horizon scales the REQUIRED hurdle, not the expected return: the model
+    emits a return *over* the declared horizon, so the edge is simply that
+    return in basis points. A non-numeric return raises -- callers fail closed.
+    """
+    float(horizon_days)  # explicit: the horizon must be present and numeric
+    return float(expected_return) * 10000.0
+
+
+def _parse_curve_timestamp(value: object) -> datetime | None:
+    """Best-effort ISO-8601 parse for an equity-curve/risk-state timestamp."""
+    if isinstance(value, datetime):
+        return value
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _thin_evenly(values: list, limit: int) -> list:
+    """Evenly spaced subset of ``values`` of size <= ``limit`` (ends preserved).
+
+    Deterministic down-sampling used by the equity-curve sample cap: both ends
+    of the input survive so a thinned interior still spans the whole period it
+    covers. Returns ``[]`` for a non-positive limit and the input itself when it
+    already fits.
+    """
+    if limit <= 0:
+        return []
+    if len(values) <= limit:
+        return list(values)
+    if limit == 1:
+        return [values[-1]]
+    step = (len(values) - 1) / (limit - 1)
+    picked: list[int] = []
+    for position in range(limit):
+        idx = int(round(position * step))
+        if not picked or idx != picked[-1]:
+            picked.append(idx)
+    return [values[idx] for idx in picked]
+
+
 def compute_tactical_signal(
     *,
     symbol: str,
@@ -78,12 +194,25 @@ def compute_tactical_signal(
             return default
         return default if pd.isna(val) else val
 
-    spread_bps = _feat("spread_bps", 0.0)
     vwap_distance = _feat("vwap_distance", 0.0)
     order_flow = _feat("order_flow_imbalance", 0.0)
     volume_pct = _feat("volume_percentile", 0.5)
 
-    if spread_bps > config.MAX_SPREAD_BPS:
+    # A missing quote must never masquerade as a zero spread: the store fills
+    # NaN features with 0.0 and flags them via ``<field>_missing``, so trusting
+    # the raw value would score an untradeable quote as the CHEAPEST possible
+    # execution. Fall back to the bar range (a conservative upper bound on the
+    # round-trip cost) and, when even that is unreported, apply the maximum
+    # spread penalty instead of a zero one (SPEC-W1-08).
+    spread_missing = _feat("spread_bps_missing", 0.0) >= 0.5
+    spread_bps = _feat("spread_bps", float("nan"))
+    if spread_missing or not math.isfinite(spread_bps) or spread_bps < 0.0:
+        range_missing = _feat("bar_range_bps_missing", 0.0) >= 0.5
+        spread_bps = _feat("bar_range_bps", float("nan"))
+        if range_missing or not math.isfinite(spread_bps) or spread_bps < 0.0:
+            spread_bps = float("nan")
+
+    if math.isfinite(spread_bps) and spread_bps > config.MAX_SPREAD_BPS:
         return TacticalSignal(
             symbol=symbol,
             action="hold",
@@ -93,7 +222,12 @@ def compute_tactical_signal(
             reason="spread too wide",
         )
 
-    spread_z = spread_bps / max(config.MAX_SPREAD_BPS, _EPS)
+    # Unknown effective spread => maximum penalty (1.0), never a free pass.
+    spread_z = (
+        spread_bps / max(config.MAX_SPREAD_BPS, _EPS)
+        if math.isfinite(spread_bps)
+        else 1.0
+    )
     buy_score = (
         -0.25 * vwap_distance
         + 0.20 * order_flow
@@ -233,8 +367,18 @@ class TacticalExecutor:
         broker: object,
         loop_interval_seconds: float = config.LOOP_INTERVAL_SECONDS,
         allocation_refresh_interval: timedelta | None = None,
+        model_registry: object | None = None,
+        equity_curve_path: str | None = None,
     ) -> None:
         self.strategist = strategist
+        # SECURITY/SAFETY: verify the live model-role contract FIRST -- before
+        # any broker/risk/telemetry state is wired and long before capital
+        # becomes reachable (SPEC-W1-07 I7). Raises ``ModelArtifactError`` when
+        # no registry with a callable ``verify()`` is available; there is no
+        # permissive "research" construction path that starts unverified.
+        self._verify_live_model_roles(
+            injected_registry=model_registry, strategist=strategist
+        )
         self.portfolio_manager = portfolio_manager
         self.feature_store = feature_store
         self.risk_machine = risk_machine
@@ -243,10 +387,82 @@ class TacticalExecutor:
         self.allocation_refresh_interval = allocation_refresh_interval or timedelta(
             seconds=config.ALLOCATION_STALE_SECONDS
         )
+        self.equity_curve_path = (
+            equity_curve_path
+            if equity_curve_path is not None
+            else getattr(config, "EQUITY_CURVE_PATH", "models/equity_curve.jsonl")
+        )
         self._allocation: AllocationMatrix | None = None
         # symbol -> UTC timestamp of the last submitted exposure-increasing
         # order; drives the cash-account re-trade cooldown.
         self._last_increase_ts: dict[str, datetime] = {}
+        # symbol -> last resolved order price telemetry (source + freshness).
+        self._last_price_telemetry: dict[str, dict[str, object]] = {}
+        # Fail closed on UNKNOWN risk telemetry until ``build_risk_metrics`` has
+        # run at least once: an unknown open-order count is ``-1`` (= the
+        # ``limit_reached`` sentinel) and the rolling 24h PnL starts unknown.
+        # ``run_once`` always assembles metrics before processing, so the live
+        # loop is fully informed; a replay harness must prime telemetry the same
+        # way before it can open exposure (documented in ``process_symbol``).
+        self._last_open_order_count: int = -1
+        self._last_rolling_pnl_missing: bool = True
+        self._last_rolling_window_complete: bool = False
+        # Latched True once any broker risk telemetry read failed/degraded.
+        self.degraded: bool = False
+        # Rolling-window telemetry: the anchor actually used by the last
+        # ``rolling_pnl_status`` call (None when the window is unknown).
+        self.last_rolling_anchor_ts: datetime | None = None
+
+    # -- live model-role contract (SPEC-W1-07 D3) ---------------------------
+
+    @property
+    def model_registry(self) -> object | None:
+        """The verified model registry (public alias of ``_model_registry``)."""
+        return self._model_registry
+
+    @model_registry.setter
+    def model_registry(self, value: object | None) -> None:
+        self._model_registry = value
+
+    def _verify_live_model_roles(
+        self,
+        *,
+        injected_registry: object | None = None,
+        strategist: object | None = None,
+    ) -> None:
+        """Resolve and verify the required live MODEL roles at construction.
+
+        An explicitly injected registry wins; otherwise the strategist's (the
+        live ``run_bot`` path injects nothing and relies on this lookup).
+        ``regime`` is deterministic (``DETERMINISTIC_ROLE_CONTRACT``) and is
+        deliberately NOT part of the artifact contract.
+
+        Fails CLOSED: no registry at all, or one without a callable ``verify()``,
+        raises :class:`src.model_io.ModelArtifactError` instead of silently
+        skipping the contract, so a direct ``TacticalExecutor(...)`` can never
+        start a half-blind live loop. A registry that reports a missing/invalid
+        artifact raises the same error (propagated unchanged).
+        """
+        registry = injected_registry or getattr(
+            strategist if strategist is not None else self.strategist,
+            "model_registry",
+            None,
+        )
+        if registry is None or not callable(getattr(registry, "verify", None)):
+            message = (
+                "TacticalExecutor requires a model_registry with a callable "
+                "verify() verifying REQUIRED_LIVE_MODEL_ROLES."
+            )
+            print(f"[executor] ABORT -- {message}")
+            raise ModelArtifactError(message)
+        # A missing/invalid artifact raises ModelArtifactError here (propagated).
+        registry.verify(REQUIRED_LIVE_MODEL_ROLES)
+        self._model_registry = registry
+        print(
+            "[executor] live model roles verified: "
+            f"{list(REQUIRED_LIVE_MODEL_ROLES)}; "
+            f"deterministic roles: {sorted(DETERMINISTIC_ROLE_CONTRACT)}"
+        )
 
     # -- main loop -----------------------------------------------------------
 
@@ -268,6 +484,11 @@ class TacticalExecutor:
         risk_decision = self.risk_machine.evaluate(metrics)
 
         if risk_decision.kill_process:
+            # SPEC-W1-14 I1: the trip must be DURABLE before the process exits,
+            # otherwise a systemd restart loop re-arms live trading with no
+            # memory of why it tripped. Recording happens before cancelling so
+            # a broker hiccup cannot swallow the forensics.
+            self._record_breaker_trip_before_exit(now=now, metrics=metrics)
             self._cancel_all_open_orders()
             raise SystemExit(1)
 
@@ -291,7 +512,12 @@ class TacticalExecutor:
         return submitted
 
     def build_risk_metrics(self, snapshot, reconciliation, *, now: datetime):
-        """Assemble live RiskMetrics from portfolio + dependency telemetry."""
+        """Assemble live RiskMetrics from portfolio + dependency telemetry.
+
+        Also refreshes the executor's entry-gate telemetry (open-order count,
+        rolling 24h PnL + window completeness) so ``process_symbol`` always
+        acts on the SAME numbers the risk machine just evaluated.
+        """
         from src.guardrails import RiskMetrics
 
         majors = sum(1 for d in reconciliation if getattr(d, "severity", "none") == "major")
@@ -302,22 +528,41 @@ class TacticalExecutor:
         weights = getattr(snapshot, "internal_weights", {}) or {}
         if weights:
             largest = max(abs(w) for w in weights.values())
+
+        rolling_pnl, window_complete = self.rolling_pnl_status(snapshot, now)
+        open_orders = self._open_order_count()
+        api_error_rate = self._api_error_rate()
+        staleness = self._data_staleness_seconds(snapshot, now)
+
+        self._last_open_order_count = open_orders
+        self._last_rolling_pnl_missing = rolling_pnl is None
+        self._last_rolling_window_complete = window_complete
+        pnl_text = "unknown" if rolling_pnl is None else f"{rolling_pnl:.2f}"
+        print(
+            f"[risk] rolling_24h_pnl={pnl_text} "
+            f"window_incomplete={str(not window_complete).lower()} "
+            f"open_order_count={open_orders} "
+            f"api_error_rate={api_error_rate:.2f} "
+            f"data_staleness_seconds={staleness}"
+        )
+
         return RiskMetrics(
             as_of=now,
             equity=equity,
             high_watermark_equity=hwm,
-            rolling_24h_pnl=self._rolling_pnl(snapshot),
+            rolling_24h_pnl=rolling_pnl,
             drawdown=drawdown,
             gross_exposure=float(getattr(snapshot, "gross_exposure", 0.0)),
             net_exposure=float(getattr(snapshot, "net_exposure", 0.0)),
             largest_symbol_weight=largest,
-            data_staleness_seconds=self._data_staleness_seconds(snapshot, now),
+            data_staleness_seconds=staleness,
             major_reconciliation_breaks=majors,
-            open_order_count=self._open_order_count(),
-            api_error_rate=self._api_error_rate(),
+            open_order_count=open_orders,
+            api_error_rate=api_error_rate,
             model_artifacts_valid=self._model_artifacts_valid(),
             broker_available=self._broker_available(snapshot),
             positions_open=bool(getattr(snapshot, "positions", {})),
+            rolling_window_complete=window_complete,
         )
 
     def _high_watermark_equity(self, equity: float) -> float:
@@ -328,10 +573,290 @@ class TacticalExecutor:
             existing_hwm = 0.0
         return max(existing_hwm, equity, 0.0)
 
-    def _rolling_pnl(self, snapshot) -> float:
-        realized = float(getattr(snapshot, "realized_pnl", 0.0) or 0.0)
-        unrealized = float(getattr(snapshot, "unrealized_pnl", 0.0) or 0.0)
-        return realized + unrealized
+    # -- true 24h rolling PnL (SPEC-W1-10 P0-C) -----------------------------
+
+    def _rolling_pnl(self, snapshot, now: datetime | None = None) -> float | None:
+        """Equity change over the trailing 24h window, or ``None`` if unknown.
+
+        ``None`` is a real answer ("no equity history yet") and must never be
+        flattened to ``0.0`` -- an unknown PnL has to deny new entries.
+        """
+        pnl, _window_complete = self.rolling_pnl_status(
+            snapshot, now if now is not None else datetime.now(timezone.utc)
+        )
+        return pnl
+
+    def rolling_pnl_status(
+        self, snapshot, now: datetime
+    ) -> tuple[float | None, bool]:
+        """Return ``(rolling_24h_pnl, window_complete)`` for ``now``.
+
+        Anchor rules (SPEC-W1-10, never silently shortens the window):
+          * the GREATEST equity sample with ``ts <= now - 24h`` when one exists
+            -> ``window_complete=True`` (I2/I3: nearest-earlier, not the oldest
+            retained sample);
+          * otherwise the OLDEST sample strictly before ``now`` -> a partial
+            window, ``window_complete=False``;
+          * otherwise the persisted ``risk_machine.equity_anchor`` if valid;
+          * otherwise ``None`` (unknown -> deny new entries).
+
+        The current equity sample is then appended to
+        ``self.equity_curve_path`` (JSONL) and older samples are pruned to 25h --
+        except the sample that anchors the window, which is always kept so
+        pruning can never lengthen or void a live window (I3).
+
+        Single-writer assumption: the executor is the only writer of this file
+        (one process per account); writes are temp-file + ``os.replace`` so a
+        ``kill -9`` or a concurrent reader never sees a partial line.
+        """
+        now_utc = self._to_utc(now)
+        window_hours = int(getattr(config, "ROLLING_PNL_WINDOW_HOURS", 24))
+        cutoff = now_utc - timedelta(hours=window_hours)
+        current_equity = self._finite_float(getattr(snapshot, "equity", 0.0))
+
+        curve = self._equity_curve_samples()
+        prior = [(ts, equity) for ts, equity in curve if ts <= now_utc]
+
+        anchor: tuple[datetime, float] | None = None
+        window_complete = False
+        at_or_before_cutoff = [sample for sample in prior if sample[0] <= cutoff]
+        if at_or_before_cutoff:
+            anchor = max(at_or_before_cutoff, key=lambda sample: sample[0])
+            window_complete = True
+        else:
+            strictly_earlier = [sample for sample in prior if sample[0] < now_utc]
+            if strictly_earlier:
+                anchor = min(strictly_earlier, key=lambda sample: sample[0])
+            else:
+                anchor = self._risk_state_equity_anchor(now_utc)
+                if anchor is not None and anchor[0] <= cutoff:
+                    window_complete = True
+
+        rolling_pnl: float | None = None
+        if anchor is not None and current_equity is not None:
+            delta = float(current_equity) - float(anchor[1])
+            if math.isfinite(delta):
+                rolling_pnl = delta
+        anchor_from_curve = anchor is not None and any(anchor is s for s in prior)
+        anchor_ts = anchor[0] if anchor_from_curve else None
+        self.last_rolling_anchor_ts = anchor[0] if anchor is not None else None
+
+        updated = self._prune_equity_curve(
+            curve,
+            floor=now_utc - timedelta(hours=window_hours + 1),
+            anchor_ts=anchor_ts,
+            current_equity=current_equity,
+            now_sample_ts=now_utc,
+            cutoff=cutoff,
+        )
+        if updated != curve:
+            self._persist_equity_curve(updated)
+        return rolling_pnl, window_complete
+
+    def _prune_equity_curve(
+        self,
+        curve: list[tuple[datetime, float]],
+        *,
+        floor: datetime,
+        anchor_ts: datetime | None,
+        current_equity: float | None,
+        now_sample_ts: datetime,
+        cutoff: datetime | None = None,
+    ) -> list[tuple[datetime, float]]:
+        """Append the current sample, drop samples > 25h old, then enforce the cap.
+
+        The cap must never freeze the 24h anchor: naive ``[anchor] + tail``
+        capping drops the samples right after ``cutoff``, so once ``cutoff``
+        advances on the next tick no sample near the new cutoff exists and the
+        anchor sticks at its old timestamp forever. Instead a contiguous chain
+        around the cutoff (the transition window ``[cutoff - 1h, cutoff + 2h]``)
+        is retained and only the interior is thinned evenly.
+        """
+        kept: list[tuple[datetime, float]] = []
+        for ts, equity in curve:
+            if ts >= floor:
+                kept.append((ts, equity))
+            elif anchor_ts is not None and ts == anchor_ts:
+                # Pruning must never remove the anchor that defines the window.
+                kept.append((ts, equity))
+
+        if current_equity is not None and current_equity > 0:
+            # Replace a sample already recorded at this exact instant (a retried
+            # loop pass), otherwise append; keep the series sorted so a clock
+            # skew (samples "in the future" relative to now) cannot reorder it.
+            merged = [(ts, equity) for ts, equity in kept if ts != now_sample_ts]
+            merged.append((now_sample_ts, float(current_equity)))
+            merged.sort(key=lambda sample: sample[0])
+            kept = merged
+
+        max_samples = int(getattr(config, "EQUITY_CURVE_MAX_SAMPLES", 288) or 0)
+        if max_samples > 0 and len(kept) > max_samples:
+            window_hours = int(getattr(config, "ROLLING_PNL_WINDOW_HOURS", 24))
+            kept = self._cap_equity_curve_samples(
+                kept,
+                max_samples=max_samples,
+                anchor_ts=anchor_ts,
+                cutoff=(
+                    cutoff
+                    if cutoff is not None
+                    else now_sample_ts - timedelta(hours=window_hours)
+                ),
+                now_sample_ts=now_sample_ts,
+            )
+        return kept
+
+    def _cap_equity_curve_samples(
+        self,
+        kept: list[tuple[datetime, float]],
+        *,
+        max_samples: int,
+        anchor_ts: datetime | None,
+        cutoff: datetime,
+        now_sample_ts: datetime,
+    ) -> list[tuple[datetime, float]]:
+        """Thin ``kept`` down to ``max_samples`` while protecting the 24h chain.
+
+        Priority (highest first): the freshest sample, the sample anchoring the
+        window, the samples AFTER the cutoff (these are where the next tick's
+        anchor will be looked up, so they are what lets the anchor advance), the
+        samples just BEFORE the cutoff, then the interior thinned evenly.
+        """
+        if max_samples <= 0 or len(kept) <= max_samples:
+            return kept
+
+        protected: set[int] = set()
+        anchor_idx = None
+        if anchor_ts is not None:
+            for idx, (ts, _equity) in enumerate(kept):
+                if ts == anchor_ts:
+                    anchor_idx = idx
+        # Newest sample: the just-recorded one (kept[:-1] is the previous tail
+        # under clock skew, so protect BOTH ends of the series).
+        protected.add(len(kept) - 1)
+        for idx, (ts, _equity) in enumerate(kept):
+            if ts == now_sample_ts:
+                protected.add(idx)
+        if anchor_idx is not None:
+            protected.add(anchor_idx)
+
+        after_cutoff = [
+            idx
+            for idx, (ts, _equity) in enumerate(kept)
+            if cutoff <= ts <= cutoff + timedelta(hours=2)
+        ]
+        before_cutoff = [
+            idx
+            for idx, (ts, _equity) in enumerate(kept)
+            if cutoff - timedelta(hours=1) <= ts < cutoff
+        ]
+
+        chosen_after = _thin_evenly(after_cutoff, max_samples - len(protected))
+        protected.update(chosen_after)
+        chosen_before = _thin_evenly(before_cutoff, max_samples - len(protected))
+        protected.update(chosen_before)
+
+        interior = [idx for idx in range(len(kept)) if idx not in protected]
+        chosen_interior = _thin_evenly(interior, max_samples - len(protected))
+        protected.update(chosen_interior)
+
+        chosen = sorted(protected)
+        # Defensive: ``_thin_evenly`` never exceeds its budget, but the cap is a
+        # hard safety limit. Trim the oldest end first, and never lose the anchor
+        # that defines the window (even at an absurdly small cap).
+        if len(chosen) > max_samples:
+            selected = chosen[-max_samples:]
+            if anchor_idx is not None and anchor_idx not in selected:
+                selected = sorted({anchor_idx, *selected[1:]})
+            chosen = selected
+        return [kept[idx] for idx in chosen]
+
+    def _equity_curve_samples(self) -> list[tuple[datetime, float]]:
+        """Read valid ``{ts, equity}`` samples, ignoring (and logging) bad lines."""
+        path = self.equity_curve_path
+        if not path:
+            return []
+        samples: dict[datetime, float] = {}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for lineno, line in enumerate(fh, start=1):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        raw = json.loads(line)
+                        if not isinstance(raw, dict):
+                            raise ValueError("not a JSON object")
+                        ts = self._coerce_timestamp(_parse_curve_timestamp(raw.get("ts")))
+                        equity = float(raw.get("equity"))
+                    except Exception as exc:  # noqa: BLE001 -- corrupt tail must not crash
+                        print(
+                            f"[executor] WARNING: ignoring corrupt equity-curve line "
+                            f"{lineno} in {path}: {exc}"
+                        )
+                        continue
+                    if ts is None or not math.isfinite(equity) or equity <= 0:
+                        print(
+                            f"[executor] WARNING: ignoring invalid equity-curve line "
+                            f"{lineno} in {path}: {line[:120]!r}"
+                        )
+                        continue
+                    # Same timestamp twice (e.g. a retried loop pass): last wins.
+                    samples[ts] = equity
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            print(
+                f"[executor] WARNING: cannot read equity curve {path}: {exc}; "
+                "rolling 24h PnL is unknown."
+            )
+            return []
+        return sorted(samples.items())
+
+    def _persist_equity_curve(self, samples: list[tuple[datetime, float]]) -> None:
+        """Atomically rewrite the equity curve (temp file + fsync + replace)."""
+        path = self.equity_curve_path
+        if not path:
+            return
+        tmp_path: str | None = None
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            tmp_path = f"{path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                for ts, equity in samples:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "ts": self._to_utc(ts).isoformat(),
+                                "equity": float(equity),
+                            }
+                        )
+                        + "\n"
+                    )
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        except Exception as exc:  # noqa: BLE001 -- telemetry must not kill trading
+            print(f"[executor] WARNING: failed to persist equity curve {path}: {exc}")
+        finally:
+            if tmp_path is not None and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _risk_state_equity_anchor(self, now_utc: datetime) -> tuple[datetime, float] | None:
+        """Persisted ``risk_machine.equity_anchor`` as a (ts, equity) pair."""
+        anchor = getattr(self.risk_machine, "equity_anchor", None)
+        if not isinstance(anchor, dict):
+            return None
+        ts = self._coerce_timestamp(_parse_curve_timestamp(anchor.get("ts")))
+        equity = self._finite_float(anchor.get("equity"))
+        if ts is None or equity is None or equity <= 0 or ts > now_utc:
+            return None
+        return ts, equity
 
     def _data_staleness_seconds(self, snapshot, now: datetime) -> int:
         candidates: list[datetime] = []
@@ -341,7 +866,8 @@ class TacticalExecutor:
         latest_data_at = self._latest_feature_store_timestamp(now)
         self._append_timestamp(candidates, latest_data_at)
         if not candidates:
-            return 0
+            # Fail CLOSED: a missing timestamp is not "fresh", it is stale (I4).
+            return int(config.MAX_DATA_STALENESS_SECONDS) + 1
         newest = max(candidates)
         return max(0, int((self._to_utc(now) - newest).total_seconds()))
 
@@ -369,38 +895,148 @@ class TacticalExecutor:
         return None
 
     def _open_order_count(self) -> int:
-        value = self._read_broker_value(("open_order_count", "get_open_order_count"))
-        if value is not None:
+        """Open-order count, or ``-1`` when the broker cannot say (I5).
+
+        ``-1`` is the ``limit_reached`` sentinel: the risk machine denies new
+        entries on it, and ``process_symbol`` re-checks it before sizing up. It
+        is returned when the broker exposes NO open-order telemetry, when the
+        read raises, or when the value is not a non-negative integer -- an
+        unknown count must never masquerade as a healthy zero.
+        """
+        health = getattr(self.broker, "open_orders_ok", None)
+        if health is False:
+            print(
+                "[executor] WARNING: broker reports degraded open-order "
+                "telemetry; open order count unknown (limit_reached)."
+            )
+            self.degraded = True
+            return -1
+
+        for name in ("open_order_count", "get_open_order_count"):
+            attr = getattr(self.broker, name, None)
+            if attr is None:
+                continue
             try:
-                return max(0, int(value))
-            except (TypeError, ValueError):
-                return 0
+                value = attr() if callable(attr) else attr
+            except Exception as exc:  # noqa: BLE001 -- unknown telemetry, fail closed
+                print(
+                    f"[executor] WARNING: broker.{name}() failed ({exc}); "
+                    "open order count unknown (limit_reached)."
+                )
+                self.degraded = True
+                return -1
+            count = self._non_negative_int(value)
+            if count is None:
+                print(
+                    f"[executor] WARNING: broker.{name} returned an invalid "
+                    f"open order count {value!r}; treating as unknown "
+                    "(limit_reached)."
+                )
+                self.degraded = True
+                return -1
+            return count
+
         list_open_orders = getattr(self.broker, "list_open_orders", None)
         if callable(list_open_orders):
             try:
-                return len(list(list_open_orders()))
-            except Exception:  # noqa: BLE001 -- telemetry failure handled by api error rate
-                return 0
-        return 0
+                orders = list(list_open_orders())
+            except Exception as exc:  # noqa: BLE001 -- unknown telemetry
+                print(
+                    f"[executor] WARNING: broker.list_open_orders() failed "
+                    f"({exc}); open order count unknown (limit_reached)."
+                )
+                self.degraded = True
+                return -1
+            return len(orders)
+
+        print(
+            "[executor] WARNING: broker exposes no open-order telemetry; "
+            "open order count unknown (limit_reached)."
+        )
+        self.degraded = True
+        return -1
 
     def _api_error_rate(self) -> float:
+        """Fraction of failed API calls in [0, 1]; ``1.0`` when unknown (I5).
+
+        A value outside ``[0, 1]`` (e.g. ``-2.0`` or ``7.5``) is CORRUPT
+        telemetry, not a healthy number: it is treated exactly like an unknown
+        rate and returns ``1.0``. Clamping a negative rate to ``0.0`` would let
+        a broken counter masquerade as a perfect API.
+        """
         value = self._read_broker_value(("api_error_rate", "get_api_error_rate"))
+        source = "broker"
         if value is None:
-            value = getattr(self.portfolio_manager, "api_error_rate", 0.0)
+            value = getattr(self.portfolio_manager, "api_error_rate", None)
+            source = "portfolio_manager"
+        rate = self._finite_float(value)
+        if rate is None:
+            print(
+                f"[executor] WARNING: api error rate unknown ({source} exposes "
+                f"no finite value, got {value!r}); treating as 1.0 (critical)."
+            )
+            self.degraded = True
+            return 1.0
+        if rate < 0.0 or rate > 1.0:
+            print(
+                f"[executor] WARNING: api error rate out of range "
+                f"({source} reported {value!r}); treating as 1.0 (critical)."
+            )
+            self.degraded = True
+            return 1.0
+        return rate
+
+    def _record_breaker_trip_before_exit(self, *, now: datetime, metrics) -> None:
+        """Persist a circuit-breaker trip BEFORE the caller exits (SPEC-W1-14 I1).
+
+        The recorded PnL is the rolling 24h PnL the risk machine just evaluated
+        (``0.0`` when it is unknown/non-finite, because the trip itself is the
+        authoritative event and must still be durable). A failure to record is
+        logged loudly and never blocks the exit -- the process must stop either
+        way, but the operator needs to know the quarantine was not persisted.
+        """
+        record_trip = getattr(self.risk_machine, "record_breaker_trip", None)
+        if not callable(record_trip):
+            print(
+                "[risk] WARNING: risk machine has no record_breaker_trip(); "
+                "the breaker trip will NOT be durable across the restart."
+            )
+            return
+
+        rolling = self._finite_float(getattr(metrics, "rolling_24h_pnl", None))
+        pnl = float(rolling) if rolling is not None else 0.0
+        limits = getattr(self.risk_machine, "limits", None)
+        limit = getattr(limits, "daily_loss_limit", None)
+        if limit is None:
+            limit = getattr(config, "DAILY_LOSS_LIMIT", -10.0)
         try:
-            return min(1.0, max(0.0, float(value)))
-        except (TypeError, ValueError):
-            return 0.0
+            breaker = record_trip(now=self._to_utc(now), pnl=pnl, limit=float(limit))
+        except Exception as exc:  # noqa: BLE001 -- still exit; but say it loudly
+            print(
+                f"[risk] ERROR: failed to persist the breaker trip before exit: "
+                f"{exc}"
+            )
+            return
+        print(f"[risk] breaker trip recorded before exit: {breaker}")
 
     def _model_artifacts_valid(self) -> bool:
-        registry = getattr(self.strategist, "model_registry", None)
+        """Mid-run re-verification of the same live model-role contract.
+
+        Fails CLOSED: a cleared registry, or one without a callable ``verify()``,
+        reports ``False`` -- the risk machine must never be told the artifacts
+        are valid when nothing can prove it.
+        """
+        registry = self._model_registry
         if registry is None:
-            return True
-        verify = getattr(registry, "verify", None)
-        if not callable(verify):
-            return True
+            registry = getattr(self.strategist, "model_registry", None)
+        if registry is None or not callable(getattr(registry, "verify", None)):
+            print(
+                "[executor] WARNING: no model registry with a callable verify(); "
+                "model artifacts treated as INVALID (fail closed)."
+            )
+            return False
         try:
-            verify(_REQUIRED_LIVE_MODEL_ROLES)
+            registry.verify(_REQUIRED_LIVE_MODEL_ROLES)
             return True
         except Exception as exc:  # noqa: BLE001 -- invalid artifacts are a risk input
             print(f"[executor] model registry invalid: {exc}")
@@ -425,6 +1061,27 @@ class TacticalExecutor:
             except Exception:  # noqa: BLE001 -- telemetry failure should degrade safely
                 continue
         return None
+
+    @staticmethod
+    def _finite_float(value) -> float | None:
+        """``value`` as a finite float, else ``None`` (never a silent 0.0)."""
+        if value is None or isinstance(value, bool) or isinstance(value, str):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    @classmethod
+    def _non_negative_int(cls, value) -> int | None:
+        """``value`` as a non-negative integral int, else ``None`` (unknown)."""
+        if isinstance(value, bool) or isinstance(value, str):
+            return None
+        number = cls._finite_float(value)
+        if number is None or number < 0 or number != int(number):
+            return None
+        return int(number)
 
     def _append_timestamp(self, out: list[datetime], value) -> None:
         ts = self._coerce_timestamp(value)
@@ -473,7 +1130,19 @@ class TacticalExecutor:
         risk_decision: object,
         now: datetime,
     ) -> OrderIntent | None:
-        """Process one symbol toward its allocation target inside risk rules."""
+        """Process one symbol toward its allocation target inside risk rules.
+
+        Entry gating order (see the module docstring): horizon -> allocation
+        freshness -> horizon-scaled edge hurdle -> known risk telemetry -> price
+        freshness. Every refusal prints an explicit ``[executor] skip ...``
+        reason; passing the edge hurdle always prints BOTH numbers (I6).
+
+        Reductions/exits skip gates 1-4 entirely (``increases_exposure`` is only
+        true when the target raises ABSOLUTE exposure -- opening/adding to a long
+        or a short, or flipping sides -- so covering a short or trimming a long
+        is treated as the reduction it is). They still need a fresh price: an
+        order is never priced off a stale close (I4).
+        """
         target = allocation.get(symbol) if allocation is not None else None
         if target is None:
             target_weight = 0.0
@@ -487,27 +1156,23 @@ class TacticalExecutor:
         snapshot = self.portfolio_manager.snapshot()
         current_weight = snapshot.weight(symbol)
 
-        # Cost-aware entry gate: an exposure INCREASE must clear both a hard
-        # edge floor and the estimated round-trip cost. A missing or non-finite
-        # expected return fails closed -- never size up blindly. Reductions
-        # and exits are never gated; getting safer is always worth the trip.
         desired_delta_weight = target_weight - current_weight
-        if desired_delta_weight > _EPS:
-            raw_expected = getattr(target, "expected_return", None)
-            try:
-                mu_bps = float(raw_expected) * 10000.0 if raw_expected is not None else float("nan")
-            except (TypeError, ValueError):
-                mu_bps = float("nan")
-            required_edge_bps = max(
-                float(config.MIN_TRADE_EDGE_BPS),
-                float(config.ESTIMATED_ROUND_TRIP_COST_BPS),
-            )
-            if not math.isfinite(mu_bps) or mu_bps < required_edge_bps:
-                reason = "no edge estimate" if not math.isfinite(mu_bps) else (
-                    f"edge {mu_bps:.1f}bps < required {required_edge_bps:.1f}bps"
-                )
-                print(f"[executor] skip entry {symbol}: {reason}.")
-                return None
+        # An ENTRY is any order that raises ABSOLUTE exposure: opening/adding to
+        # a long, opening/adding to a SHORT, or flipping sides. Deriving this
+        # from the signed delta alone let every short-side increase (a delta
+        # < 0 that grows |exposure|) skip the horizon/edge gate entirely.
+        increases_exposure = (
+            abs(target_weight) > abs(current_weight) + _EPS
+            or current_weight * target_weight < -_EPS
+        )
+        if increases_exposure and not self._entry_gates_pass(
+            symbol=symbol,
+            target=target,
+            allocation=allocation,
+            now=now,
+            desired_delta_weight=desired_delta_weight,
+        ):
+            return None
 
         intraday = self.feature_store.build_intraday_snapshot(
             symbols=[symbol],
@@ -515,8 +1180,34 @@ class TacticalExecutor:
             lookback_minutes=config.INTRADAY_LOOKBACK_MINUTES,
         )
         if symbol not in intraday.frame.index:
+            print(f"[executor] skip {symbol}: no intraday snapshot row")
             return None
         features = intraday.frame.loc[symbol]
+
+        latest_price, price_source, price_age = self._resolve_order_price(
+            symbol=symbol, features=features, as_of=now
+        )
+        max_price_age = float(getattr(config, "MAX_DATA_STALENESS_SECONDS", 900))
+        self._last_price_telemetry[symbol] = {
+            "as_of": self._to_utc(now).isoformat(),
+            "price": latest_price,
+            "price_source": price_source,
+            "price_age_seconds": price_age,
+            "max_price_age_seconds": max_price_age,
+            "stale": price_age is None or price_age > max_price_age,
+        }
+        if latest_price is None or price_age is None or price_age > max_price_age:
+            age_text = "unknown" if price_age is None else f"{price_age:.0f}"
+            print(
+                f"[executor] skip {symbol}: stale_price "
+                f"(price_age_seconds={age_text}, "
+                f"price_source={price_source}, max={max_price_age:.0f}s)"
+            )
+            return None
+        print(
+            f"[executor] price {symbol}: source={price_source} "
+            f"price_age_seconds={price_age:.0f} last_price={latest_price:.6g}"
+        )
         signal = compute_tactical_signal(symbol=symbol, intraday_features=features)
 
         if current_weight < min_weight or current_weight > max_weight:
@@ -548,7 +1239,6 @@ class TacticalExecutor:
         if abs(allowed_delta) < config.MINIMUM_TRADE_WEIGHT:
             return None
 
-        latest_price = float(features.get("last_price", float("nan")))
         intent = convert_weight_delta_to_order_intent(
             symbol=symbol,
             delta_weight=allowed_delta,
@@ -572,6 +1262,186 @@ class TacticalExecutor:
         if allowed_delta > _EPS:
             self._last_increase_ts[symbol] = now
         return intent
+
+    # -- entry gates (SPEC-W1-08 horizon/as_of/edge, SPEC-W1-10 telemetry) ---
+
+    def _entry_gates_pass(
+        self,
+        *,
+        symbol: str,
+        target: object,
+        allocation: AllocationMatrix | None,
+        now: datetime,
+        desired_delta_weight: float = 0.0,
+    ) -> bool:
+        """Horizon + allocation-freshness + edge-hurdle + telemetry gate.
+
+        Returns False (and prints the exact refusal reason) for any missing,
+        invalid or stale input: an entry must be justified, never assumed.
+        Reductions toward zero never call this.
+
+        The edge is DIRECTIONAL: a short increase (``desired_delta_weight < 0``)
+        profits when the price falls, so its expected return is negated before
+        being compared to the hurdle. Without that, a model that expects a loss
+        could justify opening a short with a *negative* edge.
+        """
+        horizon = getattr(target, "horizon_days", None) if target is not None else None
+        if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+            print(f"[executor] skip entry {symbol}: missing/invalid horizon_days")
+            return False
+
+        now_utc = self._to_utc(now)
+        alloc_as_of = self._coerce_timestamp(
+            getattr(target, "as_of", None) if target is not None else None
+        ) or self._coerce_timestamp(getattr(allocation, "as_of", None))
+        if alloc_as_of is None:
+            print(f"[executor] skip entry {symbol}: missing allocation as_of")
+            return False
+        alloc_age = (now_utc - alloc_as_of).total_seconds()
+        if alloc_age > float(config.ALLOCATION_STALE_SECONDS):
+            print(
+                f"[executor] skip entry {symbol}: stale allocation as_of "
+                f"(age_seconds={alloc_age:.0f} > "
+                f"{float(config.ALLOCATION_STALE_SECONDS):.0f})"
+            )
+            return False
+
+        raw_expected = (
+            getattr(target, "expected_return", None) if target is not None else None
+        )
+        # A short increase is profitable when the price FALLS, so its edge is
+        # the negated expected return; a long increase uses it as-is.
+        direction = -1.0 if desired_delta_weight < 0 else 1.0
+        side_text = "short" if direction < 0 else "long"
+        try:
+            expected_edge_bps = direction * _expected_edge_bps(raw_expected, horizon)
+        except (TypeError, ValueError):
+            expected_edge_bps = float("nan")
+        required_edge_bps = _edge_hurdle_bps(horizon)
+        if not math.isfinite(expected_edge_bps) or expected_edge_bps < required_edge_bps:
+            print(
+                f"[executor] skip entry {symbol}: edge gate "
+                f"expected_edge_bps={expected_edge_bps:.1f} "
+                f"required_edge_bps={required_edge_bps:.1f} "
+                f"horizon_days={horizon} direction={side_text}"
+            )
+            return False
+        print(
+            f"[executor] edge gate PASS {symbol}: "
+            f"expected_edge_bps={expected_edge_bps:.1f} "
+            f"required_edge_bps={required_edge_bps:.1f} "
+            f"horizon_days={horizon} direction={side_text}"
+        )
+
+        # Unknown risk telemetry can never look healthy (SPEC-W1-10 I5).
+        if self._last_open_order_count < 0:
+            print(
+                f"[executor] skip entry {symbol}: open order count unknown "
+                "(limit_reached)"
+            )
+            return False
+        if self._last_rolling_pnl_missing:
+            print(f"[executor] skip entry {symbol}: rolling 24h PnL unknown")
+            return False
+        if not self._last_rolling_window_complete:
+            print(f"[executor] skip entry {symbol}: rolling 24h window incomplete")
+            return False
+        return True
+
+    # -- order price resolution + freshness (SPEC-W1-08 I4) ------------------
+
+    def _resolve_order_price(
+        self, *, symbol: str, features, as_of: datetime
+    ) -> tuple[float | None, str | None, float | None]:
+        """Resolve ``(price, source, age_seconds)`` for an order.
+
+        Preference order:
+          1. the intraday snapshot's ``last_price`` (``intraday_close``),
+             whose age comes from ``price_age_seconds`` /
+             ``last_price_available_at``, else from the freshest timestamped
+             ``close`` record for the symbol;
+          2. only when that price is NaN, the freshest daily ``close`` record in
+             the point-in-time feature store (``daily_close``) -- accepted only
+             if it is within ``MAX_DATA_STALENESS_SECONDS`` of ``as_of``.
+
+        A price that is missing, non-finite, non-positive or too old returns a
+        non-``None`` age so callers can emit the ``stale_price`` telemetry. A
+        price with NO timestamped provenance at all reports ``age=None``
+        (unknown) rather than an assumed ``0.0``: an unreported age must never
+        look freshly current (I4).
+        """
+        now_utc = self._to_utc(as_of)
+
+        intraday_price = self._finite_float(features.get("last_price", None))
+        if intraday_price is not None and intraday_price > 0.0:
+            return (
+                intraday_price,
+                "intraday_close",
+                self._intraday_price_age(
+                    symbol=symbol, features=features, now_utc=now_utc
+                ),
+            )
+
+        daily = self._daily_close_price(symbol=symbol, now_utc=now_utc)
+        if daily is None:
+            return None, None, None
+        available_at, price = daily
+        age = max(0.0, (now_utc - available_at).total_seconds())
+        # The age is reported even when too stale so telemetry names the real
+        # source the executor rejected; the caller applies the freshness gate.
+        return price, "daily_close", age
+
+    def _intraday_price_age(
+        self, *, symbol: str, features, now_utc: datetime
+    ) -> float | None:
+        """Age of the intraday ``last_price``, or ``None`` when UNKNOWN.
+
+        Freshness provenance must be explicit: ``price_age_seconds`` reported by
+        the store, else the row's ``last_price_available_at``, else the freshest
+        timestamped ``close`` record for the symbol (an intraday bar record is a
+        ``close`` record too, so this is the same bar's own completion stamp).
+
+        When a price is present but NO timestamped provenance exists anywhere,
+        the age is ``None`` -- unknown -- so the caller refuses the order with
+        ``stale_price`` instead of assuming ``0.0`` (which would make an
+        un-dated price look the freshest possible).
+        """
+        reported = self._finite_float(features.get("price_age_seconds", None))
+        if reported is not None:
+            return max(0.0, reported)
+        available_at = self._coerce_timestamp(
+            features.get("last_price_available_at", None)
+        )
+        if available_at is not None:
+            return max(0.0, (now_utc - available_at).total_seconds())
+        provenance = self._daily_close_price(symbol=symbol, now_utc=now_utc)
+        if provenance is not None:
+            return max(0.0, (now_utc - provenance[0]).total_seconds())
+        return None
+
+    def _daily_close_price(
+        self, *, symbol: str, now_utc: datetime
+    ) -> tuple[datetime, float] | None:
+        """Freshest known ``close`` record for ``symbol`` (with ``available_at``)."""
+        best: tuple[datetime, float] | None = None
+        records = getattr(self.feature_store, "_by_key", None)
+        if isinstance(records, dict):
+            for record in records.values():
+                if getattr(record, "entity_id", None) != symbol:
+                    continue
+                if getattr(record, "field", None) != "close":
+                    continue
+                available_at = self._coerce_timestamp(
+                    getattr(record, "available_at", None)
+                )
+                if available_at is None or available_at > now_utc:
+                    continue
+                value = self._finite_float(getattr(record, "value", None))
+                if value is None or value <= 0:
+                    continue
+                if best is None or available_at > best[0]:
+                    best = (available_at, value)
+        return best
 
     def apply_risk_state_rules(
         self,

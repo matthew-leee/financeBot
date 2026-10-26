@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import sys
 from datetime import datetime, timezone
 
@@ -65,26 +66,121 @@ def can_open_new_position(
 # Daily loss circuit breaker (rolling 24h)
 # ---------------------------------------------------------------------------
 
+class LegacyStateFileError(RuntimeError):
+    """``config.STATE_PATH`` exists but cannot be trusted (fail closed).
+
+    The legacy rolling-24h breaker anchors its window in ``bot_state.json``. An
+    unreadable/corrupt anchor file used to be swallowed and treated as "no state
+    yet", which silently restarted the loss window from *today's* equity -- i.e.
+    a loss that already happened could never fire the breaker (SPEC-W1-10).
+    Callers must treat this exactly like a tripped breaker, never as a fresh
+    window.
+    """
+
+
+def _atomic_write_json(path: str | os.PathLike[str], payload: dict) -> None:
+    """Durably replace ``path`` with ``payload``: temp + ``fsync`` + ``os.replace``.
+
+    A reader (or a ``kill -9``) therefore sees either the previous complete file
+    or the new complete file, never a truncated one. Raises on any failure, and
+    the temp file is always cleaned up.
+    """
+    target = os.fspath(path)
+    directory = os.path.dirname(target)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _parse_anchor_ts(value: object) -> datetime:
+    """Parse a persisted legacy anchor timestamp; raise ``ValueError`` on doubt."""
+    parsed = datetime.fromisoformat(str(value))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"anchor_ts must be timezone-aware: {value!r}")
+    return parsed
+
+
 def _load_state() -> dict:
-    if os.path.exists(config.STATE_PATH):
+    """Read ``config.STATE_PATH``; never silently degrade a corrupt file.
+
+    Returns ``{}`` only when the file genuinely does not exist (a fresh boot
+    where an anchor is legitimately written for the first time). An existing
+    file that is unreadable, not valid JSON, not a JSON object, or that carries
+    a non-numeric/non-finite ``anchor_equity`` / unparseable ``anchor_ts`` raises
+    :class:`LegacyStateFileError` so the breaker fails closed instead of
+    restarting the loss window from today's equity.
+    """
+    path = config.STATE_PATH
+    if not os.path.exists(path):
+        return {}
+    try:
+        if os.path.isdir(path):
+            raise IsADirectoryError(f"{path} is a directory")
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as exc:  # noqa: BLE001 -- every read failure is corruption
+        raise LegacyStateFileError(
+            f"{path} is unreadable or not valid JSON "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
+    if not isinstance(data, dict):
+        raise LegacyStateFileError(
+            f"{path} must contain a JSON object, got {type(data).__name__}"
+        )
+    raw_anchor = data.get("anchor_equity")
+    if raw_anchor is not None:
         try:
-            with open(config.STATE_PATH, "r", encoding="utf-8") as fh:
-                return json.load(fh)
-        except Exception:  # noqa: BLE001 -- corrupt state should not crash startup
-            pass
-    return {}
+            anchor = float(raw_anchor)
+        except (TypeError, ValueError) as exc:
+            raise LegacyStateFileError(
+                f"{path} has a non-numeric anchor_equity: {raw_anchor!r}"
+            ) from exc
+        if not math.isfinite(anchor):
+            raise LegacyStateFileError(
+                f"{path} has a non-finite anchor_equity: {raw_anchor!r}"
+            )
+    raw_ts = data.get("anchor_ts")
+    if raw_ts is not None:
+        try:
+            _parse_anchor_ts(raw_ts)
+        except (TypeError, ValueError) as exc:
+            raise LegacyStateFileError(
+                f"{path} has an invalid anchor_ts: {raw_ts!r}"
+            ) from exc
+    return data
 
 
 def _save_state(state: dict) -> None:
-    os.makedirs(os.path.dirname(config.STATE_PATH), exist_ok=True)
-    with open(config.STATE_PATH, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2)
+    """Atomically persist the legacy anchor state (temp + fsync + replace).
+
+    Raises on failure: callers must treat an unwritable anchor file as a
+    fail-closed condition rather than an untracked loss window.
+    """
+    _atomic_write_json(config.STATE_PATH, state)
 
 
 def record_equity_anchor(current_equity: float) -> None:
     """
     Store the account equity that anchors the rolling 24h window. Reset the
     anchor whenever the stored one is older than 24h.
+
+    Raises :class:`LegacyStateFileError` when the persisted anchor file exists
+    but is corrupt (the file is left untouched for forensics), and propagates any
+    write failure. Callers must fail closed: an anchor that cannot be read or
+    written means the 24h loss limit cannot be evaluated at all.
     """
     now = datetime.now(timezone.utc)
     state = _load_state()
@@ -92,7 +188,7 @@ def record_equity_anchor(current_equity: float) -> None:
     anchor_ts = state.get("anchor_ts")
     needs_reset = True
     if anchor_ts is not None:
-        age = now - datetime.fromisoformat(anchor_ts)
+        age = now - _parse_anchor_ts(anchor_ts)
         needs_reset = age.total_seconds() >= 24 * 3600
 
     if needs_reset:
@@ -116,20 +212,63 @@ def check_circuit_breaker(
     ``loss_limit`` is an additive override (a NEGATIVE threshold). Omitting it
     preserves the legacy ``config.DAILY_LOSS_LIMIT`` behavior exactly. The
     hardened live loop passes a dynamically resolved, anchor-relative threshold.
+
+    A corrupt/unreadable anchor file is NOT a fresh window: the trip is
+    persisted (so the next boot stays quarantined) and the process exits.
     """
-    record_equity_anchor(current_equity)
-    state = _load_state()
+    limit = config.DAILY_LOSS_LIMIT if loss_limit is None else float(loss_limit)
+    try:
+        record_equity_anchor(current_equity)
+        state = _load_state()
+    except (LegacyStateFileError, OSError, ValueError, TypeError) as exc:
+        print(
+            f"[CIRCUIT BREAKER] legacy anchor state at {config.STATE_PATH} cannot "
+            f"be trusted ({exc}). The rolling 24h loss limit cannot be evaluated, "
+            f"so this is treated as a breach. Shutting down."
+        )
+        try:
+            breaker = persist_breaker_trip(
+                pnl=None,
+                limit=limit,
+                trip_reason=f"legacy anchor state unreadable/corrupt: {exc}",
+            )
+            print(
+                f"[risk] breaker trip #{breaker.get('trip_count')} persisted "
+                f"(quarantine_until={breaker.get('quarantine_until')}, "
+                f"profile -> {breaker.get('step_down_profile')})."
+            )
+        except Exception as trip_exc:  # noqa: BLE001 -- never block the stop order
+            print(
+                f"[CIRCUIT BREAKER] WARNING: breaker trip state NOT persisted "
+                f"({trip_exc}); quarantine cannot be guaranteed for the next boot."
+            )
+        sys.exit(1)
+
     anchor_equity = state.get("anchor_equity")
     if anchor_equity is None:
         return
 
-    limit = config.DAILY_LOSS_LIMIT if loss_limit is None else float(loss_limit)
     pnl = float(current_equity) - float(anchor_equity)
     if pnl <= limit:
         print(
             f"[CIRCUIT BREAKER] 24h PnL {pnl:.2f} <= limit "
             f"{limit:.2f}. Shutting down."
         )
+        # SPEC-W1-14 / invariant I1: the trip is DURABLE before the process dies.
+        # Without this the deploy unit's ``Restart=on-failure`` re-arms the same
+        # profile on every boot and the account re-trips in a loop.
+        try:
+            breaker = persist_breaker_trip(pnl=pnl, limit=limit)
+            print(
+                f"[risk] breaker trip #{breaker.get('trip_count')} persisted "
+                f"(quarantine_until={breaker.get('quarantine_until')}, "
+                f"profile -> {breaker.get('step_down_profile')})."
+            )
+        except Exception as exc:  # noqa: BLE001 -- never block the stop order
+            print(
+                f"[CIRCUIT BREAKER] WARNING: breaker trip state NOT persisted "
+                f"({exc}); quarantine cannot be guaranteed for the next boot."
+            )
         sys.exit(1)
 
 
@@ -184,6 +323,10 @@ class RiskLimits:
     max_data_staleness_seconds: int
     max_reconciliation_qty_diff: float
     cooldown: timedelta
+    # NEGATIVE rolling-24h loss threshold. Defaulted so every existing caller
+    # keeps working while the dual risk machine still evaluates the same hard
+    # daily loss limit the legacy breaker uses (SPEC-W1-10).
+    daily_loss_limit: float = config.DAILY_LOSS_LIMIT
 
     @classmethod
     def from_config(cls) -> "RiskLimits":
@@ -199,6 +342,7 @@ class RiskLimits:
             max_data_staleness_seconds=config.MAX_DATA_STALENESS_SECONDS,
             max_reconciliation_qty_diff=config.MAX_RECONCILIATION_QTY_DIFF,
             cooldown=timedelta(seconds=config.RISK_COOLDOWN_SECONDS),
+            daily_loss_limit=config.DAILY_LOSS_LIMIT,
         )
 
 
@@ -209,7 +353,9 @@ class RiskMetrics:
     as_of: datetime
     equity: float
     high_watermark_equity: float
-    rolling_24h_pnl: float
+    # ``None`` means "unknown" (no equity history yet) and fails closed: an
+    # unknown rolling PnL can never be evaluated as a healthy NORMAL state.
+    rolling_24h_pnl: float | None
     drawdown: float
     gross_exposure: float
     net_exposure: float
@@ -221,6 +367,10 @@ class RiskMetrics:
     model_artifacts_valid: bool
     broker_available: bool
     positions_open: bool = False
+    # False == the 24h anchor is younger than 24h, i.e. the window is partial.
+    # A partial window must still be evaluated (deny new entries) instead of
+    # being silently treated as a complete, healthy window.
+    rolling_window_complete: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -241,59 +391,1301 @@ def _severity_index(state: RiskState) -> int:
     return _SEVERITY.index(state)
 
 
+# Additive risk-state file schema (SPEC-W1-10 / SPEC-W1-14).
+RISK_STATE_SCHEMA_VERSION = 2
+
+
+class RiskStateFileError(RuntimeError):
+    """The persisted risk-state file exists but cannot be trusted.
+
+    Raised only by :func:`load_risk_state_file`; callers must treat it exactly
+    like a corrupt file (``KILL_PROCESS``), never as "no state yet".
+    """
+
+
+def _parse_state_datetime(value: object, field: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} is not an ISO-8601 timestamp: {value!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{field} must be timezone-aware: {value!r}")
+    return parsed
+
+
+def _validate_risk_state_payload(data: object) -> dict:
+    """Validate a decoded risk-state payload; raise on anything suspicious.
+
+    Every rejection reason is surfaced to the operator by the caller, and every
+    rejection maps to ``KILL_PROCESS`` (invariant I1: corrupt risk state is
+    never mapped to NORMAL/FREEZE/REDUCE).
+    """
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"risk state must be a JSON object, got {type(data).__name__}"
+        )
+
+    # SPEC-W1-10: ``state`` is REQUIRED. Defaulting a missing key to NORMAL let
+    # an empty ``{}`` (a truncated/foreign/attacker-written file) read as a
+    # healthy trading state, i.e. fail OPEN. An absent/!str state is corruption.
+    if "state" not in data:
+        raise ValueError("missing required 'state' key")
+    raw_state = data["state"]
+    if not isinstance(raw_state, str):
+        raise ValueError(
+            f"risk state must be a string, got {type(raw_state).__name__}"
+        )
+    try:
+        state = RiskState(raw_state)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"unknown risk state {raw_state!r}") from exc
+
+    raw_hwm = data.get("high_watermark_equity")
+    high_watermark: float | None = None
+    if raw_hwm is not None:
+        try:
+            high_watermark = float(raw_hwm)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"high_watermark_equity is not a number: {raw_hwm!r}") from exc
+        if not math.isfinite(high_watermark) or high_watermark < 0:
+            raise ValueError(f"high_watermark_equity is invalid: {raw_hwm!r}")
+
+    raw_ts = data.get("last_change_ts")
+    last_change_ts = _parse_state_datetime(raw_ts, "last_change_ts") if raw_ts else None
+
+    equity_anchor = data.get("equity_anchor")
+    if equity_anchor is not None and not isinstance(equity_anchor, dict):
+        raise ValueError("equity_anchor must be a JSON object")
+
+    breaker = data.get("breaker")
+    if breaker is not None:
+        if not isinstance(breaker, dict):
+            raise ValueError("breaker must be a JSON object")
+        raw_count = breaker.get("trip_count")
+        if raw_count is not None:
+            # bool is an int subclass in Python: ``True`` is not a trip count.
+            if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+                raise ValueError(f"breaker.trip_count is not an integer: {raw_count!r}")
+            if raw_count < 0:
+                raise ValueError(f"breaker.trip_count is negative: {raw_count!r}")
+        for field in (
+            "tripped_at",
+            "quarantine_until",
+            "last_trip_window_start",
+            "cleared_at",
+        ):
+            raw_ts = breaker.get(field)
+            if raw_ts is not None:
+                # An unparseable timestamp would silently disable the quarantine
+                # ladder, so it is treated as corruption (fail closed, SPEC-W1-14).
+                _parse_state_datetime(raw_ts, f"breaker.{field}")
+        for field in ("last_pnl", "last_limit"):
+            raw_number = breaker.get(field)
+            if raw_number is None:
+                continue
+            try:
+                number = float(raw_number)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"breaker.{field} is not a number: {raw_number!r}") from exc
+            if not math.isfinite(number):
+                raise ValueError(f"breaker.{field} is not finite: {raw_number!r}")
+        raw_profile = breaker.get("step_down_profile")
+        if raw_profile is not None and not isinstance(raw_profile, str):
+            raise ValueError(
+                f"breaker.step_down_profile must be a string: {raw_profile!r}"
+            )
+        raw_reason = breaker.get("trip_reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise ValueError(f"breaker.trip_reason must be a string: {raw_reason!r}")
+
+    return {
+        "state": state,
+        "high_watermark_equity": high_watermark,
+        "last_change_ts": last_change_ts,
+        "equity_anchor": dict(equity_anchor) if equity_anchor is not None else None,
+        "breaker": dict(breaker) if breaker is not None else None,
+        "schema_version": data.get("schema_version"),
+    }
+
+
+BREAKER_LATCH_FILENAME = "breaker_state.json"
+# Emergency sentinel written when NEITHER the primary state nor the latch could
+# be written (disk full / read-only filesystem): a restart must not re-arm.
+BREAKER_EMERGENCY_SUFFIX = ".EMERGENCY"
+
+
+def companion_breaker_path(state_path: str | os.PathLike[str] | None = None) -> str:
+    """Resolve the independent breaker-latch path for a risk-state path.
+
+    The shipped layout (``models/risk_state.json``) uses
+    ``config.BREAKER_STATE_PATH`` (``models/breaker_state.json``). When the risk
+    state lives in another directory -- a test/drill temp dir, or an
+    operator-relocated state directory -- the latch keeps the configured
+    basename *beside* it, so a redirected state directory can never write into
+    (or silently lose) the production latch.
+    """
+    configured = str(
+        getattr(config, "BREAKER_STATE_PATH", f"models/{BREAKER_LATCH_FILENAME}")
+    )
+    resolved_state = str(state_path or config.RISK_STATE_PATH)
+    state_dir = os.path.dirname(os.path.abspath(resolved_state))
+    configured_dir = os.path.dirname(os.path.abspath(configured))
+    if state_dir == configured_dir:
+        return configured
+    directory = os.path.dirname(resolved_state)
+    basename = os.path.basename(configured) or BREAKER_LATCH_FILENAME
+    return os.path.join(directory, basename) if directory else basename
+
+
+def emergency_breaker_path(
+    state_path: str | os.PathLike[str] | None = None,
+) -> str:
+    """Path of the emergency sentinel for a risk-state path."""
+    return f"{companion_breaker_path(state_path)}{BREAKER_EMERGENCY_SUFFIX}"
+
+
+def load_risk_state_file(path: str | os.PathLike[str]) -> dict:
+    """Read and validate the persisted risk state; never silently degrade.
+
+    Raises :class:`RiskStateFileError` for a missing file, an unreadable file
+    (permissions, directory), malformed JSON, a non-object payload, an unknown
+    ``state`` enum value, or an invalid/negative/NaN ``high_watermark_equity``.
+    """
+    try:
+        if os.path.isdir(path):
+            raise IsADirectoryError(f"{path} is a directory")
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as exc:  # noqa: BLE001 -- every read failure is corruption
+        raise RiskStateFileError(f"{type(exc).__name__}: {exc}") from exc
+    try:
+        return _validate_risk_state_payload(data)
+    except Exception as exc:  # noqa: BLE001 -- every validation failure is corruption
+        raise RiskStateFileError(str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-14: durable circuit-breaker quarantine ladder
+# ---------------------------------------------------------------------------
+# A trip is not "log and die": it persists the trip, the PnL/limit that fired,
+# an escalating quarantine window and a step-down profile, so the deploy unit's
+# `Restart=on-failure` cannot re-arm a bigger profile on the next boot.
+
+BREAKER_STEP_DOWN_PROFILE = "soak"
+# Profiles that must never be honored while a quarantine is active.
+_QUARANTINE_STEP_DOWN_PROFILES: frozenset[str] = frozenset({"growth_live", "small_live"})
+# Trips at/above this count inside one window need an explicit operator clear.
+BREAKER_OPERATOR_CLEAR_TRIP_COUNT = 3
+# Filesystem timestamps have sub-second granularity; ignore noise-level skew when
+# deciding whether the wall clock actually rolled back (NTP step).
+_CLOCK_TOLERANCE = timedelta(seconds=1)
+
+
+def breaker_cap_seconds() -> int:
+    """Normalised escalation cap / clean-window length in seconds."""
+    cap = getattr(config, "BREAKER_QUARANTINE_MAX_SECONDS", 7 * 24 * 3600)
+    try:
+        cap_f = float(cap)
+    except (TypeError, ValueError):
+        cap_f = float(7 * 24 * 3600)
+    if not math.isfinite(cap_f) or cap_f <= 0:
+        cap_f = float(7 * 24 * 3600)
+    return int(cap_f)
+
+
+def breaker_base_seconds() -> int:
+    """Normalised first-rung quarantine length in seconds (24h by default)."""
+    base = getattr(config, "BREAKER_QUARANTINE_SECONDS", 24 * 3600)
+    try:
+        base_f = float(base)
+    except (TypeError, ValueError):
+        base_f = float(24 * 3600)
+    if not math.isfinite(base_f) or base_f <= 0:
+        base_f = float(24 * 3600)
+    return int(base_f)
+
+
+def breaker_max_seconds() -> int:
+    """The clean-window / escalation cap in seconds (never below the first rung)."""
+    return max(breaker_cap_seconds(), breaker_base_seconds())
+
+
+def breaker_quarantine_seconds(trip_count: int) -> int:
+    """Quarantine length for the Nth consecutive trip (24h, 48h, 96h, ... cap 7d).
+
+        quarantine = min(BASE * MULTIPLIER ** (trip_count - 1), MAX)
+
+    A malformed/invalid config can only ever *lengthen* the quarantine: every
+    fallback below uses the spec floor rather than a shorter window.
+    """
+    try:
+        count = int(trip_count)
+    except (TypeError, ValueError):
+        count = 1
+    if count < 1:
+        count = 1
+
+    base_f = float(breaker_base_seconds())
+    multiplier = getattr(config, "BREAKER_QUARANTINE_MULTIPLIER", 2.0)
+    try:
+        multiplier_f = float(multiplier)
+    except (TypeError, ValueError):
+        multiplier_f = 2.0
+    if not math.isfinite(multiplier_f) or multiplier_f < 1.0:
+        multiplier_f = 1.0
+
+    cap_f = float(breaker_max_seconds())
+    try:
+        seconds = base_f * (multiplier_f ** (count - 1))
+    except OverflowError:
+        # A huge trip_count saturates at the cap instead of crashing a trip.
+        seconds = math.inf
+    if not math.isfinite(seconds):
+        seconds = cap_f
+    return int(min(seconds, cap_f))
+
+
+def _parse_breaker_ts(value: object) -> datetime | None:
+    """Tolerant, UTC-normalised parse of a breaker timestamp (``None`` on doubt)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _breaker_int(value: object, default: int) -> int:
+    try:
+        if isinstance(value, bool):
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _breaker_float(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _iso_or_none(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _merge_two_breakers(a: dict, b: dict) -> dict:
+    """Merge two persisted breaker blocks into the MORE RESTRICTIVE one.
+
+    A lost trip is unforgivable while a stale one is merely inconvenient, so
+    every field resolves conservatively: the higher ``trip_count``, the later
+    ``quarantine_until``/``tripped_at``/window start, and the ``soak`` step-down
+    profile. Nothing here can shorten a quarantine.
+    """
+    count = max(_breaker_int(a.get("trip_count"), 0), _breaker_int(b.get("trip_count"), 0))
+    tripped_a = _parse_breaker_ts(a.get("tripped_at"))
+    tripped_b = _parse_breaker_ts(b.get("tripped_at"))
+    tripped = max(
+        [value for value in (tripped_a, tripped_b) if value is not None], default=None
+    )
+    until_a = _parse_breaker_ts(a.get("quarantine_until"))
+    until_b = _parse_breaker_ts(b.get("quarantine_until"))
+    until = max(
+        [value for value in (until_a, until_b) if value is not None], default=None
+    )
+    window_a = _parse_breaker_ts(a.get("last_trip_window_start"))
+    window_b = _parse_breaker_ts(b.get("last_trip_window_start"))
+    window = max(
+        [value for value in (window_a, window_b) if value is not None], default=None
+    )
+
+    # Forensics (pnl/limit/reason) come from the most recent trip record.
+    if tripped_a is not None and (tripped_b is None or tripped_a >= tripped_b):
+        source, other = a, b
+    elif tripped_b is not None:
+        source, other = b, a
+    else:
+        source, other = (a, b) if count == _breaker_int(a.get("trip_count"), 0) else (b, a)
+
+    profiles = {str(block.get("step_down_profile") or "") for block in (a, b)}
+    if BREAKER_STEP_DOWN_PROFILE in profiles or not source.get("step_down_profile"):
+        profile = BREAKER_STEP_DOWN_PROFILE
+    else:
+        profile = str(source.get("step_down_profile"))
+
+    merged = dict(source)
+    merged.update(
+        {
+            "trip_count": count,
+            "tripped_at": _iso_or_none(tripped) or source.get("tripped_at"),
+            "quarantine_until": (
+                _iso_or_none(until) if until is not None else source.get("quarantine_until")
+            ),
+            "step_down_profile": profile,
+            "last_trip_window_start": (
+                _iso_or_none(window) or source.get("last_trip_window_start")
+            ),
+        }
+    )
+    for field in ("last_pnl", "last_limit", "trip_reason"):
+        if merged.get(field) is None and other.get(field) is not None:
+            merged[field] = other.get(field)
+    # An operator clear only survives when BOTH copies agree that it happened.
+    if _breaker_int(a.get("trip_count"), 0) > 0 or _breaker_int(b.get("trip_count"), 0) > 0:
+        for field in ("cleared_at", "cleared_by", "clear_reason"):
+            merged.pop(field, None)
+    return merged
+
+
+def _most_restrictive_breaker(*blocks: dict | None) -> dict | None:
+    """Combine every persisted copy of the breaker block (primary + latch)."""
+    merged: dict | None = None
+    for block in blocks:
+        if not isinstance(block, dict) or not block:
+            continue
+        merged = dict(block) if merged is None else _merge_two_breakers(merged, block)
+    return merged
+
+
+def _file_mtime_utc(path: str | os.PathLike[str] | None) -> datetime | None:
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    try:
+        return datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _load_operator_clear(
+    clear_path: str | None,
+    *,
+    tripped_at: datetime | None,
+) -> tuple[dict | None, str | None, bool]:
+    """Validate the operator clear file (``config.BREAKER_TRIP_RESET_PATH``).
+
+    Returns ``(payload, rejection_reason, stale)``:
+
+    * ``(None, None, False)`` -- no clear file, nothing requested.
+    * ``(payload, None, False)`` -- a valid clear for the current trip.
+    * ``(None, reason, False)`` -- the file exists but is **invalid**: missing or
+      unparseable ``cleared_at``, a naive timestamp, an empty/non-string
+      ``operator`` or ``reason``. Invalid clears are rejected loudly and never
+      reset the ladder (a refused start is the correct outcome).
+    * ``(None, None, True)`` -- a well-formed clear that predates the latest
+      trip, so it is stale and must be rewritten by the operator.
+    """ 
+    if not clear_path:
+        return None, None, False
+    if not os.path.exists(clear_path):
+        return None, None, False
+    try:
+        with open(clear_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except Exception as exc:  # noqa: BLE001 -- unreadable/malformed => rejected
+        return (
+            None,
+            f"{clear_path} is unreadable or not valid JSON "
+            f"({type(exc).__name__}: {exc})",
+            False,
+        )
+    if not isinstance(payload, dict):
+        return None, f"{clear_path} must contain a JSON object", False
+
+    raw_cleared_at = payload.get("cleared_at")
+    cleared_at = _parse_breaker_ts(raw_cleared_at)
+    if cleared_at is None:
+        return (
+            None,
+            f"{clear_path} has a missing or invalid 'cleared_at' timestamp "
+            f"({raw_cleared_at!r}); it must be an ISO-8601 timestamp with a UTC "
+            f"offset (e.g. {datetime.now(timezone.utc).isoformat()})",
+            False,
+        )
+    for field in ("operator", "reason"):
+        value = payload.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return (
+                None,
+                f"{clear_path} has a missing/empty {field!r} string",
+                False,
+            )
+    if tripped_at is not None and cleared_at < tripped_at:
+        return None, None, True
+    return (
+        {
+            "cleared_at": cleared_at,
+            "operator": payload["operator"].strip(),
+            "reason": payload["reason"].strip(),
+        },
+        None,
+        False,
+    )
+
+
 class RiskStateMachine:
     """Multi-tier risk guardrail engine with graduated states and cooldown."""
 
     def __init__(self, *, limits: RiskLimits, state_path: str | None = None) -> None:
         self.limits = limits
         self.state_path = state_path or config.RISK_STATE_PATH
+        # SPEC-W1-14: independent companion latch + emergency sentinel. The
+        # latch is a second, separately-written copy of the breaker block, so a
+        # failed/corrupt primary write cannot lose the quarantine.
+        self.breaker_state_path = companion_breaker_path(self.state_path)
+        self.emergency_path = f"{self.breaker_state_path}{BREAKER_EMERGENCY_SUFFIX}"
         self.state = RiskState.NORMAL
         self.high_watermark_equity: float | None = None
         self._last_change_ts: datetime | None = None
+        # Additive, durable state blocks (SPEC-W1-10 / SPEC-W1-14).
+        self.equity_anchor: dict | None = None
+        self.breaker: dict | None = None
+        # When True the on-disk file is known-corrupt: it is never overwritten
+        # (forensics preserved) and every evaluation stays KILL_PROCESS.
+        self._state_corrupt: bool = False
+        # The companion latch is corrupt/unreadable: equally fail closed, but the
+        # primary may still be written (a trip repairs the latch).
+        self._latch_corrupt: bool = False
+        self._latch_problem: str | None = None
+        # Emergency sentinel: a trip whose durable writes ALL failed.
+        self._emergency: dict | None = None
+        # Which durable copies the last trip actually landed in (log truth).
+        self._last_trip_targets: list[str] = []
+        # What each durable copy currently says (used to repair a hand-edited /
+        # softer copy back up to KILL_PROCESS while a quarantine is active).
+        self._primary_state_on_disk: RiskState | None = None
+        self._latch_state_on_disk: RiskState | None = None
+        # SPEC-W1-14 / invariant I6: one trip event per process lifetime. Set by
+        # record_breaker_trip(); a real restart re-reads the persisted count and
+        # therefore increments it.
+        self._tripped_in_this_process: bool = False
         self._load()
 
     # -- persistence ---------------------------------------------------------
 
-    def _load(self) -> None:
-        if not self.state_path or not os.path.exists(self.state_path):
-            return
-        try:
-            with open(self.state_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            self.state = RiskState(data.get("state", RiskState.NORMAL.value))
-            hwm = data.get("high_watermark_equity")
-            self.high_watermark_equity = float(hwm) if hwm is not None else None
-            ts = data.get("last_change_ts")
-            self._last_change_ts = datetime.fromisoformat(ts) if ts else None
-        except Exception:  # noqa: BLE001 -- corrupt state -> conservative NORMAL
-            self.state = RiskState.NORMAL
+    def _corrupt(self) -> bool:
+        """True when ANY durable risk artifact is untrustworthy (fail closed)."""
+        return bool(self._state_corrupt or self._latch_corrupt or self._emergency)
 
-    def _save(self) -> None:
-        try:
-            directory = os.path.dirname(self.state_path)
-            if directory:
-                os.makedirs(directory, exist_ok=True)
-            with open(self.state_path, "w", encoding="utf-8") as fh:
-                json.dump(
-                    {
-                        "state": self.state.value,
-                        "high_watermark_equity": self.high_watermark_equity,
-                        "last_change_ts": (
-                            self._last_change_ts.isoformat()
-                            if self._last_change_ts
-                            else None
-                        ),
-                    },
-                    fh,
-                    indent=2,
+    def corruption_reason(self) -> str | None:
+        """Operator-facing description of the untrusted artifact, if any."""
+        if self._emergency is not None:
+            return (
+                f"emergency sentinel {self.emergency_path} present "
+                f"({self._emergency.get('reason') or 'breaker trip not durable'})"
+            )
+        if self._state_corrupt:
+            return f"corrupt risk state at {self.state_path}"
+        if self._latch_corrupt:
+            return f"corrupt breaker latch at {self.breaker_state_path} ({self._latch_problem})"
+        return None
+
+    def _load(self) -> None:
+        self._state_corrupt = False
+        self._latch_corrupt = False
+        self._latch_problem = None
+        self._emergency = None
+        self._primary_state_on_disk = None
+        self._latch_state_on_disk = None
+        self.equity_anchor = None
+        self.breaker = None
+        self.high_watermark_equity = None
+        self._last_change_ts = None
+        self.state = RiskState.NORMAL
+
+        # (0) Emergency sentinel: the last trip could not be persisted at all.
+        # It is never auto-cleared -- only an operator can resolve it.
+        emergency = self._load_emergency()
+        if emergency is not None:
+            self._emergency = emergency
+            self.breaker = _most_restrictive_breaker(emergency.get("breaker"))
+
+        # (1) Primary risk state.
+        primary_state: RiskState | None = None
+        if self.state_path and os.path.exists(self.state_path):
+            try:
+                data = load_risk_state_file(self.state_path)
+            except RiskStateFileError as exc:
+                self._state_corrupt = True
+                print(f"[risk] CORRUPT RISK STATE at {self.state_path}: {exc}")
+            else:
+                primary_state = data["state"]
+                self._primary_state_on_disk = primary_state
+                self.high_watermark_equity = data["high_watermark_equity"]
+                self._last_change_ts = data["last_change_ts"]
+                self.equity_anchor = data["equity_anchor"]
+                self.breaker = _most_restrictive_breaker(self.breaker, data["breaker"])
+
+        # (2) Companion latch: an independent copy of the breaker block that
+        # survives a failed/corrupt primary write (SPEC-W1-14).
+        latch_state: RiskState | None = None
+        if self.breaker_state_path and os.path.exists(self.breaker_state_path):
+            try:
+                latch = load_risk_state_file(self.breaker_state_path)
+            except RiskStateFileError as exc:
+                self._latch_corrupt = True
+                self._latch_problem = str(exc)
+                print(
+                    f"[risk] CORRUPT BREAKER LATCH at {self.breaker_state_path}: {exc}"
                 )
+            else:
+                latch_state = latch["state"]
+                self._latch_state_on_disk = latch_state
+                self.breaker = _most_restrictive_breaker(self.breaker, latch["breaker"])
+                if self.equity_anchor is None:
+                    self.equity_anchor = latch["equity_anchor"]
+                if self.high_watermark_equity is None:
+                    self.high_watermark_equity = latch["high_watermark_equity"]
+                if self._last_change_ts is None:
+                    self._last_change_ts = latch["last_change_ts"]
+
+        if self._corrupt():
+            self.state = RiskState.KILL_PROCESS
+            return
+        # Two copies may disagree after a partial write: the stricter wins.
+        candidates = [
+            value for value in (primary_state, latch_state) if value is not None
+        ]
+        self.state = max(candidates, key=_severity_index) if candidates else RiskState.NORMAL
+
+    def _state_payload(self) -> dict:
+        return {
+            "state": self.state.value,
+            "high_watermark_equity": self.high_watermark_equity,
+            "last_change_ts": (
+                self._last_change_ts.isoformat() if self._last_change_ts else None
+            ),
+            "schema_version": RISK_STATE_SCHEMA_VERSION,
+            "equity_anchor": self.equity_anchor,
+            "breaker": self.breaker,
+        }
+
+    def _save(self) -> bool:
+        """Atomically persist risk state: temp file + fsync + os.replace.
+
+        A single ``os.replace`` on the same filesystem means a reader (or a
+        ``kill -9``) sees either the previous complete file or the new complete
+        file, never a truncated one (invariant I6).  While the file is known to
+        be corrupt it is left untouched so the failure stays inspectable.
+
+        Returns ``True`` when the file was replaced. Persistence is best-effort
+        here: a failed *routine* save must not crash the trading loop, but a
+        circuit-breaker trip uses :meth:`_persist_trip` instead, which raises.
+        """
+        if self._state_corrupt:
+            print(
+                f"[risk] WARNING: refusing to overwrite corrupt risk state at "
+                f"{self.state_path}; resolve KILL_PROCESS and reset the file "
+                f"manually (forensics preserved)."
+            )
+            return False
+        payload = self._state_payload()
+        written = True
+        try:
+            self._atomic_write(payload)
         except Exception as exc:  # noqa: BLE001 -- persistence must not crash run
             print(f"[risk] Failed to persist risk state: {exc}")
+            written = False
+        if written:
+            self._primary_state_on_disk = self.state
+        # SPEC-W1-14: keep the companion latch in step (and still write it when
+        # the primary failed) so a restart can never read a trip-free state.
+        if self._mirror_latch(payload):
+            self._latch_state_on_disk = self.state
+        return written
+
+    def _mirror_latch(self, payload: dict) -> bool:
+        """Mirror ``payload`` to the companion breaker latch (best effort).
+
+        Only written when a breaker block exists (or a latch is already on disk):
+        a state file with no trip has nothing that needs the fallback copy, so a
+        routine evaluation that carries no quarantine information does not pay an
+        extra ``fsync``. A corrupt latch is preserved for forensics and then
+        repaired, because the trip is authoritative (invariant I1).
+        """
+        if not self.breaker_state_path:
+            return False
+        if payload.get("breaker") is None and not os.path.exists(self.breaker_state_path):
+            return False
+        if self._latch_corrupt and os.path.exists(self.breaker_state_path):
+            self._preserve_corrupt(self.breaker_state_path)
+        try:
+            self._atomic_write(payload, path=self.breaker_state_path)
+        except Exception as exc:  # noqa: BLE001 -- primary already attempted
+            print(
+                f"[risk] WARNING: could not mirror the breaker latch to "
+                f"{self.breaker_state_path}: {exc}"
+            )
+            return False
+        self._latch_corrupt = False
+        self._latch_problem = None
+        return True
+
+    def _preserve_corrupt(self, path: str) -> None:
+        """Copy a corrupt artifact aside so the trip can overwrite it safely."""
+        backup = (
+            f"{path}.corrupt."
+            f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}."
+            f"{os.getpid()}"
+        )
+        try:
+            shutil.copy2(path, backup)
+            print(
+                f"[risk] preserved corrupt risk artifact at {backup} before "
+                f"recording the breaker trip (forensics kept)."
+            )
+        except OSError as exc:
+            print(
+                f"[risk] WARNING: could not preserve the corrupt risk artifact "
+                f"at {path} before recording the breaker trip: {exc}"
+            )
+
+    def _atomic_write(self, payload: dict, *, path: str | None = None) -> None:
+        """Write ``payload`` durably via temp file + ``fsync`` + ``os.replace``.
+
+        Raises on any failure (the temp file is always cleaned up), so callers
+        that MUST be durable can tell the difference between "written" and
+        "silently dropped". ``path`` defaults to the primary risk state and is
+        overridden for the companion breaker latch.
+        """
+        _atomic_write_json(path or self.state_path, payload)
+
+    # -- circuit-breaker quarantine (SPEC-W1-14) -----------------------------
+
+    def _load_emergency(self) -> dict | None:
+        """Load the emergency sentinel written when no trip write succeeded."""
+        path = self.emergency_path
+        if not path or not os.path.exists(path):
+            return None
+        payload: object = {}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except Exception as exc:  # noqa: BLE001 -- an unreadable sentinel is still a halt
+            print(
+                f"[risk] EMERGENCY SENTINEL at {path} is unreadable ({exc}); "
+                f"failing closed to KILL_PROCESS with a quarantine."
+            )
+        written_at = None
+        reason = None
+        breaker = None
+        if isinstance(payload, dict):
+            written_at = payload.get("written_at")
+            reason = payload.get("reason")
+            raw_breaker = payload.get("breaker")
+            if isinstance(raw_breaker, dict) and raw_breaker:
+                breaker = raw_breaker
+        if breaker is None:
+            stamp = (
+                written_at
+                if _parse_breaker_ts(written_at) is not None
+                else datetime.now(timezone.utc).isoformat()
+            )
+            breaker = {
+                "tripped_at": stamp,
+                "trip_count": 1,
+                "last_pnl": None,
+                "last_limit": None,
+                "quarantine_until": None,
+                "step_down_profile": BREAKER_STEP_DOWN_PROFILE,
+                "last_trip_window_start": stamp,
+                "trip_reason": "emergency sentinel: breaker trip could not be persisted",
+            }
+        print(
+            f"[risk] EMERGENCY SENTINEL present at {path}: the last breaker trip "
+            f"could not be persisted. Staying in KILL_PROCESS -- resolve the disk/"
+            f"filesystem problem, preserve evidence, then remove {path}."
+        )
+        return {"written_at": written_at, "reason": reason, "breaker": dict(breaker)}
+
+    def _write_emergency_sentinel(self, reason: str) -> None:
+        """Last-resort durable halt when neither the primary nor the latch wrote.
+
+        Deliberately NOT an ``os.replace`` (that may be the broken operation): a
+        plain, fsync'd write of a sentinel that every subsequent boot reads as
+        ``KILL_PROCESS`` + quarantine, so a clean unquarantined re-arm is
+        impossible even when the atomic write path is broken.
+        """
+        now = datetime.now(timezone.utc)
+        breaker = dict(self.breaker or {})
+        if not breaker:
+            breaker = {
+                "tripped_at": now.isoformat(),
+                "trip_count": 1,
+                "last_pnl": None,
+                "last_limit": None,
+                "quarantine_until": (
+                    now + timedelta(seconds=breaker_quarantine_seconds(1))
+                ).isoformat(),
+                "step_down_profile": BREAKER_STEP_DOWN_PROFILE,
+                "last_trip_window_start": now.isoformat(),
+            }
+        breaker = dict(breaker)
+        breaker["trip_reason"] = f"emergency sentinel: {reason}"[:2000]
+        payload = {
+            "state": RiskState.KILL_PROCESS.value,
+            "schema_version": RISK_STATE_SCHEMA_VERSION,
+            "emergency": True,
+            "written_at": now.isoformat(),
+            "reason": str(reason)[:2000],
+            "breaker": breaker,
+        }
+        path = self.emergency_path
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception as exc:  # noqa: BLE001 -- nothing left to try
+            print(
+                f"[risk] EMERGENCY: the breaker trip is NOT durable and the "
+                f"emergency sentinel {path} could not be written ({exc}). HALT "
+                f"and investigate before any restart."
+            )
+            return
+        print(
+            f"[risk] EMERGENCY: the breaker trip could not be persisted to either "
+            f"risk-state file; wrote {path} so a restart stays KILL_PROCESS. "
+            f"Resolve the disk/filesystem problem and remove the sentinel "
+            f"deliberately."
+        )
+
+    def record_breaker_trip(
+        self,
+        *,
+        now: datetime,
+        pnl: float | None,
+        limit: float | None,
+        step_down_profile: str = BREAKER_STEP_DOWN_PROFILE,
+        trip_reason: str | None = None,
+    ) -> dict:
+        """Durably record a circuit-breaker trip; the caller exits afterwards.
+
+        Trip ladder (invariant I3)::
+
+            quarantine = min(BASE * MULTIPLIER ** (trip_count - 1), MAX)
+
+        so trip 1 -> 24h, trip 2 -> 48h, trip 3 -> 96h, ... capped at 7 days.
+        ``trip_count`` is only reset by a valid operator clear file
+        (``config.BREAKER_TRIP_RESET_PATH``) or a full
+        ``BREAKER_QUARANTINE_MAX_SECONDS`` clean window.
+
+        Idempotency (I6): a second call on the same instance is the *same* trip
+        event and must not inflate the ladder; a real restart re-reads the
+        persisted count and increments it. Sequential trips across restarts
+        therefore produce 1, 2, 3, ... exactly once each.
+
+        The trip (with the PnL and limit that fired, invariant I5) is written
+        with ``fsync`` + ``os.replace`` to BOTH the primary risk state and the
+        independent companion latch BEFORE returning (I1), so ``kill -9`` -- or a
+        failing primary ``os.replace`` -- right after this call cannot lose it.
+        A corrupt artifact is copied aside (``<path>.corrupt.<utc-ts>``) first:
+        the trip is authoritative, but the forensics stay inspectable.
+
+        ``pnl``/``limit`` may be ``None`` for a trip that was triggered by an
+        unreadable anchor state rather than by a numeric breach (nothing is
+        fabricated into the forensics).``trip_reason`` records why.
+        """
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("record_breaker_trip(now=...) must be timezone-aware")
+        now = now.astimezone(timezone.utc)
+        pnl_value = self._finite_or_none(pnl, "pnl")
+        limit_value = self._finite_or_none(limit, "limit")
+
+        if self._tripped_in_this_process:
+            # Same trip event, observed twice in one process (e.g. a monkeypatched
+            # sys.exit in tests, or a second call site): never double count.
+            print(
+                "[risk] breaker trip already recorded in this process; "
+                "not incrementing trip_count again."
+            )
+            return dict(self.breaker or {})
+
+        previous = dict(self.breaker or {})
+        previous_count = _breaker_int(previous.get("trip_count"), 0)
+        previous_tripped_at = _parse_breaker_ts(previous.get("tripped_at"))
+        window_start = _parse_breaker_ts(previous.get("last_trip_window_start"))
+
+        reset_window = previous_tripped_at is None or previous_count <= 0
+        if not reset_window:
+            # I3: a full clean window resets the ladder back to the first rung.
+            age = (now - previous_tripped_at).total_seconds()
+            if age > breaker_max_seconds():
+                reset_window = True
+                print(
+                    f"[risk] breaker ladder reset: previous trip at "
+                    f"{previous_tripped_at.isoformat()} is older than the "
+                    f"{breaker_max_seconds()}s clean window."
+                )
+        if reset_window:
+            previous_count = 0
+            window_start = now
+        if window_start is None:
+            window_start = now
+
+        trip_count = previous_count + 1
+        quarantine_seconds = breaker_quarantine_seconds(trip_count)
+        breaker = {
+            "tripped_at": now.isoformat(),
+            "trip_count": trip_count,
+            "last_pnl": pnl_value,
+            "last_limit": limit_value,
+            "quarantine_until": (
+                now + timedelta(seconds=quarantine_seconds)
+            ).isoformat(),
+            "step_down_profile": str(step_down_profile or BREAKER_STEP_DOWN_PROFILE),
+            "last_trip_window_start": window_start.isoformat(),
+        }
+        if trip_reason:
+            breaker["trip_reason"] = str(trip_reason)
+
+        self.breaker = breaker
+        self.state = RiskState.KILL_PROCESS
+        self._last_change_ts = now
+        self._tripped_in_this_process = True
+        self._persist_trip()
+
+        pnl_text = "n/a" if pnl_value is None else f"{pnl_value:.2f}"
+        limit_text = "n/a" if limit_value is None else f"{limit_value:.2f}"
+        targets = self._last_trip_targets or [self.state_path, self.breaker_state_path]
+        if len(targets) == 1:
+            target_text = f"{targets[0]} ONLY (the other copy could not be written)"
+        else:
+            target_text = " and ".join(targets)
+        print(
+            f"[risk] breaker trip #{trip_count} persisted to {target_text}: "
+            f"pnl={pnl_text} limit={limit_text} "
+            f"quarantine={quarantine_seconds}s "
+            f"until={breaker['quarantine_until']} profile -> "
+            f"{breaker['step_down_profile']}"
+            + (f" ({breaker['trip_reason']})" if breaker.get("trip_reason") else "")
+        )
+        return dict(breaker)
+
+    @staticmethod
+    def _finite_or_none(value: object, field: str) -> float | None:
+        """Validate an optional forensic number (``None`` == not evaluable)."""
+        if value is None:
+            return None
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"record_breaker_trip needs a numeric {field} or None, got {value!r}"
+            ) from exc
+        if not math.isfinite(number):
+            raise ValueError(
+                f"record_breaker_trip needs a finite {field}, got {value!r}"
+            )
+        return number
+
+    def _persist_trip(self) -> None:
+        """Persist a trip durably to BOTH the primary state and the latch.
+
+        Order: the independent latch is written FIRST, so a ``kill -9`` or a
+        failing primary ``os.replace`` still leaves the trip on disk; the primary
+        follows, and readers prefer it. Raises :class:`RuntimeError` only when
+        NEITHER copy could be written -- in that case an emergency sentinel is
+        written as well, so a restart cannot re-arm with a clean slate and the
+        caller must surface the failure loudly before exiting.
+        """
+        if self._state_corrupt and self.state_path and os.path.exists(self.state_path):
+            self._preserve_corrupt(self.state_path)
+        if self._latch_corrupt and os.path.exists(self.breaker_state_path):
+            self._preserve_corrupt(self.breaker_state_path)
+
+        payload = self._state_payload()
+        errors: list[str] = []
+
+        latch_written = False
+        try:
+            self._atomic_write(payload, path=self.breaker_state_path)
+            latch_written = True
+            self._latch_corrupt = False
+            self._latch_problem = None
+        except Exception as exc:  # noqa: BLE001 -- the primary write is still attempted
+            errors.append(f"latch {self.breaker_state_path}: {exc}")
+            print(
+                f"[risk] WARNING: could not persist the breaker trip to the "
+                f"latch {self.breaker_state_path}: {exc}"
+            )
+
+        primary_written = False
+        try:
+            self._atomic_write(payload)
+            primary_written = True
+        except Exception as exc:  # noqa: BLE001 -- surfaced below when nothing wrote
+            errors.append(f"primary {self.state_path}: {exc}")
+            print(
+                f"[risk] WARNING: could not persist the breaker trip to "
+                f"{self.state_path}: {exc}"
+            )
+
+        if latch_written:
+            self._latch_state_on_disk = self.state
+        if primary_written:
+            self._primary_state_on_disk = self.state
+        if primary_written or latch_written:
+            # Recorded so the caller's success line names only the copies that
+            # really landed (a failed primary must not be reported as written).
+            self._last_trip_targets = [
+                path
+                for path, wrote in (
+                    (self.state_path, primary_written),
+                    (self.breaker_state_path, latch_written),
+                )
+                if wrote
+            ]
+            return
+
+        detail = "; ".join(errors)
+        self._write_emergency_sentinel(detail)
+        raise RuntimeError(
+            f"failed to durably persist the breaker trip to {self.state_path} "
+            f"or {self.breaker_state_path}: {detail}"
+        )
+
+    def breaker_status(
+        self,
+        now: datetime | None = None,
+        *,
+        clear_path: str | None = None,
+    ) -> dict:
+        """Evaluate the durable breaker quarantine at ``now``.
+
+        Side effects are limited to *safety-positive* persisted transitions:
+
+        * a quarantined boot whose state is softer than ``KILL_PROCESS`` is
+          escalated to ``KILL_PROCESS`` and persisted;
+        * quarantine expiry steps ``KILL_PROCESS`` down to
+          ``FREEZE_NEW_ENTRIES`` (never ``NORMAL``) and persists;
+        * a full clean window resets the ladder (trip_count 0) and persists;
+        * a valid operator clear file resets the ladder/quarantine, sets
+          ``FREEZE_NEW_ENTRIES`` (never ``NORMAL``) and persists.
+
+        Returned keys: ``state``, ``kill_process``, ``quarantined``,
+        ``quarantine_until``, ``quarantine_seconds``, ``trip_count``,
+        ``tripped_at``, ``last_pnl``, ``last_limit``, ``step_down_profile``,
+        ``last_trip_window_start``, ``requires_operator_clear``, ``cleared``,
+        ``clear_path``, ``clear_rejection``, ``clear_stale``, ``clock_rollback``,
+        ``effective_trip_reference``, ``trip_reason``, ``corrupt``,
+        ``corruption_reason``, ``breaker_state_path`` and ``emergency``.
+
+        The status is the MORE RESTRICTIVE merge of the primary risk state and
+        the independent companion latch (SPEC-W1-14): a trip recorded in only one
+        of the two files is still a trip. A corrupt/unreadable copy of either
+        fails closed (``KILL_PROCESS``, an operator clear cannot be applied by a
+        file the machine cannot trust).
+
+        Wall-clock rollback (an NTP step backwards) never shortens a quarantine:
+        the scheduled duration is always measured from the LATER of the persisted
+        trip time and the risk-state files' mtimes, and never below the persisted
+        ``quarantine_until``.
+        """
+        current = now or datetime.now(timezone.utc)
+        if (
+            not isinstance(current, datetime)
+            or current.tzinfo is None
+            or current.utcoffset() is None
+        ):
+            raise ValueError("breaker_status(now=...) must be a timezone-aware datetime")
+        current = current.astimezone(timezone.utc)
+        clear_path = clear_path or config.BREAKER_TRIP_RESET_PATH
+
+        breaker = dict(self.breaker or {})
+        trip_count = _breaker_int(breaker.get("trip_count"), 0)
+        tripped_at = _parse_breaker_ts(breaker.get("tripped_at"))
+        persisted_until = _parse_breaker_ts(breaker.get("quarantine_until"))
+        window_start = _parse_breaker_ts(breaker.get("last_trip_window_start"))
+        last_pnl = _breaker_float(breaker.get("last_pnl"))
+        last_limit = _breaker_float(breaker.get("last_limit"))
+        step_down_profile = breaker.get("step_down_profile") or None
+        trip_reason = breaker.get("trip_reason") or None
+        window_seconds = breaker_max_seconds()
+
+        # -- wall-clock rollback guard --------------------------------------
+        # Either durable copy can be the witness (the latch is written first).
+        mtime = max(
+            [
+                value
+                for value in (
+                    _file_mtime_utc(self.state_path),
+                    _file_mtime_utc(self.breaker_state_path),
+                )
+                if value is not None
+            ],
+            default=None,
+        )
+        durable_reference = tripped_at
+        if mtime is not None and (durable_reference is None or mtime > durable_reference):
+            durable_reference = mtime
+        clock_rollback = (
+            durable_reference is not None
+            and (current + _CLOCK_TOLERANCE) < durable_reference
+        )
+        effective_reference = durable_reference if clock_rollback else tripped_at
+
+        scheduled = breaker_quarantine_seconds(trip_count) if trip_count > 0 else 0
+        effective_until = persisted_until
+        if effective_reference is not None and scheduled > 0:
+            # Never trust a shortened/persisted window: the scheduled duration from
+            # the durable trip reference is a hard floor (fail closed).
+            floor = effective_reference + timedelta(seconds=scheduled)
+            effective_until = floor if effective_until is None else max(effective_until, floor)
+
+        quarantined = effective_until is not None and current < effective_until
+        window_expired = window_start is not None and (
+            (current - window_start).total_seconds() > window_seconds
+        )
+
+        clear_payload, clear_rejection, clear_stale = _load_operator_clear(
+            clear_path, tripped_at=tripped_at
+        )
+        if clear_rejection:
+            print(f"[risk] OPERATOR CLEAR REJECTED -- {clear_rejection}")
+        if clear_stale:
+            print(
+                f"[risk] operator clear file {clear_path} predates the latest trip "
+                f"({tripped_at.isoformat() if tripped_at else 'unknown'}); it is "
+                f"ignored -- 'cleared_at' must be >= 'tripped_at'. Rewrite it with "
+                f"a fresh UTC clock (date -u +%Y-%m-%dT%H:%M:%S+00:00); if the "
+                f"host clock rolled back, re-sync NTP first."
+            )
+
+        can_clear = (
+            clear_payload is not None
+            and not self._corrupt()
+            and (quarantined or trip_count > 0)
+        )
+        cleared = False
+        if can_clear:
+            cleared = True
+            quarantined = False
+            effective_until = None
+            scheduled = 0
+            window_expired = False
+            now_iso = current.isoformat()
+            self.breaker = {
+                "tripped_at": tripped_at.isoformat() if tripped_at else now_iso,
+                "trip_count": 0,
+                "last_pnl": last_pnl,
+                "last_limit": last_limit,
+                "quarantine_until": None,
+                "step_down_profile": BREAKER_STEP_DOWN_PROFILE,
+                "last_trip_window_start": (
+                    window_start.isoformat() if window_start else now_iso
+                ),
+                # Additive forensics for the clear itself.
+                "cleared_at": clear_payload["cleared_at"].isoformat(),
+                "cleared_by": clear_payload["operator"],
+                "clear_reason": clear_payload["reason"],
+            }
+            self.state = RiskState.FREEZE_NEW_ENTRIES
+            self._last_change_ts = current
+            trip_count = 0
+            step_down_profile = BREAKER_STEP_DOWN_PROFILE
+            window_start = _parse_breaker_ts(self.breaker["last_trip_window_start"])
+            if not self._save():
+                print(
+                    "[risk] WARNING: operator clear could not be persisted; the "
+                    "clear file remains authoritative for this boot."
+                )
+            print(
+                f"[risk] OPERATOR CLEAR applied ({clear_payload['operator']}: "
+                f"{clear_payload['reason']}) -- trip ladder reset, state -> "
+                f"FREEZE_NEW_ENTRIES (never NORMAL)."
+            )
+
+        # ``cleared`` is idempotent/observable: a valid clear file keeps reporting
+        # the cleared ladder on later calls (trip_count 0, nothing quarantined),
+        # so an operator/status probe sees the same answer as the boot did.
+        cleared = (
+            clear_payload is not None
+            and not self._corrupt()
+            and trip_count == 0
+            and not quarantined
+        )
+
+        requires_operator_clear = (
+            not cleared
+            and trip_count >= BREAKER_OPERATOR_CLEAR_TRIP_COUNT
+            and not window_expired
+        )
+
+        if not cleared and quarantined:
+            step_down_profile = BREAKER_STEP_DOWN_PROFILE
+            # A softer state -- in memory OR in either durable copy -- is
+            # escalated to KILL_PROCESS and re-persisted (a hand-edited file or a
+            # half-updated pair must never outlive a boot).
+            softer_on_disk = any(
+                value is not None and value is not RiskState.KILL_PROCESS
+                for value in (self._primary_state_on_disk, self._latch_state_on_disk)
+            )
+            if self.state is not RiskState.KILL_PROCESS or softer_on_disk:
+                print(
+                    f"[risk] breaker quarantine active until "
+                    f"{effective_until.isoformat()} but state was "
+                    f"{self.state.value}"
+                    + (
+                        f" (on disk: {self._primary_state_on_disk}, "
+                        f"{self._latch_state_on_disk})"
+                        if softer_on_disk
+                        else ""
+                    )
+                    + "; escalating to KILL_PROCESS (fail closed)."
+                )
+                self.state = RiskState.KILL_PROCESS
+                self._last_change_ts = current
+                self._save()
+            if self.breaker is not None and breaker.get("step_down_profile") != BREAKER_STEP_DOWN_PROFILE:
+                self.breaker["step_down_profile"] = BREAKER_STEP_DOWN_PROFILE
+                self._save()
+
+        elif not cleared and not quarantined and trip_count > 0 and effective_until is not None:
+            # Quarantine over. A >=3-trip requirement (I3) still refuses to start
+            # until the operator clears it, so the state stays KILL_PROCESS.
+            if not requires_operator_clear:
+                changed = False
+                if self.state is RiskState.KILL_PROCESS:
+                    print(
+                        f"[risk] breaker quarantine expired at "
+                        f"{effective_until.isoformat()}; KILL_PROCESS -> "
+                        f"FREEZE_NEW_ENTRIES (never NORMAL). A fresh promotion "
+                        f"decision is required before new entries."
+                    )
+                    self.state = RiskState.FREEZE_NEW_ENTRIES
+                    self._last_change_ts = current
+                    changed = True
+                if window_expired and self.breaker is not None:
+                    print(
+                        f"[risk] breaker clean window elapsed since "
+                        f"{window_start.isoformat() if window_start else 'unknown'}; "
+                        f"trip ladder reset (was trip_count={trip_count})."
+                    )
+                    self.breaker["trip_count"] = 0
+                    self.breaker["quarantine_until"] = None
+                    self.breaker["last_trip_window_start"] = current.isoformat()
+                    self.breaker["step_down_profile"] = BREAKER_STEP_DOWN_PROFILE
+                    trip_count = 0
+                    trip_reason = None
+                    scheduled = 0
+                    window_start = current
+                    changed = True
+                if changed:
+                    self._save()
+
+        return {
+            "schema_version": RISK_STATE_SCHEMA_VERSION,
+            "state": self.state.value,
+            "kill_process": self.state is RiskState.KILL_PROCESS,
+            "quarantined": bool(quarantined),
+            "quarantine_until": effective_until.isoformat() if effective_until else None,
+            "quarantine_seconds": int(scheduled),
+            "trip_count": int(trip_count),
+            "tripped_at": tripped_at.isoformat() if tripped_at else None,
+            "last_pnl": last_pnl,
+            "last_limit": last_limit,
+            "step_down_profile": step_down_profile,
+            "last_trip_window_start": (
+                window_start.isoformat() if window_start else None
+            ),
+            "requires_operator_clear": bool(requires_operator_clear),
+            "cleared": bool(cleared),
+            "clear_path": str(clear_path) if clear_path else None,
+            "clear_rejection": clear_rejection,
+            "clear_stale": bool(clear_stale),
+            "clock_rollback": bool(clock_rollback),
+            "effective_trip_reference": (
+                effective_reference.isoformat() if effective_reference else None
+            ),
+            "trip_reason": trip_reason,
+            "corrupt": bool(self._corrupt()),
+            "corruption_reason": self.corruption_reason(),
+            "breaker_state_path": str(self.breaker_state_path),
+            "emergency": self._emergency is not None,
+        }
 
     # -- evaluation ----------------------------------------------------------
 
+    def _fail_closed_reason(self, m: RiskMetrics) -> tuple[RiskState, str] | None:
+        """Return the deny-new-entries state for unknown/critical telemetry.
+
+        Unknown inputs must never look healthy (invariant I5): a missing or
+        non-finite rolling PnL, an incomplete 24h window, the ``-1`` "unknown"
+        open-order sentinel, and an unknown/critical API error rate all deny new
+        entries at minimum, while stronger signals (drawdown, reconciliation)
+        are still allowed to escalate further in ``_required_state``.
+        """
+        pnl = m.rolling_24h_pnl
+        try:
+            pnl_known = pnl is not None and math.isfinite(float(pnl))
+        except (TypeError, ValueError):
+            pnl_known = False
+        if not pnl_known:
+            return RiskState.FREEZE_NEW_ENTRIES, "rolling 24h PnL unknown"
+        if getattr(m, "rolling_window_complete", True) is False:
+            return RiskState.FREEZE_NEW_ENTRIES, "rolling 24h window incomplete"
+
+        try:
+            unknown_order_count = int(m.open_order_count) < 0
+        except (TypeError, ValueError):
+            unknown_order_count = True
+        if unknown_order_count:
+            return RiskState.FREEZE_NEW_ENTRIES, "open order count unknown (limit_reached)"
+
+        try:
+            api_error_rate = float(m.api_error_rate)
+        except (TypeError, ValueError):
+            api_error_rate = 1.0
+        if not math.isfinite(api_error_rate) or api_error_rate >= 1.0:
+            return RiskState.FREEZE_NEW_ENTRIES, "api error rate unknown/critical"
+        return None
+
     def _required_state(self, m: RiskMetrics) -> tuple[RiskState, str]:
         lim = self.limits
+        # Corrupt persisted state (primary, companion latch, or an emergency
+        # sentinel): only KILL_PROCESS, never anything softer.
+        if self._corrupt():
+            return RiskState.KILL_PROCESS, "corrupt risk state file"
+
+        # SPEC-W1-10: the rolling 24h loss limit is evaluated for BOTH complete
+        # and partial windows -- a breach is a breach no matter how much history
+        # backs the anchor, so it escalates straight to KILL_PROCESS. This runs
+        # before the "window incomplete => FREEZE_NEW_ENTRIES" fail-closed path
+        # so a partial window can never soften an actual limit breach.
+        pnl_value: float | None
+        try:
+            pnl_value = None if m.rolling_24h_pnl is None else float(m.rolling_24h_pnl)
+        except (TypeError, ValueError):
+            pnl_value = None
+        try:
+            daily_limit = float(lim.daily_loss_limit)
+        except (TypeError, ValueError, AttributeError):
+            daily_limit = float(config.DAILY_LOSS_LIMIT)
+        if not math.isfinite(daily_limit):
+            daily_limit = float(config.DAILY_LOSS_LIMIT)
+        if pnl_value is not None and math.isfinite(pnl_value) and pnl_value <= daily_limit:
+            return RiskState.KILL_PROCESS, (
+                f"rolling 24h PnL {pnl_value:.2f} <= limit {daily_limit:.2f} "
+                f"(window_complete={getattr(m, 'rolling_window_complete', True)})"
+            )
+
+        fail_closed = self._fail_closed_reason(m)
+
         # KILL_PROCESS: catastrophic / integrity failures.
         if m.drawdown <= lim.kill_drawdown:
             return RiskState.KILL_PROCESS, f"drawdown {m.drawdown:.3f} <= kill"
@@ -328,6 +1720,8 @@ class RiskStateMachine:
         if 0 < m.data_staleness_seconds > lim.max_data_staleness_seconds:
             return RiskState.FREEZE_NEW_ENTRIES, "data stale (non-critical)"
 
+        if fail_closed is not None:
+            return fail_closed
         return RiskState.NORMAL, "all clear"
 
     def evaluate(self, metrics: RiskMetrics) -> RiskDecision:
@@ -424,6 +1818,56 @@ class RiskStateMachine:
             )
             return exposure_after < exposure_before - _RISK_EPS and moves_toward_zero
         return False
+
+
+def load_breaker_status(
+    *,
+    risk_state_path: str | None = None,
+    clear_path: str | None = None,
+    now: datetime | None = None,
+    limits: "RiskLimits | None" = None,
+) -> dict:
+    """Module-level convenience wrapper around ``RiskStateMachine.breaker_status``.
+
+    Reads (and, where safety-positive, persists the transition of) the durable
+    quarantine in ``risk_state_path or config.RISK_STATE_PATH`` together with
+    its independent companion latch (``companion_breaker_path``).
+    """
+    machine = RiskStateMachine(
+        limits=limits or RiskLimits.from_config(),
+        state_path=risk_state_path or config.RISK_STATE_PATH,
+    )
+    return machine.breaker_status(now, clear_path=clear_path)
+
+
+def persist_breaker_trip(
+    *,
+    pnl: float | None,
+    limit: float | None,
+    now: datetime | None = None,
+    step_down_profile: str = BREAKER_STEP_DOWN_PROFILE,
+    state_path: str | None = None,
+    trip_reason: str | None = None,
+) -> dict:
+    """Durably record a trip before the caller exits (SPEC-W1-14 I1).
+
+    A fresh machine instance is used on purpose: the persisted ``trip_count`` is
+    the source of truth, so each real restart (or each trip event) increments
+    once. The trip is written to the primary risk state AND the companion latch;
+    raises only when neither could be written -- callers must log that loudly and
+    still stop trading.
+    """
+    machine = RiskStateMachine(
+        limits=RiskLimits.from_config(),
+        state_path=state_path or config.RISK_STATE_PATH,
+    )
+    return machine.record_breaker_trip(
+        now=now or datetime.now(timezone.utc),
+        pnl=pnl,
+        limit=limit,
+        step_down_profile=step_down_profile,
+        trip_reason=trip_reason,
+    )
 
 
 # ===========================================================================
@@ -586,7 +2030,12 @@ def _parse_int_override(name: str, profile_value: int) -> int:
     return value
 
 
-def resolve_risk_policy() -> RiskPolicy:
+def resolve_risk_policy(
+    *,
+    risk_state_path: str | None = None,
+    clear_path: str | None = None,
+    now: datetime | None = None,
+) -> RiskPolicy:
     """
     Resolve the immutable risk policy ONCE at startup.
 
@@ -596,6 +2045,19 @@ def resolve_risk_policy() -> RiskPolicy:
     startup before broker initialization. Overrides may only tighten a profile:
     invalid values are rejected; merely-loosening values are clamped down to the
     profile ceiling with a warning.
+
+    SPEC-W1-14: the durable circuit-breaker quarantine is consulted here, i.e.
+    on every boot, **before** any broker exists:
+
+    * ``requires_operator_clear`` (>= 3 trips inside one 7-day window, no valid
+      ``models/breaker_clear.json``) raises ``SystemExit(1)`` even for ``soak`` --
+      a restart loop can never re-arm the bot;
+    * an active quarantine steps ``growth_live``/``small_live`` down to ``soak``
+      and logs that ``FINANCEBOT_ALLOW_UNEARNED_PROMOTION`` is ignored;
+    * the stepped-down profile's own ceilings and env overrides still apply.
+
+    ``risk_state_path`` / ``clear_path`` / ``now`` are injectable for tests and
+    operator drills; production always uses the config paths and the wall clock.
     """
     name = _env_raw("FINANCEBOT_RISK_PROFILE") or "research"
     name = name.lower()
@@ -605,6 +2067,42 @@ def resolve_risk_policy() -> RiskPolicy:
             f"Unknown risk profile {name!r}. Choose one of "
             f"{sorted(_RISK_PROFILES)}."
         )
+
+    status = load_breaker_status(
+        risk_state_path=risk_state_path, clear_path=clear_path, now=now
+    )
+    if status["requires_operator_clear"]:
+        print(
+            f"[risk] ABORT -- breaker tripped >= "
+            f"{BREAKER_OPERATOR_CLEAR_TRIP_COUNT} times within one window "
+            f"(trip_count={status['trip_count']}, last_pnl={status['last_pnl']}, "
+            f"last_limit={status['last_limit']}, "
+            f"tripped_at={status['tripped_at']}); refusing to start profile "
+            f"'{name}' -- every profile (including 'soak') needs an operator "
+            f"clear file at {status['clear_path']} with "
+            '{"cleared_at": "<ISO-8601>", "operator": "<name>", '
+            '"reason": "<why>"}. See OPERATIONS.md (breaker operator reset).'
+        )
+        raise SystemExit(1)
+
+    if status["quarantined"]:
+        if name in _QUARANTINE_STEP_DOWN_PROFILES:
+            print(
+                f"[risk] STEP-DOWN -- circuit-breaker quarantine active until "
+                f"{status['quarantine_until']} (trip_count={status['trip_count']}, "
+                f"last_pnl={status['last_pnl']}, "
+                f"last_limit={status['last_limit']}): requested profile "
+                f"'{name}' is stepped down to '{BREAKER_STEP_DOWN_PROFILE}'. "
+                f"{ALLOW_UNEARNED_PROMOTION_ENV} is ignored during quarantine."
+            )
+            name = BREAKER_STEP_DOWN_PROFILE
+            base = _RISK_PROFILES[name]
+        elif name == BREAKER_STEP_DOWN_PROFILE:
+            print(
+                f"[risk] breaker quarantine active until "
+                f"{status['quarantine_until']} (trip_count={status['trip_count']}): "
+                f"running requested profile '{name}' (already at/below soak sizing)."
+            )
 
     return RiskPolicy(
         profile=base.profile,
@@ -676,15 +2174,22 @@ def resolve_daily_loss_threshold(
 # ADDITIVE: Promotion evidence gate (growth_live and future tiers)
 # ===========================================================================
 # Bigger allowance must be EARNED. A tier listed in _EVIDENCE_GATED_PROFILES
-# refuses to arm unless the operator-local trade logs prove a qualifying
-# prior-tier track record: enough fills, positive net FIFO PnL, and contained
-# slippage. The check runs once at startup, before any broker initialization,
-# and fails closed (caller exits) -- same philosophy as the model-artifact
-# gate. An explicit operator override exists but shouts about itself.
+# refuses to arm unless *reconciled accounting-ledger fill truth* proves a
+# qualifying prior-tier track record: enough fills, positive net realized PnL in
+# exact Decimal arithmetic, and contained arrival-reference slippage. The check
+# runs once at startup, before any broker initialization, and fails closed
+# (caller exits) -- same philosophy as the model-artifact gate. An explicit
+# operator override exists but shouts about itself, and NEVER bypasses a corrupt
+# risk state, KILL_PROCESS, or an active breaker quarantine (SPEC-W1-14).
 
 _EVIDENCE_GATED_PROFILES: frozenset[str] = frozenset({"growth_live"})
 
 ALLOW_UNEARNED_PROMOTION_ENV = "FINANCEBOT_ALLOW_UNEARNED_PROMOTION"
+
+# Gap names that only restate the fill_count verdict; reported once, not twice.
+_FILL_COUNT_GAPS = frozenset({"no_fills", "insufficient_fills"})
+_UNRECONCILED_GAP_PREFIX = "unreconciled_activity:"
+_DEFAULT_ACCOUNT_LEDGER_PATH = "models/account_ledger.db"
 
 
 class PromotionEvidenceError(RuntimeError):
@@ -698,40 +2203,254 @@ def _promotion_env_flag(name: str) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _format_decimal(value) -> str:
+    """Render a Decimal as a plain (non-exponent) string for operator messages."""
+    return format(value, "f")
+
+
+def _ledger_build_hint(db_path: str, paper: bool) -> str:
+    """The exact operator command that (re)builds the artifact the gate reads."""
+    mode_flag = "--paper" if paper else "--no-paper"
+    return (
+        f"      .venv/bin/python audit_account.py --db {db_path} "
+        f"--since <ISO-8601-start> --opening-cash <cash> --confirm-empty-start "
+        f"{mode_flag}"
+    )
+
+
+def _risk_state_reset_hint(state_path: str) -> str:
+    """Operator command that clears a kill state into FREEZE, never NORMAL."""
+    quoted = json.dumps(str(state_path))
+    return (
+        "      .venv/bin/python -c \"import json,pathlib; "
+        f"p=pathlib.Path({quoted}); "
+        "d=json.loads(p.read_text()); d['state']='FREEZE_NEW_ENTRIES'; "
+        "p.write_text(json.dumps(d, indent=2))\""
+    )
+
+
+def _csv_fill_count_cross_check(
+    trades_log_path: str | None,
+    fills_log_path: str | None,
+    ledger_fill_count: int,
+) -> str | None:
+    """Advisory CSV row-count comparison. A CSV is NEVER a PnL source.
+
+    Returns a warning string (printed, never fatal) or ``None`` when the counts
+    agree / no CSV exists. The accounting ledger remains the sole evidence
+    source; a fabricated ``trades_log.csv`` can only ever produce this warning.
+    """
+    import csv as _csv
+
+    for candidate, label in (
+        (fills_log_path or config.FILLS_LOG_PATH, "fills_log"),
+        (trades_log_path or config.TRADES_LOG_PATH, "trades_log"),
+    ):
+        try:
+            if not candidate or not os.path.exists(candidate):
+                continue
+            with open(candidate, "r", newline="", encoding="utf-8") as fh:
+                rows = sum(1 for _ in _csv.DictReader(fh))
+        except Exception as exc:  # noqa: BLE001 -- advisory only, never fatal
+            return (
+                f"[risk] WARNING: could not read {label} at {candidate} for the "
+                f"count cross-check ({exc}); it was NOT used as promotion evidence."
+            )
+        if rows != ledger_fill_count:
+            return (
+                f"[risk] WARNING: {label} at {candidate} has {rows} row(s) but the "
+                f"accounting ledger has {ledger_fill_count} fill(s). CSV rows are "
+                f"advisory only and were NOT used as promotion evidence."
+            )
+        return None
+    return None
+
+
 def verify_promotion_evidence(
     profile: str,
     *,
     trades_log_path: str | None = None,
     fills_log_path: str | None = None,
     risk_state_path: str | None = None,
+    clear_path: str | None = None,
     min_trades: int = 50,
     max_slippage_bps_p95: float = 25.0,
+    accounting_db_path: str | None = None,
 ) -> None:
     """
-    Gate promotion-gated profiles behind prior-tier fill evidence.
+    Gate promotion-gated profiles behind reconciled fill truth.
 
-    Checks, in order:
-      1. Operator override ``FINANCEBOT_ALLOW_UNEARNED_PROMOTION`` truthy ->
-         print an explicit banner and return (allowed, but loud forever).
-      2. Profile not gated (research/micro_live/small_live) -> return.
-      3. Risk state file must not be KILL_PROCESS.
-      4. Trade evidence from trades_log.csv (legacy schema) or fills_log.csv
-         (dual schema): >= min_trades executed rows AND cumulative FIFO PnL
-         strictly > 0 AND (when slippage data exists) p95 |slippage_bps| <=
-         max_slippage_bps_p95.
+    Order of checks (each fails closed):
+      1. Profile not gated (research/micro_live/small_live/soak) -> return.
+      2. Persisted risk state: unreadable/corrupt -> fail; ``KILL_PROCESS`` ->
+         fail; breaker quarantine active, or >= 3 trips needing an operator
+         clear, or an invalid operator clear file -> fail. These checks run
+         FIRST and are never bypassed by the operator override (invariants I1 /
+         SPEC-W1-14 I2). The breaker block is evaluated through
+         ``load_breaker_status()`` -- i.e. the primary ``risk_state.json``, the
+         companion ``breaker_state.json`` latch AND the
+         ``breaker_state.json.EMERGENCY`` sentinel (written when NEITHER trip
+         write succeeded) -- so a latch-only or sentinel-only halt also blocks
+         the promotion, and the operator clear file (``clear_path``, default
+         ``config.BREAKER_TRIP_RESET_PATH``) plus the wall-clock rollback guard
+         behave exactly like a boot.
+      3. Operator override ``FINANCEBOT_ALLOW_UNEARNED_PROMOTION`` truthy ->
+         loud banner + return (steps 2 already passed).
+      4. Accounting ledger (opened strictly read-only): unavailable, corrupt,
+         schema-mismatched, or wrong account mode -> fail.
+      5. Ledger fill truth: unreconciled activities -> fail; reconciliation gaps
+         (e.g. clock-traveled fills) -> fail; fill_count < min_trades -> fail;
+         realized PnL <= 0 (exact Decimal) -> fail; ANY fill without a recorded
+         order-arrival reference price -> fail (slippage p95 is then unverified,
+         never reported as `n/a`); p95 arrival-reference slippage > budget -> fail.
 
-    Raises PromotionEvidenceError with a human-readable report on failure.
-    Missing/unreadable logs fail closed. Known limitation (documented):
-    major reconciliation breaks are not persisted as events yet, so this gate
-    approximates track-record quality from fills/PnL/slippage + current risk
-    state only.
+    ``trades_log.csv`` / ``fills_log.csv`` are used ONLY for an advisory row
+    count cross-check warning: they can no longer supply fills or PnL, so a
+    fabricated CSV with ``+$10k`` PnL cannot pass this gate.
+
+    Raises PromotionEvidenceError with a human-readable report naming the exact
+    missing/invalid artifact and the command that builds it.
     """
-    import csv as _csv
-
     if profile not in _EVIDENCE_GATED_PROFILES:
         return
 
-    if _promotion_env_flag(ALLOW_UNEARNED_PROMOTION_ENV):
+    now = datetime.now(timezone.utc)
+    override_requested = _promotion_env_flag(ALLOW_UNEARNED_PROMOTION_ENV)
+    state_path = risk_state_path or config.RISK_STATE_PATH
+    problems: list[str] = []
+
+    # (2) Risk state FIRST: corrupt state / KILL / quarantine beat the override.
+    # The companion breaker latch is consulted too: a trip recorded only in
+    # models/breaker_state.json (because the primary write failed) must still
+    # block a promotion (SPEC-W1-14).
+    latch_path = companion_breaker_path(state_path) if state_path else None
+    emergency_path = emergency_breaker_path(state_path) if state_path else None
+    state_present = bool(state_path) and os.path.exists(state_path)
+    latch_present = bool(latch_path) and os.path.exists(latch_path)
+    # The emergency sentinel is the ONLY durable witness when both trip writes
+    # failed, so its presence alone must open the fail-closed branch below.
+    emergency_present = bool(emergency_path) and os.path.exists(emergency_path)
+    if state_present or latch_present or emergency_present:
+        if state_present:
+            try:
+                state_data = load_risk_state_file(state_path)
+            except RiskStateFileError as exc:
+                problems.append(
+                    f"  - risk state artifact INVALID at {state_path}: {exc}. Promotion "
+                    f"evidence cannot be trusted while the risk state is corrupt; back the "
+                    f"file up, repair or remove it, then re-run this gate."
+                )
+            else:
+                if state_data["state"] is RiskState.KILL_PROCESS:
+                    problems.append(
+                        f"  - risk state is KILL_PROCESS ({state_path}); resolve the kill "
+                        f"condition and reset the file into FREEZE_NEW_ENTRIES (never "
+                        f"NORMAL) before promoting, e.g.\n"
+                        + _risk_state_reset_hint(state_path)
+                    )
+        # SPEC-W1-14: evaluate the durable quarantine exactly like a boot would
+        # (operator clear file honoured, wall-clock rollback safe, latch merged).
+        # The status call may escalate a softer state to KILL_PROCESS; that is
+        # fail-closed.
+        try:
+            breaker = load_breaker_status(
+                risk_state_path=state_path, clear_path=clear_path, now=now
+            )
+        except Exception as exc:  # noqa: BLE001 -- never let the gate pass
+            problems.append(
+                f"  - breaker quarantine status could not be evaluated from "
+                f"{state_path} / {latch_path} / {emergency_path}: {exc}. "
+                f"Promotion evidence cannot be trusted while the risk state is "
+                f"unreadable."
+            )
+        else:
+            if breaker["emergency"]:
+                problems.append(
+                    f"  - EMERGENCY SENTINEL present at {emergency_path}: the last "
+                    f"breaker trip could not be persisted to either risk-state "
+                    f"file (trip_count={breaker['trip_count']}, last_pnl="
+                    f"{breaker['last_pnl']}, last_limit={breaker['last_limit']}). "
+                    f"The bot is halted until an operator resolves the disk/"
+                    f"filesystem problem, preserves the evidence and deliberately "
+                    f"removes the sentinel (operator procedure: OPERATIONS.md)."
+                )
+            if breaker["corrupt"]:
+                problems.append(
+                    f"  - risk artifact UNTRUSTWORTHY: "
+                    f"{breaker['corruption_reason']}. Promotion evidence cannot be "
+                    f"trusted while the risk state or its breaker latch is corrupt "
+                    f"or an emergency sentinel is present; resolve it (operator "
+                    f"procedure: OPERATIONS.md), then re-run this gate."
+                )
+            if breaker["clear_rejection"]:
+                problems.append(
+                    f"  - operator clear file {breaker['clear_path']} was REJECTED: "
+                    f"{breaker['clear_rejection']}. A clear file needs a valid "
+                    f"ISO-8601 'cleared_at' (>= the trip time), a non-empty "
+                    f"'operator' and a non-empty 'reason'."
+                )
+            if breaker["requires_operator_clear"]:
+                problems.append(
+                    f"  - circuit breaker requires an OPERATOR CLEAR: trip_count="
+                    f"{breaker['trip_count']} within one window (last_pnl="
+                    f"{breaker['last_pnl']}, last_limit={breaker['last_limit']}, "
+                    f"tripped_at={breaker['tripped_at']}). Write "
+                    f"{breaker['clear_path']} with "
+                    f'{{"cleared_at": "<ISO-8601>", "operator": "<name>", '
+                    f'"reason": "<why>"}} (operator procedure: OPERATIONS.md), '
+                    f"which resets the ladder into FREEZE_NEW_ENTRIES (never "
+                    f"NORMAL), then re-run this gate on fresh fill truth."
+                )
+            # A KILL_PROCESS state that is not already explained by corruption,
+            # a quarantine or an operator-clear gate (e.g. the companion latch
+            # says KILL_PROCESS but carries no breaker block) is still a halt.
+            if breaker["kill_process"] and not (
+                breaker["corrupt"]
+                or breaker["quarantined"]
+                or breaker["requires_operator_clear"]
+                or breaker["clear_rejection"]
+            ):
+                problems.append(
+                    f"  - risk state is KILL_PROCESS ({state_path} / "
+                    f"{breaker['breaker_state_path']}); the kill state is terminal "
+                    f"and is never auto-recovered. Resolve the kill condition and "
+                    f"reset the file into FREEZE_NEW_ENTRIES (never NORMAL) before "
+                    f"promoting, e.g.\n"
+                    + _risk_state_reset_hint(state_path)
+                )
+            if breaker["quarantined"]:
+                problems.append(
+                    f"  - circuit breaker QUARANTINE active in {state_path} / "
+                    f"{breaker['breaker_state_path']} until "
+                    f"{breaker['quarantine_until']} (trip_count="
+                    f"{breaker['trip_count']}, last_pnl="
+                    f"{breaker['last_pnl']}, last_limit="
+                    f"{breaker['last_limit']}). "
+                    f"{ALLOW_UNEARNED_PROMOTION_ENV}=true does NOT bypass an active "
+                    f"quarantine; wait for expiry, then re-run this gate on fresh "
+                    f"fill truth (operator clear procedure: OPERATIONS.md)."
+                )
+
+    if problems:
+        if override_requested:
+            tail = (
+                f"\n\n  >> {ALLOW_UNEARNED_PROMOTION_ENV}=true was IGNORED: an active "
+                f"quarantine or an invalid/KILL risk state is never overridable. "
+                f"Resolve the artifact above, then re-run this gate."
+            )
+        else:
+            tail = (
+                f"\n\n  >> Earn the promotion in a lower tier first, or set "
+                f"{ALLOW_UNEARNED_PROMOTION_ENV}=true explicitly (logged)."
+            )
+        raise PromotionEvidenceError(
+            f"Evidence gate for profile '{profile}' FAILED:\n"
+            + "\n".join(problems)
+            + tail
+        )
+
+    # (3) Operator override: evidence only -- never risk state or quarantine.
+    if override_requested:
         print(
             f"[risk] OVERRIDE ACTIVE -- {ALLOW_UNEARNED_PROMOTION_ENV}=true: "
             f"arming '{profile}' WITHOUT earned evidence. This is logged "
@@ -739,95 +2458,197 @@ def verify_promotion_evidence(
         )
         return
 
-    problems: list[str] = []
-
-    # 3) Current risk state sanity.
-    state_path = risk_state_path or config.RISK_STATE_PATH
+    # Validate the gate's own thresholds before touching any artifact: a
+    # non-finite budget or negative fill requirement must never silently
+    # disable a check.
     try:
-        if os.path.exists(state_path):
-            with open(state_path, "r", encoding="utf-8") as fh:
-                state_raw = (json.load(fh) or {}).get("state", "")
-            if str(state_raw).upper() == RiskState.KILL_PROCESS.value:
-                problems.append(
-                    f"  - risk state is KILL_PROCESS ({state_path}); resolve the "
-                    f"kill condition and reset state before promoting."
-                )
-    except Exception as exc:  # noqa: BLE001 -- unreadable state fails closed
-        problems.append(f"  - could not read risk state {state_path}: {exc}")
+        required_fills = int(min_trades)
+    except (TypeError, ValueError) as exc:
+        raise PromotionEvidenceError(
+            f"Evidence gate for profile '{profile}' FAILED:\n"
+            f"  - min_trades is not an integer: {min_trades!r}. Fix the promotion "
+            f"configuration and re-run."
+        ) from exc
+    if required_fills < 0:
+        raise PromotionEvidenceError(
+            f"Evidence gate for profile '{profile}' FAILED:\n"
+            f"  - min_trades must be >= 0 (got {required_fills})."
+        )
+    try:
+        slippage_budget = float(max_slippage_bps_p95)
+    except (TypeError, ValueError) as exc:
+        raise PromotionEvidenceError(
+            f"Evidence gate for profile '{profile}' FAILED:\n"
+            f"  - max_slippage_bps_p95 is not a number: {max_slippage_bps_p95!r}. "
+            f"Fix the promotion configuration and re-run."
+        ) from exc
+    if not math.isfinite(slippage_budget) or slippage_budget < 0:
+        raise PromotionEvidenceError(
+            f"Evidence gate for profile '{profile}' FAILED:\n"
+            f"  - max_slippage_bps_p95 must be finite and >= 0 "
+            f"(got {max_slippage_bps_p95!r}); a NaN/negative budget would silently "
+            f"disable the slippage check."
+        )
 
-    # 4) Fill/trade evidence. Prefer legacy trades log; fall back to fills log.
-    def _read_rows(path: str) -> list[dict]:
-        with open(path, "r", newline="", encoding="utf-8") as fh:
-            return list(_csv.DictReader(fh))
+    # (4) Ledger availability / scope. Imported lazily so the legacy guardrail
+    # surface keeps working if the accounting module is unavailable.
+    from decimal import Decimal
 
-    rows: list[dict] | None = None
-    source = "none"
-    for candidate, label in (
-        (trades_log_path or config.TRADES_LOG_PATH, "trades_log"),
-        (fills_log_path or config.FILLS_LOG_PATH, "fills_log"),
-    ):
+    from src.accounting import AccountingError, AccountingLedger
+
+    db_path = accounting_db_path or getattr(
+        config, "ACCOUNT_LEDGER_PATH", _DEFAULT_ACCOUNT_LEDGER_PATH
+    )
+    paper = bool(getattr(config, "PAPER", True))
+    expected_mode = "paper" if paper else "live"
+
+    try:
+        ledger = AccountingLedger.open_readonly(db_path)
+    except AccountingError as exc:
+        raise PromotionEvidenceError(
+            f"Evidence gate for profile '{profile}' FAILED:\n"
+            f"  - accounting ledger unavailable at {db_path}: {exc}\n"
+            f"    The ledger is the only accepted source of fill truth (CSV logs are "
+            f"never used for PnL). Build it from broker activities with:\n"
+            f"{_ledger_build_hint(db_path, paper)}\n"
+        ) from exc
+
+    try:
+        if ledger.scope.mode != expected_mode:
+            raise PromotionEvidenceError(
+                f"Evidence gate for profile '{profile}' FAILED:\n"
+                f"  - accounting ledger {db_path} is bound to '{ledger.scope.mode}' "
+                f"scope (account {ledger.scope.account_id}) but this process is "
+                f"configured for '{expected_mode}' (config.PAPER={paper}). Point "
+                f"accounting_db_path / ACCOUNT_LEDGER_PATH at the {expected_mode} "
+                f"ledger (use a {{scope}} placeholder for side-by-side paper/live DBs) "
+                f"and rebuild it with:\n"
+                f"{_ledger_build_hint(db_path, paper)}"
+            )
         try:
-            if os.path.exists(candidate):
-                rows = _read_rows(candidate)
-                source = label
-                break
-        except Exception as exc:  # noqa: BLE001
-            problems.append(f"  - could not read {label} at {candidate}: {exc}")
+            evidence = ledger.trading_evidence(min_trades=required_fills)
+        except AccountingError as exc:
+            raise PromotionEvidenceError(
+                f"Evidence gate for profile '{profile}' FAILED:\n"
+                f"  - accounting ledger at {db_path} could not be replayed: {exc}\n"
+                f"    Rebuild it from broker activities with:\n"
+                f"{_ledger_build_hint(db_path, paper)}"
+            ) from exc
+    finally:
+        ledger.close()
 
-    n_trades = 0
-    total_pnl = 0.0
-    slippages: list[float] = []
-    if rows is None:
-        if not problems:
-            problems.append(
-                "  - no trade history found (trades_log.csv / fills_log.csv "
-                "missing). Run the previous profile long enough to build a "
-                "track record first."
-            )
-    else:
-        n_trades = len(rows)
-        pnl_key = "pnl" if source == "trades_log" else "realized_pnl"
-        slip_key = "slippage_bps"
-        for row in rows:
-            try:
-                total_pnl += float(row.get(pnl_key) or 0.0)
-            except (TypeError, ValueError):
-                pass
-            try:
-                raw_slip = row.get(slip_key)
-                if raw_slip not in (None, ""):
-                    slippages.append(abs(float(raw_slip)))
-            except (TypeError, ValueError):
-                continue
+    # (5) Evidence conditions, in the SPEC-W1-11 decision-table order.
+    unreconciled_ids = [
+        gap[len(_UNRECONCILED_GAP_PREFIX):]
+        for gap in evidence.reconciliation_gaps
+        if gap.startswith(_UNRECONCILED_GAP_PREFIX)
+    ]
+    if evidence.unreconciled_count:
+        problems.append(
+            f"  - unreconciled broker activities: {evidence.unreconciled_count} "
+            f"activity record(s) in {db_path} could not be replayed into fill truth "
+            f"(ids: {', '.join(unreconciled_ids[:5]) or 'unknown'}). Resolve them, "
+            f"then re-sync the ledger with:\n{_ledger_build_hint(db_path, paper)}"
+        )
 
-        if n_trades < int(min_trades):
-            problems.append(
-                f"  - only {n_trades} executed trades in {source} "
-                f"(need >= {min_trades})."
-            )
-        if not total_pnl > 0.0:
-            problems.append(
-                f"  - cumulative net PnL is {total_pnl:.2f} "
-                f"(must be > 0.00) in {source}."
-            )
-        if slippages:
-            srt = sorted(slippages)
-            rank = max(0, int(round(0.95 * (len(srt) - 1))))
-            p95 = srt[rank]
-            if p95 > float(max_slippage_bps_p95):
-                problems.append(
-                    f"  - p95 slippage {p95:.1f}bps exceeds budget "
-                    f"{float(max_slippage_bps_p95):.1f}bps in {source}."
-                )
+    hard_gaps = [
+        gap
+        for gap in evidence.reconciliation_gaps
+        if gap not in _FILL_COUNT_GAPS
+        and not gap.startswith(_UNRECONCILED_GAP_PREFIX)
+    ]
+    if hard_gaps:
+        problems.append(
+            f"  - reconciliation gaps in {db_path}: {', '.join(hard_gaps)}. A "
+            f"clock-traveled or otherwise inconsistent fill window cannot earn a "
+            f"promotion; fix the clock/source and re-sync with:\n"
+            f"{_ledger_build_hint(db_path, paper)}"
+        )
+
+    if evidence.fill_count < required_fills:
+        problems.append(
+            f"  - accounting ledger {db_path} holds {evidence.fill_count} executed "
+            f"fill(s) (need >= {required_fills}); {evidence.reference_price_count} "
+            f"fill(s) carried an arrival reference price. Order submissions are not "
+            f"fills. Accumulate real fills in a lower tier, then rebuild with:\n"
+            f"{_ledger_build_hint(db_path, paper)}"
+        )
+
+    # SPEC-W1-11 (I4) / spec §7 known limitation: a fill whose order-arrival
+    # reference price was never recorded makes the slippage distribution
+    # UNVERIFIED. Excluding it (the old behaviour) let a promotion pass with
+    # ``slippage p95 = n/a``, i.e. exactly the silent 0bps assumption the spec
+    # forbids -- so a single missing reference now blocks promotion.
+    missing_references = max(
+        int(getattr(evidence, "missing_reference_price_count", 0) or 0),
+        int(evidence.fill_count) - int(evidence.reference_price_count),
+    )
+    if evidence.fill_count > 0 and (
+        evidence.slippage_bps_p95 is None
+        or evidence.reference_price_count < evidence.fill_count
+        or missing_references > 0
+    ):
+        problems.append(
+            f"  - slippage p95 is unverified: missing arrival reference_price on "
+            f"fills -- {missing_references} of {evidence.fill_count} fill(s) in "
+            f"{db_path} have no order-arrival reference price "
+            f"(reference_price_count={evidence.reference_price_count}, "
+            f"p95={'n/a' if evidence.slippage_bps_p95 is None else f'{evidence.slippage_bps_p95:.1f}bps'}). "
+            f"Slippage cannot be measured, and an unmeasured fill is never assumed "
+            f"0bps. Record the arrival reference for every submitted order "
+            f"(order_acks_log.csv is matched to broker fills during account sync / "
+            f"audit_account.py), then rebuild the ledger with:\n"
+            f"{_ledger_build_hint(db_path, paper)}"
+        )
+
+    if evidence.realized_pnl <= Decimal("0"):
+        problems.append(
+            f"  - ledger net realized PnL is "
+            f"{_format_decimal(evidence.realized_pnl)}"
+            f" (pnl_source={evidence.pnl_source}, {db_path}); it must be > 0. Feed "
+            f"truth is ledger-only -- a positive 'pnl' column in a CSV is not "
+            f"evidence. Inspect the ledger by rebuilding it with:\n"
+            f"{_ledger_build_hint(db_path, paper)}"
+        )
+
+    if (
+        evidence.slippage_bps_p95 is not None
+        and evidence.slippage_bps_p95 > slippage_budget
+    ):
+        problems.append(
+            f"  - p95 arrival-reference fill slippage "
+            f"{evidence.slippage_bps_p95:.1f}bps exceeds the "
+            f"{slippage_budget:.1f}bps budget "
+            f"({evidence.reference_price_count} fill(s) with a recorded reference "
+            f"price in {db_path}; fills without one are excluded, never assumed 0bps). "
+            f"Reduce slippage and re-measure; evidence is rebuilt with:\n"
+            f"{_ledger_build_hint(db_path, paper)}"
+        )
 
     if problems:
         raise PromotionEvidenceError(
             f"Evidence gate for profile '{profile}' FAILED:\n"
             + "\n".join(problems)
-            + "\n\n  >> Earn the promotion in a lower tier first, or set "
+            + f"\n\n  >> Earn the promotion in a lower tier first, or set "
             f"{ALLOW_UNEARNED_PROMOTION_ENV}=true explicitly (logged)."
         )
+
+    csv_warning = _csv_fill_count_cross_check(
+        trades_log_path, fills_log_path, evidence.fill_count
+    )
+    if csv_warning:
+        print(csv_warning)
+
+    p95_text = (
+        "n/a (no fill carried a reference price)"
+        if evidence.slippage_bps_p95 is None
+        else f"{evidence.slippage_bps_p95:.1f}bps"
+    )
     print(
-        f"[risk] Evidence gate PASSED for '{profile}': {n_trades} trades, "
-        f"net PnL {total_pnl:.2f}, {len(slippages)} slippage samples."
+        f"[risk] Evidence gate PASSED for '{profile}': {evidence.fill_count} "
+        f"accountable fill(s) from {db_path} "
+        f"[{evidence.window_start.isoformat() if evidence.window_start else 'n/a'} .. "
+        f"{evidence.window_end.isoformat() if evidence.window_end else 'n/a'}], "
+        f"net realized PnL {_format_decimal(evidence.realized_pnl)} "
+        f"(pnl_source={evidence.pnl_source}), p95 slippage {p95_text}."
     )

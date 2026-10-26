@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+import config
 from src import execution
 from src.broker import BrokerRiskSnapshot
 from src.guardrails import RiskPolicy
@@ -280,3 +281,63 @@ def test_circuit_breaker_shutdown_cancels_open_orders(tmp_path, monkeypatch) -> 
 
     assert exc.value.code == 1
     assert broker.cancel_all_called == 1
+
+
+def test_submitted_ack_does_not_mutate_fifo_or_realized_pnl(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(tmp_path / "order_acks_log.csv"))
+    monkeypatch.setattr(config, "TRADES_LOG_PATH", str(tmp_path / "trades_log.csv"))
+    monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory.json"))
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+
+    broker = Broker()
+    execution.process_symbol_hardened("AAPL", Model(0.99), broker, _ctx())
+
+    assert len(broker.orders) == 1
+    ack_rows = pd.read_csv(tmp_path / "order_acks_log.csv")
+    assert ack_rows.iloc[0]["ticker"] == "AAPL"
+    assert not (tmp_path / "trades_log.csv").exists()
+    assert not (tmp_path / "inventory.json").exists()
+
+
+def test_pending_broker_sell_reserves_held_quantity(monkeypatch) -> None:
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+    broker = Broker()
+    snap = _snap(
+        positions=[_pos("AAPL", qty=1.0, market_value=100.0)],
+        orders=[_order("AAPL", "sell", qty=0.6, limit_price=100.0)],
+    )
+
+    execution.process_symbol_hardened("AAPL", Model(0.01), broker, _ctx(snapshot=snap))
+
+    assert broker.orders == [("AAPL", 0.4, "sell")]
+
+
+def test_same_pass_pending_sell_cannot_duplicate_short(monkeypatch) -> None:
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+    ctx = _ctx(snapshot=_snap(positions=[_pos("AAPL", qty=1.0, market_value=100.0)]))
+    ctx.ledger.reserve_buy("AAPL", 100.0)
+
+    first = Broker()
+    execution._hardened_sell(first, "AAPL", 100.0, ctx)
+    second = Broker()
+    execution._hardened_sell(second, "AAPL", 100.0, ctx)
+
+    assert first.orders == [("AAPL", 1.0, "sell")]
+    assert second.orders == []
+
+
+def test_unfilled_sell_ack_does_not_release_gross_headroom(monkeypatch) -> None:
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+    policy = _policy(max_position_size_abs=100.0, max_gross_exposure_pct=0.10)
+    snap = _snap(equity=100.0, positions=[_pos("AAPL", qty=1.0, market_value=10.0)])
+    ctx = _ctx(snapshot=snap, policy=policy)
+    ctx.ledger.reserve_buy("AAPL", 10.0)
+
+    broker = Broker()
+    execution._hardened_sell(broker, "AAPL", 10.0, ctx)
+    assert broker.orders == [("AAPL", 1.0, "sell")]
+
+    after = Broker()
+    execution.process_symbol_hardened("MSFT", Model(0.99), after,
+                                      _ctx(snapshot=snap, policy=policy, active=("MSFT",)))
+    assert after.orders == []

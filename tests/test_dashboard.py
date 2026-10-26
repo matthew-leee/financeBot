@@ -72,11 +72,12 @@ def test_dashboard_render_is_safe_with_empty_log(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(config, "TRADES_LOG_PATH", str(empty_log))
     monkeypatch.setattr(config, "DAILY_SENTIMENT_PATH", str(tmp_path / "missing.json"))
     monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory.json"))
+    monkeypatch.setattr(dashboard, "load_account_snapshot", lambda: _empty_snapshot())
 
     dashboard.render()
 
-    # It reached the "no trades" info path rather than raising.
-    assert any("No trades" in msg or "empty" in msg for msg in st.info_messages)
+    # It reported the missing ledger as unavailable rather than showing zeros.
+    assert any("Account snapshot unavailable" in msg for msg in st.info_messages)
 
 
 def _install_fake_streamlit(monkeypatch):
@@ -127,6 +128,9 @@ def _install_fake_streamlit(monkeypatch):
             self.info_messages.append(str(msg))
 
         def warning(self, msg):
+            self.info_messages.append(str(msg))
+
+        def error(self, msg):
             self.info_messages.append(str(msg))
 
         def dataframe(self, *a, **k):
@@ -241,12 +245,49 @@ def test_dashboard_render_shows_open_positions(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(config, "DAILY_SENTIMENT_PATH", str(tmp_path / "missing.json"))
     # Deterministic price feed -> no network.
     monkeypatch.setattr(dashboard, "_latest_price_lookup", lambda ticker: 110.0)
+    monkeypatch.setattr(dashboard, "load_account_snapshot", lambda: _empty_snapshot())
 
     dashboard.render()
 
-    # An unrealized-PnL metric was rendered for the open position.
+    # Legacy FIFO metrics remain available, but only in the estimates section.
     labels = [label for label, _ in st.metrics]
-    assert "Total Unrealized PnL" in labels
+    assert "Legacy Direct Holds" in labels
+
+
+def test_dashboard_legacy_missing_price_stays_unknown(monkeypatch, tmp_path) -> None:
+    st = _install_fake_streamlit(monkeypatch)
+    _install_fake_plotly(monkeypatch)
+
+    from src.fifo import FIFOInventory
+
+    inv = FIFOInventory()
+    inv.add_buy("SPY", qty=2.0, price=100.0)
+    inv_path = tmp_path / "inventory.json"
+    inv.save(str(inv_path))
+
+    monkeypatch.setattr(config, "TRADES_LOG_PATH", str(tmp_path / "trades_log.csv"))
+    monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(inv_path))
+    monkeypatch.setattr(config, "DAILY_SENTIMENT_PATH", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(dashboard, "_latest_price_lookup", lambda ticker: None)
+    monkeypatch.setattr(dashboard, "load_account_snapshot", lambda: _empty_snapshot())
+
+    dashboard.render()
+
+    assert any("Unrealized PnL is unavailable" in msg for msg in st.info_messages)
+
+
+def _empty_snapshot():
+    from src.account_dashboard import AccountSnapshot, POSITION_COLUMNS, EQUITY_COLUMNS
+
+    import pandas as pd
+
+    return AccountSnapshot(
+        path="missing.db",
+        available=False,
+        reason="account ledger not found",
+        positions=pd.DataFrame(columns=POSITION_COLUMNS),
+        equity_history=pd.DataFrame(columns=EQUITY_COLUMNS),
+    )
 
 
 def test_classify_position_hedge_vs_direct() -> None:
@@ -293,12 +334,13 @@ def test_dashboard_render_flags_hedge_position(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(inv_path))
     monkeypatch.setattr(config, "DAILY_SENTIMENT_PATH", str(tmp_path / "missing.json"))
     monkeypatch.setattr(dashboard, "_latest_price_lookup", lambda ticker: 18.0)
+    monkeypatch.setattr(dashboard, "load_account_snapshot", lambda: _empty_snapshot())
 
     dashboard.render()
 
     labels = [label for label, _ in st.metrics]
-    assert "Hedges" in labels
-    assert "Direct Holds" in labels
+    assert "Legacy Hedges" in labels
+    assert "Legacy Direct Holds" in labels
 
 
 def test_realized_pnl_breakdown_splits_hedge_vs_direct() -> None:
@@ -364,10 +406,10 @@ def test_dashboard_render_shows_hedge_vs_direct_breakdown(monkeypatch, tmp_path)
     monkeypatch.setattr(config, "TRADES_LOG_PATH", str(log_path))
     monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory.json"))
     monkeypatch.setattr(config, "DAILY_SENTIMENT_PATH", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(dashboard, "load_account_snapshot", lambda: _empty_snapshot())
 
     dashboard.render()
 
     labels = [label for label, _ in st.metrics]
     assert "📈 Direct Realized PnL" in labels
     assert "🛡️ Hedge Realized PnL" in labels
-

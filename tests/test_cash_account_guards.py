@@ -21,6 +21,17 @@ from src.tactical_executor import (
 UTC = timezone.utc
 
 
+class ValidRegistry:
+    """In-memory ``ModelRegistry`` double with a callable ``verify()``.
+
+    ``TacticalExecutor`` refuses to construct without one (SPEC-W1-07), so even
+    bookkeeping-only tests must supply a verified registry.
+    """
+
+    def verify(self, required_roles) -> None:
+        return None
+
+
 def _intent(
     *,
     symbol: str = "AAPL",
@@ -258,5 +269,6 @@ def test_executor_carries_bookkeeping_state() -> None:
         feature_store=None,
         risk_machine=None,
         broker=None,
+        model_registry=ValidRegistry(),
     )
     assert ex._last_increase_ts == {}

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 
+import config
 from backtest import replay_dual_horizon
 from src.data import FeatureSnapshot
 from src.fifo import FIFOInventory
@@ -15,11 +17,23 @@ from src.tactical_executor import TacticalExecutor
 from tests.conftest import FakeBrokerPosition, MockBroker
 
 
+class _ReplayBroker(MockBroker):
+    """`MockBroker` + honest risk telemetry (unknown telemetry fails closed)."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.open_order_count = 0
+        self.api_error_rate = 0.0
+
+
 class _FakeIntradayStore:
     def build_intraday_snapshot(self, *, symbols, as_of, lookback_minutes):
         rows = {
             sym: {
                 "last_price": 100.0 if sym == "AAA" else 50.0,
+                # The store reports bar freshness; replay bars are evaluated
+                # as-of the bar itself, so the price is 0s old.
+                "price_age_seconds": 0.0,
                 "spread_bps": 4.0,
                 "vwap_distance": 0.0,
                 "order_flow_imbalance": 0.0,
@@ -35,7 +49,20 @@ class _FakeIntradayStore:
         )
 
 
+class _ValidRegistry:
+    """In-memory ``ModelRegistry`` double with a callable ``verify()``.
+
+    ``TacticalExecutor`` requires one at construction (SPEC-W1-07): the replay
+    harness must prove the same live model-role contract as the live loop.
+    """
+
+    def verify(self, required_roles) -> None:
+        return None
+
+
 class _FakeStrategist:
+    model_registry = _ValidRegistry()
+
     def generate_allocation(self, *, as_of):
         rows = {
             "AAA": TargetAllocation(
@@ -46,9 +73,13 @@ class _FakeStrategist:
                 direction_bias="long",
                 volatility_ceiling=0.12,
                 rebalance_priority=0.1,
-                expected_return=0.01,  # 100bps: clears the cost-aware entry gate
+                horizon_days=5,
+                as_of=as_of,
+                expected_return=0.01,  # 100bps over 5 days: clears the 50bps hurdle
             ),
             # HDG is no longer wanted -> target zero so the executor exits it.
+            # Exits carry no edge/horizon requirement in spirit: a zero target
+            # is a reduction, which is never gated by the horizon contract.
             "HDG": TargetAllocation(
                 symbol="HDG",
                 target_weight=0.0,
@@ -57,6 +88,8 @@ class _FakeStrategist:
                 direction_bias="flat",
                 volatility_ceiling=0.12,
                 rebalance_priority=1.0,
+                horizon_days=5,
+                as_of=as_of,
             ),
         }
         return AllocationMatrix(
@@ -86,8 +119,10 @@ class _PartialFillModel:
 
 
 def test_dual_horizon_replay_end_to_end(tmp_path) -> None:
+    base = datetime(2026, 6, 1, 13, 30, tzinfo=timezone.utc)
+
     # Broker reports a stale HDG position so the executor sees it as held.
-    broker = MockBroker(
+    broker = _ReplayBroker(
         equity=1000.0,
         positions=[FakeBrokerPosition(symbol="HDG", qty=1.0, market_value=50.0, avg_entry_price=50.0)],
     )
@@ -104,15 +139,34 @@ def test_dual_horizon_replay_end_to_end(tmp_path) -> None:
     risk = RiskStateMachine(
         limits=RiskLimits.from_config(), state_path=str(tmp_path / "risk.json")
     )
+    # Full 24h of equity history so the rolling window is COMPLETE at `base`:
+    # an incomplete window deliberately denies new entries (SPEC-W1-10).
+    curve_path = tmp_path / "equity_curve.jsonl"
+    with open(curve_path, "w", encoding="utf-8") as fh:
+        for hours_ago in (48, config.ROLLING_PNL_WINDOW_HOURS):
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": (base - timedelta(hours=hours_ago)).isoformat(),
+                        "equity": 1000.0,
+                    }
+                )
+                + "\n"
+            )
+
     executor = TacticalExecutor(
         strategist=_FakeStrategist(),
         portfolio_manager=pm,
         feature_store=_FakeIntradayStore(),
         risk_machine=risk,
         broker=broker,
+        equity_curve_path=str(curve_path),
     )
+    # `replay_dual_horizon` drives `process_symbol` directly instead of
+    # `run_once`, so it must prime risk telemetry exactly like the live loop
+    # (open-order count + rolling 24h PnL); unknown telemetry fails closed.
+    executor.build_risk_metrics(pm.snapshot(), [], now=base)
 
-    base = datetime(2026, 6, 1, 13, 30, tzinfo=timezone.utc)
     bars = []
     for i in range(3):
         ts = base.replace(minute=30 + i)

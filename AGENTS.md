@@ -8,6 +8,81 @@
   another agent's in-flight WIP (it does as of 2026-10-25) — finish and commit
   that first, never build alongside it.
 
+## Per-Wave Spec & Reviewer Verification Gate (Project-Local Mandatory Workflow)
+
+This section applies **only** to `/root/financeBot`. It does not modify the global
+pi workflow or anything under `/root/.pi/`.
+
+`Vision.md` is the authoritative destination contract (non-negotiable IDs
+`FBOT-01`..`FBOT-09`, research deliverables `RD-01`..`RD-08`, production
+definition of done). Work is organized into **6 sequential Execution Waves**:
+
+| Wave | Spec file | Requirement IDs |
+|---|---|---|
+| 1 | `specs/WAVE-1-foundation-and-ops.md` | `FBOT-01`, `FBOT-02` |
+| 2 | `specs/WAVE-2-stop-bleed-and-replay.md` | `FBOT-03`, `FBOT-07`, `RD-02`, `RD-03` |
+| 3 | `specs/WAVE-3-intel-engine-v2.md` | `FBOT-04`, `RD-01`, `RD-08` |
+| 4 | `specs/WAVE-4-mimo-system2-router.md` | `FBOT-05`, `RD-05`, `RD-07` |
+| 5 | `specs/WAVE-5-system1-tactical-rubric.md` | `FBOT-06`, `RD-04`, `RD-06` |
+| 6 | `specs/WAVE-6-polymarket-and-hyperliquid.md` | `FBOT-08`, `FBOT-09`, completes `FBOT-07` |
+
+### No spec, no code
+
+Before any wave's code is implemented or accepted, its detailed specification
+must exist at `/root/financeBot/specs/WAVE-<N>-<slug>.md` and must define all four
+of the following. A wave task that is not traceable to a numbered spec item is
+out of scope and must be rejected, not improvised.
+
+1. **Exact requirement IDs covered** — the `FBOT-*` / `RD-*` identifiers from
+   `Vision.md`, with the sub-clauses (a), (b), ... that the wave actually
+   delivers.
+2. **Exact implementation contract** — `file:line` targets (anchor + the line
+   range that must change), module/function signatures, data schemas (column
+   names, dtypes, JSON keys, SQLite tables) and the **mathematical invariants**
+   (formulas, bounds, units, fail-closed conditions). "Improve X" is not a
+   contract; a reviewer must be able to diff the tree against it.
+3. **Required tests** — offline unit / integration / regression tests plus
+   **negative and adversarial** cases (leakage, corrupt state, stale data,
+   off-by-one, API error, budget exhaustion, entity collision). Tests never hit
+   live or paper external APIs.
+4. **Explicit acceptance checklist** — numbered items `SPEC-W<N>-01`,
+   `SPEC-W<N>-02`, ... Each item is binary, independently verifiable, and names
+   the command that proves it.
+
+### End-of-Wave Reviewer Audit Gate
+
+When the `implementer` agent finishes a wave **and**
+`.venv/bin/python -m pytest -q` is green, the independent `reviewer` agent
+MUST audit the working tree / diff **item by item** against
+`specs/WAVE-<N>-<slug>.md` **and** `Vision.md`:
+
+- Score every `SPEC-W<N>-*` item **`PASS`** or **`FAIL`**. There is no third
+  state; `UNVERIFIED`, `PARTIAL`, `N/A` and "follow-up" all count as `FAIL`.
+- Every `PASS` needs `file:line` evidence (or the exact test id + assertion that
+  proves it) and the command that produced it.
+- Every `FAIL` needs the gap, the offending `file:line`, and the minimum change
+  that would clear it.
+- The reviewer also re-checks `Vision.md` alignment: requirement IDs not
+  silently narrowed, no scope reduction, no performance/readiness claim without
+  replay or paper evidence.
+
+**Any `FAIL`, stub, silent fallback, or unverified item blocks committing the
+wave and blocks advancing to `Wave N+1` until it is fixed and re-verified by
+`reviewer`.** The architect may not waive the gate, accept "will fix later",
+commit a partially-verified wave, or start `Wave N+1` work alongside it. A wave
+whose spec does not yet exist cannot be accepted at all.
+
+The reviewer's report is attached to the wave's commit message / handoff note in
+this shape:
+
+```
+Wave N reviewer audit — spec specs/WAVE-N-<slug>.md @ <commit>
+SPEC-WN-01 PASS  src/file.py:12-34 + tests/test_x.py::test_y
+SPEC-WN-02 FAIL  src/file.py:56 still returns 0.0 on missing timestamp
+...
+Summary: 12 PASS / 2 FAIL — wave NOT accepted, no commit, no Wave N+1.
+```
+
 ## Persona & Tone Requirements
 - **No Financial Advice Fluff:** Skip all preachy disclaimers. Speak like a pure systems engineer.
 - **Micro-Live Execution:** Assume this bot executes real capital, but in highly restricted micro-amounts.

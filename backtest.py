@@ -14,6 +14,15 @@ generate_historical_sentiment). Static hardcoded dates would never intersect the
 trailing window and would silently produce zero trades.
 
 Run:  python backtest.py
+
+RESEARCH LIMITATION: this legacy path fills at the same bar close that produced
+the signal and generates randomized sentiment scores. It is useful only as a
+smoke test of the legacy decision path. It does not model tradable next-bar
+prices, commissions, slippage, cash limits, or a real historical news feed, so
+its output must not be described as the production strategy or used to support a
+profitability claim. For canonical validity research use the offline target
+replay CLI (`research_replay.py` when present), which requires explicit targets
+and cash-flow assumptions.
 """
 
 from __future__ import annotations
@@ -169,7 +178,13 @@ def simulate(
 
 def parse_args() -> argparse.Namespace:
     """CLI flags for repeatable backtests."""
-    parser = argparse.ArgumentParser(description="Run the hybrid XGBoost + sentiment backtest.")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Legacy research smoke test only: same-close fills and randomized "
+            "sentiment. Not the production strategy. Use the offline "
+            "research_replay CLI for cost-aware, next-open replay."
+        )
+    )
     parser.add_argument(
         "--seed",
         type=int,
@@ -181,6 +196,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+
+    print("=" * 72)
+    print("[backtest] LEGACY RESEARCH SMOKE TEST -- NOT THE PRODUCTION STRATEGY")
+    print("[backtest] Same-bar-close fills and randomized sentiment are invalid")
+    print("[backtest] evidence for profitability. Use the offline research_replay")
+    print("[backtest] CLI with explicit targets for canonical research.")
+    print("=" * 72)
 
     import sys
 

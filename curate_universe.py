@@ -83,7 +83,7 @@ def _quant_screen(symbols, *, fetcher=None) -> dict[str, dict]:
     import numpy as np
     import pandas as pd
 
-    from src.data import fetch_bars
+    from src.data import annualization_factor, fetch_bars, observed_day_closes
 
     fetch = fetcher or fetch_bars
     stats: dict[str, dict] = {}
@@ -97,19 +97,33 @@ def _quant_screen(symbols, *, fetcher=None) -> dict[str, dict]:
         if bars is None or getattr(bars, "empty", True) or len(bars) < 30:
             print(f"[curate] {sym}: insufficient bars")
             continue
-        close = bars["close"].astype("float64")
-        vol = bars["volume"].astype("float64")
-        # TRUE daily dollar volume: hourly bars undercount ~7x if averaged
-        # directly; sum to calendar days first (exact), then average 20d.
-        dollar_series = close * vol
+        # Dollar volume is the only aggregate that legitimately sums intraday
+        # bars; momentum/vol/drawdown/correlation below use observed DAY closes.
+        close_hourly = bars["close"].astype("float64")
+        vol_hourly = bars["volume"].astype("float64")
+        dollar_series = close_hourly * vol_hourly
         if isinstance(dollar_series.index, pd.DatetimeIndex):
             dollar_vol = float(dollar_series.resample("1D").sum().tail(20).mean())
         else:
             dollar_vol = float(dollar_series.tail(20).mean())
+
+        close = observed_day_closes(bars)
+        if len(close) < 2:
+            print(f"[curate] {sym}: insufficient completed daily closes")
+            continue
         ret_20d = float(close.iloc[-1] / close.iloc[-21] - 1.0) if len(close) >= 21 else 0.0
-        ret_60d = float(close.iloc[-1] / close.iloc[0] - 1.0)
+        ret_60d = (
+            float(close.iloc[-1] / close.iloc[-61] - 1.0)
+            if len(close) >= 61
+            else float(close.iloc[-1] / close.iloc[0] - 1.0)
+        )
         daily = close.pct_change().dropna()
-        vol20 = float(daily.tail(20).std(ddof=1) * (252 ** 0.5)) if len(daily) >= 3 else 0.0
+        periods_per_year = annualization_factor(sym, bars)
+        vol20 = (
+            float(daily.tail(20).std(ddof=1) * np.sqrt(periods_per_year))
+            if len(daily) >= 3
+            else 0.0
+        )
         dd = float(close.iloc[-1] / close.tail(60).max() - 1.0)
         row = {
             "avg_dollar_vol": round(dollar_vol),

@@ -10,6 +10,7 @@ enforces this).
 from __future__ import annotations
 
 import os
+import math
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -122,6 +123,7 @@ STATE_PATH: str = "models/bot_state.json"
 INVENTORY_STATE_PATH: str = "models/inventory_state.json"
 DAILY_SENTIMENT_PATH: str = "daily_sentiment.json"
 TRADES_LOG_PATH: str = "trades_log.csv"
+ORDER_ACK_LOG_PATH: str = "order_acks_log.csv"
 HISTORICAL_SENTIMENT_PATH: str = "historical_sentiment.csv"
 BACKTEST_RESULTS_PATH: str = "backtest_results.csv"
 
@@ -232,6 +234,37 @@ INVERSE_SAFE_LIST: list[str] = ["SH", "PSQ", "BITI", "SARK", "SETH", "RWM", "DOG
 
 # Trailing window (days) used to compute target-vs-inverse return correlations.
 HEDGE_CORR_LOOKBACK_DAYS: int = 30
+
+# Maximum target-vs-hedge correlation still considered a valid hedge. 0.0 means
+# the candidate must be STRICTLY negatively correlated: an inverse ETF that
+# co-moves with the target adds exposure instead of offsetting it. Raise this
+# only with evidence that a positively-correlated name still cuts portfolio
+# variance (e.g. it is negatively correlated in the tail regime that matters).
+# May be overridden at runtime via the environment variable below. Parsed
+# defensively: a typo'd env var must never kill the bot at import time.
+def _env_float(name: str, default: float) -> float:
+    """Read a float from the environment, falling back on any bad value."""
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        print(f"[config] {name}={raw!r} is not a number; using {default}.")
+        return default
+    if not math.isfinite(value):
+        print(f"[config] {name}={raw!r} is not finite; using {default}.")
+        return default
+    return value
+
+
+HEDGE_MAX_CORR: float = _env_float("FINANCEBOT_HEDGE_MAX_CORR", 0.0)
+if not (-1.0 <= HEDGE_MAX_CORR <= 1.0):
+    print(
+        f"[config] FINANCEBOT_HEDGE_MAX_CORR={HEDGE_MAX_CORR!r} outside [-1, 1]; "
+        "using 0.0."
+    )
+    HEDGE_MAX_CORR = 0.0
 
 # Bar timeframe used for both training and live features.
 BAR_TIMEFRAME: str = "1Hour"
@@ -417,3 +450,68 @@ SEC_FILING_AVAILABLE_LAG_DAYS: float = 0.75
 REGIME_CPI_YOY_SHOCK_LEVEL: float = 0.04
 REGIME_CPI_YOY_RISE_3M: float = 0.002
 REGIME_INVERTED_CURVE_SLOPE: float = 0.0
+
+# ===========================================================================
+# LIVE STARTUP CONTRACT / OBSERVABILITY / BREAKER-STATE ADDITIONS
+# =========================================================================
+# Additive constants for the pre-broker startup contract (SPEC-W1-07) plus the
+# operator observability and circuit-breaker recovery surfaces. Nothing above is
+# renamed or removed; every value here is read-only at runtime.
+
+# Model fallback is OFF by default: a required live model role that is missing
+# or invalid must ABORT the live start instead of silently degrading to a
+# heuristic (a silent fallback is indistinguishable from an untrained bot).
+# Set ALLOW_MODEL_FALLBACK=true (or FINANCEBOT_ALLOW_MODEL_FALLBACK=true) only
+# for deliberate research runs; the legacy FINANCEBOT_ prefix is accepted too so
+# deployed .env files keep working.
+ALLOW_MODEL_FALLBACK: bool = _env_flag(
+    "ALLOW_MODEL_FALLBACK", _env_flag("FINANCEBOT_ALLOW_MODEL_FALLBACK", False)
+)
+
+# Minimum fraction of the live universe that must have a FRESH price (a close
+# with available_at <= now and age <= STARTUP_MAX_DATA_STALENESS_SECONDS) and a
+# complete non-NaN interday feature row before the dual engine may touch a
+# broker. Below either floor the book would be traded half-blind, so the start
+# aborts. See src/startup_contract.py.
+MIN_PRICE_COVERAGE: float = 0.90
+MIN_FEATURE_COVERAGE: float = 0.90
+
+# Startup freshness window for the point-in-time feature store. Deliberately
+# identical to the live loop's staleness budget so "fresh enough to trade"
+# means exactly one thing everywhere.
+STARTUP_MAX_DATA_STALENESS_SECONDS: int = MAX_DATA_STALENESS_SECONDS
+
+# --- Intraday bar / horizon metadata ---------------------------------------
+# Bar duration of the intraday series the tactical layer reasons about, and the
+# hard cap on how many bars any single lookback may request (48h = a full
+# weekend gap of hourly bars).
+INTRADAY_BAR_DURATION: str = "1h"
+MAX_INTRADAY_LOOKBACK_BARS: int = 48
+
+# --- Operator observability: equity curve + account ledger -----------------
+# Append-only equity samples (JSONL) for the dashboard's rolling-PnL card.
+EQUITY_CURVE_PATH: str = "models/equity_curve.jsonl"
+ROLLING_PNL_WINDOW_HOURS: int = 24
+# 24h of samples at a 5-minute cadence => the default retention budget.
+EQUITY_CURVE_MAX_SAMPLES: int = 288
+# SQLite ledger of real broker account movements (deposits/fees/fills).
+ACCOUNT_LEDGER_PATH: str = "models/account_ledger.db"
+
+# --- Circuit-breaker quarantine ladder -------------------------------------
+# After a trip, the breaker quarantines trading for BREAKER_QUARANTINE_SECONDS
+# and doubles the window on every repeated trip (capped), so a persistently
+# misbehaving strategy cannot restart itself into a loop of losses. An operator
+# may clear the quarantine file to reset the ladder to its first rung.
+BREAKER_QUARANTINE_SECONDS: int = 24 * 3600
+BREAKER_QUARANTINE_MULTIPLIER: float = 2.0
+BREAKER_QUARANTINE_MAX_SECONDS: int = 7 * 24 * 3600
+BREAKER_TRIP_RESET_PATH: str = "models/breaker_clear.json"
+
+# Independent companion latch for the durable breaker trip (SPEC-W1-14).
+# The trip is written atomically to BOTH ``RISK_STATE_PATH`` and this file, so a
+# failure to persist (or a corruption of) the primary risk state can never let
+# the deploy unit's ``Restart=on-failure`` re-arm the strategy with a clean slate
+# on the next boot. When ``RISK_STATE_PATH`` is relocated to another directory
+# the latch is kept beside it (same basename) so an isolated state directory
+# never loses its quarantine record.
+BREAKER_STATE_PATH: str = "models/breaker_state.json"

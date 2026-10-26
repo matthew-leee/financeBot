@@ -29,6 +29,8 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 
+import numpy as np
+
 import config
 
 
@@ -48,8 +50,7 @@ def _momentum_context(symbol: str, lookback_days: int) -> dict | None:
     """Compact, numeric context for one symbol; None when data unusable."""
     import pandas as pd
 
-    from src.data import fetch_bars
-    from src.sentiment import daily_returns
+    from src.data import annualization_factor, fetch_bars, observed_day_closes
 
     try:
         bars = fetch_bars(symbol, lookback_days=lookback_days)
@@ -60,13 +61,17 @@ def _momentum_context(symbol: str, lookback_days: int) -> dict | None:
         print(f"[sentgen] {symbol}: insufficient bars")
         return None
 
-    close = bars["close"]
+    close = observed_day_closes(bars)
+    if len(close) < 6:
+        print(f"[sentgen] {symbol}: fewer than 6 observed daily closes")
+        return None
     last = float(close.iloc[-1])
-    ret_5d = float(close.iloc[-1] / close.iloc[-6] - 1.0) if len(close) >= 6 else 0.0
+    ret_5d = float(close.iloc[-1] / close.iloc[-6] - 1.0)
     ret_20d = float(close.iloc[-1] / close.iloc[-21] - 1.0) if len(close) >= 21 else 0.0
-    daily_ret = daily_returns(bars)
+    daily_ret = close.pct_change().dropna()
+    periods_per_year = annualization_factor(symbol, bars)
     vol_20d = (
-        float(daily_ret.iloc[-20:].std(ddof=1) * (252 ** 0.5))
+        float(daily_ret.iloc[-20:].std(ddof=1) * np.sqrt(periods_per_year))
         if len(daily_ret) >= 3
         else 0.0
     )

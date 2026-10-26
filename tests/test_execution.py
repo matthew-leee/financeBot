@@ -70,6 +70,7 @@ def test_process_symbol_submits_guarded_buy_order(monkeypatch, tmp_path) -> None
 
     monkeypatch.setattr(config, "TRADES_LOG_PATH", str(tmp_path / "trades_log.csv"))
     monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory.json"))
+    monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(tmp_path / "order_acks_log.csv"))
     monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: bars)
 
     execution.process_symbol("BTC/USD", model, broker, {"BTC": {"score": 8.0}})
@@ -79,8 +80,13 @@ def test_process_symbol_submits_guarded_buy_order(monkeypatch, tmp_path) -> None
     assert broker.orders == [("BTC/USD", expected_qty, "buy")]
     assert expected_qty * latest_price <= config.MAX_POSITION_SIZE
 
+    ack_log = tmp_path / "order_acks_log.csv"
+    assert ack_log.exists()
+    assert pd.read_csv(ack_log).iloc[0]["ticker"] == "BTC/USD"
+    assert not (tmp_path / "inventory.json").exists()
 
-def test_process_symbol_handles_broker_order_rejection_without_crashing(monkeypatch) -> None:
+
+def test_process_symbol_handles_broker_order_rejection_without_crashing(monkeypatch, tmp_path) -> None:
     class RejectingBroker(FakeBroker):
         def submit_market_order(self, symbol: str, qty: float, side: str) -> bool:
             self.orders.append((symbol, qty, side))
@@ -91,10 +97,12 @@ def test_process_symbol_handles_broker_order_rejection_without_crashing(monkeypa
     model = FakeModel(prob_up=config.BUY_THRESHOLD + 0.01)
 
     monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: bars)
+    monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(tmp_path / "order_acks_log.csv"))
 
     execution.process_symbol("BTC/USD", model, broker, {"BTC": {"score": 8.0}})
 
     assert len(broker.orders) == 1
+    assert not (tmp_path / "order_acks_log.csv").exists()
 
 
 def _install_fake_trading_alpaca(monkeypatch, *, fail_submit: bool) -> None:
@@ -171,6 +179,4 @@ def test_broker_wrapper_returns_success_for_mocked_order(monkeypatch) -> None:
     assert broker.get_equity() == 123.45
     assert broker.get_open_positions() == []
     assert broker.submit_market_order("BTC/USD", 0.001, "buy") is True
-
-
 

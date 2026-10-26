@@ -86,6 +86,8 @@ class Broker:
 
         self._client = TradingClient(self._key, self._secret, paper=config.PAPER)
         self._last_call_ts = 0.0
+        self._last_order_id: str | None = None
+        self._last_client_order_id: str | None = None
         # Defensive health telemetry (consumed by the risk state machine).
         self._call_log: deque[int] = deque(maxlen=_API_ERROR_WINDOW)  # 1=error 0=ok
         self._available: bool = True
@@ -117,6 +119,14 @@ class Broker:
     def is_available(self) -> bool:
         """True while recent broker-truth (account/positions) calls succeed."""
         return self._available
+
+    def last_order_id(self) -> "str | None":
+        """Broker id of the most recently accepted order, or None."""
+        return self._last_order_id
+
+    def last_client_order_id(self) -> "str | None":
+        """Client id of the most recently accepted order, or None."""
+        return self._last_client_order_id
 
     # -- account / positions -------------------------------------------------
 
@@ -370,6 +380,8 @@ class Broker:
                 time_in_force=tif,
             )
             order = self._client.submit_order(req)
+            self._last_order_id = str(order.id)
+            self._last_client_order_id = ""
             self._note(True, health=False)
             print(f"[broker] {side.upper()} {qty} {symbol} -> id={order.id}")
             return True
@@ -423,6 +435,8 @@ class Broker:
                     client_order_id=client_order_id,
                 )
             order = self._client.submit_order(req)
+            self._last_order_id = str(order.id)
+            self._last_client_order_id = str(client_order_id)
             self._note(True, health=False)
             print(f"[broker] intent {side.upper()} {qty} {symbol} -> id={order.id}")
             return str(order.id)

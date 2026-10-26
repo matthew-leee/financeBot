@@ -119,6 +119,7 @@ def select_hedge_asset(
     bar_fetcher=None,
     lookback_days: int | None = None,
     exclude: set[str] | None = None,
+    max_corr: float | None = None,
 ) -> str | None:
     """
     Pick the inverse ETF most negatively correlated to the target.
@@ -126,6 +127,14 @@ def select_hedge_asset(
     Fetches trailing daily returns for the target and each candidate in
     safe_list, computes the Pearson correlation on the overlapping dates, and
     returns the ETF with the STRONGEST (most negative) correlation.
+
+    Candidates whose correlation is >= ``max_corr`` are REJECTED. The default
+    (``None``) reads ``config.HEDGE_MAX_CORR`` at CALL time (0.0 -> strictly
+    negative), so an env/monkeypatch change takes effect without reimporting.
+    A hedge that moves with the target is not a hedge, and selecting the
+    least-positive name can silently double exposure instead of offsetting it.
+    Raise the bound only with evidence that a positively-correlated name still
+    reduces portfolio variance.
 
     ``exclude`` skips candidates that cannot currently be expressed (e.g.
     non-fractionable assets below the whole-share threshold at the active
@@ -138,6 +147,8 @@ def select_hedge_asset(
     """
     safe_list = safe_list if safe_list is not None else config.INVERSE_SAFE_LIST
     lookback_days = lookback_days or config.HEDGE_CORR_LOOKBACK_DAYS
+    # Resolve at call time so runtime config overrides are honoured.
+    max_corr = config.HEDGE_MAX_CORR if max_corr is None else max_corr
     excluded = {s.upper() for s in (exclude or set())}
 
     if bar_fetcher is None:
@@ -175,6 +186,19 @@ def select_hedge_asset(
         if corr is None or pd.isna(corr):
             continue
 
+        # A hedge must actually DIVERSIFY. Picking the least-correlated candidate
+        # without this bound silently buys the best-correlated (positive) name
+        # when no inverse is available, doubling the exposure it was meant to
+        # offset. Fail closed instead: no qualifying inverse -> no hedge.
+        # `>=` keeps the default (max_corr == 0.0) STRICTLY negative: a candidate
+        # that is merely uncorrelated is not an inverse hedge.
+        if corr >= max_corr:
+            print(
+                f"[hedge] {etf}: corr={corr:.3f} does not clear "
+                f"the max_corr={max_corr:.3f} bound; rejected."
+            )
+            continue
+
         if corr < best_corr:
             best_corr = corr
             best_symbol = etf
@@ -184,4 +208,3 @@ def select_hedge_asset(
     else:
         print(f"[hedge] No hedge candidate found for {target_symbol}.")
     return best_symbol
-

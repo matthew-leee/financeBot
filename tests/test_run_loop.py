@@ -118,6 +118,7 @@ def _wire_loop(monkeypatch, tmp_path, *, sentiment, universe, prob_up):
     """Common harness: isolate paths, stub deps, and break after one pass."""
     monkeypatch.setattr(config, "TRADES_LOG_PATH", str(tmp_path / "trades_log.csv"))
     monkeypatch.setattr(config, "INVENTORY_STATE_PATH", str(tmp_path / "inventory.json"))
+    monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(tmp_path / "order_acks_log.csv"))
     monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
     # Hermetic model artifacts: run() fail-fasts on missing files before
     # reaching the stubbed load_model(), so point it at tiny placeholders.
@@ -170,9 +171,10 @@ def test_run_loop_pivots_to_hedge_on_weak_sentiment(monkeypatch, tmp_path) -> No
     hedge_price = float(_correlation_universe()[ticker]["close"].iloc[-1])
     assert qty * hedge_price <= config.MAX_POSITION_SIZE
 
-    logged = pd.read_csv(tmp_path / "trades_log.csv")
+    logged = pd.read_csv(tmp_path / "order_acks_log.csv")
     assert logged.iloc[0]["ticker"] == ticker
     assert logged.iloc[0]["side"] == "buy"
+    assert logged.iloc[0]["status"] == "accepted"
 
 
 def test_run_loop_direct_buy_on_strong_sentiment(monkeypatch, tmp_path) -> None:

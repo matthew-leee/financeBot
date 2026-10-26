@@ -53,7 +53,7 @@ from src.model_io import (
     verify_model_artifacts,
 )
 from src.sentiment import is_trade_allowed, load_sentiment, select_hedge_asset
-from src.trade_log import append_trade
+from src.trade_log import append_order_ack
 from src.universe import UniverseError, is_crypto_symbol, resolve_live_universe
 
 
@@ -64,6 +64,32 @@ def decide_action(prob_up: float) -> str:
     if prob_up <= config.SELL_THRESHOLD:
         return "sell"
     return "hold"
+
+
+def _record_order_ack(broker, ticker: str, side: str, reference_price: float, qty: float) -> None:
+    """Write the single runtime ACK row after a broker-accepted order."""
+    broker_order_id = ""
+    client_order_id = ""
+    order_id_fn = getattr(broker, "last_order_id", None)
+    if callable(order_id_fn):
+        try:
+            broker_order_id = str(order_id_fn() or "")
+        except Exception:  # noqa: BLE001 -- ACK logging must not kill the loop
+            broker_order_id = ""
+    client_id_fn = getattr(broker, "last_client_order_id", None)
+    if callable(client_id_fn):
+        try:
+            client_order_id = str(client_id_fn() or "")
+        except Exception:  # noqa: BLE001
+            client_order_id = ""
+    append_order_ack(
+        ticker,
+        side,
+        reference_price,
+        qty,
+        client_order_id=client_order_id,
+        broker_order_id=broker_order_id,
+    )
 
 
 def _execute_buy(broker: Broker, ticker: str, price: float) -> None:
@@ -81,7 +107,7 @@ def _execute_buy(broker: Broker, ticker: str, price: float) -> None:
     qty = clamp_position_size(config.MAX_POSITION_SIZE, price)
     if broker.submit_market_order(ticker, qty, "buy"):
         # Logged under the executed ticker (target OR inverse hedge).
-        append_trade(ticker, "buy", price, qty)
+        _record_order_ack(broker, ticker, "buy", price, qty)
 
 
 def _pivot_to_hedge(symbol: str, broker: Broker) -> None:
@@ -148,7 +174,7 @@ def process_symbol(
             return
         # Exit the full existing position (never short beyond what we hold).
         if broker.submit_market_order(symbol, held_qty, "sell"):
-            append_trade(symbol, "sell", price, held_qty)
+            _record_order_ack(broker, symbol, "sell", price, held_qty)
 
 
 # ===========================================================================
@@ -341,9 +367,10 @@ class _ProjectedLedger:
     the same pass cannot bypass the caps.
     """
 
-    def __init__(self, snapshot, policy) -> None:
+    def __init__(self, snapshot, policy, *, degraded: str | None = None) -> None:
         self.policy = policy
         self.snapshot = snapshot
+        self.degraded = degraded
         self.equity = snapshot.equity if snapshot.equity_ok else None
         self.cur_notional: dict[str, float] = {}
         self.held_qty: dict[str, float] = {}
@@ -351,6 +378,7 @@ class _ProjectedLedger:
         self.position_keys: set[str] = set()
         self.pending_new_keys: set[str] = set()
         self.committed_new_keys: set[str] = set()
+        self.pending_sell_notional: dict[str, float] = {}
 
         for pos in snapshot.positions:
             key = _norm_key(getattr(pos, "symbol", ""))
@@ -395,6 +423,10 @@ class _ProjectedLedger:
         """Return (ok, reason) for a projected exposure-increasing buy."""
         key = _norm_key(symbol)
         equity = self.equity
+        # Last line of defence: a pass whose rolling 24h breaker could not be
+        # evaluated may never increase exposure (SPEC-W1-10 gap 4).
+        if self.degraded:
+            return False, "degraded_breaker_pass"
         if price is None or not math.isfinite(price) or price <= 0:
             return False, "no_trusted_price"
         if order_notional <= 0:
@@ -431,13 +463,16 @@ class _ProjectedLedger:
             self.committed_new_keys.add(key)
 
     def apply_sell(self, symbol: str, qty: float, price: float) -> None:
+        """Record a pending sell without freeing exposure on an ACK alone.
+
+        Exposure and slot headroom stay worst-case until a fresh broker snapshot
+        confirms the reduction. ``_Pass`` reserves the quantity separately so
+        the same units cannot be sold twice in one pass.
+        """
         key = _norm_key(symbol)
         self.held_qty[key] = max(0.0, self.held_qty.get(key, 0.0) - qty)
         sell_notional = abs(qty * price)
-        self.cur_notional[key] = max(0.0, self.cur_notional.get(key, 0.0) - sell_notional)
-        self.symbol_worst[key] = max(0.0, self.symbol_worst.get(key, 0.0) - sell_notional)
-        if self.held_qty.get(key, 0.0) <= _LEDGER_EPS:
-            self.position_keys.discard(key)
+        self.pending_sell_notional[key] = self.pending_sell_notional.get(key, 0.0) + sell_notional
 
 
 class _PassTelemetry:
@@ -456,16 +491,29 @@ class _Pass:
     """Everything a single loop pass needs, resolved exactly once per pass."""
 
     def __init__(self, *, policy, snapshot, market_open, sentiment,
-                 active_target_keys, now=None) -> None:
+                 active_target_keys, now=None, degraded: str | None = None) -> None:
         self.policy = policy
         self.snapshot = snapshot
         self.market_open = market_open
         self.sentiment = sentiment
         self.active_target_keys = active_target_keys
         self.now = now or datetime.now(timezone.utc)
-        self.ledger = _ProjectedLedger(snapshot, policy)
+        # SPEC-W1-10 gap 4: a pass whose rolling 24h breaker could not be
+        # evaluated may never increase exposure.
+        self.degraded = degraded
+        self.ledger = _ProjectedLedger(snapshot, policy, degraded=degraded)
         self.telemetry = _PassTelemetry()
         self._bar_cache: dict[str, object] = {}
+        self._pending_sell_qty: dict[str, float] = {}
+
+    def pending_sell_qty(self, symbol: str) -> float:
+        """SELL quantity reserved by earlier decisions in this same pass."""
+        return self._pending_sell_qty.get(_norm_key(symbol), 0.0)
+
+    def reserve_sell(self, symbol: str, qty: float) -> None:
+        """Reserve a reduction so a later symbol pass cannot resell it."""
+        key = _norm_key(symbol)
+        self._pending_sell_qty[key] = self._pending_sell_qty.get(key, 0.0) + float(qty)
 
     def get_bars(self, symbol: str, lookback_days: int):
         """Pass-local cache: each symbol's bars are fetched at most once per pass."""
@@ -521,6 +569,13 @@ def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None)
     if not snap.equity_ok:
         telem.skip("unknown_equity_blocks_buy")
         print(f"[loop] {ticker}: equity unknown, blocking exposure increase.")
+        return
+    if pass_ctx.degraded:
+        telem.skip("degraded_breaker_pass")
+        print(
+            f"[loop] {ticker}: degraded pass ({pass_ctx.degraded}), blocking "
+            f"exposure increase."
+        )
         return
     if price is None or price <= 0:
         telem.skip("invalid_price")
@@ -580,7 +635,7 @@ def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None)
 
     if broker.submit_market_order(ticker, qty, "buy"):
         pass_ctx.ledger.reserve_buy(ticker, order_notional)
-        append_trade(ticker, "buy", price, qty)
+        _record_order_ack(broker, ticker, "buy", price, qty)
         telem.submitted += 1
         # Sizing notebook: decomposition of this order (stats engine).
         _log_sizing({
@@ -673,9 +728,14 @@ def _hardened_sell(broker, symbol, price, pass_ctx) -> None:
         telem.skip("flat_nothing_to_sell")
         print(f"[loop] {symbol}: flat, nothing to sell.")
         return
-    sell_qty = held_qty  # clamp to verified held quantity -> never short
+    sell_qty = _bounded_sell_qty(pass_ctx, symbol, held_qty)
+    if sell_qty <= 0:
+        telem.skip("reduction_already_reserved")
+        print(f"[loop] {symbol}: held quantity already fully reserved for exit.")
+        return
     if broker.submit_market_order(symbol, sell_qty, "sell"):
-        append_trade(symbol, "sell", price, sell_qty)
+        pass_ctx.reserve_sell(symbol, sell_qty)
+        _record_order_ack(broker, symbol, "sell", price, sell_qty)
         pass_ctx.ledger.apply_sell(symbol, sell_qty, price)
         telem.submitted += 1
 
@@ -755,6 +815,31 @@ def _has_pending_exit(snapshot, symbol: str) -> bool:
         ):
             return True
     return False
+
+
+def _pending_sell_qty(snapshot, symbol: str) -> float:
+    """Open SELL quantity reserved for this symbol in the current snapshot."""
+    if not getattr(snapshot, "open_orders_ok", False):
+        return 0.0
+    want = _norm_key(symbol)
+    total = 0.0
+    for order in getattr(snapshot, "open_orders", []) or []:
+        if _norm_key(getattr(order, "symbol", "")) != want:
+            continue
+        if "s" not in str(getattr(order, "side", "")).lower():
+            continue
+        qty = _num(getattr(order, "qty", None))
+        if qty is not None and qty > 0:
+            total += qty
+    return total
+
+
+def _bounded_sell_qty(pass_ctx, symbol: str, requested: float) -> float:
+    """Clamp a reduction to fresh held quantity minus already-reserved sells."""
+    held = pass_ctx.ledger.held_quantity(symbol)
+    reserved = _pending_sell_qty(pass_ctx.snapshot, symbol)
+    reserved += pass_ctx.pending_sell_qty(symbol)
+    return max(0.0, min(float(requested), held - reserved))
 
 
 # ---------------------------------------------------------------------------
@@ -1307,6 +1392,9 @@ def _resize_buy(
     if not pass_ctx.snapshot.equity_ok:
         telem.skip("unknown_equity_blocks_buy")
         return False
+    if pass_ctx.degraded:
+        telem.skip("degraded_breaker_pass")
+        return False
     if not (price > 0):
         telem.skip("invalid_price")
         return False
@@ -1331,7 +1419,7 @@ def _resize_buy(
 
     if broker.submit_market_order(symbol, qty, "buy"):
         pass_ctx.ledger.reserve_buy(symbol, add_notional)
-        append_trade(symbol, "buy", price, qty)
+        _record_order_ack(broker, symbol, "buy", price, qty)
         telem.submitted += 1
         _resize_mark(str(symbol).upper(), state, now)
         print(f"[gardener] {symbol}: TOP-UP {qty} @ {price:.2f} (~${add_notional:.2f}).")
@@ -1349,11 +1437,12 @@ def _resize_sell(
         telem.skip("positions_unknown_no_sell")
         return False
     held = pass_ctx.ledger.held_quantity(symbol)
-    sell_qty = min(float(sell_qty), held)
+    sell_qty = _bounded_sell_qty(pass_ctx, symbol, sell_qty)
     if sell_qty <= 1e-4:
         return False
     if broker.submit_market_order(symbol, sell_qty, "sell"):
-        append_trade(symbol, "sell", price, sell_qty)
+        pass_ctx.reserve_sell(symbol, sell_qty)
+        _record_order_ack(broker, symbol, "sell", price, sell_qty)
         pass_ctx.ledger.apply_sell(symbol, sell_qty, price)
         telem.submitted += 1
         _resize_mark(str(symbol).upper(), state, now)
@@ -1696,22 +1785,53 @@ def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
             _clear_hedge_pair(str(symbol).upper())
 
 
-def _enforce_circuit_breaker(broker, policy, snapshot) -> None:
+def _mark_pass_degraded(reason: str) -> str:
+    """Return the degraded-pass reason and shout about it (fail closed).
+
+    The reason travels on the ``_Pass`` so every exposure-increasing order in
+    THAT pass is denied (SPEC-W1-10 gap 4); reducing/exit orders stay allowed so
+    risk can always be cut, and the next pass re-evaluates from scratch.
+    """
+    text = str(reason)
+    print(f"[loop] PASS DEGRADED -- {text}; blocking all new exposure this pass.")
+    return text
+
+
+def _enforce_circuit_breaker(broker, policy, snapshot) -> str | None:
     """
     Dynamic rolling-24h circuit breaker using the persisted anchor equity.
 
-    On breach: attempt to cancel open orders (logging any failure), then exit
-    with SystemExit(1) regardless of cancellation outcome. Unknown equity is not
-    a breach -- it simply cannot be evaluated this pass.
+    On breach: persist the trip (trip_count + escalating quarantine + the PnL and
+    limit that fired) so a ``Restart=on-failure`` boot cannot re-arm a bigger
+    profile, cancel open orders (logging any failure), then exit with
+    ``SystemExit(1)`` regardless of cancellation outcome (SPEC-W1-14).
+
+    Unknown equity is NOT silently fine: the loss limit cannot be evaluated at
+    all, so the pass is marked degraded (returned reason) and every
+    exposure-increasing order is denied (SPEC-W1-10 gap 4). The same applies when
+    the persisted anchor cannot be read or written. Reducing/exit orders are
+    never blocked here.
+
+    Returns the degraded reason for the caller to attach to the pass, or ``None``
+    when the breaker was fully evaluated on trustworthy inputs.
     """
     if not snapshot.equity_ok or snapshot.equity is None:
-        return
+        return _mark_pass_degraded(
+            "equity unknown: the rolling 24h loss limit cannot be evaluated"
+        )
     equity = float(snapshot.equity)
-    guardrails.record_equity_anchor(equity)
-    state = guardrails._load_state()
+    try:
+        guardrails.record_equity_anchor(equity)
+        state = guardrails._load_state()
+    except (guardrails.LegacyStateFileError, OSError, ValueError, TypeError) as exc:
+        return _mark_pass_degraded(
+            f"rolling 24h anchor at {config.STATE_PATH} unreadable/unwritable ({exc})"
+        )
     anchor = state.get("anchor_equity")
     if anchor is None:
-        return
+        # A fresh anchor was just written, so this pass is genuinely a new
+        # window: PnL versus the anchor is 0 by construction.
+        return None
     threshold = resolve_daily_loss_threshold(policy, anchor)
     pnl = equity - float(anchor)
     if pnl <= threshold:
@@ -1719,11 +1839,30 @@ def _enforce_circuit_breaker(broker, policy, snapshot) -> None:
             f"[CIRCUIT BREAKER] 24h PnL {pnl:.2f} <= limit {threshold:.2f}. "
             "Shutting down."
         )
+        # 1) The trip must be DURABLE before the process exits (invariant I1).
+        #    It is written to the risk state AND the independent breaker latch;
+        #    a RuntimeError here means NEITHER copy could be written (the trip
+        #    is then only protected by the emergency sentinel).
+        try:
+            breaker = guardrails.persist_breaker_trip(pnl=pnl, limit=threshold)
+            print(
+                f"[risk] breaker trip #{breaker.get('trip_count')} persisted to "
+                f"{config.RISK_STATE_PATH} and {config.BREAKER_STATE_PATH} "
+                f"(quarantine_until={breaker.get('quarantine_until')}, "
+                f"profile -> {breaker.get('step_down_profile')})."
+            )
+        except Exception as exc:  # noqa: BLE001 -- the stop order still stands
+            print(
+                f"[CIRCUIT BREAKER] WARNING: breaker trip state NOT persisted "
+                f"({exc}); the next boot cannot be quarantined from disk."
+            )
+        # 2) Best-effort cancellation, then stop the process.
         try:
             broker.cancel_all_open_orders()
         except Exception as exc:  # noqa: BLE001 -- cancellation must not block exit
             print(f"[CIRCUIT BREAKER] cancel_all_open_orders failed: {exc}")
         sys.exit(1)
+    return None
 
 
 def run() -> None:
@@ -1738,11 +1877,33 @@ def run() -> None:
         sys.exit(1)
 
     # Resolve the immutable risk policy exactly once (fail closed on bad config).
+    # SPEC-W1-14: this ALSO enforces the durable circuit-breaker quarantine --
+    # an active quarantine steps growth_live/small_live down to soak, and a
+    # >= 3-trip requirement SystemExit(1)s here, i.e. before any Broker exists,
+    # so a restart loop can never re-arm a larger profile.
     try:
         policy = resolve_risk_policy()
     except RiskConfigurationError as exc:
         print(f"[startup] ABORT -- invalid risk configuration: {exc}")
         sys.exit(1)
+
+    # Observability: make the persisted breaker posture visible in every boot log
+    # (the gate above already ran; this never widens permissions).
+    try:
+        breaker_status = guardrails.load_breaker_status()
+        if breaker_status["trip_count"]:
+            print(
+                "[risk] breaker: "
+                f"state={breaker_status['state']} "
+                f"trip_count={breaker_status['trip_count']} "
+                f"quarantined={breaker_status['quarantined']} "
+                f"quarantine_until={breaker_status['quarantine_until']} "
+                f"step_down={breaker_status['step_down_profile']} "
+                f"last_pnl={breaker_status['last_pnl']} "
+                f"last_limit={breaker_status['last_limit']}"
+            )
+    except Exception as exc:  # noqa: BLE001 -- logging must never block boot
+        print(f"[risk] WARNING: could not report breaker status: {exc}")
 
     # Resolve the active target universe exactly once (fail closed in strict mode).
     try:
@@ -1780,8 +1941,11 @@ def run() -> None:
         market_open = broker.get_equity_market_open()
         snapshot = broker.get_risk_snapshot()
 
-        # 1) Safety first: dynamic circuit breaker may cancel orders + sys.exit().
-        _enforce_circuit_breaker(broker, policy, snapshot)
+        # 1) Safety first: dynamic circuit breaker may cancel orders + sys.exit(),
+        #    and returns a degraded reason when the 24h loss limit cannot be
+        #    evaluated (unknown equity / unreadable anchor) so the pass opens no
+        #    new exposure half-blind.
+        degraded_reason = _enforce_circuit_breaker(broker, policy, snapshot)
 
         # Degraded-truth handling: cannot safely submit new orders this pass.
         if not (snapshot.positions_ok and snapshot.open_orders_ok):
@@ -1803,6 +1967,7 @@ def run() -> None:
             sentiment=sentiment_report,
             active_target_keys=active_target_keys,
             now=datetime.now(timezone.utc),
+            degraded=degraded_reason,
         )
 
         for symbol in processing:

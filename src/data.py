@@ -11,7 +11,9 @@ Design rules that protect predictive validity:
 
 from __future__ import annotations
 
+import os
 import time
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -37,6 +39,168 @@ FEATURE_COLUMNS: list[str] = [
     "range_pct",
     "volume_z_24",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Observed-day helpers for research features
+# ---------------------------------------------------------------------------
+
+def _utc_datetime_index(bars: pd.DataFrame, *, source: str) -> pd.DatetimeIndex:
+    """Return a UTC DatetimeIndex, rejecting ambiguous row-numbered input."""
+    if bars is None or not isinstance(bars, pd.DataFrame):
+        raise TypeError(f"{source} must be a pandas DataFrame.")
+    index = bars.index
+    if not isinstance(index, pd.DatetimeIndex):
+        raise TypeError(f"{source} must be indexed by timestamp, not row numbers.")
+    if index.tz is None:
+        return index.tz_localize("UTC")
+    return index.tz_convert("UTC")
+
+
+def observed_day_closes(
+    bars: pd.DataFrame,
+    *,
+    column: str = "close",
+) -> pd.Series:
+    """
+    Last OBSERVED close per UTC calendar day, with gaps left untouched.
+
+    Input contract: ``bars`` contains only COMPLETED bars. This helper does not
+    infer a bar duration or a current-time cutoff, because it cannot distinguish
+    a completed hourly bar from an in-progress one. Network fetchers must filter
+    unfinished bars first (``fetch_bars`` does this); synthetic streams must
+    provide only completed observations.
+
+    Row order is normalized by sorting the timestamp index before grouping.
+    Duplicate timestamps are rejected because ``last`` would otherwise depend on
+    input order and silently choose one of two conflicting closes. Non-finite or
+    non-positive closes are rejected: an ``inf`` price or a zero/negative price
+    is not a return-usable observation and must not be coerced into one.
+    """
+    if bars is None or not isinstance(bars, pd.DataFrame):
+        raise TypeError("bars must be a pandas DataFrame.")
+    if column not in bars.columns:
+        raise ValueError(f"bars is missing required column {column!r}.")
+    index = _utc_datetime_index(bars, source="bars")
+    if index.has_duplicates:
+        raise ValueError("bars contains duplicate timestamps; cannot choose a close deterministically.")
+
+    raw = pd.Series(bars[column].to_numpy(), index=index)
+    try:
+        values = raw.astype("float64")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"bars[{column!r}] contains non-numeric observations.") from exc
+    bad = ~np.isfinite(values.to_numpy(dtype="float64")) | (values.to_numpy(dtype="float64") <= 0.0)
+    if bad.any():
+        raise ValueError(f"bars[{column!r}] contains non-finite or non-positive closes.")
+
+    values = values.sort_index()
+    if values.empty:
+        return pd.Series(dtype="float64")
+    # Normalize through tz_convert as well as tz_localize: values with a
+    # non-UTC tz must be bucketed by their true UTC calendar day.
+    return values.groupby(values.index.tz_convert("UTC").normalize()).last().sort_index()
+
+
+def observed_day_returns(
+    bars: pd.DataFrame,
+    *,
+    column: str = "close",
+) -> pd.Series:
+    """Simple returns between the observed-day closes (no calendar fill)."""
+    closes = observed_day_closes(bars, column=column)
+    return closes.pct_change().dropna()
+
+
+def annualization_factor(symbol: str, bars: pd.DataFrame | None = None) -> float:
+    """
+    Annualization factor for observed-day returns.
+
+    Crypto trades every day (365); equities/ETFs trade roughly 252 sessions.
+    ``bars`` is accepted for call-site symmetry, but the factor is deliberately
+    symbol-based so sparse feeds cannot inflate or deflate the annualization by
+    accident.
+    """
+    return 365.0 if "/" in str(symbol) else 252.0
+
+
+def bar_availability_times(
+    index: pd.DatetimeIndex,
+    *,
+    bar_duration: pd.Timedelta | str = "1h",
+) -> pd.DatetimeIndex:
+    """
+    Convert bar START timestamps to the moment their OHLCV values existed.
+
+    Alpaca hourly bars are stamped at the start of the interval, so a bar at
+    14:00 is not usable until 15:00. This helper is the time-semantics bridge for
+    labels, embargoes, and point-in-time availability. The input must be a
+    DatetimeIndex; original timezone information is preserved.
+    """
+    if not isinstance(index, pd.DatetimeIndex):
+        raise TypeError("index must be a pandas DatetimeIndex.")
+    duration = pd.Timedelta(bar_duration)
+    if duration <= pd.Timedelta(0):
+        raise ValueError("bar_duration must be positive.")
+    return index + duration
+
+
+def forward_label_end_times(
+    index: pd.DatetimeIndex,
+    *,
+    horizon: int = 1,
+    bar_duration: pd.Timedelta | str = "1h",
+) -> pd.Series:
+    """
+    Availability time of the close that realizes an ``horizon``-bar label.
+
+    For each row, the target close is the symbol's ``horizon``-th FUTURE bar;
+    its close is available one bar duration after that bar's start. Rows near
+    the end carry ``NaT`` and must be dropped before supervised fitting. This
+    preserves per-symbol gaps: a Friday equity row's label can end on Monday
+    even when other symbols print intervening weekend timestamps.
+
+    Positional semantics (deliberate): the "future" bar is picked by POSITION,
+    never by timestamp label. A label-based ``shift(-h).reindex(...)`` silently
+    collapses to all-``NaT`` for duplicate or unsorted timestamps, which is how
+    an entire training frame lost its labels. Building a fixed-size array and
+    filling it by position keeps ``len(result) == len(index)``,
+    ``result.index.equals(index)`` (same order, same tz, same name) and the tail
+    ``horizon`` entries ``NaT`` even for adversarial indexes.
+
+    Values are always returned as ``datetime64[ns, UTC]`` regardless of the
+    input index timezone (naive input is interpreted as UTC for the arithmetic
+    only; the returned index is the caller's index verbatim).
+    """
+    if not isinstance(index, pd.DatetimeIndex):
+        raise TypeError("index must be a pandas DatetimeIndex.")
+    try:
+        horizon_bars = int(horizon)
+    except (TypeError, ValueError) as exc:  # e.g. horizon='soon'
+        raise ValueError("horizon must be a positive integer.") from exc
+    if horizon_bars < 1:
+        raise ValueError("horizon must be a positive integer.")
+    duration = pd.Timedelta(bar_duration)
+    if duration <= pd.Timedelta(0):
+        raise ValueError("bar_duration must be positive.")
+
+    n = len(index)
+    utc_index = (
+        index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
+    )
+
+    # Fixed-size NaT buffer filled by position: no reindex, no accidental dedupe.
+    values = np.full(n, np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
+    if n > horizon_bars:
+        future_starts = utc_index[horizon_bars:]
+        future_ends = (future_starts + duration).tz_convert("UTC")
+        values[: n - horizon_bars] = future_ends.tz_localize(None).to_numpy(
+            dtype="datetime64[ns]"
+        )
+
+    ends = pd.DatetimeIndex(values, tz="UTC").astype("datetime64[ns, UTC]")
+    # The input index (order, tz, name, duplicates) is preserved verbatim.
+    return pd.Series(ends, index=index)
 
 
 def _rsi(close: pd.Series, window: int = 14) -> pd.Series:
@@ -105,36 +269,87 @@ def build_label(features: pd.DataFrame) -> pd.Series:
     return label
 
 
-def make_dataset(bars: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
-    """Assemble a clean, aligned (X, y) with all NaN rows removed."""
+def make_dataset(
+    bars: pd.DataFrame,
+    *,
+    include_label_end: bool = False,
+    label_horizon_bars: int | None = None,
+    bar_duration: pd.Timedelta | str = "1h",
+) -> tuple[pd.DataFrame, pd.Series] | tuple[pd.DataFrame, pd.Series, pd.Series]:
+    """
+    Assemble a clean, aligned dataset from completed bars.
+
+    The default return shape remains ``(X, y)`` for public compatibility. New
+    training code must request label availability explicitly with
+    ``include_label_end=True`` and ``label_horizon_bars=1``. ``label_end_times``
+    is then the availability time of the close that realizes the label: the
+    future bar's start plus one bar duration. The value is per symbol and
+    therefore resolves gaps correctly (an equity Friday last hour can end on
+    Monday even when another symbol has crypto bars in between).
+    """
+    if include_label_end and label_horizon_bars is None:
+        raise ValueError(
+            "label_horizon_bars is required when include_label_end=True; "
+            "training must know the label horizon."
+        )
     feats = build_features(bars)
     label = build_label(feats)
-
     data = feats.copy()
     data["y"] = label
-    # Drop warm-up NaNs (rolling windows) and the final row (no future label).
+    if include_label_end:
+        index = _utc_datetime_index(feats, source="features")
+        data["label_end_time"] = forward_label_end_times(
+            index, horizon=int(label_horizon_bars), bar_duration=bar_duration
+        )
+        # Fail with a precise message instead of the generic "no usable rows":
+        # an all-NaT label column means misaligned horizon/index arithmetic, not
+        # ordinary warm-up NaNs.
+        if data["label_end_time"].isna().all():
+            raise ValueError(
+                "label_end_time is all-NaT; check horizon and index alignment."
+            )
     data = data.dropna()
+    if data.empty:
+        raise ValueError("No usable rows after removing feature/label warm-up NaNs.")
 
     x = data[FEATURE_COLUMNS].astype("float64")
     y = data["y"].astype("int64")
-    return x, y
+    if not include_label_end:
+        return x, y
+    # Row-aligned by construction (both derive from `data`): same order/length,
+    # strictly datetime64[ns, UTC] on pandas 2.x and 3.x alike.
+    ends = pd.to_datetime(data["label_end_time"], utc=True)
+    ends = ends.astype("datetime64[ns, UTC]").rename("label_end_time")
+    return x, y, ends
 
 
 # ---------------------------------------------------------------------------
 # Alpaca historical data fetch (wrapped defensively)
 # ---------------------------------------------------------------------------
 
-def fetch_bars(symbol: str, lookback_days: int = config.TRAIN_LOOKBACK_DAYS) -> pd.DataFrame:
+def fetch_bars(
+    symbol: str,
+    lookback_days: int = config.TRAIN_LOOKBACK_DAYS,
+    *,
+    now: datetime | None = None,
+) -> pd.DataFrame:
     """
-    Pull historical bars for one symbol. Returns an OHLCV DataFrame indexed by
-    timestamp. Returns an empty frame on any failure (caller decides what to do).
+    Pull completed historical hourly bars for one symbol.
+
+    Alpaca timestamps an hourly bar at its START. A bar whose start plus one
+    hour is still in the future is unfinished and MUST NOT be used as a feature
+    or label input. ``now`` is an explicit test seam; when omitted the current
+    UTC time is used. Returns an empty frame on any failure (caller decides).
 
     Note: uses the data clients directly (read-only market data). Order routing
     lives in src/broker.py.
     """
-    from datetime import datetime, timedelta, timezone
-
-    start = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
+    start = now_utc - timedelta(days=lookback_days)
     is_crypto = "/" in symbol
 
     try:
@@ -153,8 +368,6 @@ def fetch_bars(symbol: str, lookback_days: int = config.TRAIN_LOOKBACK_DAYS) -> 
             time.sleep(config.API_CALL_DELAY_SECONDS)
             bars = client.get_crypto_bars(req)
         else:
-            import os
-
             from alpaca.data.historical import StockHistoricalDataClient
             from alpaca.data.requests import StockBarsRequest
             from alpaca.data.timeframe import TimeFrame
@@ -179,16 +392,10 @@ def fetch_bars(symbol: str, lookback_days: int = config.TRAIN_LOOKBACK_DAYS) -> 
         if isinstance(df.index, pd.MultiIndex):
             df = df.xs(symbol, level=0)
 
-        df = df.rename(
-            columns={
-                "open": "open",
-                "high": "high",
-                "low": "low",
-                "close": "close",
-                "volume": "volume",
-            }
-        )
-        return df[["open", "high", "low", "close", "volume"]].sort_index()
+        df = df[["open", "high", "low", "close", "volume"]].sort_index()
+        index = _utc_datetime_index(df, source=f"bars for {symbol}")
+        completed = index + pd.Timedelta(hours=1) <= pd.Timestamp(now_utc)
+        return df.loc[completed, ["open", "high", "low", "close", "volume"]]
 
     except KeyError as exc:
         # Missing env var -> surface loudly; secrets are mandatory.
@@ -790,16 +997,78 @@ class PointInTimeFeatureStore:
         as_of: datetime,
         lookback_minutes: int,
     ) -> FeatureSnapshot:
-        """Build intraday tactical execution-timing features (see Module A)."""
+        """
+        Build intraday tactical execution-timing features (see Module A).
+
+        Every input is a point-in-time series filtered to
+        ``available_at <= as_of`` inside the requested lookback, so an
+        in-progress bar can never leak its (still unknowable) close: intraday
+        records are stamped ``available_at = bar_start + bar_duration``. The
+        bar series are then capped to the most recent
+        ``config.MAX_INTRADAY_LOOKBACK_BARS`` bars, so windowed statistics
+        (``ret_5m``, realized vol, ``volume_percentile``) are computed over the
+        same bounded window the platform ingests and advertises -- never an
+        unbounded amount of history.
+
+        Derived bar features (all optional, all NaN-safe):
+          * ``last_price``         close of the most recent eligible bar.
+          * ``ret_1m``/``ret_5m``  close[-1]/close[-k] - 1 (k=2 resp. k=6; with
+                                   2..5 bars ``ret_5m`` falls back to close[0]).
+          * ``realized_vol_30m/60m`` stddev(bar returns) * sqrt(bars per year),
+                                   annualized from the observed median bar spacing
+                                   (hourly bars => ~8760 periods/year).
+          * ``vwap_distance``      last_price / vwap - 1.
+          * ``bar_range_bps``      (high - low) / last_price * 1e4 — a
+                                   microstructure/volatility proxy per bar.
+          * ``volume_percentile``  percentile rank of the latest bar volume
+                                   within the lookback (explicit
+                                   ``volume_percentile`` records win when a
+                                   provider supplies them).
+          * ``price_age_seconds``  as_of - latest eligible bar's available_at,
+                                   so the caller can enforce staleness limits.
+
+        Quote-dependent fields (``bid``/``ask``/``spread_bps``) are kept
+        EXPLICIT when absent: the ``*_missing`` indicator carries 1.0 instead of
+        silently pretending a zero spread.
+        """
         as_of_utc = _to_utc(as_of)
         symbols = list(symbols)
         lookback = timedelta(minutes=lookback_minutes)
+        # Hard cap on how many bars a single intraday lookback may consume
+        # (config.MAX_INTRADAY_LOOKBACK_BARS, 48 by default = a full weekend gap
+        # of hourly bars). It is applied AFTER the point-in-time lookback filter,
+        # so a too-generous lookback can never widen the windowed statistics
+        # beyond what the platform advertises -- the series are the most recent
+        # ``max_bars`` eligible bars, exactly what the store retains.
+        max_bars = int(getattr(config, "MAX_INTRADAY_LOOKBACK_BARS", 0) or 0)
+
+        def _cap(series: "pd.Series") -> "pd.Series":
+            if max_bars > 0 and len(series) > max_bars:
+                return series.iloc[-max_bars:]
+            return series
 
         rows: dict[str, dict[str, float]] = {}
         for symbol in symbols:
-            close = self._series(
-                entity_id=symbol, field="close", as_of=as_of_utc, lookback=lookback
-            ).dropna()
+            close = _cap(
+                self._series(
+                    entity_id=symbol, field="close", as_of=as_of_utc, lookback=lookback
+                ).dropna()
+            )
+            high = _cap(
+                self._series(
+                    entity_id=symbol, field="high", as_of=as_of_utc, lookback=lookback
+                ).dropna()
+            )
+            low = _cap(
+                self._series(
+                    entity_id=symbol, field="low", as_of=as_of_utc, lookback=lookback
+                ).dropna()
+            )
+            volume = _cap(
+                self._series(
+                    entity_id=symbol, field="volume", as_of=as_of_utc, lookback=lookback
+                ).dropna()
+            )
             vwap = self._latest_value(symbol=symbol, field="vwap", as_of=as_of_utc)
             bid = self._latest_value(symbol=symbol, field="bid", as_of=as_of_utc)
             ask = self._latest_value(symbol=symbol, field="ask", as_of=as_of_utc)
@@ -817,19 +1086,57 @@ class PointInTimeFeatureStore:
                 feats["ret_1m"] = float(close.iloc[-1] / close.iloc[-2] - 1.0)
             if len(close) >= 6:
                 feats["ret_5m"] = float(close.iloc[-1] / close.iloc[-6] - 1.0)
+            elif len(close) >= 2:
+                # Short lookbacks must still produce a usable momentum feature
+                # (4 hourly bars of a 120-minute-style window, etc.).
+                first = float(close.iloc[0])
+                if first > 0 and np.isfinite(first):
+                    feats["ret_5m"] = float(close.iloc[-1] / first - 1.0)
             if len(close) >= 2:
-                minute_ret = close.pct_change().dropna()
-                feats["realized_vol_30m"] = _annualized_vol(minute_ret, 30, 390)
-                feats["realized_vol_60m"] = _annualized_vol(minute_ret, 60, 390)
-            if vwap is not None and vwap > 0 and not np.isnan(last_price):
+                bar_returns = close.pct_change().dropna()
+                periods_per_year = _intraday_periods_per_year(close.index)
+                feats["realized_vol_30m"] = _annualized_vol(
+                    bar_returns, 30, periods_per_year
+                )
+                feats["realized_vol_60m"] = _annualized_vol(
+                    bar_returns, 60, periods_per_year
+                )
+            # Explicitly NaN (not omitted) so `<field>_missing` reports 1.0.
+            feats["vwap_distance"] = float("nan")
+            if vwap is not None and vwap > 0 and np.isfinite(last_price):
                 feats["vwap_distance"] = last_price / vwap - 1.0
+            if (
+                not high.empty
+                and not low.empty
+                and np.isfinite(last_price)
+                and last_price > 0
+            ):
+                bar_high = float(high.iloc[-1])
+                bar_low = float(low.iloc[-1])
+                if np.isfinite(bar_high) and np.isfinite(bar_low):
+                    feats["bar_range_bps"] = (
+                        (bar_high - bar_low) / last_price * 1.0e4
+                    )
+            if volume_pct is not None:
+                feats["volume_percentile"] = volume_pct
+            elif not volume.empty:
+                feats["volume_percentile"] = _percentile_rank(volume)
+            # Explicitly NaN (not omitted) so `<field>_missing` reports 1.0.
+            feats["spread_bps"] = float("nan")
             if bid is not None and ask is not None and (bid + ask) > 0:
                 midpoint = (bid + ask) / 2.0
                 feats["spread_bps"] = (ask - bid) / midpoint * 10000.0
-            if order_flow is not None:
-                feats["order_flow_imbalance"] = order_flow
-            if volume_pct is not None:
-                feats["volume_percentile"] = volume_pct
+            feats["order_flow_imbalance"] = (
+                float("nan") if order_flow is None else order_flow
+            )
+
+            latest_bar = self._latest_bar(
+                symbol=symbol, as_of=as_of_utc, lookback=lookback
+            )
+            if latest_bar is not None:
+                feats["price_age_seconds"] = (
+                    as_of_utc - _to_utc(latest_bar.available_at)
+                ).total_seconds()
 
             rows[symbol] = feats
 
@@ -845,6 +1152,84 @@ class PointInTimeFeatureStore:
         )
 
     # -- small point-in-time helpers ----------------------------------------
+
+    def _latest_bar(
+        self, *, symbol: str, as_of: datetime, lookback: timedelta | None = None
+    ) -> PointInTimeRecord | None:
+        """Newest eligible close record (bar) for one symbol, or None."""
+        recs = self._eligible(
+            entity_ids={symbol}, fields={"close"}, as_of=as_of, lookback=lookback
+        )
+        if not recs:
+            return None
+        return max(recs, key=lambda r: (r.event_time, r.available_at))
+
+    def coverage_report(
+        self,
+        symbols: Iterable[str],
+        as_of: datetime,
+        fields: Iterable[str] = ("close",),
+        max_staleness_seconds: float | None = None,
+    ) -> dict[str, dict]:
+        """
+        Per-symbol data coverage/freshness as of `as_of` (startup contract input).
+
+        Only records with ``available_at <= as_of`` are considered, so a
+        historical value can never masquerade as "fresh".
+
+        Returns ``{symbol: {...}}`` where each entry has:
+          * ``last_available_at`` — newest eligible ``available_at`` for the
+            requested fields (``None`` when nothing is available yet).
+          * ``age_seconds``       — ``as_of - last_available_at`` (``None``).
+          * ``has_price``         — a numeric ``close`` is available.
+          * ``fields_present``    — requested fields with >= 1 eligible record.
+          * ``is_fresh``          — data exists and, when
+            ``max_staleness_seconds`` is given, ``age_seconds`` is within it.
+        """
+        as_of_utc = _to_utc(as_of)
+        field_tuple = tuple(dict.fromkeys(str(f) for f in fields))
+        field_set = set(field_tuple)
+        report: dict[str, dict] = {}
+        for symbol in symbols:
+            eligible = [
+                rec
+                for rec in self._by_key.values()
+                if rec.entity_id == symbol and rec.available_at <= as_of_utc
+            ]
+            # `has_price` is field-list independent: a fresh close is meaningful
+            # to every caller, even when it only asked about macro fields.
+            has_price = False
+            for rec in eligible:
+                if rec.field != "close":
+                    continue
+                price = pd.to_numeric(rec.value, errors="coerce")
+                if pd.notna(price) and np.isfinite(float(price)) and float(price) > 0:
+                    has_price = True
+                    break
+
+            requested = [rec for rec in eligible if rec.field in field_set]
+            last_available_at = (
+                max(rec.available_at for rec in requested) if requested else None
+            )
+            age_seconds = (
+                (as_of_utc - _to_utc(last_available_at)).total_seconds()
+                if last_available_at is not None
+                else None
+            )
+            is_fresh = age_seconds is not None and (
+                max_staleness_seconds is None
+                or age_seconds <= float(max_staleness_seconds)
+            )
+            report[symbol] = {
+                "last_available_at": last_available_at,
+                "age_seconds": age_seconds,
+                "has_price": has_price,
+                "fields_present": tuple(
+                    f for f in field_tuple if any(r.field == f for r in requested)
+                ),
+                "is_fresh": is_fresh,
+            }
+        return report
 
     def _latest_value(
         self, *, symbol: str, field: str, as_of: datetime
@@ -949,8 +1334,41 @@ def _yoy_percent(
     return now / past - 1.0
 
 
+def _intraday_periods_per_year(index: pd.Index, *, fallback: float = 390.0) -> float:
+    """Annualization factor for intraday bar returns, from observed bar spacing.
+
+    Wall-clock minutes per year divided by the median bar spacing (hourly bars
+    => ~8760). Deriving it from the data keeps the feature scale-free when a
+    symbol's bars are not minute-spaced; ``fallback`` is used when fewer than
+    two timestamps exist.
+    """
+    if len(index) < 2:
+        return float(fallback)
+    try:
+        spacing = pd.Series(pd.DatetimeIndex(index)).diff().dropna()
+    except (TypeError, ValueError):
+        return float(fallback)
+    if spacing.empty:
+        return float(fallback)
+    minutes = float(spacing.median().total_seconds()) / 60.0
+    if not np.isfinite(minutes) or minutes <= 0:
+        return float(fallback)
+    return float(365.0 * 24.0 * 60.0) / minutes
+
+
+def _percentile_rank(series: pd.Series) -> float:
+    """Fraction of observations <= the last one, in [0, 1] (NaN when empty)."""
+    values = series.dropna()
+    if values.empty:
+        return float("nan")
+    latest = float(values.iloc[-1])
+    if not np.isfinite(latest):
+        return float("nan")
+    return float((values.astype("float64") <= latest).mean())
+
+
 def _annualized_vol(
-    returns: pd.Series, window: int, periods_per_year: int = _TRADING_DAYS_PER_YEAR
+    returns: pd.Series, window: int, periods_per_year: float = _TRADING_DAYS_PER_YEAR
 ) -> float:
     if len(returns) < 2:
         return float("nan")
