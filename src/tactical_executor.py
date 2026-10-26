@@ -488,7 +488,11 @@ class TacticalExecutor:
             # otherwise a systemd restart loop re-arms live trading with no
             # memory of why it tripped. Recording happens before cancelling so
             # a broker hiccup cannot swallow the forensics.
-            self._record_breaker_trip_before_exit(now=now, metrics=metrics)
+            self._record_breaker_trip_before_exit(
+                now=now,
+                metrics=metrics,
+                reason=getattr(risk_decision, "reason", None),
+            )
             self._cancel_all_open_orders()
             raise SystemExit(1)
 
@@ -600,6 +604,14 @@ class TacticalExecutor:
           * otherwise the persisted ``risk_machine.equity_anchor`` if valid;
           * otherwise ``None`` (unknown -> deny new entries).
 
+        Whatever anchor this tick selected is then MIRRORED into
+        ``risk_machine.equity_anchor`` as ``{ts, equity, window_complete}`` so
+        ``RiskStateMachine.evaluate`` persists it to the risk state: deleting or
+        corrupting ``equity_curve.jsonl`` can no longer erase the 24h window.
+        With no anchor at all, the first equity sample (seeded at ``now``) is
+        published with ``window_complete=False`` -- an honest partial window,
+        never an invented 24h-ago anchor.
+
         The current equity sample is then appended to
         ``self.equity_curve_path`` (JSONL) and older samples are pruned to 25h --
         except the sample that anchors the window, which is always kept so
@@ -628,9 +640,14 @@ class TacticalExecutor:
             if strictly_earlier:
                 anchor = min(strictly_earlier, key=lambda sample: sample[0])
             else:
-                anchor = self._risk_state_equity_anchor(now_utc)
-                if anchor is not None and anchor[0] <= cutoff:
-                    window_complete = True
+                persisted = self._parse_risk_machine_anchor(
+                    getattr(self.risk_machine, "equity_anchor", None),
+                    now_utc=now_utc,
+                    cutoff=cutoff,
+                )
+                if persisted is not None:
+                    anchor = (persisted[0], persisted[1])
+                    window_complete = persisted[2]
 
         rolling_pnl: float | None = None
         if anchor is not None and current_equity is not None:
@@ -640,6 +657,15 @@ class TacticalExecutor:
         anchor_from_curve = anchor is not None and any(anchor is s for s in prior)
         anchor_ts = anchor[0] if anchor_from_curve else None
         self.last_rolling_anchor_ts = anchor[0] if anchor is not None else None
+        # SPEC-W1-10: the anchor this tick used must survive in the risk state,
+        # not only in ``equity_curve.jsonl`` (which an operator/tmp-clean can
+        # delete).
+        self._publish_equity_anchor(
+            anchor=anchor,
+            window_complete=window_complete,
+            current_equity=current_equity,
+            now_utc=now_utc,
+        )
 
         updated = self._prune_equity_curve(
             curve,
@@ -847,16 +873,85 @@ class TacticalExecutor:
                 except OSError:
                     pass
 
-    def _risk_state_equity_anchor(self, now_utc: datetime) -> tuple[datetime, float] | None:
-        """Persisted ``risk_machine.equity_anchor`` as a (ts, equity) pair."""
-        anchor = getattr(self.risk_machine, "equity_anchor", None)
+    def _publish_equity_anchor(
+        self,
+        *,
+        anchor: tuple[datetime, float] | None,
+        window_complete: bool,
+        current_equity: float | None,
+        now_utc: datetime,
+    ) -> None:
+        """Mirror this tick's 24h anchor into ``risk_machine.equity_anchor``.
+
+        ``RiskStateMachine.evaluate`` persists the block to
+        ``models/risk_state.json``, so the rolling window has a second, durable
+        home: if ``equity_curve.jsonl`` is deleted, truncated or corrupt, the
+        next process recovers the SAME anchor (ts + equity + completeness) and
+        therefore the same ``rolling_24h_pnl`` instead of silently reporting an
+        unknown PnL (which would deny every entry forever) or ``0.0`` (which
+        would hide a loss).
+        """
+        machine = self.risk_machine
+        if machine is None:
+            return
+        try:
+            if anchor is not None:
+                machine.equity_anchor = {
+                    "ts": self._to_utc(anchor[0]).isoformat(),
+                    "equity": float(anchor[1]),
+                    "window_complete": bool(window_complete),
+                }
+            elif current_equity is not None and float(current_equity) > 0:
+                # First sample ever: seed the window at ``now`` with an
+                # explicitly INCOMPLETE flag (never a fabricated 24h anchor).
+                machine.equity_anchor = {
+                    "ts": self._to_utc(now_utc).isoformat(),
+                    "equity": float(current_equity),
+                    "window_complete": False,
+                }
+        except Exception as exc:  # noqa: BLE001 -- telemetry must not kill trading
+            print(
+                f"[executor] WARNING: could not publish equity_anchor to the "
+                f"risk machine: {exc}"
+            )
+
+    def _parse_risk_machine_anchor(
+        self, anchor, *, now_utc: datetime, cutoff: datetime
+    ) -> tuple[datetime, float, bool] | None:
+        """Parse a persisted ``equity_anchor`` -> ``(ts, equity, complete)``.
+
+        Two schemas are accepted because both exist on operators' disks:
+
+          * canonical  ``{"ts": ..., "equity": ..., "window_complete": bool}``
+            (written by this executor since SPEC-W1-10), and
+          * legacy scalar-pair ``{"anchor_ts": ..., "anchor_equity": ...}``
+            written by ``guardrails.record_equity_sample``.
+
+        ``window_complete`` is the stored flag OR ``ts <= cutoff``: an anchor
+        that already sits at/behind the 24h boundary describes a complete window
+        no matter what a hand-edited/stale flag says.
+
+        The anchor must be STRICTLY earlier than ``now`` -- the same rule the
+        equity curve uses for a prior sample. A future, same-instant, non-finite
+        or non-positive anchor is unusable and returns ``None`` (``rolling_pnl``
+        stays ``None`` = unknown, which denies entries instead of fabricating a
+        zero-length window).
+        """
         if not isinstance(anchor, dict):
             return None
-        ts = self._coerce_timestamp(_parse_curve_timestamp(anchor.get("ts")))
-        equity = self._finite_float(anchor.get("equity"))
-        if ts is None or equity is None or equity <= 0 or ts > now_utc:
+        raw_ts = anchor.get("ts")
+        if raw_ts is None:
+            raw_ts = anchor.get("anchor_ts")
+        raw_equity = anchor.get("equity")
+        if raw_equity is None:
+            raw_equity = anchor.get("anchor_equity")
+        ts = self._coerce_timestamp(_parse_curve_timestamp(raw_ts))
+        equity = self._finite_float(raw_equity)
+        if ts is None or equity is None or equity <= 0 or ts >= now_utc:
             return None
-        return ts, equity
+        stored_complete = bool(anchor.get("window_complete", False))
+        window_complete = bool(stored_complete or ts <= cutoff)
+        return ts, equity, window_complete
 
     def _data_staleness_seconds(self, snapshot, now: datetime) -> int:
         candidates: list[datetime] = []
@@ -986,14 +1081,22 @@ class TacticalExecutor:
             return 1.0
         return rate
 
-    def _record_breaker_trip_before_exit(self, *, now: datetime, metrics) -> None:
+    def _record_breaker_trip_before_exit(
+        self, *, now: datetime, metrics, reason: str | None = None
+    ) -> None:
         """Persist a circuit-breaker trip BEFORE the caller exits (SPEC-W1-14 I1).
 
-        The recorded PnL is the rolling 24h PnL the risk machine just evaluated
-        (``0.0`` when it is unknown/non-finite, because the trip itself is the
-        authoritative event and must still be durable). A failure to record is
-        logged loudly and never blocks the exit -- the process must stop either
-        way, but the operator needs to know the quarantine was not persisted.
+        The recorded PnL is the rolling 24h PnL the risk machine just evaluated.
+        When that PnL is UNKNOWN it is persisted as ``None`` (JSON ``null``),
+        never fabricated as ``0.0``: a drawdown / model-artifact / broker-down
+        kill that fires with no usable 24h PnL must not rewrite its own
+        forensics into "the account was flat". ``reason`` (the risk decision's
+        reason) is stored as ``trip_reason`` so the operator can see WHY the
+        breaker fired even when the PnL could not be evaluated.
+
+        A failure to record is logged loudly and never blocks the exit -- the
+        process must stop either way, but the operator needs to know the
+        quarantine was not persisted.
         """
         record_trip = getattr(self.risk_machine, "record_breaker_trip", None)
         if not callable(record_trip):
@@ -1004,13 +1107,19 @@ class TacticalExecutor:
             return
 
         rolling = self._finite_float(getattr(metrics, "rolling_24h_pnl", None))
-        pnl = float(rolling) if rolling is not None else 0.0
+        # Unknown PnL stays unknown: ``None`` is real forensic information.
+        pnl = float(rolling) if rolling is not None else None
         limits = getattr(self.risk_machine, "limits", None)
         limit = getattr(limits, "daily_loss_limit", None)
         if limit is None:
             limit = getattr(config, "DAILY_LOSS_LIMIT", -10.0)
         try:
-            breaker = record_trip(now=self._to_utc(now), pnl=pnl, limit=float(limit))
+            breaker = record_trip(
+                now=self._to_utc(now),
+                pnl=pnl,
+                limit=float(limit),
+                trip_reason=reason,
+            )
         except Exception as exc:  # noqa: BLE001 -- still exit; but say it loudly
             print(
                 f"[risk] ERROR: failed to persist the breaker trip before exit: "
@@ -1185,7 +1294,10 @@ class TacticalExecutor:
         features = intraday.frame.loc[symbol]
 
         latest_price, price_source, price_age = self._resolve_order_price(
-            symbol=symbol, features=features, as_of=now
+            symbol=symbol,
+            features=features,
+            as_of=now,
+            lineage=getattr(intraday, "lineage", None),
         )
         max_price_age = float(getattr(config, "MAX_DATA_STALENESS_SECONDS", 900))
         self._last_price_telemetry[symbol] = {
@@ -1351,15 +1463,19 @@ class TacticalExecutor:
     # -- order price resolution + freshness (SPEC-W1-08 I4) ------------------
 
     def _resolve_order_price(
-        self, *, symbol: str, features, as_of: datetime
+        self, *, symbol: str, features, as_of: datetime, lineage=None
     ) -> tuple[float | None, str | None, float | None]:
         """Resolve ``(price, source, age_seconds)`` for an order.
 
         Preference order:
-          1. the intraday snapshot's ``last_price`` (``intraday_close``),
-             whose age comes from ``price_age_seconds`` /
-             ``last_price_available_at``, else from the freshest timestamped
-             ``close`` record for the symbol;
+          1. the intraday snapshot's ``last_price``, whose age comes from
+             ``price_age_seconds`` / ``last_price_available_at``, else from the
+             freshest timestamped ``close`` record for the symbol. Its SOURCE is
+             ``daily_close`` when the snapshot itself had to fall back to a
+             daily close (``last_price_is_daily`` / ``lineage['price_sources']``)
+             and ``intraday_close`` only when it was really priced off hourly
+             bars -- a daily close mislabelled as intraday hides how stale the
+             execution price is (SPEC-W1-08 I4);
           2. only when that price is NaN, the freshest daily ``close`` record in
              the point-in-time feature store (``daily_close``) -- accepted only
              if it is within ``MAX_DATA_STALENESS_SECONDS`` of ``as_of``.
@@ -1368,15 +1484,23 @@ class TacticalExecutor:
         non-``None`` age so callers can emit the ``stale_price`` telemetry. A
         price with NO timestamped provenance at all reports ``age=None``
         (unknown) rather than an assumed ``0.0``: an unreported age must never
-        look freshly current (I4).
+        look freshly current (I4). Every path -- including the daily-close
+        provenance path -- is still subject to the caller's freshness gate.
         """
         now_utc = self._to_utc(as_of)
 
         intraday_price = self._finite_float(features.get("last_price", None))
         if intraday_price is not None and intraday_price > 0.0:
+            source = (
+                "daily_close"
+                if self._last_price_is_daily(
+                    symbol=symbol, features=features, lineage=lineage
+                )
+                else "intraday_close"
+            )
             return (
                 intraday_price,
-                "intraday_close",
+                source,
                 self._intraday_price_age(
                     symbol=symbol, features=features, now_utc=now_utc
                 ),
@@ -1391,10 +1515,29 @@ class TacticalExecutor:
         # source the executor rejected; the caller applies the freshness gate.
         return price, "daily_close", age
 
+    def _last_price_is_daily(self, *, symbol: str, features, lineage=None) -> bool:
+        """True when ``features['last_price']`` is a DAILY close, not a bar.
+
+        ``PointInTimeFeatureStore.build_intraday_snapshot`` sets
+        ``last_price_is_daily=1.0`` when it had to fall back to the daily
+        resolution, and mirrors the same fact into
+        ``lineage['price_sources'][symbol]``. Both signals are honoured (the
+        lineage key is the audit trail, the feature is the fast path) so a price
+        can never be reported as ``intraday_close`` when it is a daily close.
+        """
+        flag = self._finite_float(features.get("last_price_is_daily", None))
+        if flag is not None:
+            return flag >= 0.5
+        if isinstance(lineage, dict):
+            sources = lineage.get("price_sources")
+            if isinstance(sources, dict):
+                return sources.get(symbol) == "daily_close"
+        return False
+
     def _intraday_price_age(
         self, *, symbol: str, features, now_utc: datetime
     ) -> float | None:
-        """Age of the intraday ``last_price``, or ``None`` when UNKNOWN.
+        """Age of the snapshot ``last_price``, or ``None`` when UNKNOWN.
 
         Freshness provenance must be explicit: ``price_age_seconds`` reported by
         the store, else the row's ``last_price_available_at``, else the freshest

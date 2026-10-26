@@ -61,8 +61,9 @@ releases start being cut. Until then each entry maps to a push to `master`.
     `test_promotion_evidence.py`, `test_trade_log.py`.
 - **Durable circuit-breaker quarantine (`SPEC-W1-14`)**:
   `RiskStateMachine.record_breaker_trip()` / `breaker_status()` persist a
-  `breaker` block (`tripped_at`, `trip_count`, `last_pnl`, `last_limit`,
-  `quarantine_until`, `step_down_profile`, `last_trip_window_start`) with
+  `breaker` block (`tripped_at`, `trip_count`, `last_pnl` (nullable),
+  `last_limit`, `quarantine_until`, `step_down_profile`,
+  `last_trip_window_start`, `trip_reason`) with
   `fsync` + `os.replace` **before** the breaker's `sys.exit(1)`. Quarantine
   escalates 24h → 48h → 96h → 7d; a quarantined boot steps
   `growth_live`/`small_live` down to `soak` (with
@@ -292,6 +293,35 @@ releases start being cut. Until then each entry maps to a push to `master`.
   is closed instead of queueing stale-price fills.
 
 ### Fixed
+- **Wave 1 reviewer re-audit — final 3 residual findings (`F1`, `F2`, `F3`).**
+  All 14 Wave 1 spec items (`SPEC-W1-01`..`SPEC-W1-14`) now have their
+  reviewer-grade evidence (`962 passed`).
+  * `F1` / `SPEC-W1-08` — the REAL daily fallback is no longer mislabelled an
+    intraday print: `PointInTimeFeatureStore.build_intraday_snapshot()` records
+    `last_price_is_daily` (1.0 when the intraday series was empty) and
+    `lineage['price_sources'][symbol]` (`daily_close` | `intraday_close`), and
+    `TacticalExecutor._resolve_order_price()` reports
+    `price_source=daily_close` for such a price **while still enforcing** the
+    `MAX_DATA_STALENESS_SECONDS` freshness gate (stale daily close ⇒
+    `stale_price`). The lineage marker is honoured too, so a producer that only
+    sets provenance cannot be mislabelled. Tests: real-store end-to-end in
+    `test_intraday_pit.py` and `test_horizon_edge_gate.py`.
+  * `F2` / `SPEC-W1-10` — the required `risk_machine.equity_anchor` fallback now
+    has a producer: `TacticalExecutor.rolling_pnl_status()` mirrors the anchor
+    it used into `risk_machine.equity_anchor` (`{ts, equity,
+    window_complete}`), and the very first sample is seeded at `now` with
+    `window_complete=false`; `RiskStateMachine.evaluate()` persists it to
+    `models/risk_state.json`. `_parse_risk_machine_anchor()` accepts the legacy
+    `{anchor_ts, anchor_equity}` shape and derives `window_complete` from
+    `ts <= cutoff`. Regression: delete `equity_curve.jsonl` and a fresh
+    executor still recovers the exact anchor + `rolling_24h_pnl`
+    (`test_rolling_pnl.py`).
+  * `F3` / `SPEC-W1-14` — an unknown `rolling_24h_pnl` is no longer flattened to
+    `0.0` in the breaker forensics: `_record_breaker_trip_before_exit()` passes
+    `pnl=None` and the risk decision's `reason`, and `record_breaker_trip()`
+    persists `"last_pnl": null` + `"trip_reason": "<why>"` to both durable
+    copies (`_validate_breaker_block` accepts `null` for `last_pnl`). Tests:
+    `test_tactical_executor.py`, `test_breaker_quarantine.py`.
 - **`deploy/financebot-alert@.service` journals the real `[ALERT] …` payload.**
   `ExecStart` used `printf "%s\n"`, and a single `%` opens a **systemd
   specifier** — `%s` is the user's shell — so the expanded argv became

@@ -506,7 +506,9 @@ class FeatureSnapshot:
     frame: pd.DataFrame
     as_of: datetime
     horizon: FeatureHorizon
-    lineage: dict[str, str]
+    # Scalar metadata plus structured provenance (e.g. ``price_sources`` for an
+    # intraday snapshot), so ``object`` is the honest value type.
+    lineage: dict[str, object]
 
 
 class DataConnector(Protocol):
@@ -1106,10 +1108,16 @@ class PointInTimeFeatureStore:
         hourly bar and mix a daily price with a bar range. When the store holds
         no hourly bars at all (first run, ingest failure) the resolution falls
         back to every close vintage, so the snapshot still reports a
-        ``last_price`` instead of NaN.
+        ``last_price`` instead of NaN -- and that provenance is made EXPLICIT:
+        ``last_price_is_daily`` is 1.0 (``lineage['price_sources'][symbol] ==
+        'daily_close'``) exactly when the price came from the daily fallback, so
+        the executor can never label a daily close an ``intraday_close``
+        (SPEC-W1-08).
 
         Derived bar features (all optional, all NaN-safe):
           * ``last_price``         close of the most recent eligible bar.
+          * ``last_price_is_daily`` 1.0 when ``last_price`` is a DAILY close
+                                   (the intraday series was empty), else 0.0.
           * ``ret_1m``/``ret_5m``  close[-1]/close[-k] - 1 (k=2 resp. k=6; with
                                    2..5 bars ``ret_5m`` falls back to close[0]).
           * ``realized_vol_30m/60m`` stddev(bar returns) * sqrt(bars per year),
@@ -1145,7 +1153,7 @@ class PointInTimeFeatureStore:
                 return series.iloc[-max_bars:]
             return series
 
-        def _bar_series(symbol: str, field: str) -> "pd.Series":
+        def _bar_series(symbol: str, field: str) -> tuple["pd.Series", bool]:
             """Hourly bars first, daily closes only as a fallback.
 
             ``resolution='intraday'`` keeps the snapshot priced off BAR closes:
@@ -1155,6 +1163,12 @@ class PointInTimeFeatureStore:
             with a bar range. A store with no hourly bars yet (first run, or an
             intraday ingest failure) still degrades to the daily close instead
             of returning NaN.
+
+            Returns ``(series, is_intraday)``: ``is_intraday`` is False when
+            the values came from the ``resolution='any'`` fallback, i.e. they
+            are DAILY closes. The caller must then label any price derived from
+            them as ``daily_close`` (SPEC-W1-08) instead of silently calling a
+            daily close an intraday one.
             """
             series = self._series(
                 entity_id=symbol,
@@ -1163,7 +1177,8 @@ class PointInTimeFeatureStore:
                 lookback=lookback,
                 resolution="intraday",
             ).dropna()
-            if series.empty:
+            is_intraday = not series.empty
+            if not is_intraday:
                 series = self._series(
                     entity_id=symbol,
                     field=field,
@@ -1171,14 +1186,16 @@ class PointInTimeFeatureStore:
                     lookback=lookback,
                     resolution="any",
                 ).dropna()
-            return _cap(series)
+            return _cap(series), is_intraday
 
         rows: dict[str, dict[str, float]] = {}
+        # symbol -> the real provenance of ``last_price`` (SPEC-W1-08).
+        price_sources: dict[str, str] = {}
         for symbol in symbols:
-            close = _bar_series(symbol, "close")
-            high = _bar_series(symbol, "high")
-            low = _bar_series(symbol, "low")
-            volume = _bar_series(symbol, "volume")
+            close, close_is_intraday = _bar_series(symbol, "close")
+            high, _ = _bar_series(symbol, "high")
+            low, _ = _bar_series(symbol, "low")
+            volume, _ = _bar_series(symbol, "volume")
             vwap = self._latest_value(symbol=symbol, field="vwap", as_of=as_of_utc)
             bid = self._latest_value(symbol=symbol, field="bid", as_of=as_of_utc)
             ask = self._latest_value(symbol=symbol, field="ask", as_of=as_of_utc)
@@ -1192,6 +1209,15 @@ class PointInTimeFeatureStore:
             feats: dict[str, float] = {}
             last_price = float(close.iloc[-1]) if not close.empty else float("nan")
             feats["last_price"] = last_price
+            # Provenance of the price above: 1.0 means the intraday series was
+            # empty and a DAILY close was used, so the executor must report
+            # ``daily_close`` (and still enforce the freshness gate) rather than
+            # mislabel it ``intraday_close``.
+            used_daily_fallback = (not close_is_intraday) and not close.empty
+            feats["last_price_is_daily"] = 1.0 if used_daily_fallback else 0.0
+            price_sources[symbol] = (
+                "daily_close" if used_daily_fallback else "intraday_close"
+            )
             if len(close) >= 2:
                 feats["ret_1m"] = float(close.iloc[-1] / close.iloc[-2] - 1.0)
             if len(close) >= 6:
@@ -1258,11 +1284,16 @@ class PointInTimeFeatureStore:
             rows[symbol] = feats
 
         frame = pd.DataFrame.from_dict(rows, orient="index").sort_index()
-        frame = _add_missing_indicators(frame, skip={"last_price"})
+        frame = _add_missing_indicators(
+            frame, skip={"last_price", "last_price_is_daily"}
+        )
         lineage = {
             "as_of": as_of_utc.isoformat(),
             "horizon": "intraday",
             "lookback_minutes": str(lookback_minutes),
+            # Per-symbol price provenance so a caller can audit -- or recover --
+            # which resolution actually priced the snapshot (SPEC-W1-08).
+            "price_sources": price_sources,
         }
         return FeatureSnapshot(
             frame=frame, as_of=as_of_utc, horizon="intraday", lineage=lineage

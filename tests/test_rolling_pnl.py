@@ -691,6 +691,146 @@ def test_build_risk_metrics_passes_rolling_fields(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# SPEC-W1-10 F2: the executor PRODUCES ``risk_machine.equity_anchor``
+#
+# The persisted-anchor fallback was required and consumed, but nothing ever
+# wrote it: ``models/risk_state.json`` always carried ``equity_anchor: null``,
+# so losing ``equity_curve.jsonl`` permanently blinded the 24h window. These
+# tests pin the producer side and the full delete-and-recover round trip.
+# ---------------------------------------------------------------------------
+
+def test_executor_populates_and_recovers_from_risk_state_equity_anchor_when_curve_deleted(
+    tmp_path,
+) -> None:
+    curve_path = tmp_path / "equity_curve.jsonl"
+    state_path = tmp_path / "risk_state.json"
+    anchor_ts = NOW - WINDOW
+    _write_curve(str(curve_path), [(anchor_ts, 1000.0)])
+
+    risk = RiskStateMachine(
+        limits=RiskLimits.from_config(), state_path=str(state_path)
+    )
+    executor = _executor(
+        tmp_path,
+        curve=[(anchor_ts, 1000.0)],
+        risk=risk,
+        broker=_Broker(equity=1050.0),
+        equity_curve_path=str(curve_path),
+    )
+
+    metrics = executor.build_risk_metrics(_Snap(1050.0), [], now=NOW)
+    assert metrics.rolling_24h_pnl == pytest.approx(50.0)
+    assert metrics.rolling_window_complete is True
+
+    canonical_anchor = {
+        "ts": anchor_ts.isoformat(),
+        "equity": 1000.0,
+        "window_complete": True,
+    }
+    # (a) the executor PUBLISHES the anchor it just used ...
+    assert risk.equity_anchor == canonical_anchor
+    # (b) ... and ``evaluate`` persists it to the risk state.
+    risk.evaluate(metrics)
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["equity_anchor"] == canonical_anchor
+
+    # (c) the equity curve is destroyed (deleted / tmp cleaner / disk reset).
+    curve_path.unlink()
+
+    # (d) a fresh process recovers the EXACT anchor + rolling PnL from the risk
+    # state alone -- no 24h history loss, no fabricated ``None``/``0.0``.
+    recovered_risk = RiskStateMachine(
+        limits=RiskLimits.from_config(), state_path=str(state_path)
+    )
+    assert recovered_risk.equity_anchor == canonical_anchor
+    recovered = _executor(
+        tmp_path,
+        risk=recovered_risk,
+        broker=_Broker(equity=1050.0),
+        equity_curve_path=str(curve_path),
+        write_curve=False,
+    )
+
+    recovered_metrics = recovered.build_risk_metrics(_Snap(1050.0), [], now=NOW)
+
+    assert recovered_metrics.rolling_24h_pnl == pytest.approx(50.0)
+    assert recovered_metrics.rolling_window_complete is True
+    assert recovered_risk.equity_anchor == canonical_anchor
+    # The recovered window re-creates the curve file with the current sample.
+    assert _read_curve(str(curve_path)) == [
+        {"ts": NOW.isoformat(), "equity": 1050.0}
+    ]
+
+
+def test_legacy_scalar_pair_equity_anchor_is_still_honoured(tmp_path) -> None:
+    legacy_ts = NOW - timedelta(hours=26)
+    risk = _RiskMachineDouble(
+        equity_anchor={"anchor_ts": legacy_ts.isoformat(), "anchor_equity": 900.0}
+    )
+    executor = _executor(tmp_path, risk=risk)
+
+    pnl, complete = executor.rolling_pnl_status(_Snap(1000.0), NOW)
+
+    assert pnl == pytest.approx(100.0)
+    assert complete is True
+    # The rewrite is CANONICAL, so the next process parses the new schema.
+    assert risk.equity_anchor == {
+        "ts": legacy_ts.isoformat(),
+        "equity": 900.0,
+        "window_complete": True,
+    }
+
+
+def test_complete_flag_is_derived_from_the_anchor_timestamp(tmp_path) -> None:
+    # A hand-edited/stale ``window_complete=False`` must not disguise a window
+    # whose anchor already sits at/behind the 24h boundary.
+    anchor_ts = NOW - timedelta(hours=25)
+    risk = _RiskMachineDouble(
+        equity_anchor={
+            "ts": anchor_ts.isoformat(),
+            "equity": 950.0,
+            "window_complete": False,
+        }
+    )
+    executor = _executor(tmp_path, risk=risk)
+
+    pnl, complete = executor.rolling_pnl_status(_Snap(1000.0), NOW)
+
+    assert pnl == pytest.approx(50.0)
+    assert complete is True
+    assert risk.equity_anchor["window_complete"] is True
+
+
+def test_first_sample_seeds_an_incomplete_anchor_into_the_risk_state(tmp_path) -> None:
+    risk = RiskStateMachine(
+        limits=RiskLimits.from_config(),
+        state_path=str(tmp_path / "risk_state.json"),
+    )
+    executor = _executor(tmp_path, curve=[], risk=risk)
+
+    # Tick 1: no history at all -> unknown PnL, but the first sample is recorded
+    # as an explicitly INCOMPLETE anchor (never a fabricated 24h-ago one).
+    assert executor.rolling_pnl_status(_Snap(1000.0), NOW) == (None, False)
+    seeded_anchor = {
+        "ts": NOW.isoformat(),
+        "equity": 1000.0,
+        "window_complete": False,
+    }
+    assert risk.equity_anchor == seeded_anchor
+
+    risk.evaluate(executor.build_risk_metrics(_Snap(1000.0), [], now=NOW))
+
+    persisted = json.loads(
+        (tmp_path / "risk_state.json").read_text(encoding="utf-8")
+    )
+    assert persisted["equity_anchor"] == seeded_anchor
+    # Tick 2 (one loop interval later) turns the seed into a real partial window.
+    later = NOW + timedelta(minutes=5)
+    executor.rolling_pnl_status(_Snap(1100.0), later)
+    assert risk.equity_anchor == {"ts": NOW.isoformat(), "equity": 1000.0, "window_complete": False}
+
+
+# ---------------------------------------------------------------------------
 # Legacy engine (bot_state.json): the 24h boundary must never erase a breach
 # ---------------------------------------------------------------------------
 

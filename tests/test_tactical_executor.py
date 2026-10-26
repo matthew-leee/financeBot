@@ -300,8 +300,62 @@ def test_kill_process_persists_the_breaker_trip_before_exit(tmp_path, mock_broke
     assert breaker["last_pnl"] == pytest.approx(0.0)
     assert breaker["last_limit"] == pytest.approx(float(config.DAILY_LOSS_LIMIT))
     assert breaker["quarantine_until"] > breaker["tripped_at"]
+    # The reason the risk machine gave survives the restart (F3).
+    assert breaker["trip_reason"] == RiskState.KILL_PROCESS.value
     # Orders are cancelled only after the trip is durable.
     assert mock_broker.cancel_all_called == 1
+
+
+def test_kill_with_unknown_rolling_pnl_persists_none_not_zero_and_retains_reason(
+    tmp_path, mock_broker
+) -> None:
+    """SPEC-W1-14 / F3: an unknown 24h PnL must stay UNKNOWN in the forensics.
+
+    A kill can fire from a non-PnL condition (drawdown, invalid model artifact,
+    broker down). The trip block used to flatten ``rolling_24h_pnl=None`` into
+    ``0.0``, so the persisted breaker claimed "the account was flat" -- a false
+    fact that hid the real reason from the next operator. ``None`` -> JSON
+    ``null`` and the risk decision's ``reason`` -> ``trip_reason``.
+    """
+    matrix = _alloc({"AAA": _target("AAA", 0.1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions([])
+    # No equity history at all: the rolling 24h PnL is genuinely unknown.
+    curve_path = str(tmp_path / "empty_curve.jsonl")
+    _write_curve(curve_path, [])
+    executor, _, risk = _executor(
+        tmp_path, mock_broker, matrix, {"AAA": 100.0}, equity_curve_path=curve_path
+    )
+
+    from src.guardrails import RiskDecision
+
+    kill_reason = "model artifacts invalid during live trading"
+
+    def _kill_eval(metrics):
+        assert metrics.rolling_24h_pnl is None
+        return RiskDecision(
+            state=RiskState.KILL_PROCESS,
+            previous_state=RiskState.NORMAL,
+            reason=kill_reason,
+            allow_new_entries=False,
+            allow_increase_exposure=False,
+            allow_reduce_exposure=False,
+            force_liquidation=False,
+            kill_process=True,
+        )
+
+    risk.evaluate = _kill_eval  # type: ignore[assignment]
+
+    with pytest.raises(SystemExit):
+        executor.run_once(now=NOW)
+
+    breaker = json.loads(
+        (tmp_path / "risk.json").read_text(encoding="utf-8")
+    )["breaker"]
+    assert breaker["last_pnl"] is None
+    assert breaker["last_pnl"] != 0.0
+    assert breaker["trip_reason"] == kill_reason
+    assert breaker["trip_count"] == 1
 
 
 def test_kill_process_still_exits_when_the_trip_cannot_be_recorded(

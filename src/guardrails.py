@@ -1469,10 +1469,11 @@ class RiskStateMachine:
             ).isoformat(),
             "step_down_profile": str(step_down_profile or BREAKER_STEP_DOWN_PROFILE),
             "last_trip_window_start": window_start.isoformat(),
+            # Always present (``None`` when the caller had no reason to give) so
+            # the forensics block is self-describing: ``last_pnl: null`` says
+            # the PnL was unknown and ``trip_reason`` says why it fired.
+            "trip_reason": str(trip_reason) if trip_reason else None,
         }
-        if trip_reason:
-            breaker["trip_reason"] = str(trip_reason)
-
         self.breaker = breaker
         self.state = RiskState.KILL_PROCESS
         self._last_change_ts = now

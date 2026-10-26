@@ -15,6 +15,7 @@ No network: `src.data.fetch_bars` is monkeypatched in every ingestion test.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -23,12 +24,17 @@ import pytest
 
 import config
 from src.data import PointInTimeFeatureStore, PointInTimeRecord
+from src.fifo import FIFOInventory
+from src.guardrails import RiskLimits, RiskState, RiskStateMachine
 from src.macro import _daily_bar_records, _intraday_bar_records
-from src.portfolio_manager import PortfolioSnapshot
+from src.portfolio_manager import PortfolioManager, PortfolioSnapshot
+from src.strategist import AllocationMatrix, TargetAllocation
 from src.tactical_executor import (
+    TacticalExecutor,
     compute_tactical_signal,
     convert_weight_delta_to_order_intent,
 )
+from tests.conftest import MockBroker
 
 UTC = timezone.utc
 DAY_START = datetime(2026, 3, 10, tzinfo=UTC)
@@ -906,3 +912,181 @@ def test_intraday_snapshot_still_prices_off_daily_close_when_no_bars_exist() -> 
 
     assert features["last_price"] == pytest.approx(102.0)
     assert features["price_age_seconds"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-08 F1: daily-close price PROVENANCE (never mislabelled intraday)
+#
+# The real fallback path (no hourly bars at all) used to label a DAILY close
+# ``intraday_close``: the order was priced off yesterday's close while the
+# telemetry claimed a fresh intraday print. The snapshot now carries
+# ``last_price_is_daily`` and ``lineage['price_sources']``, and the executor
+# reports ``daily_close`` for that price while STILL enforcing the freshness
+# gate (a fresh daily close is usable; a stale one is rejected).
+# ---------------------------------------------------------------------------
+
+# ``_MIXED_START + 2 days + 20h`` is the stamp of the last daily close in
+# ``_mixed_daily_close_records(days=3)`` -- i.e. a FRESH close at that instant.
+_FRESH_DAILY_NOW = _MIXED_START + timedelta(days=2, hours=20)
+
+
+class _DailyProvenanceRegistry:
+    """Minimal model-registry double: ``verify()`` always succeeds (W1-07)."""
+
+    def verify(self, required_roles) -> None:
+        return None
+
+
+class _DailyProvenanceBroker(MockBroker):
+    """Broker double with honest risk telemetry (unknown telemetry fails closed)."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.open_order_count = 0
+        self.api_error_rate = 0.0
+
+
+def _daily_provenance_target(symbol: str, *, now: datetime) -> TargetAllocation:
+    target_weight = 0.10
+    band = target_weight * 0.25
+    return TargetAllocation(
+        symbol=symbol,
+        target_weight=target_weight,
+        min_weight=target_weight - band,
+        max_weight=target_weight + band,
+        direction_bias="long",
+        volatility_ceiling=0.12,
+        rebalance_priority=target_weight,
+        horizon_days=1,
+        as_of=now,
+        expected_return=0.05,  # 500bps over 1 day clears every hurdle
+    )
+
+
+def _daily_provenance_executor(tmp_path, store, *, now: datetime):
+    """Executor wired to a REAL store (no fabricated snapshot rows)."""
+    broker = _DailyProvenanceBroker(equity=1000.0)
+    pm = PortfolioManager(
+        broker=broker,
+        fifo_inventory=FIFOInventory(),
+        state_path=str(tmp_path / "pstate.json"),
+        orders_log_path=str(tmp_path / "orders.csv"),
+        fills_log_path=str(tmp_path / "fills.csv"),
+    )
+    risk = RiskStateMachine(
+        limits=RiskLimits.from_config(), state_path=str(tmp_path / "risk.json")
+    )
+    curve_path = str(tmp_path / "equity_curve.jsonl")
+    with open(curve_path, "w", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "ts": (
+                        now
+                        - timedelta(hours=config.ROLLING_PNL_WINDOW_HOURS + 1)
+                    ).isoformat(),
+                    "equity": 1000.0,
+                }
+            )
+            + "\n"
+        )
+    executor = TacticalExecutor(
+        strategist=None,
+        portfolio_manager=pm,
+        feature_store=store,
+        risk_machine=risk,
+        broker=broker,
+        model_registry=_DailyProvenanceRegistry(),
+        equity_curve_path=curve_path,
+    )
+    matrix = AllocationMatrix(
+        as_of=now,
+        rows={"AAPL": _daily_provenance_target("AAPL", now=now)},
+        covariance_version="v",
+        feature_snapshot_id="s",
+        regime="risk_on",
+    )
+    # Prime the entry-gate telemetry exactly like ``run_once`` does.
+    executor.build_risk_metrics(pm.snapshot(), [], now=now)
+    return executor, matrix, risk
+
+
+def test_daily_only_snapshot_reports_daily_provenance_in_frame_and_lineage() -> None:
+    store = PointInTimeFeatureStore(":mem:")
+    _ingest(store, _mixed_daily_close_records(days=3))
+
+    snapshot = store.build_intraday_snapshot(
+        symbols=["AAPL"], as_of=_FRESH_DAILY_NOW, lookback_minutes=48 * 60
+    )
+
+    assert float(snapshot.frame.loc["AAPL", "last_price_is_daily"]) == pytest.approx(
+        1.0
+    )
+    assert snapshot.lineage["price_sources"] == {"AAPL": "daily_close"}
+    # Provenance is an annotation, not a model feature: no ``*_missing`` column
+    # and no NaN-fill can disguise it.
+    assert "last_price_is_daily_missing" not in snapshot.frame.columns
+
+    # An hourly-bar store reports the opposite provenance on the same contract.
+    bars_store = PointInTimeFeatureStore(":mem:")
+    _ingest(bars_store, _mixed_intraday_bar_records(as_of=_FRESH_DAILY_NOW))
+    bars = bars_store.build_intraday_snapshot(
+        symbols=["AAPL"], as_of=_FRESH_DAILY_NOW, lookback_minutes=48 * 60
+    )
+    assert float(bars.frame.loc["AAPL", "last_price_is_daily"]) == pytest.approx(0.0)
+    assert bars.lineage["price_sources"] == {"AAPL": "intraday_close"}
+
+
+def test_fresh_daily_close_order_is_reported_as_daily_close(tmp_path) -> None:
+    """A fresh daily-close price is usable, but MUST say ``daily_close``."""
+    store = PointInTimeFeatureStore(":mem:")
+    _ingest(store, _mixed_daily_close_records(days=3))
+    executor, matrix, risk = _daily_provenance_executor(
+        tmp_path, store, now=_FRESH_DAILY_NOW
+    )
+
+    intent = executor.process_symbol(
+        symbol="AAPL",
+        allocation=matrix,
+        risk_decision=risk.permissions_for_state(RiskState.NORMAL),
+        now=_FRESH_DAILY_NOW,
+    )
+
+    telemetry = executor._last_price_telemetry["AAPL"]  # noqa: SLF001
+    assert telemetry["price_source"] == "daily_close"
+    assert telemetry["price"] == pytest.approx(102.0)
+    assert telemetry["price_age_seconds"] == pytest.approx(0.0)
+    assert telemetry["stale"] is False
+    assert intent is not None and intent.side == "buy"
+
+
+def test_stale_daily_close_order_is_rejected_with_stale_price(
+    tmp_path, capsys
+) -> None:
+    """``daily_close`` provenance is NOT a freshness exemption (I4)."""
+    store = PointInTimeFeatureStore(":mem:")
+    _ingest(store, _mixed_daily_close_records(days=3))
+    stale_now = _FRESH_DAILY_NOW + timedelta(
+        seconds=2 * config.MAX_DATA_STALENESS_SECONDS
+    )
+    executor, matrix, risk = _daily_provenance_executor(
+        tmp_path, store, now=stale_now
+    )
+
+    intent = executor.process_symbol(
+        symbol="AAPL",
+        allocation=matrix,
+        risk_decision=risk.permissions_for_state(RiskState.NORMAL),
+        now=stale_now,
+    )
+
+    assert intent is None
+    out = capsys.readouterr().out
+    assert "stale_price" in out
+    assert "price_source=daily_close" in out
+    telemetry = executor._last_price_telemetry["AAPL"]  # noqa: SLF001
+    assert telemetry["price_source"] == "daily_close"
+    assert telemetry["price_age_seconds"] == pytest.approx(
+        2 * config.MAX_DATA_STALENESS_SECONDS
+    )
+    assert telemetry["stale"] is True

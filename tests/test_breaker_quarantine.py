@@ -232,6 +232,39 @@ def test_legacy_check_circuit_breaker_persists_trip(tmp_path, monkeypatch):
     assert payload["breaker"]["last_limit"] == pytest.approx(-10.0)
 
 
+def test_kill_with_unknown_rolling_pnl_persists_none_not_zero_and_retains_reason():
+    """F3: an unknown 24h PnL is persisted as ``null``, never fabricated ``0.0``.
+
+    Drawdown / model-artifact / broker-down kills fire without a usable rolling
+    24h PnL. Coercing ``None`` to ``0.0`` rewrote the forensics into "the
+    account was flat", destroying the only clue an operator has after a restart
+    loop. The kill reason is persisted alongside it (``trip_reason``).
+    """
+    reason = "model artifacts invalid during live trading"
+
+    breaker = _machine().record_breaker_trip(
+        now=datetime.now(timezone.utc), pnl=None, limit=-750.0, trip_reason=reason
+    )
+
+    assert breaker["last_pnl"] is None
+    assert breaker["trip_reason"] == reason
+
+    # Both durable copies keep the honest ``null`` + the reason.
+    for payload in (_read_state(), _read_latch()):
+        assert payload["breaker"]["last_pnl"] is None
+        assert payload["breaker"]["last_pnl"] != 0.0
+        assert payload["breaker"]["trip_reason"] == reason
+
+    # A restart re-reads ``null`` (never coerced) and still knows why it tripped.
+    reloaded = _machine()
+    assert reloaded.breaker["last_pnl"] is None
+    assert reloaded.breaker["trip_reason"] == reason
+    status = reloaded.breaker_status()
+    assert status["last_pnl"] is None
+    assert status["trip_reason"] == reason
+    assert status["quarantined"] is True
+
+
 def test_record_breaker_trip_is_idempotent_within_a_process():
     """I6: the same trip event never inflates the ladder twice."""
     machine = _machine()

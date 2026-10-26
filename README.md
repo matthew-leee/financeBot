@@ -632,10 +632,16 @@ Risk state schema is `schema_version: 2`:
     "last_limit": -750.0,
     "quarantine_until": "2026-11-03T13:00:00+00:00",
     "step_down_profile": "soak",
-    "last_trip_window_start": "2026-10-25T13:00:00+00:00"
+    "last_trip_window_start": "2026-10-25T13:00:00+00:00",
+    "trip_reason": "rolling 24h PnL -1502.00 <= limit -750.00 (window_complete=True)"
   }
 }
 ```
+
+`last_pnl` is `null` — never a fabricated `0.0` — when the kill fired from a
+non-PnL condition (drawdown, invalid model artifact, broker down) and the
+rolling 24h PnL was genuinely unknown; `trip_reason` always records why the
+breaker fired.
 
 Writes are atomic (temp file + `fsync` + `os.replace`), so `kill -9` between loop
 iterations leaves either the previous or the new complete file — never a
@@ -661,9 +667,9 @@ BASE = 24h   MULTIPLIER = 2.0   MAX = 7d      (config.BREAKER_*)
 | 3 | 96 h |
 | 4+ | 7 d (cap) |
 
-The persisted block keeps `last_pnl` and `last_limit` (forensics survive
-journald rotation), and `trip_count` only resets via a valid operator clear file
-or a full 7-day clean window.
+The persisted block keeps `last_pnl`, `last_limit` and `trip_reason` (forensics
+survive journald rotation), and `trip_count` only resets via a valid operator
+clear file or a full 7-day clean window.
 
 Boot behaviour (`resolve_risk_policy()` runs before any `Broker()` is built, and
 `run_bot.py::_gate_legacy_profile()` calls it too):
@@ -724,6 +730,15 @@ is incomplete: the loss limit is still evaluated against the *partial* window
 entries are denied until the window completes. With no history at all
 (`rolling_pnl is None`) new entries are denied and `HALT_TRADING` may be raised —
 `0.0` is never used as a stand-in for "unknown".
+
+**The anchor has a second home.** Every pass mirrors the selected anchor into
+the `equity_anchor` block (`{ts, equity, window_complete}`) of
+`models/risk_state.json`, and the very first sample is seeded at `now` with
+`window_complete: false` (an honest partial window, never an invented 24h-ago
+anchor). Deleting or truncating `models/equity_curve.jsonl` therefore no longer
+blinds the executor: the next process recovers the exact anchor — and the same
+`rolling_24h_pnl` — from the risk state. Legacy `{anchor_ts, anchor_equity}`
+anchors are still accepted and rewritten in the canonical shape.
 
 **Unknown telemetry can never look healthy:**
 
@@ -1075,7 +1090,15 @@ fields stay explicit (`spread_bps_missing=1.0`). The executor prefers that
 intraday close, falls back to the freshest daily close **only** when it is
 within `MAX_DATA_STALENESS_SECONDS`, records the price source in telemetry, and
 refuses the order with the `stale_price` reason when the price is older than
-that bound (a Friday equity close is not "fresh" on Sunday). Config:
+that bound (a Friday equity close is not "fresh" on Sunday).
+
+Price provenance is explicit, never inferred: when the store holds no hourly
+bars it degrades to the daily resolution and says so —
+`last_price_is_daily=1.0` on the row and
+`lineage['price_sources'][symbol] = 'daily_close'` on the snapshot — and the
+executor then reports `price_source=daily_close` (instead of mislabelling a
+DAILY close as an `intraday_close`) while still enforcing the same freshness
+bound. Config:
 `INTRADAY_BAR_DURATION = "1h"`, `MAX_INTRADAY_LOOKBACK_BARS = 48` (an ingest
 buffer of at least 2x the 120-minute lookback, i.e. a full weekend of hourly
 bars). Legacy engine keeps its `BUY_THRESHOLD` proxy for now.
@@ -1494,7 +1517,7 @@ registry is opened, so a hand-edited registry that maps `expected_return` to a
 
     python -m pytest -q
 
-Current state (2026-10-26): **`950 passed, 0 failed, 0 errors, 0 skipped`**
+Current state (2026-10-26): **`962 passed, 0 failed, 0 errors, 0 skipped`**
 (one benign `websockets.legacy` `DeprecationWarning`). The two
 tests that were red —
 `tests/test_run_loop.py::test_run_loop_pivots_to_hedge_on_weak_sentiment` and
@@ -1548,7 +1571,9 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
 - `tests/test_risk_machine.py` — every state transition, per-order permissions,
   gradual recovery, and the preserved legacy circuit breaker.
 - `tests/test_tactical_executor.py` — orphaned-hedge processing/exit, hard
-  `MAX_POSITION_SIZE` re-cap, freeze blocks entries, kill cancels + exits.
+  `MAX_POSITION_SIZE` re-cap, freeze blocks entries, kill cancels + exits, and a
+  kill with unknown rolling PnL persists `last_pnl: null` (never `0.0`) plus
+  `trip_reason`. Also the `equity_anchor` persistence contract.
 - `tests/test_dual_replay.py` — full mocked strategist→executor→PM→fills replay.
 - `tests/test_run_bot_hardening.py` — empty PIT feature store exits before broker initialization.
 - `tests/test_startup_contract.py` — the live startup contract: missing
@@ -1569,11 +1594,16 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
 - `tests/test_intraday_pit.py` — intraday bars become available only at
   completion, `build_intraday_snapshot` fills `last_price` over a 120-minute
   lookback without using an in-progress bar, daily and intraday records coexist,
-  and orders price off a fresh bar rather than yesterday's close.
+  and orders price off a fresh bar rather than yesterday's close. Also pins the
+  daily-fallback PROVENANCE (`last_price_is_daily` / `lineage.price_sources`)
+  and runs a real `PointInTimeFeatureStore` (daily closes only) through
+  `TacticalExecutor.process_symbol`: a fresh daily close reports
+  `price_source=daily_close`, a stale one is refused with `stale_price`.
 - `tests/test_horizon_edge_gate.py` — the 1-day hurdle is
   `max(MIN_TRADE_EDGE_BPS, ROUND_TRIP_COST)`, a multi-day horizon scales the
   per-day floor, missing `horizon_days`/stale `as_of` fail closed, and exits are
-  never gated.
+  never gated. Price-source tests cover the real-store daily fallback
+  (`daily_close` fresh vs. stale) and the `lineage` provenance marker.
 - `tests/test_model_io_estimator.py` — regressor/classifier dispatch, required
   `estimator_type`/`objective`, role↔estimator mismatch rejection, and
   `evidence_grade` refusal on `save_registry_artifact`.
@@ -1589,12 +1619,18 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
   `ALLOW_UNEARNED_PROMOTION=true`), the ladder escalates 24h→48h→96h→7d, a
   quarantined boot stays `KILL_PROCESS`, expiry steps down to
   `FREEZE_NEW_ENTRIES` (never `NORMAL`), `>= 3` trips require a valid
-  `models/breaker_clear.json` (invalid/stale/naive clears are rejected), and
+  `models/breaker_clear.json` (invalid/stale/naive clears are rejected),
   wall-clock rollback, torn temp files, corrupt state and a failed `os.replace`
-  all fail closed.
+  all fail closed, and a kill with unknown rolling PnL persists `"last_pnl":
+  null` + `trip_reason` in BOTH durable copies (never a fabricated `0.0`).
 - `tests/test_rolling_pnl.py` — rolling PnL uses the nearest-earlier 24h anchor
   (not the oldest sample), missing history returns `None` and blocks entries,
-  and an incomplete window is reported while still enforcing the limit.
+  and an incomplete window is reported while still enforcing the limit. Also the
+  anchor PERSISTENCE round trip: the executor publishes `equity_anchor`, the
+  risk machine writes it to `risk_state.json`, and a fresh executor recovers the
+  exact `(ts, equity, window_complete)` + `rolling_24h_pnl` after
+  `equity_curve.jsonl` is deleted (legacy `anchor_ts`/`anchor_equity` and
+  `window_complete` derivation included).
 - `tests/test_staleness.py` — missing timestamps are stale, an unknown order
   count (`-1`) blocks entries, and an unknown API error rate is `1.0`.
 - `tests/test_promotion_evidence.py` — ledger-backed promotion: positive ledger

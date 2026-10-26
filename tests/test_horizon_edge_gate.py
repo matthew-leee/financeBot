@@ -30,7 +30,7 @@ import pandas as pd
 import pytest
 
 import config
-from src.data import FeatureSnapshot, PointInTimeRecord
+from src.data import FeatureSnapshot, PointInTimeFeatureStore, PointInTimeRecord
 from src.fifo import FIFOInventory
 from src.guardrails import RiskLimits, RiskState, RiskStateMachine
 from src.portfolio_manager import PortfolioManager
@@ -67,10 +67,12 @@ class _Store:
         price_age_seconds: float = 0.0,
         price_available_at: datetime | None = None,
         records: list[PointInTimeRecord] | None = None,
+        lineage: dict | None = None,
     ) -> None:
         self._price = price
         self._price_age_seconds = price_age_seconds
         self._price_available_at = price_available_at
+        self._lineage = lineage or {}
         self._by_key = {
             (rec.source, rec.entity_id, rec.field, rec.event_time, rec.revision_id): rec
             for rec in (records or [])
@@ -95,7 +97,7 @@ class _Store:
             frame=pd.DataFrame.from_dict(rows, orient="index"),
             as_of=as_of,
             horizon="intraday",
-            lineage={},
+            lineage=dict(self._lineage),
         )
 
 
@@ -858,6 +860,118 @@ def test_non_finite_intraday_price_falls_back_to_daily(tmp_path) -> None:
 
     assert _buy(executor, matrix) is not None
     assert executor._last_price_telemetry["AAA"]["price"] == pytest.approx(77.0)
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W1-08 I4 (F1): a REAL store priced off daily closes must say so
+#
+# ``PointInTimeFeatureStore.build_intraday_snapshot`` falls back to the daily
+# resolution when the store holds no hourly bars (first run / ingest failure).
+# That price is finite -- so the executor used to label it ``intraday_close`` --
+# but it is a DAILY close, and an operator/overnight risk review must see that.
+# The freshness gate applies to it exactly like any other price.
+# ---------------------------------------------------------------------------
+
+
+def _real_daily_close_store(
+    *, symbol: str = "AAA", available_at: datetime, price: float = 98.5
+) -> PointInTimeFeatureStore:
+    """A real store holding ONE daily-close record (no hourly bars at all)."""
+    store = PointInTimeFeatureStore(":mem:")
+    assert store.upsert_records(
+        [
+            PointInTimeRecord(
+                event_time=available_at,
+                available_at=available_at,
+                source="alpaca",
+                entity_id=symbol,
+                field="close",
+                value=price,
+                # No 'T' in the revision id == a DAILY close (not an hourly bar).
+                revision_id=available_at.date().isoformat(),
+            )
+        ]
+    ) == 1
+    return store
+
+
+def test_real_store_fresh_daily_close_order_reports_daily_close(tmp_path) -> None:
+    available_at = NOW - timedelta(minutes=5)
+    matrix = _alloc({"AAA": _target()})
+    executor, _, _ = _executor(
+        tmp_path,
+        _TelemetryBroker(equity=1000.0),
+        matrix,
+        _real_daily_close_store(available_at=available_at),
+    )
+
+    intent = _buy(executor, matrix)
+
+    telemetry = executor._last_price_telemetry["AAA"]
+    assert telemetry["price_source"] == "daily_close"
+    assert telemetry["price"] == pytest.approx(98.5)
+    assert telemetry["price_age_seconds"] == pytest.approx(300.0)
+    assert telemetry["stale"] is False
+    assert intent is not None and intent.side == "buy"
+    assert intent.quantity == pytest.approx(
+        min(0.10 * 1000.0, config.MAX_POSITION_SIZE) / 98.5, abs=1e-6
+    )
+
+
+def test_real_store_stale_daily_close_order_is_rejected(tmp_path, capsys) -> None:
+    available_at = NOW - timedelta(seconds=2 * config.MAX_DATA_STALENESS_SECONDS)
+    matrix = _alloc({"AAA": _target()})
+    executor, _, _ = _executor(
+        tmp_path,
+        _TelemetryBroker(equity=1000.0),
+        matrix,
+        _real_daily_close_store(available_at=available_at),
+    )
+
+    intent = _buy(executor, matrix)
+
+    assert intent is None
+    out = capsys.readouterr().out
+    assert "stale_price" in out
+    assert "price_source=daily_close" in out
+    telemetry = executor._last_price_telemetry["AAA"]
+    assert telemetry["price_source"] == "daily_close"
+    assert telemetry["price_age_seconds"] == pytest.approx(
+        2 * config.MAX_DATA_STALENESS_SECONDS
+    )
+    assert telemetry["stale"] is True
+
+
+def test_lineage_daily_close_marker_alone_sets_the_source(tmp_path) -> None:
+    # A snapshot without the ``last_price_is_daily`` column (older/duck-typed
+    # producer) still proves provenance via ``lineage['price_sources']``.
+    available_at = NOW - timedelta(minutes=2)
+    records = [
+        PointInTimeRecord(
+            event_time=available_at,
+            available_at=available_at,
+            source="alpaca",
+            entity_id="AAA",
+            field="close",
+            value=98.5,
+            revision_id="daily",
+        )
+    ]
+    matrix = _alloc({"AAA": _target()})
+    executor, _, _ = _executor(
+        tmp_path,
+        _TelemetryBroker(equity=1000.0),
+        matrix,
+        _Store(
+            price=98.5,
+            price_age_seconds=120.0,
+            records=records,
+            lineage={"price_sources": {"AAA": "daily_close"}},
+        ),
+    )
+
+    assert _buy(executor, matrix) is not None
+    assert executor._last_price_telemetry["AAA"]["price_source"] == "daily_close"
 
 
 # ---------------------------------------------------------------------------

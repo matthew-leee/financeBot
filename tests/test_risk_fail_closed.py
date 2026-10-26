@@ -279,7 +279,14 @@ def test_state_write_flushes_and_fsyncs_before_replace(tmp_path, monkeypatch):
 
 
 def test_state_payload_persists_anchor_breaker_and_schema(tmp_path):
-    anchor = {"anchor_ts": "2026-10-25T13:00:00+00:00", "anchor_equity": 25000.0}
+    # Canonical ``{ts, equity, window_complete}`` schema: the shape
+    # ``TacticalExecutor`` writes and the only one the 24h window can be
+    # recovered from after ``equity_curve.jsonl`` is lost (SPEC-W1-10 F2).
+    anchor = {
+        "ts": "2026-10-25T13:00:00+00:00",
+        "equity": 25000.0,
+        "window_complete": True,
+    }
     breaker = {
         "tripped_at": "2026-10-26T13:00:00+00:00",
         "trip_count": 2,
@@ -287,6 +294,7 @@ def test_state_payload_persists_anchor_breaker_and_schema(tmp_path):
         "last_limit": -750.0,
         "quarantine_until": "2026-11-03T13:00:00+00:00",
         "step_down_profile": "soak",
+        "trip_reason": "rolling 24h PnL -1502.00 breached the -750.00 limit",
     }
     path = _write_state(
         tmp_path,

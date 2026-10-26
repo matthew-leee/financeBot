@@ -568,7 +568,7 @@ Live tree (`/opt/financebot`):
 | `order_acks_log.csv` | loop (at broker accept) | **submission truth** — exactly `ORDER_ACK_LOG_COLUMNS` (`timestamp, client_order_id, broker_order_id, ticker, side, reference_price, size, status, reason`). `reference_price` is the decision/arrival reference, **not** a fill price, and there is **no `pnl` column** |
 | `trades_log.csv` | a fill-applying path only (`trade_log.append_trade`; the live loop no longer writes it at submission) | **fill truth** — `TRADE_LOG_COLUMNS` (`timestamp,ticker,side,price,size,pnl`) with FIFO PnL from actual fill prices. A submitted-but-unfilled order writes **no row here**; kept for legacy tests/backtests and the dashboard's *estimates* section |
 | `models/account_ledger.db` (or `.<scope>.db`) | `audit_account.py` / `src/account_sync.py` | **authoritative PnL** — `src/accounting.py` ledger: immutable broker activities replayed in `Decimal`; source of promotion evidence and the dashboard's account truth |
-| `models/equity_curve.jsonl` | dual executor | append-only `{ts, equity}` samples; the true 24h rolling-PnL anchor (pruned to 25h, `EQUITY_CURVE_MAX_SAMPLES=288`) |
+| `models/equity_curve.jsonl` | dual executor | append-only `{ts, equity}` samples; the true 24h rolling-PnL anchor (pruned to 25h, `EQUITY_CURVE_MAX_SAMPLES=288`). The anchor actually used is mirrored into `equity_anchor` in `models/risk_state.json`, so a lost/truncated curve is recoverable (see below) |
 | `daily_sentiment.json` | sentiment generator | mood card (schema: `{TICKER: {date, score, summary}}`) |
 | `active_universe.json` | curator / operator | tradable pool (`version:1, as_of, symbols[]`) |
 | `models/model.json`, `models/feature_meta.json` | `train.py` | legacy XGBoost direction model + feature order |
@@ -579,7 +579,7 @@ Live tree (`/opt/financebot`):
 | `models/resize_state.json` | Gardener | per-symbol resize cooldown + once-per-day no-action log |
 | `models/sizing_log.csv` | Gardener | per-order size decomposition notebook (stats engine) |
 | `models/universe_rationale.json` | curator | macro note + per-symbol cited rationale + audit drops |
-| `models/risk_state.json` | risk machine | persisted risk state / HWM (dual engine), `schema_version: 2` — also carries `equity_anchor` and the durable `breaker` quarantine block (the **primary** breaker latch) |
+| `models/risk_state.json` | risk machine | persisted risk state / HWM (dual engine), `schema_version: 2` — also carries `equity_anchor` (`{ts, equity, window_complete}`, written by `TacticalExecutor` on every pass) and the durable `breaker` quarantine block (the **primary** breaker latch) |
 | `models/breaker_state.json` | `src/guardrails.py` (`RiskStateMachine._persist_trip`) | the **secondary breaker latch**: written on **every** breaker trip with the same `schema_version: 2` payload (state + `breaker` block) as `models/risk_state.json`, and written **first**, so a failed/corrupt primary write cannot lose the quarantine. Boot reads the stricter copy; a corrupt latch fails closed to `KILL_PROCESS` and is never overwritten (forensics copied aside). Gitignored by `models/**/*.json` (see the dual-latch note in §4b) |
 | `models/breaker_state.json.EMERGENCY` | `src/guardrails.py` (`_write_emergency_sentinel`) | **last-resort halt sentinel**: written only when *neither* trip write succeeded (disk full, read-only FS, broken `os.replace`). A plain `fsync`ed write, **never** removed by the bot and never auto-cleared — every later boot (and the promotion gate) reads it as `KILL_PROCESS` + quarantine. Recovery is an explicit operator act (§4b) |
 | `models/breaker_clear.json` | **operator only** (hand-written) | breaker quarantine reset: `{"cleared_at": ISO, "operator": str, "reason": str}`. Read at boot by `resolve_risk_policy()`; never written by the bot (§4b) |
@@ -982,14 +982,35 @@ cap). The persisted JSON shows the state left at `KILL_PROCESS`,
 `last_trip_window_start` pinned to trip 1 — a restart loop provably cannot
 re-arm `growth_live`.
 
+**Breaker forensics when the 24h PnL is unknown.** A kill can fire from a
+non-PnL condition (drawdown, invalid model artifact, broker unavailable) while
+the rolling 24h PnL is genuinely unknown. The persisted `breaker` block then
+keeps `"last_pnl": null` — **never** a fabricated `0.0` — and always carries
+`"trip_reason"` (the risk decision that fired). When reading a post-mortem,
+`last_pnl: null` + a `trip_reason` such as `model artifacts invalid during live
+trading` is expected and is not corruption; `last_pnl: 0.0` would have meant
+"flat", which is a different (and previously wrong) claim.
+
 **`models/equity_curve.jsonl` (24h rolling PnL):** deleting or truncating this
-file does not "reset PnL to zero" — with no usable history the executor reports
-rolling PnL as **unknown**, which **denies new entries** until a 24h window
-exists again (or until the persisted `equity_anchor` in `risk_state.json` can
-supply it). Archive a copy before touching it. A corrupt **line** is tolerated
-(skipped with a WARN, last valid sample wins), but an unreadable file means
-"unknown PnL" (entries denied), and reordering or back-dating samples corrupts
-the window.
+file does not "reset PnL to zero" and no longer blinds the window: every pass
+mirrors the anchor it used into `equity_anchor` in `models/risk_state.json`, so
+the next process recovers the same anchor (`ts`, `equity`, `window_complete`)
+and the same rolling PnL from the risk state. Only with **no** persisted anchor
+(cold start, or a `KILL_PROCESS` state written before the first metrics pass)
+are entries denied because the rolling PnL is **unknown**. Archive a copy before
+touching it. A corrupt **line** is tolerated (skipped with a WARN, last valid
+sample wins), but an unreadable file means "unknown PnL" (entries denied), and
+reordering or back-dating samples corrupts the window.
+
+**`daily_close` price provenance.** When the feature store holds no completed
+hourly bars (first run after a wipe, or a failed intraday ingest) the intraday
+snapshot falls back to the daily close and marks it: `last_price_is_daily=1.0`
+on the row, `lineage['price_sources'][symbol] = 'daily_close'` on the snapshot,
+and `price_source=daily_close` in the `[executor] price ...` / `stale_price`
+telemetry. Such a price is still subject to `MAX_DATA_STALENESS_SECONDS`: a
+fresh daily close may price an order, a stale one is refused with `stale_price`.
+If the journal shows `price_source=daily_close` for a long stretch, the intraday
+bar ingest is broken — fix that rather than relaxing the staleness bound.
 
 ---
 
