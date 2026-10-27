@@ -107,9 +107,15 @@ overlay).
 Wave 2 removes the known negative-expectancy behaviors and makes causal,
 cost-inclusive replay + paired ablation the only accepted evidence for later
 strategy decisions (`specs/WAVE-2-stop-bleed-and-replay.md`,
-`SPEC-W2-01`..`SPEC-W2-12`). Full suite: **1315 passed** (2026-10-27). The
-named `SPEC-W2-08`/`-09`/`-10`/`-11`/`-12` reviewer gaps are fixed; the full
-reviewer re-score and the live deploy remain open; nothing here is a
+`SPEC-W2-01`..`SPEC-W2-12`). Full suite: **1315 passed** (2026-10-27). The Wave 2
+reviewer gate is **closed**: `SPEC-W2-01`..`SPEC-W2-12` re-scored **12 PASS /
+0 FAIL** at `acf3302` (audit recorded verbatim in that commit message), and
+`ops/deploy_gate.py` returned **`ALLOWED`** (`gate_exit=0`, run `20261027-125428`,
+`git_dirty=false`) on that clean tree. Only the **operator deploy decision**
+remains open -- deploying to `/opt/financebot` is not a documentation step. The
+acceptance belongs to the clean `acf3302` tree, so a gate re-run after this
+docs-only update correctly reports `BLOCKED` (`working_tree_dirty`) until the
+docs are committed and the report is regenerated. Nothing here is a
 profitability claim.
 
 ### 1. Sentiment `< 5.0` is a veto, not a pivot (`SPEC-W2-01`)
@@ -2118,17 +2124,26 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
 
 ## Notes / Next Steps
 
-**Wave 2 status (2026-10-27):** code, tests and docs are complete and the suite
-is green at **1315 passed**. The named reviewer gaps for `SPEC-W2-08` (applied
-and FIFO-reconciled SGOV sweep), `SPEC-W2-09` (all shared-cost-model markers),
+**Wave 2 status (2026-10-27):** code, tests, docs and the **reviewer gate** are
+closed; the suite is green at **1315 passed**. The full Wave 2 **reviewer
+re-score** (`SPEC-W2-01`..`SPEC-W2-12` scored PASS/FAIL with `file:line`/test-id
+evidence) is recorded at `acf3302`: **12 PASS / 0 FAIL** (`Summary: 12 PASS /
+0 FAIL -- wave accepted`), and `ops/deploy_gate.py` accepted that clean tree --
+**`ALLOWED`**, `gate_exit=0`, run `20261027-125428` (`git_commit=acf33026ad4…`,
+`git_dirty=false`). The named gaps for `SPEC-W2-08` (applied and
+FIFO-reconciled SGOV sweep), `SPEC-W2-09` (all shared-cost-model markers),
 `SPEC-W2-10` (midpoint spread derivation + regenerated RD-02 costs),
 `SPEC-W2-11` (DISCARD cost alignment + shared-date paired bootstrap) and
-`SPEC-W2-12` (docs/vault sync) are fixed; the full Wave 2 **reviewer
-re-score** (`SPEC-W2-01`..`SPEC-W2-12` scored PASS/FAIL with `file:line`/test-id
-evidence) and the deploy decision are still open. The latest ablation report
-(run `20261027-114700`) is a deterministic synthetic fixture, not live venue
-data; the forward-paper window (>=100 fills over 6-8 weeks) has not run. Nothing
-here is a profitability claim.
+`SPEC-W2-12` (docs/vault sync) are fixed and re-scored PASS. **The only open
+item is the operator's live-deploy decision** (`OPERATIONS.md` §1 four-step
+procedure, §7): `/opt/financebot` still runs the 2026-10-24 build, and a gate
+`ALLOWED` is a pre-deploy evidence check, never a deploy. Note that the
+acceptance belongs to the clean `acf3302` tree -- this docs-only update leaves
+the tree dirty, so a gate re-run reports `BLOCKED -- working_tree_dirty` until
+it is committed and the report is regenerated. The latest ablation report (run
+`20261027-125428`, evidence-identical to `20261027-114700`) is a deterministic
+synthetic fixture, not live venue data; the forward-paper window (>=100 fills
+over 6-8 weeks) has not run. Nothing here is a profitability claim.
 
 - Do not re-enable the retired behaviors without new paired evidence:
   `MACRO_HEDGE_OVERLAY_ENABLED`, `CRYPTO_SPOT_EXECUTION_ENABLED` and the sweep

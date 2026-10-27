@@ -783,14 +783,18 @@ releases start being cut. Until then each entry maps to a push to `master`.
   documented as a trade ratio, not a portfolio Sharpe.
 
 ### Notes
-- **Wave 2 evidence status:** the latest ablation report (`20261027-114700`) is
-  a deterministic synthetic fixture, not live venue data. V0/V1/V2 clear the
-  100-round-trip floor; V3 is explicitly `unavailable`. SGOV carry is excluded
-  from every alpha number. The forward-paper window (>=100 fills over 6-8 weeks)
-  is not complete, so Wave 2 proves the measurement machinery and the removal of
-  known bleed -- **not profitability**. The named `SPEC-W2-10`/`-11`/`-12`
-  reviewer gaps are fixed; the full reviewer re-score for
-  `SPEC-W2-01`..`SPEC-W2-12` and any deploy decision remain open.
+- **Wave 2 evidence status:** the latest ablation report (`20261027-125428`,
+  evidence-identical to `20261027-114700`) is a deterministic synthetic fixture,
+  not live venue data. V0/V1/V2 clear the 100-round-trip floor; V3 is explicitly
+  `unavailable`. SGOV carry is excluded from every alpha number. The
+  forward-paper window (>=100 fills over 6-8 weeks) is not complete, so Wave 2
+  proves the measurement machinery and the removal of known bleed -- **not
+  profitability**. The Wave 2 reviewer gate is **closed**: `SPEC-W2-01`..
+  `SPEC-W2-12` re-scored **12 PASS / 0 FAIL** at `acf3302`, and
+  `ops/deploy_gate.py` returned `ALLOWED` (`gate_exit=0`) on that clean tree. The
+  only remaining open item is the **operator deploy decision** for
+  `/opt/financebot`: a closed reviewer gate and an `ALLOWED` gate are evidence,
+  not authorization to deploy.
 - **No known open defects in this release.** The two issues reported on
   2026-10-26 are fixed and verified, not deferred: the alert unit's `%s`
   systemd-specifier expansion (`printf "%%s\n"`, reinstalled + re-drilled,

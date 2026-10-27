@@ -1252,15 +1252,25 @@ Operational notes:
   never committed; the committed evidence is the reproducible command plus the
   `artifacts/research/*.md` deliverables. A deploy gate needs the generated
   report present on the deploying host, so regenerate it as part of step 2.
-- **The Wave 2 reviewer re-score and the deploy decision are still open.** The
-  named gaps for `SPEC-W2-08` (applied/executed SGOV sweep with FIFO carry
-  reconciliation), `SPEC-W2-09` (every shared-cost-model marker must be true),
-  `SPEC-W2-10` (midpoint spread derivation + regenerated RD-02 costs),
-  `SPEC-W2-11` (DISCARD cost alignment + shared-date paired bootstrap) and
-  `SPEC-W2-12` (docs/vault sync) are fixed, and the suite is 1315 passed. Docs,
-  code and tests being complete does not authorize a deploy: the reviewer must
-  re-score every `SPEC-W2-01`..`SPEC-W2-12` PASS/FAIL with `file:line` or
-  test-id evidence, and the owner must record a deploy decision.
+- **The Wave 2 reviewer gate is CLOSED; only the operator deploy decision is
+  open.** `SPEC-W2-01`..`SPEC-W2-12` were re-scored PASS/FAIL with `file:line`
+  or test-id evidence at commit `acf3302` -- **12 PASS / 0 FAIL** (`Summary: 12
+  PASS / 0 FAIL -- wave accepted`, recorded verbatim in that commit message),
+  including the previously named gaps `SPEC-W2-08` (applied/executed SGOV sweep
+  with FIFO carry reconciliation), `SPEC-W2-09` (every shared-cost-model marker
+  must be true), `SPEC-W2-10` (midpoint spread derivation + regenerated RD-02
+  costs), `SPEC-W2-11` (DISCARD cost alignment + shared-date paired bootstrap)
+  and `SPEC-W2-12` (docs/vault sync). The suite is 1315 passed, and
+  `ops/deploy_gate.py --report artifacts/ablation/20261027-125428/report.json`
+  returned **`ALLOWED`** (`gate_exit=0`, `git_commit=acf33026ad4…`,
+  `git_dirty=false`). **A closed gate is still not a deploy:** step 4 of the
+  four-step procedure in §1 remains an explicit owner decision, and nobody --
+  not CI, not a green suite, not an `ALLOWED` gate -- may sync `/opt/financebot`
+  or set a Wave 2 flag in `/etc/financebot.env` without it. The `ALLOWED`
+  evidence also belongs to the clean `acf3302` tree; this documentation update
+  leaves the tree dirty, so a gate re-run now reports `BLOCKED --
+  working_tree_dirty` until the docs are committed and the report is
+  regenerated (the gate is read-only and has no bypass flag).
 
 ---
 
