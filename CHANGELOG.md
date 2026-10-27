@@ -271,6 +271,34 @@ releases start being cut. Until then each entry maps to a push to `master`.
   $4,742-$5,000 per position and produced -$279.40 to -$436.94 of bond drawdown.
 
 ### Changed
+- **Wave 2 workflow protocol — five measured efficiency fixes (`AGENTS.md`,
+  "Per-Task Reviewer Gate").** Process/documentation text only (no code, no
+  in-tree config), encoding the Wave 2 run audit:
+  * *Task sizing* (new rule 6): one `implementer` task per spec item, target
+    `<= 80 of 150` steps, no multi-item fix batch; a `STOPPED at the step limit`
+    run is not a completed task and the re-dispatch must be smaller. Basis: the
+    four capped runs took 142 min (32% of subagent wall time) and $2.04 (21% of
+    wave-2 spend) plus three follow-up calls (~42 min, $0.22), and all four were
+    3-item batches.
+  * *Escalation at task closure* (rule 4): `git diff --name-only
+    <commit-at-task-start>..HEAD` is matched against the rule-4 triggers before
+    an item is accepted; deferring to the wave gate is a protocol violation.
+    Basis: 9 of 12 items escaped the cheap gate, and `src/execution.py` /
+    `src/guardrails.py` were touched with no frontier escalation.
+  * *Adversarial `reviewer-task` brief* (rule 2): per invariant the reviewer must
+    name the enforcing line and a call path where it can be bypassed, and hunt
+    silent fallbacks (values fabricated from `last_price`/`spread`/a default);
+    at most two items per call. Basis: `SPEC-W2-04` was `PASS`ed while
+    `src/tactical_executor.py:357-397` fabricated a quote.
+  * *Commit-anchored inheritance* (rule 5): an inherited `PASS` cites a commit
+    SHA, never `working-tree-on-<sha>`, so `git diff <sha>..HEAD -- <files>`
+    proves "unchanged since PASS". Basis: wave 2 recorded a working-tree anchor.
+  * *Wave metrics* (rule 8): the wave report records total role spend, wall
+    time, call count, runs that hit a step limit, and items that passed
+    `reviewer-task` but were `FAIL`ed by the frontier gate.
+  The same change also raised the `reviewer-task` per-call step budget from 20
+  to 30 steps (per-call cap `$0.40` and thinking level `high` unchanged),
+  because a two-item audit exhausted the 20-step budget during Wave 2.
 - **Ops units installed on the live host (2026-10-26)** — no longer repo-only.
   `/etc/systemd/journald.conf.d/50-financebot.conf` is the effective journald
   config (`Storage=persistent`, `SystemMaxUse=2G`, 30-day retention; the host now

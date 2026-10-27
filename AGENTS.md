@@ -94,7 +94,7 @@ itself** — pasted output from the architect is not evidence.
 ### Per-Task Reviewer Gate (`reviewer-task`)
 
 **1. Tiers.** Task closure is gated by `reviewer-task`
-(`openrouter/xiaomi/mimo-v2.6-pro`, thinking `high`, 20 steps, `$0.40`/call):
+(`openrouter/xiaomi/mimo-v2.6-pro`, thinking `high`, 30 steps, `$0.40`/call):
 cheap and narrow, one task and one small ID set at a time. The wave gate and
 every escalation in rule 4 are gated by `reviewer`
 (`openrouter/moonshotai/kimi-k3.1-pro`, thinking `max`, 40 steps, `$2`/call):
@@ -120,6 +120,20 @@ must, before accepting it:
 - Dispatch `reviewer-task` with a brief scoped to **those IDs only**: the spec
   section for those IDs, `git diff <commit-at-task-start>..HEAD`, the touched
   files, and the evidence commands. Never hand it the whole wave.
+- The brief must require an **adversarial fail-closed check per ID**, not bare
+  conformance: for **every** invariant the item states, the reviewer names the
+  `file:line` that enforces it **and** a call path where it could be **bypassed**
+  (a second caller of the same helper, a missing-input branch, a retry/recovery
+  path, a test-only entry point). It must also **hunt silent fallbacks** — a
+  value fabricated from `last_price`, `spread` or a hard-coded default when the
+  real input is missing — and report every one it finds as that ID's `FAIL` with
+  its `file:line`. Basis (Wave 2): `reviewer-task` `PASS`ed `SPEC-W2-04` while
+  `src/tactical_executor.py:357-397` fabricated a bid/ask from `last_price +
+  MAX_SPREAD_BPS` when quotes were absent.
+- **At most two items per reviewer-task call.** The `reviewer-task` role has a
+  per-call step budget (30 steps after the Wave 2 bump); three bundled items
+  exhausted the previous 20-step budget, so a third item is a second call with
+  its own evidence commands, not an extension of this one.
 - The verdict is `PASS` or `FAIL` **per ID**, each with `file:line` evidence and
   the output of the evidence command the reviewer ran itself.
 - On `FAIL` the `implementer` fixes **only the named gaps**, then `reviewer-task`
@@ -154,6 +168,17 @@ following holds:
   by `reviewer`" (`AGENTS.md` End-of-Wave gate, `Vision.md:164`) holds under the
   new tiers.
 
+**The escalation check runs at task closure, not at the wave gate.** Before an
+item is accepted, run `git diff --name-only <commit-at-task-start>..HEAD` and
+match every changed path against the triggers above; if **any** path matches,
+the item goes to `reviewer` **before** the task is accepted. Deferring
+escalation to the wave gate is a **protocol violation**, not a scheduling
+choice. Basis (Wave 2): **9 of 12** items escaped the cheap gate
+(`SPEC-W2-01`, `04`, `05`, `06`, `08`, `09`, `10`, `11`, `12`) and were `FAIL`ed
+by the frontier gate, and `src/execution.py` / `src/guardrails.py` — both listed
+triggers — were touched with **no** frontier escalation at all: the first
+`reviewer` call on them was the wave gate itself.
+
 **5. The wave gate is incremental.** The end-of-wave `reviewer` audit verifies
 only: (a) items whose files changed since their last `PASS`, determined from
 `git diff <last-pass-commit>..HEAD`; (b) `Vision.md` alignment — no requirement
@@ -166,7 +191,29 @@ Carrying those tokens is an annotation appended to the frozen report template's
 `PASS` cell — `SPEC-WN-01 PASS (verified @ <commit>)  src/file.py:12-34` — not a
 replacement for that template.
 
-**6. Harness discipline.** These are rules, not preferences — each has already
+An inherited `PASS` cites a **commit SHA**. Never record an anchor as a working
+tree or `working-tree-on-<sha>` — Wave 2 recorded
+`PASS (inherited @ working-tree-on-2263305)`, which nothing can check. Commit
+the tree (or explicitly record its tree hash via `git rev-parse HEAD^{tree}`)
+**before** the wave gate, so "unchanged since `PASS`" is verifiable with
+`git diff <sha>..HEAD -- <files>`. An anchor that is not a SHA makes that ID
+`FAIL` — the binary rule leaves no third state.
+
+**6. Task sizing.** One `implementer` task covers **one** spec item, sized to
+finish **well inside its step budget: target `<= 80 of 150` steps**. A scope
+that would exceed the target is **split before dispatch** — the target is a
+sizing guide, not a third verdict state. Never batch more than one item into a
+fix task — **split it** into a task per item. A run whose result header reports
+`STOPPED at the step limit` (the `workflow_agent` role-agent result header) is
+**not** a completed task: that outcome is handled by the harness-discipline rule
+below (rule 7), so the next dispatch must be **smaller** than the one that
+capped, not a like-for-like retry.
+Measured basis (Wave 2): the 4 capped runs were **32%** of subagent wall time
+(142 min) and **21%** of wave-2 spend ($2.04), they needed three follow-up
+"finish the rest" calls (~42 min, $0.22), and **every** capped run was a 3-item
+fix batch.
+
+**7. Harness discipline.** These are rules, not preferences — each has already
 cost a real wave:
 
 - **Never wrap `workflow_agent` inside `codemode`.** Long `implementer` calls
@@ -182,10 +229,17 @@ cost a real wave:
 - A fix batch may not edit files belonging to spec items that were already
   `PASS`ing, unless that item is re-opened under rule 5.
 
-**7. Recording.** Every closed task records: task name, the IDs it closed, the
+**8. Recording.** Every closed task records: task name, the IDs it closed, the
 `reviewer-task` verdict per ID, the evidence command per ID, and the commit. The
 wave report and the wave commit message aggregate these. Do not restate an
 inherited verdict as fresh — reference the commit that proved it.
+
+The wave report also records the **economics of the wave**, because the next
+budget decision depends on them: **total role spend**, **wall time**, **number
+of calls**, **number of runs that hit a step limit**, and the **count of items
+that passed `reviewer-task` but were `FAIL`ed by the frontier gate**. Report
+them as measured numbers taken from the run records; a wave report missing any
+of the five is incomplete and the wave cannot be accepted on it.
 
 ## Persona & Tone Requirements
 - **No Financial Advice Fluff:** Skip all preachy disclaimers. Speak like a pure systems engineer.
