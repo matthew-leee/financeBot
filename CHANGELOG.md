@@ -314,6 +314,25 @@ releases start being cut. Until then each entry maps to a push to `master`.
   cancelled/timed-out call stay unreviewed until a task closes them.
 
 ### Fixed
+- **`SPEC-W1-10` final re-audit finding — a recovered `equity_anchor` now
+  survives the tick AFTER the recovery (was: one-tick recovery, then silent
+  window loss).** `TacticalExecutor.rolling_pnl_status()` consulted
+  `risk_machine.equity_anchor` only when the equity-curve sample pool was
+  entirely empty. After `equity_curve.jsonl` was deleted and rebuilt from the
+  risk state on one pass, that pass wrote a curve containing just the current
+  sample; the next pass (5m later) therefore found one "strictly earlier"
+  sample, reported `window_complete=False`, anchored on it and **overwrote the
+  recovered 24h anchor in `risk_state.json`** — losing the true 24h window while
+  reporting a 5-minute delta as rolling PnL. The persisted anchor is now parsed
+  up-front, merged into the candidate sample pool (when `ts <= now` and not
+  already present; the curve still wins on an exact-timestamp collision) and
+  re-seeded into `models/equity_curve.jsonl`, so it stays at/before the cutoff —
+  `window_complete=True` with the real 24h PnL — until a newer curve sample
+  crosses the cutoff. Extended regression in `tests/test_rolling_pnl.py`:
+  recovery at `NOW` (`50.0`), next tick at `NOW + 5m` (`60.0`) and a second
+  restart at `NOW + 10m` (`70.0`), all `window_complete=True`, anchor always
+  `NOW - 24h` / `1000.0`, and exactly one re-seeded copy per timestamp
+  (`123 passed` for the targeted suites, `962 passed` overall).
 - **Wave 1 reviewer re-audit — final 3 residual findings (`F1`, `F2`, `F3`).**
   All 14 Wave 1 spec items (`SPEC-W1-01`..`SPEC-W1-14`) now have their
   reviewer-grade evidence (`962 passed`).

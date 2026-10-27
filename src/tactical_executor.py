@@ -596,12 +596,15 @@ class TacticalExecutor:
         """Return ``(rolling_24h_pnl, window_complete)`` for ``now``.
 
         Anchor rules (SPEC-W1-10, never silently shortens the window):
+          * the persisted ``risk_machine.equity_anchor`` is parsed FIRST and
+            merged into the candidate pool (and therefore re-seeded into
+            ``equity_curve.jsonl``) -- it is the durable copy of the 24h
+            boundary, so a deleted/corrupt curve cannot lose it;
           * the GREATEST equity sample with ``ts <= now - 24h`` when one exists
             -> ``window_complete=True`` (I2/I3: nearest-earlier, not the oldest
             retained sample);
           * otherwise the OLDEST sample strictly before ``now`` -> a partial
             window, ``window_complete=False``;
-          * otherwise the persisted ``risk_machine.equity_anchor`` if valid;
           * otherwise ``None`` (unknown -> deny new entries).
 
         Whatever anchor this tick selected is then MIRRORED into
@@ -627,6 +630,32 @@ class TacticalExecutor:
         current_equity = self._finite_float(getattr(snapshot, "equity", 0.0))
 
         curve = self._equity_curve_samples()
+
+        # SPEC-W1-10: recover the persisted anchor BEFORE selecting one and
+        # merge it into the candidate pool. Consulting it only as a last resort
+        # made recovery last exactly one tick: the recovering tick wrote a curve
+        # containing nothing but the current sample, so the NEXT tick saw one
+        # "strictly earlier" sample (today's) and silently dropped back to a
+        # partial window -- losing the recovered 24h anchor and overwriting it
+        # in the risk state. Merging keeps ``ts <= cutoff`` true until a newer
+        # curve sample crosses the cutoff, and re-seeds the recovered anchor
+        # into ``equity_curve.jsonl`` so it survives this process too.
+        fallback = self._parse_risk_machine_anchor(
+            getattr(self.risk_machine, "equity_anchor", None),
+            now_utc=now_utc,
+            cutoff=cutoff,
+        )
+        fallback_complete = False
+        if fallback is not None and fallback[0] <= now_utc:
+            fallback_ts, fallback_equity, fallback_complete = fallback
+            # The curve is the primary, local store: on an exact-timestamp
+            # collision its value wins over the persisted copy.
+            if all(fallback_ts != ts for ts, _equity in curve):
+                curve = sorted(
+                    [*curve, (fallback_ts, float(fallback_equity))],
+                    key=lambda sample: sample[0],
+                )
+
         prior = [(ts, equity) for ts, equity in curve if ts <= now_utc]
 
         anchor: tuple[datetime, float] | None = None
@@ -639,15 +668,11 @@ class TacticalExecutor:
             strictly_earlier = [sample for sample in prior if sample[0] < now_utc]
             if strictly_earlier:
                 anchor = min(strictly_earlier, key=lambda sample: sample[0])
-            else:
-                persisted = self._parse_risk_machine_anchor(
-                    getattr(self.risk_machine, "equity_anchor", None),
-                    now_utc=now_utc,
-                    cutoff=cutoff,
-                )
-                if persisted is not None:
-                    anchor = (persisted[0], persisted[1])
-                    window_complete = persisted[2]
+                # A recovered anchor keeps its own completeness flag: a legacy
+                # or compat-written anchor may declare a complete window while
+                # sitting inside it (the merge above put it in this pool).
+                if fallback is not None and anchor[0] == fallback[0]:
+                    window_complete = fallback_complete
 
         rolling_pnl: float | None = None
         if anchor is not None and current_equity is not None:

@@ -756,9 +756,56 @@ def test_executor_populates_and_recovers_from_risk_state_equity_anchor_when_curv
     assert recovered_metrics.rolling_24h_pnl == pytest.approx(50.0)
     assert recovered_metrics.rolling_window_complete is True
     assert recovered_risk.equity_anchor == canonical_anchor
-    # The recovered window re-creates the curve file with the current sample.
+    # The recovered window re-creates the curve file with the recovered anchor
+    # RE-SEEDED alongside the current sample, so the next tick cannot regress
+    # to a partial window (SPEC-W1-10 re-audit finding).
     assert _read_curve(str(curve_path)) == [
-        {"ts": NOW.isoformat(), "equity": 1050.0}
+        {"ts": anchor_ts.isoformat(), "equity": 1000.0},
+        {"ts": NOW.isoformat(), "equity": 1050.0},
+    ]
+
+    # (e) tick 2 of the SAME process, 5m later: the curve now holds only the
+    # recovered anchor plus the previous sample. The anchor must still be the
+    # recovered 24h boundary -> a full window, NOT the 5m-old sample.
+    tick2 = NOW + timedelta(minutes=5)
+    tick2_metrics = recovered.build_risk_metrics(_Snap(1060.0), [], now=tick2)
+
+    assert tick2_metrics.rolling_24h_pnl == pytest.approx(60.0)  # 1060 - 1000
+    assert tick2_metrics.rolling_window_complete is True
+    assert recovered_risk.equity_anchor == canonical_anchor
+    recovered_risk.evaluate(tick2_metrics)
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["equity_anchor"] == canonical_anchor
+    assert _read_curve(str(curve_path)) == [
+        {"ts": anchor_ts.isoformat(), "equity": 1000.0},
+        {"ts": NOW.isoformat(), "equity": 1050.0},
+        {"ts": tick2.isoformat(), "equity": 1060.0},
+    ]
+
+    # (f) yet another restart at +10m (fresh process objects, same disk state):
+    # the recovered window must still be complete and anchored 24h back.
+    tick3 = NOW + timedelta(minutes=10)
+    restarted_risk = RiskStateMachine(
+        limits=RiskLimits.from_config(), state_path=str(state_path)
+    )
+    assert restarted_risk.equity_anchor == canonical_anchor
+    restarted = _executor(
+        tmp_path,
+        risk=restarted_risk,
+        broker=_Broker(equity=1070.0),
+        equity_curve_path=str(curve_path),
+        write_curve=False,
+    )
+    tick3_metrics = restarted.build_risk_metrics(_Snap(1070.0), [], now=tick3)
+
+    assert tick3_metrics.rolling_24h_pnl == pytest.approx(70.0)  # 1070 - 1000
+    assert tick3_metrics.rolling_window_complete is True
+    assert restarted_risk.equity_anchor == canonical_anchor
+    assert _read_curve(str(curve_path)) == [
+        {"ts": anchor_ts.isoformat(), "equity": 1000.0},
+        {"ts": NOW.isoformat(), "equity": 1050.0},
+        {"ts": tick2.isoformat(), "equity": 1060.0},
+        {"ts": tick3.isoformat(), "equity": 1070.0},
     ]
 
 

@@ -568,7 +568,7 @@ Live tree (`/opt/financebot`):
 | `order_acks_log.csv` | loop (at broker accept) | **submission truth** — exactly `ORDER_ACK_LOG_COLUMNS` (`timestamp, client_order_id, broker_order_id, ticker, side, reference_price, size, status, reason`). `reference_price` is the decision/arrival reference, **not** a fill price, and there is **no `pnl` column** |
 | `trades_log.csv` | a fill-applying path only (`trade_log.append_trade`; the live loop no longer writes it at submission) | **fill truth** — `TRADE_LOG_COLUMNS` (`timestamp,ticker,side,price,size,pnl`) with FIFO PnL from actual fill prices. A submitted-but-unfilled order writes **no row here**; kept for legacy tests/backtests and the dashboard's *estimates* section |
 | `models/account_ledger.db` (or `.<scope>.db`) | `audit_account.py` / `src/account_sync.py` | **authoritative PnL** — `src/accounting.py` ledger: immutable broker activities replayed in `Decimal`; source of promotion evidence and the dashboard's account truth |
-| `models/equity_curve.jsonl` | dual executor | append-only `{ts, equity}` samples; the true 24h rolling-PnL anchor (pruned to 25h, `EQUITY_CURVE_MAX_SAMPLES=288`). The anchor actually used is mirrored into `equity_anchor` in `models/risk_state.json`, so a lost/truncated curve is recoverable (see below) |
+| `models/equity_curve.jsonl` | dual executor | append-only `{ts, equity}` samples; the true 24h rolling-PnL anchor (pruned to 25h, `EQUITY_CURVE_MAX_SAMPLES=288`). The anchor actually used is mirrored into `equity_anchor` in `models/risk_state.json`, so a lost/truncated curve is recoverable; the recovered anchor is merged into the sample pool and re-seeded here on the recovering pass (see below) |
 | `daily_sentiment.json` | sentiment generator | mood card (schema: `{TICKER: {date, score, summary}}`) |
 | `active_universe.json` | curator / operator | tradable pool (`version:1, as_of, symbols[]`) |
 | `models/model.json`, `models/feature_meta.json` | `train.py` | legacy XGBoost direction model + feature order |
@@ -995,12 +995,19 @@ trading` is expected and is not corruption; `last_pnl: 0.0` would have meant
 file does not "reset PnL to zero" and no longer blinds the window: every pass
 mirrors the anchor it used into `equity_anchor` in `models/risk_state.json`, so
 the next process recovers the same anchor (`ts`, `equity`, `window_complete`)
-and the same rolling PnL from the risk state. Only with **no** persisted anchor
-(cold start, or a `KILL_PROCESS` state written before the first metrics pass)
-are entries denied because the rolling PnL is **unknown**. Archive a copy before
-touching it. A corrupt **line** is tolerated (skipped with a WARN, last valid
-sample wins), but an unreadable file means "unknown PnL" (entries denied), and
-reordering or back-dating samples corrupts the window.
+and the same rolling PnL from the risk state. The recovered anchor is then
+**merged into the candidate sample pool** and **re-seeded into
+`equity_curve.jsonl`** on that pass, so the recovery survives the next ticks and
+restarts instead of collapsing into a partial window (a last-resort-only
+fallback wrote a curve containing just the current sample, and the following
+pass then anchored on it). `equity_anchor` in `models/risk_state.json` is
+therefore the authoritative 24h boundary, and the curve a rebuildable cache of
+it. Only with **no** persisted anchor (cold start, or a `KILL_PROCESS` state
+written before the first metrics pass) are entries denied because the rolling
+PnL is **unknown**. Archive a copy before touching it. A corrupt **line** is
+tolerated (skipped with a WARN, last valid sample wins), but an unreadable file
+means "unknown PnL" (entries denied), and reordering or back-dating samples
+corrupts the window.
 
 **`daily_close` price provenance.** When the feature store holds no completed
 hourly bars (first run after a wipe, or a failed intraday ingest) the intraday

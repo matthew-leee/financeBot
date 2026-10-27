@@ -740,6 +740,16 @@ blinds the executor: the next process recovers the exact anchor — and the same
 `rolling_24h_pnl` — from the risk state. Legacy `{anchor_ts, anchor_equity}`
 anchors are still accepted and rewritten in the canonical shape.
 
+A recovered anchor is **merged into the candidate sample pool, not merely used
+as a last resort**, and it is **re-seeded into `models/equity_curve.jsonl`** on
+the recovering pass. Otherwise recovery would last exactly one pass: that pass
+would write a curve holding only the current sample, so the *next* pass would
+see a single "strictly earlier" sample (today's), report a partial window and
+overwrite the recovered 24h anchor in the risk state. With the merge it stays
+in the pool at/before the cutoff until a newer curve sample crosses the cutoff,
+so post-loss ticks and restarts keep `window_complete: true` and the true 24h
+PnL (`60.0` / `70.0` in the multi-tick regression, not a 5-minute delta).
+
 **Unknown telemetry can never look healthy:**
 
 - missing allocation/feature timestamps ⇒ `staleness_seconds =
@@ -1630,7 +1640,10 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
   risk machine writes it to `risk_state.json`, and a fresh executor recovers the
   exact `(ts, equity, window_complete)` + `rolling_24h_pnl` after
   `equity_curve.jsonl` is deleted (legacy `anchor_ts`/`anchor_equity` and
-  `window_complete` derivation included).
+  `window_complete` derivation included) — and keeps it for the **following**
+  ticks and a second restart (`NOW`, `NOW + 5m`, `NOW + 10m`: `50.0` / `60.0` /
+  `70.0`, always `window_complete=True`, anchor always the recovered
+  `NOW - 24h` sample, re-seeded into the curve exactly once).
 - `tests/test_staleness.py` — missing timestamps are stale, an unknown order
   count (`-1`) blocks entries, and an unknown API error rate is `1.0`.
 - `tests/test_promotion_evidence.py` — ledger-backed promotion: positive ledger
