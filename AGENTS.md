@@ -83,6 +83,110 @@ SPEC-WN-02 FAIL  src/file.py:56 still returns 0.0 on missing timestamp
 Summary: 12 PASS / 2 FAIL — wave NOT accepted, no commit, no Wave N+1.
 ```
 
+**This gate is incremental.** Per-item closure is proven by `reviewer-task`
+before a task is accepted (next section), so this audit re-verifies only the
+items whose files changed since their last recorded `PASS`, plus `Vision.md`
+alignment and cross-item regressions; an item unchanged since its `PASS` is
+inherited with its original evidence and the commit that proved it. The
+`reviewer` role has shell access and **must execute the evidence commands
+itself** — pasted output from the architect is not evidence.
+
+### Per-Task Reviewer Gate (`reviewer-task`)
+
+**1. Tiers.** Task closure is gated by `reviewer-task`
+(`openrouter/xiaomi/mimo-v2.6-pro`, thinking `high`, 20 steps, `$0.40`/call):
+cheap and narrow, one task and one small ID set at a time. The wave gate and
+every escalation in rule 4 are gated by `reviewer`
+(`openrouter/moonshotai/kimi-k3.1-pro`, thinking `max`, 40 steps, `$2`/call):
+frontier, whole-wave. Both roles run with tools `read`, `grep`, `find`, `ls`,
+`bash` — both **may run shell commands**; neither may edit a file, stage, or
+commit. They verify, they do not fix.
+
+Both hold `bash`, which can mutate files; for them a
+write command is a protocol violation and its result is discarded, not an
+accepted change.
+
+**2. Per-task closure contract.** For every `implementer` task the architect
+must, before accepting it:
+
+- State the spec item IDs the task closes and the **exact evidence command per
+  ID**, taken from that item's `### PASS evidence` block in
+  `specs/WAVE-<N>-<slug>.md` (e.g. `SPEC-W1-01` →
+  `.venv/bin/python -m pytest tests/test_calendar_validation.py -q`). A task
+  that names no spec item is out of scope under "No spec, no code".
+  Where the spec carries only one (WAVE-3..WAVE-6 do) wave-level
+  `### PASS evidence` block instead of a per-item block, take each ID's exact
+  evidence command from that single wave-level block.
+- Dispatch `reviewer-task` with a brief scoped to **those IDs only**: the spec
+  section for those IDs, `git diff <commit-at-task-start>..HEAD`, the touched
+  files, and the evidence commands. Never hand it the whole wave.
+- The verdict is `PASS` or `FAIL` **per ID**, each with `file:line` evidence and
+  the output of the evidence command the reviewer ran itself.
+- On `FAIL` the `implementer` fixes **only the named gaps**, then `reviewer-task`
+  re-checks **only the failed IDs**. Already-`PASS`ed IDs are inherited, not
+  re-audited.
+- A task is not "done" and may not be committed while any of its IDs is
+  `FAIL`.
+
+**3. Evidence ownership.** The reviewer runs the evidence commands itself.
+Output pasted by the architect may supplement a review but may never substitute
+for it — "architect-supplied evidence" is not a review. If a reviewer cannot
+execute a required command, that is a tooling blocker to raise with the user
+and a defect to fix. The item still cannot `PASS` — the binary rule above
+leaves no third state — and the commit stays blocked: record it as
+`FAIL — tooling blocker: <command>`, a `FAIL` attributable to the tooling
+rather than to the item's code.
+
+**4. Escalation to the frontier reviewer.** A `reviewer-task` `PASS` is not
+sufficient, and the item must also be checked by `reviewer`, when any of the
+following holds:
+
+- the task touched `src/guardrails.py`, `src/execution.py`, `src/model_io.py`,
+  `ops/watchdog.py`, or anything on the circuit-breaker / quarantine or
+  risk-profile path;
+- the spec text for the item states an invariant, a fail-closed condition, a
+  `raise`/`assert` contract, or a "must never" guarantee;
+- `reviewer-task` returns `FAIL` twice on the same ID — a sign the fix is
+  misunderstood, not nearly done.
+- the item has already returned `FAIL` anywhere in this wave — its fix must be
+  re-verified by `reviewer`, not only by `reviewer-task`, so the preserved rule
+  that a previously failed item stays blocked "until it is fixed and re-verified
+  by `reviewer`" (`AGENTS.md` End-of-Wave gate, `Vision.md:164`) holds under the
+  new tiers.
+
+**5. The wave gate is incremental.** The end-of-wave `reviewer` audit verifies
+only: (a) items whose files changed since their last `PASS`, determined from
+`git diff <last-pass-commit>..HEAD`; (b) `Vision.md` alignment — no requirement
+ID narrowed, no scope reduction; (c) cross-item invariants and regressions. An
+item unchanged since a recorded `PASS` is inherited with its original evidence
+**and the commit at which it was proven**; it is re-opened only when the diff
+since its `PASS` touches its files. The wave report must show, per ID, exactly
+one of `PASS (inherited @ <commit>)`, `PASS (verified @ <commit>)`, or `FAIL`.
+Carrying those tokens is an annotation appended to the frozen report template's
+`PASS` cell — `SPEC-WN-01 PASS (verified @ <commit>)  src/file.py:12-34` — not a
+replacement for that template.
+
+**6. Harness discipline.** These are rules, not preferences — each has already
+cost a real wave:
+
+- **Never wrap `workflow_agent` inside `codemode`.** Long `implementer` calls
+  have been killed by the `codemode` timeout while their edits stayed on disk.
+  Call the `workflow_agent` tool directly.
+- A run that reports `STOPPED at the step limit` is **not** a completed task:
+  the remainder must be re-dispatched as a bounded follow-up with its own IDs
+  and evidence commands. (The quoted header comes from the `workflow_agent`
+  role-agent result header emitted by `pi-workflow-tools/pi/agents.mjs`.)
+- Edits left on disk by a cancelled or timed-out call are **unreviewed** until
+  a task actually closes them. Never fold them into a batch on the assumption
+  that they are finished.
+- A fix batch may not edit files belonging to spec items that were already
+  `PASS`ing, unless that item is re-opened under rule 5.
+
+**7. Recording.** Every closed task records: task name, the IDs it closed, the
+`reviewer-task` verdict per ID, the evidence command per ID, and the commit. The
+wave report and the wave commit message aggregate these. Do not restate an
+inherited verdict as fresh — reference the commit that proved it.
+
 ## Persona & Tone Requirements
 - **No Financial Advice Fluff:** Skip all preachy disclaimers. Speak like a pure systems engineer.
 - **Micro-Live Execution:** Assume this bot executes real capital, but in highly restricted micro-amounts.

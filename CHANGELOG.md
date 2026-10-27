@@ -291,6 +291,27 @@ releases start being cut. Until then each entry maps to a push to `master`.
   the cap.
 - Active Pivots into equity-ETF hedges are deferred while the equity market
   is closed instead of queueing stale-price fills.
+- **Review contract is now per-task plus incremental per-wave** (`AGENTS.md` →
+  `### Per-Task Reviewer Gate (reviewer-task)`). Task closure is gated by the
+  cheap, narrow `reviewer-task` role (`openrouter/xiaomi/mimo-v2.6-pro`, 20
+  steps) on an explicit ID list with one evidence command per spec ID, `PASS`
+  or `FAIL` per ID with `file:line` evidence and reviewer-executed command
+  output, and re-checks limited to the failed IDs on `FAIL`. Escalation to the
+  frontier `reviewer` is mandatory for the breaker/quarantine and
+  risk-profile paths (`src/guardrails.py`, `src/execution.py`,
+  `src/model_io.py`, `ops/watchdog.py`), for any item whose spec states an
+  invariant / fail-closed condition / `raise`-`assert` contract / "must
+  never" guarantee, and for an ID that fails twice. The end-of-wave
+  `### End-of-Wave Reviewer Audit Gate` is now **incremental**: it re-verifies
+  only items whose files changed since their recorded `PASS`
+  (`git diff <last-pass-commit>..HEAD`), plus `Vision.md` alignment and
+  cross-item regressions, and reports `PASS (inherited @ <commit>)` /
+  `PASS (verified @ <commit>)` / `FAIL` per ID. Both reviewer roles now have
+  `bash` and must execute the evidence commands themselves; architect-pasted
+  output can no longer stand in for a review. Harness rules recorded as
+  hard rules: never wrap `workflow_agent` in `codemode`, a `STOPPED at the step
+  limit` run is not a completed task, and orphaned edits from a
+  cancelled/timed-out call stay unreviewed until a task closes them.
 
 ### Fixed
 - **Wave 1 reviewer re-audit — final 3 residual findings (`F1`, `F2`, `F3`).**
