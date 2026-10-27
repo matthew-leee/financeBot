@@ -73,16 +73,19 @@ def test_process_symbol_submits_guarded_buy_order(monkeypatch, tmp_path) -> None
     monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(tmp_path / "order_acks_log.csv"))
     monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: bars)
 
-    execution.process_symbol("BTC/USD", model, broker, {"BTC": {"score": 8.0}})
+    # SPEC-W2-02: crypto spot entries are retired by default, so this guarded-buy
+    # contract is exercised on an equity target (the crypto guard is covered by
+    # tests/test_crypto_guard.py).
+    execution.process_symbol("AAPL", model, broker, {"AAPL": {"score": 8.0}})
 
     latest_price = float(bars["close"].iloc[-1])
     expected_qty = clamp_position_size(config.MAX_POSITION_SIZE, latest_price)
-    assert broker.orders == [("BTC/USD", expected_qty, "buy")]
+    assert broker.orders == [("AAPL", expected_qty, "buy")]
     assert expected_qty * latest_price <= config.MAX_POSITION_SIZE
 
     ack_log = tmp_path / "order_acks_log.csv"
     assert ack_log.exists()
-    assert pd.read_csv(ack_log).iloc[0]["ticker"] == "BTC/USD"
+    assert pd.read_csv(ack_log).iloc[0]["ticker"] == "AAPL"
     assert not (tmp_path / "inventory.json").exists()
 
 
@@ -99,7 +102,8 @@ def test_process_symbol_handles_broker_order_rejection_without_crashing(monkeypa
     monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: bars)
     monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(tmp_path / "order_acks_log.csv"))
 
-    execution.process_symbol("BTC/USD", model, broker, {"BTC": {"score": 8.0}})
+    # Equity target: crypto spot entries are retired by default (SPEC-W2-02).
+    execution.process_symbol("AAPL", model, broker, {"AAPL": {"score": 8.0}})
 
     assert len(broker.orders) == 1
     assert not (tmp_path / "order_acks_log.csv").exists()

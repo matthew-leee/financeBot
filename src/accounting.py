@@ -24,6 +24,10 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import config
+from src.treasury_sweep import settlement_date
 
 
 SCHEMA_VERSION = 1
@@ -37,6 +41,10 @@ _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _FILL_TYPES = {"FILL"}
 _CASH_TYPES = {"FEE", "DIV", "INT", "DEP", "WD"}
 _KNOWN_TYPES = _FILL_TYPES | _CASH_TYPES | {"CFEE"}
+# Exchange session timezone used for T+1 settlement dates (never UTC day math:
+# a 00:30 UTC fill is still the PREVIOUS trading day in New York).
+_NEW_YORK = ZoneInfo("America/New_York")
+_CARRY_SOURCE = "sgov_sweep"
 
 
 class AccountingError(RuntimeError):
@@ -163,6 +171,16 @@ class TradingEvidence:
     reference_price_count``). It exists so a promotion gate can never mistake
     "no measurable slippage" for "zero slippage": the count is reported and the
     fill truth is treated as unverified (SPEC-W1-11 I4).
+
+    ``realized_pnl`` is TRADING-only PnL: passive carry (ALL dividends, ALL cash
+    interest, plus realized PnL and fees on the sweep symbol) is reported
+    separately in ``carry_pnl`` and is **excluded** from ``realized_pnl`` so
+    rate income can never be presented as trading alpha (SPEC-W2-05 I3).
+    ``trading_pnl`` restates the same figure and
+    ``total_pnl == trading_pnl + carry_pnl``. Sweep-symbol fills are excluded
+    from ``fill_count`` / the slippage distribution and counted in
+    ``carry_fill_count`` instead: a treasury rotation is not a trading fill and
+    cannot earn a promotion on its own.
     """
 
     fill_count: int
@@ -175,6 +193,11 @@ class TradingEvidence:
     window_end: datetime | None
     reference_price_count: int = 0
     missing_reference_price_count: int = 0
+    # -- carry vs trading split (SPEC-W2-05) ---------------------------------
+    carry_pnl: Decimal = _ZERO
+    trading_pnl: Decimal = _ZERO
+    total_pnl: Decimal = _ZERO
+    carry_fill_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -188,6 +211,11 @@ class TradingEvidence:
             "window_end": _datetime_text(self.window_end) if self.window_end else None,
             "reference_price_count": self.reference_price_count,
             "missing_reference_price_count": self.missing_reference_price_count,
+            "carry_pnl": _decimal_text(self.carry_pnl),
+            "trading_pnl": _decimal_text(self.trading_pnl),
+            "total_pnl": _decimal_text(self.total_pnl),
+            "carry_fill_count": self.carry_fill_count,
+            "carry_excluded_from_promotion": True,
         }
 
 
@@ -271,6 +299,18 @@ def _parse_timestamp(value: Any, field: str) -> tuple[datetime, bool]:
     return parsed.astimezone(timezone.utc), False
 
 
+def _as_of_utc(value: datetime | str | date | None) -> datetime:
+    """Normalize an ``as_of`` clock; date-only means end of that UTC day."""
+    if value is None:
+        return datetime.now(timezone.utc)
+    parsed, date_only = _parse_timestamp(value, "as_of")
+    if date_only:
+        return datetime.combine(
+            parsed.date(), time(23, 59, 59, 999999), tzinfo=timezone.utc
+        )
+    return parsed
+
+
 def _first(mapping: Mapping[str, Any], *names: str) -> Any:
     for name in names:
         if name in mapping and mapping[name] not in (None, ""):
@@ -280,6 +320,41 @@ def _first(mapping: Mapping[str, Any], *names: str) -> Any:
 
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _transaction_date(row: sqlite3.Row) -> date:
+    """Calendar date of a transaction row (UTC date as recorded)."""
+    text = str(row["occurred_at"])
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:  # pragma: no cover -- timestamps are validated on ingest
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.astimezone(_NEW_YORK).date()
+
+
+def _carry_row(
+    row: sqlite3.Row,
+    *,
+    symbol: str,
+    kind: str,
+    qty: Decimal | None = None,
+    price: Decimal | None = None,
+    dividends: Decimal = _ZERO,
+    interest: Decimal = _ZERO,
+    realized_carry: Decimal = _ZERO,
+) -> dict[str, Any]:
+    """One row of the SEPARATE carry ledger (SPEC-W2-05 accounting contract)."""
+    return {
+        "date": _transaction_date(row).isoformat(),
+        "symbol": canonical_symbol(symbol) or "UNKNOWN",
+        "kind": kind,
+        "qty": qty,
+        "price": price,
+        "dividends": dividends,
+        "interest": interest,
+        "realized_carry": realized_carry,
+        "source": _CARRY_SOURCE,
+    }
 
 
 def _jsonable(value: Any) -> Any:
@@ -862,6 +937,17 @@ class AccountingLedger:
         fees_paid = _ZERO
         embedded_fees = _ZERO
         coin_fee_cost_basis = _ZERO
+        # Carry vs trading split (SPEC-W2-05 I3): passive income (dividends,
+        # cash interest) and sweep-symbol realized PnL/fees belong to CARRY.
+        # Everything else is trading alpha. Keeping the per-symbol maps means
+        # the split is derived from the same immutable facts as the total, not
+        # from a second (drift-prone) pass over the ledger.
+        realised_by_symbol: dict[str, Decimal] = {}
+        fees_by_symbol: dict[str, Decimal] = {}
+        dividends = _ZERO
+        interest = _ZERO
+        carry_symbol = canonical_symbol(getattr(config, "SWEEP_SYMBOL", "SGOV"))
+        carry_rows: list[dict[str, Any]] = []
         lots: dict[str, deque[list[Decimal]]] = {}
         unreconciled: list[dict[str, Any]] = []
         deferred_date_only_coin_fees: list[tuple[sqlite3.Row, Decimal, list[str]]] = []
@@ -900,14 +986,38 @@ class AccountingLedger:
                             queue.popleft()
                     if remaining > _EPS:
                         reasons.append("sell_exceeds_replayed_inventory")
-                    realised += (qty - remaining) * price - cost_basis
+                    realised_delta = (qty - remaining) * price - cost_basis
+                    realised += realised_delta
+                    if symbol:
+                        realised_by_symbol[symbol] = (
+                            realised_by_symbol.get(symbol, _ZERO) + realised_delta
+                        )
+                        if carry_symbol and symbol == carry_symbol:
+                            carry_rows.append(
+                                _carry_row(
+                                    row,
+                                    symbol=symbol,
+                                    kind="realized",
+                                    qty=qty,
+                                    price=price,
+                                    realized_carry=realised_delta,
+                                )
+                            )
                 cash += cash_delta
                 fees_paid += embedded
                 embedded_fees += embedded
+                if embedded and symbol:
+                    fees_by_symbol[symbol] = (
+                        fees_by_symbol.get(symbol, _ZERO) + embedded
+                    )
             elif activity_type == "FEE":
                 cash += cash_delta
                 if embedded:
                     fees_paid += embedded
+                    if symbol:
+                        fees_by_symbol[symbol] = (
+                            fees_by_symbol.get(symbol, _ZERO) + embedded
+                        )
             elif activity_type == "CFEE":
                 cash += cash_delta
                 if fee_qty is not None and fee_qty > _ZERO:
@@ -933,10 +1043,34 @@ class AccountingLedger:
                         coin_fee_cost_basis += cost_basis
                 if fee_usd is not None:
                     fees_paid += fee_usd
+                    if symbol:
+                        fees_by_symbol[symbol] = (
+                            fees_by_symbol.get(symbol, _ZERO) + fee_usd
+                        )
                 if "coin_fee_valuation_unavailable" in flags:
                     reasons.append("coin_fee_valuation_unavailable")
             elif activity_type in {"DIV", "INT", "DEP", "WD"}:
                 cash += cash_delta
+                if activity_type == "DIV":
+                    dividends += cash_delta
+                    carry_rows.append(
+                        _carry_row(
+                            row,
+                            symbol=symbol or "UNKNOWN",
+                            kind="dividend",
+                            dividends=cash_delta,
+                        )
+                    )
+                elif activity_type == "INT":
+                    interest += cash_delta
+                    carry_rows.append(
+                        _carry_row(
+                            row,
+                            symbol=symbol or "CASH",
+                            kind="interest",
+                            interest=cash_delta,
+                        )
+                    )
             else:
                 reasons.append("unknown_or_corporate_action")
 
@@ -1003,16 +1137,38 @@ class AccountingLedger:
             }
             cost_basis_total += cost_basis
 
+        # ``carry_pnl`` = ALL dividends + ALL cash interest + realized
+        # sweep-symbol PnL (net of that symbol's fees). Passive income is carry
+        # no matter which instrument paid it, so the trading figure stays pure
+        # alpha. ``trading_pnl`` is the residual, so carry can never be counted
+        # as alpha by construction.
+        realized_carry = realised_by_symbol.get(carry_symbol, _ZERO) - fees_by_symbol.get(
+            carry_symbol, _ZERO
+        )
+        carry_pnl = dividends + interest + realized_carry
+        total_pnl = realised - fees_paid + dividends + interest
+        trading_pnl = total_pnl - carry_pnl
+
         balances = {
             "cash": cash,
             "opening_cash": Decimal(self._metadata["opening_cash"]),
             "realized_pnl": realised,
+            "realized_pnl_by_symbol": dict(realised_by_symbol),
             "fees_paid": fees_paid,
+            "fees_by_symbol": dict(fees_by_symbol),
             "embedded_fees": embedded_fees,
             "coin_fee_cost_basis": coin_fee_cost_basis,
             "positions_cost_basis": cost_basis_total,
             "equity_basis": cash + cost_basis_total,
             "equity_market_value": None,
+            # SPEC-W2-05 I3: carry on its own line, trading as the residual.
+            "dividends": dividends,
+            "interest": interest,
+            "carry_pnl": carry_pnl,
+            "trading_pnl": trading_pnl,
+            "total_pnl": total_pnl,
+            "carry_symbol": carry_symbol,
+            "carry_source": _CARRY_SOURCE,
             "unreconciled_count": len(unreconciled),
             "fee_valuation_unavailable_count": sum(
                 1
@@ -1020,7 +1176,12 @@ class AccountingLedger:
                 if "coin_fee_valuation_unavailable" in item["reasons"]
             ),
         }
-        return {"balances": balances, "positions": positions, "unreconciled": unreconciled}
+        return {
+            "balances": balances,
+            "positions": positions,
+            "unreconciled": unreconciled,
+            "carry_rows": carry_rows,
+        }
 
     def rebuild(self) -> dict[str, Any]:
         """Recompute derived state from immutable facts; returns the full summary."""
@@ -1056,6 +1217,90 @@ class AccountingLedger:
     def balances(self) -> dict[str, Any]:
         return self._replay()["balances"]
 
+    # -- settled cash / T+1 settlement (SPEC-W2-05 I2) -----------------------
+
+    def unsettled_proceeds(
+        self,
+        *,
+        as_of: datetime | str | date | None = None,
+    ) -> Decimal:
+        """Sale proceeds not yet settled at ``as_of`` (never sweepable).
+
+        US equity sales settle T+1 on the XNYS calendar, so a sale is still
+        unsettled until the START of its settlement day in New York. Crypto
+        fills (symbol contains ``/``) settle immediately and are excluded.
+        A ``None`` timestamp means "now"; a date-only value means the end of
+        that calendar day (anything settling that day counts as settled).
+        """
+        current = _as_of_utc(as_of)
+        current_day = current.astimezone(_NEW_YORK).date()
+        total = _ZERO
+        for row in sorted(self._load_transactions(), key=self._sort_key):
+            if row["activity_type"] != "FILL" or row["side"] != "sell":
+                continue
+            symbol = row["canonical_symbol"] or ""
+            if not symbol or "/" in symbol:
+                continue  # crypto settles immediately: no T+1 hold
+            occurred = datetime.fromisoformat(
+                str(row["occurred_at"]).replace("Z", "+00:00")
+            ).astimezone(timezone.utc)
+            if occurred > current:
+                # A sale after the query instant is not "proceeds yet"; a
+                # point-in-time query must not reserve a future cash inflow.
+                continue
+            trade_day = (
+                _transaction_date(row)
+                if row["date_only"]
+                else occurred.astimezone(_NEW_YORK).date()
+            )
+            if current_day >= settlement_date(trade_day):
+                continue
+            cash_delta = Decimal(row["cash_delta"] or "0")
+            if cash_delta > _ZERO:
+                total += cash_delta
+        return total
+
+    def settled_cash(
+        self,
+        *,
+        as_of: datetime | str | date | None = None,
+    ) -> Decimal:
+        """Cash minus unsettled sale proceeds (the sweep's spendable balance).
+
+        This is the number ``plan_sweep()`` may size against. Pass it as
+        ``settled_cash`` WITHOUT also passing ``accounting_ledger`` (the plan
+        would subtract the same unsettled proceeds twice -- safe, but it
+        under-buys). Alternatively pass the raw broker cash and let the plan
+        exclude the ledger's unsettled proceeds itself.
+        """
+        current = _as_of_utc(as_of)
+        cash = self._replay()["balances"]["cash"]
+        return cash - self.unsettled_proceeds(as_of=current)
+
+    # -- carry vs trading PnL (SPEC-W2-05 I3) --------------------------------
+
+    def carry_pnl(self) -> Decimal:
+        """Passive carry only: dividends + cash interest + realized SGOV PnL."""
+        return self._replay()["balances"]["carry_pnl"]
+
+    def trading_pnl(self) -> Decimal:
+        """Alpha only: ``total_pnl - carry_pnl`` (never includes carry)."""
+        return self._replay()["balances"]["trading_pnl"]
+
+    def total_pnl(self) -> Decimal:
+        """Net realized total PnL including carry (fees deducted)."""
+        return self._replay()["balances"]["total_pnl"]
+
+    def carry_ledger(self) -> tuple[dict[str, Any], ...]:
+        """Rows of the separate carry ledger (source ``"sgov_sweep"``).
+
+        Each row is ``{date, symbol, kind, qty, price, dividends, interest,
+        realized_carry, source}``; ``dividends + interest + realized_carry``
+        across rows sums to ``carry_pnl`` before sweep-symbol fees (SGOV is
+        commission-free at Alpaca, so in practice they are equal).
+        """
+        return tuple(self._replay()["carry_rows"])
+
     def trading_evidence(
         self,
         *,
@@ -1082,6 +1327,12 @@ class AccountingLedger:
           ``future_dated_fill`` (clock-traveled fill), ``no_fills``,
           ``insufficient_fills`` (relative to ``min_trades``) and one
           ``unreconciled_activity:<id>`` entry per unreconciled activity.
+        - ``realized_pnl`` is TRADING-only. ``SGOV`` sweep fills are not trading
+          fills: they are excluded from ``fill_count`` / the slippage
+          distribution and counted in ``carry_fill_count``; their dividends,
+          cash interest and realized PnL are reported in ``carry_pnl`` and
+          excluded from ``realized_pnl`` (SPEC-W2-05 I3, carry != alpha).
+          ``total_pnl == trading_pnl + carry_pnl`` always holds.
         """
         try:
             minimum = int(min_trades)
@@ -1100,20 +1351,32 @@ class AccountingLedger:
         replay = self._replay()
         balances = replay["balances"]
         rows = sorted(self._load_transactions(), key=self._sort_key)
-        fill_rows = [row for row in rows if row["activity_type"] == "FILL"]
+        all_fill_rows = [row for row in rows if row["activity_type"] == "FILL"]
+        # SPEC-W2-05 I3: a treasury sweep is carry, not alpha. Sweep-symbol
+        # fills never count as promotion fills or as slippage evidence, and
+        # their realized PnL is excluded from ``realized_pnl`` below.
+        carry_symbol = str(balances.get("carry_symbol") or "")
+
+        def _is_carry_fill(row: sqlite3.Row) -> bool:
+            return bool(carry_symbol) and (row["canonical_symbol"] or "") == carry_symbol
+
+        fill_rows = [row for row in all_fill_rows if not _is_carry_fill(row)]
+        carry_fill_rows = [row for row in all_fill_rows if _is_carry_fill(row)]
 
         recorded_references = self.fill_references()
         slippages: list[float] = []
         reference_price_count = 0
         future_dated = False
         fill_times: list[datetime] = []
-        for row in fill_rows:
+        for row in all_fill_rows:
             occurred_at = datetime.fromisoformat(
                 str(row["occurred_at"]).replace("Z", "+00:00")
             ).astimezone(timezone.utc)
-            fill_times.append(occurred_at)
             if occurred_at > current + _FUTURE_FILL_TOLERANCE:
                 future_dated = True
+            if _is_carry_fill(row):
+                continue
+            fill_times.append(occurred_at)
             fill_price = _parse_decimal_text(row["price"])
             # A reference carried by the broker payload wins; the value recovered
             # from the order-ACK log is the fallback (SPEC-W1-11).
@@ -1141,10 +1404,22 @@ class AccountingLedger:
             for item in replay["unreconciled"]
         )
 
-        realized_pnl = balances["realized_pnl"] - balances["fees_paid"]
+        # Carry vs trading truth (SPEC-W2-05): promotion evidence is the
+        # trading figure only. ``total == trading + carry`` is verified here so
+        # a future refactor cannot silently count rate income as alpha.
+        carry_pnl = balances["carry_pnl"]
+        trading_pnl = balances["trading_pnl"]
+        total_pnl = balances["total_pnl"]
+        if total_pnl != trading_pnl + carry_pnl:  # pragma: no cover -- invariant
+            raise AccountingError(
+                "carry/trading PnL split is inconsistent: "
+                f"total={_decimal_text(total_pnl)} "
+                f"trading={_decimal_text(trading_pnl)} "
+                f"carry={_decimal_text(carry_pnl)}."
+            )
         return TradingEvidence(
             fill_count=len(fill_rows),
-            realized_pnl=realized_pnl,
+            realized_pnl=trading_pnl,
             pnl_source="accounting_ledger",
             slippage_bps_p95=_percentile95(slippages),
             unreconciled_count=len(replay["unreconciled"]),
@@ -1155,6 +1430,10 @@ class AccountingLedger:
             missing_reference_price_count=max(
                 0, len(fill_rows) - reference_price_count
             ),
+            carry_pnl=carry_pnl,
+            trading_pnl=trading_pnl,
+            total_pnl=total_pnl,
+            carry_fill_count=len(carry_fill_rows),
         )
 
     def activity_ids(self) -> frozenset[str]:
@@ -1270,6 +1549,7 @@ class AccountingLedger:
             },
             "balances": replay["balances"],
             "positions": replay["positions"],
+            "carry_ledger": tuple(replay["carry_rows"]),
             "unreconciled_activities": tuple(replay["unreconciled"]),
             "strategy_fingerprint": self._metadata.get("strategy_fingerprint") or None,
             "config_fingerprint": self._metadata.get("config_fingerprint") or None,
@@ -1406,6 +1686,9 @@ class AccountingLedger:
             "empty_start_confirmed": summary["opening"]["empty_start_confirmed"],
             "balances": summary["balances"],
             "positions": summary["positions"],
+            # Separate carry rows (SPEC-W2-05 I3): dividends, cash interest and
+            # realized sweep PnL are durable evidence, never folded into trading.
+            "carry_ledger": summary["carry_ledger"],
             "reconciliation": reconciliation,
             "strategy_fingerprint": summary["strategy_fingerprint"],
             "config_fingerprint": summary["config_fingerprint"],
@@ -1468,6 +1751,7 @@ class AccountingLedger:
             },
             "balances": _jsonable(summary["balances"]),
             "positions": _jsonable(summary["positions"]),
+            "carry_ledger": _jsonable(summary["carry_ledger"]),
             "unreconciled_activities": _jsonable(summary["unreconciled_activities"]),
             "strategy_fingerprint": summary["strategy_fingerprint"],
             "config_fingerprint": summary["config_fingerprint"],

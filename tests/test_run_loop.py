@@ -5,9 +5,9 @@ Drives the REAL src.execution.run() loop with a stub broker, stub model, and a
 mocked correlation universe -- no Alpaca, no network. A patched time.sleep breaks
 the otherwise-infinite loop after exactly one pass so we can assert on behavior.
 
-This permanently guards the Active Pivot routing against regressions:
-  * weak sentiment on a BUY -> pivot into the most negatively correlated inverse
-    ETF and log it under the inverse ticker,
+This permanently guards the sentiment routing against regressions:
+  * weak sentiment on a BUY -> DECLINE the trade (no order, no hedge) and emit
+    the machine-readable ``declined_weak_sentiment`` telemetry (SPEC-W2-01),
   * strong sentiment -> buy the target directly,
   * a per-symbol error never crashes the whole loop.
 """
@@ -172,11 +172,20 @@ def _wire_loop(monkeypatch, tmp_path, *, sentiment, universe, prob_up):
     return broker
 
 
-def test_run_loop_pivots_to_hedge_on_weak_sentiment(monkeypatch, tmp_path) -> None:
+def test_run_loop_declines_weak_sentiment_without_hedge(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """SPEC-W2-01: weak sentiment is a VETO, not a pivot trigger.
+
+    The same wiring submits a direct buy on strong sentiment
+    (``test_run_loop_direct_buy_on_strong_sentiment``), so the zero orders here
+    prove the sentiment veto fired rather than a risk-gate rejection. No target
+    buy AND no retired inverse-ETF hedge may reach the broker.
+    """
     broker = _wire_loop(
         monkeypatch,
         tmp_path,
-        sentiment={"AAPL": {"score": 3.0}},  # weak -> pivot
+        sentiment={"AAPL": {"score": 3.0}},  # weak -> DECLINE (no pivot)
         universe=_correlation_universe(),
         prob_up=config.BUY_THRESHOLD + 0.05,
     )
@@ -184,19 +193,20 @@ def test_run_loop_pivots_to_hedge_on_weak_sentiment(monkeypatch, tmp_path) -> No
     with pytest.raises(_StopLoop):
         execution.run()
 
-    assert len(broker.orders) == 1
-    ticker, qty, side = broker.orders[0]
-    assert ticker in config.INVERSE_SAFE_LIST  # pivoted into a hedge
-    assert ticker != "AAPL"
-    assert side == "buy"
-    # Guardrail still enforced on the hedge notional.
-    hedge_price = float(_correlation_universe()[ticker]["close"].iloc[-1])
-    assert qty * hedge_price <= config.MAX_POSITION_SIZE
+    # I1: zero broker orders -- neither AAPL nor any inverse ETF.
+    assert broker.orders == []
+    # No submission -> no ACK row and no PnL row for a declined trade.
+    assert not (tmp_path / "order_acks_log.csv").exists()
+    assert not (tmp_path / "trades_log.csv").exists()
 
-    logged = pd.read_csv(tmp_path / "order_acks_log.csv")
-    assert logged.iloc[0]["ticker"] == ticker
-    assert logged.iloc[0]["side"] == "buy"
-    assert logged.iloc[0]["status"] == "accepted"
+    out = capsys.readouterr().out
+    assert "declined_weak_sentiment" in out
+    # I5: the per-pass telemetry line carries the machine-readable skip reason.
+    telemetry_lines = [line for line in out.splitlines() if line.startswith("[telemetry]")]
+    assert telemetry_lines, "run() must emit its per-pass telemetry line"
+    telemetry = telemetry_lines[-1]
+    assert "submitted=0" in telemetry
+    assert "'declined_weak_sentiment': 1" in telemetry
 
 
 def test_run_loop_direct_buy_on_strong_sentiment(monkeypatch, tmp_path) -> None:

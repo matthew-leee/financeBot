@@ -6,6 +6,8 @@ import types
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import pytest
+
 import config
 from src.broker import Broker
 
@@ -22,6 +24,20 @@ class OrderIntentStub:
 class FakeAccount:
     equity = "123.45"
     cash = "67.89"
+
+
+class FakeQuote:
+    """Alpaca-shaped latest quote payload (bid/ask + UTC timestamp)."""
+
+    def __init__(
+        self,
+        bid_price="99.99",
+        ask_price="100.01",
+        timestamp="2026-06-01T12:00:00Z",
+    ) -> None:
+        self.bid_price = bid_price
+        self.ask_price = ask_price
+        self.timestamp = timestamp
 
 
 class FakePosition:
@@ -51,6 +67,7 @@ class FakeTradingClient:
     fail_on: set[str] = set()
     positions_payload: list | None = None
     orders_payload: list | None = None
+    account_payload: object | None = None
     clock_open: bool = True
 
     def __init__(self, key: str, secret: str, paper: bool) -> None:
@@ -70,6 +87,8 @@ class FakeTradingClient:
 
     def get_account(self):
         self._maybe_fail("account")
+        if FakeTradingClient.account_payload is not None:
+            return FakeTradingClient.account_payload
         return FakeAccount()
 
     def get_all_positions(self):
@@ -123,6 +142,8 @@ class FakeTradingClient:
 
 
 class FakeStockHistoricalDataClient:
+    quote_payload: object | None = None
+
     def __init__(self, api_key: str, secret_key: str) -> None:
         assert api_key == "test-key"
         assert secret_key == "test-secret"
@@ -131,11 +152,19 @@ class FakeStockHistoricalDataClient:
         assert request.symbol_or_symbols == "AAPL"
         return {"AAPL": FakeTrade()}
 
+    def get_stock_latest_quote(self, request):  # noqa: ANN001
+        payload = FakeStockHistoricalDataClient.quote_payload or FakeQuote()
+        return {request.symbol_or_symbols: payload}
+
 
 class FakeCryptoHistoricalDataClient:
     def get_crypto_latest_trade(self, request):  # noqa: ANN001
         assert request.symbol_or_symbols == "BTC/USD"
         return {"BTC/USD": FakeTrade()}
+
+    def get_crypto_latest_quote(self, request):  # noqa: ANN001
+        payload = FakeStockHistoricalDataClient.quote_payload or FakeQuote()
+        return {request.symbol_or_symbols: payload}
 
 
 class FakeRequest:
@@ -149,7 +178,9 @@ def _install_fake_alpaca(monkeypatch) -> None:
     FakeTradingClient.fail_on = set()
     FakeTradingClient.positions_payload = None
     FakeTradingClient.orders_payload = None
+    FakeTradingClient.account_payload = None
     FakeTradingClient.clock_open = True
+    FakeStockHistoricalDataClient.quote_payload = None
 
     alpaca = types.ModuleType("alpaca")
     trading_pkg = types.ModuleType("alpaca.trading")
@@ -170,7 +201,9 @@ def _install_fake_alpaca(monkeypatch) -> None:
     data_historical.StockHistoricalDataClient = FakeStockHistoricalDataClient
     data_historical.CryptoHistoricalDataClient = FakeCryptoHistoricalDataClient
     data_requests.StockLatestTradeRequest = FakeRequest
+    data_requests.StockLatestQuoteRequest = FakeRequest
     data_requests.CryptoLatestTradeRequest = FakeRequest
+    data_requests.CryptoLatestQuoteRequest = FakeRequest
 
     monkeypatch.setitem(sys.modules, "alpaca", alpaca)
     monkeypatch.setitem(sys.modules, "alpaca.trading", trading_pkg)
@@ -287,6 +320,119 @@ def test_dual_broker_failures_degrade_into_health_telemetry(monkeypatch) -> None
     assert broker.get_cash() == 67.89
     assert broker.is_available() is True
     assert 0.0 < broker.get_api_error_rate() < 1.0
+
+
+# ---------------------------------------------------------------------------
+# Settled cash: raw ``cash`` alone is NOT provably settled (SPEC-W2-05 I2)
+# ---------------------------------------------------------------------------
+
+
+def test_get_withdrawable_cash_prefers_explicit_settled_fields(monkeypatch) -> None:
+    broker = _broker(monkeypatch)
+
+    FakeTradingClient.account_payload = types.SimpleNamespace(
+        cash="1000.00",
+        cash_withdrawable="512.34",
+        non_marginable_buying_power="400.00",
+    )
+    assert broker.get_withdrawable_cash() == 512.34
+
+    # Without cash_withdrawable, the cash-account settled buying power wins.
+    FakeTradingClient.account_payload = types.SimpleNamespace(
+        cash="1000.00", non_marginable_buying_power="400.00"
+    )
+    assert broker.get_withdrawable_cash() == 400.0
+
+
+def test_get_withdrawable_cash_rejects_raw_cash_without_settlement_proof(
+    monkeypatch,
+) -> None:
+    """The reviewer's probe: ``cash=1000`` must NOT return 1000.0.
+
+    Raw cash may include unsettled T+1 sale proceeds, so a cash-only payload has
+    no settlement proof and the caller must fail closed.
+    """
+    broker = _broker(monkeypatch)
+    assert hasattr(FakeAccount(), "cash")
+    assert not hasattr(FakeAccount(), "cash_withdrawable")
+    assert not hasattr(FakeAccount(), "non_marginable_buying_power")
+
+    assert broker.get_withdrawable_cash() is None
+
+
+def test_get_withdrawable_cash_subtracts_reported_unsettled_proceeds(
+    monkeypatch,
+) -> None:
+    broker = _broker(monkeypatch)
+
+    FakeTradingClient.account_payload = types.SimpleNamespace(
+        cash="1000.00", unsettled_proceeds="400.00"
+    )
+    assert broker.get_withdrawable_cash() == 600.0
+
+    FakeTradingClient.account_payload = types.SimpleNamespace(
+        cash="1000.00", unsettled_cash="250.00", cash_unsettled="50.00"
+    )
+    assert broker.get_withdrawable_cash() == 700.0
+
+    # Settlement can only reduce spendable cash, never make it negative.
+    FakeTradingClient.account_payload = types.SimpleNamespace(
+        cash="300.00", unsettled_proceeds="500.00"
+    )
+    assert broker.get_withdrawable_cash() == 0.0
+
+    # An invalid unsettled field cannot be assumed to be zero.
+    FakeTradingClient.account_payload = types.SimpleNamespace(
+        cash="1000.00", unsettled_proceeds="not-a-number"
+    )
+    assert broker.get_withdrawable_cash() is None
+
+
+def test_get_withdrawable_cash_rejects_a_broken_settled_field(monkeypatch) -> None:
+    """A present-but-unusable settled field never degrades to raw cash."""
+    broker = _broker(monkeypatch)
+
+    FakeTradingClient.account_payload = types.SimpleNamespace(
+        cash="1000.00", cash_withdrawable="abc"
+    )
+    assert broker.get_withdrawable_cash() is None
+
+
+# ---------------------------------------------------------------------------
+# Timestamped quote (a last TRADE is not a quote -- SPEC-W2-05 I5)
+# ---------------------------------------------------------------------------
+
+
+def test_get_quote_returns_a_fresh_timestamped_book(monkeypatch) -> None:
+    broker = _broker(monkeypatch)
+
+    quote = broker.get_quote("AAPL")
+
+    assert quote is not None
+    assert quote["bid"] == pytest.approx(99.99)
+    assert quote["ask"] == pytest.approx(100.01)
+    assert quote["timestamp"] == datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    # Crypto pairs route through the crypto quote client (24/7 instrument).
+    crypto = broker.get_quote("BTC/USD")
+    assert crypto is not None and crypto["bid"] == pytest.approx(99.99)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        FakeQuote(bid_price=None),
+        FakeQuote(ask_price="nan"),
+        FakeQuote(bid_price="0", ask_price="100.01"),
+        FakeQuote(bid_price="100.02", ask_price="100.00"),  # crossed
+        FakeQuote(timestamp=None),  # undated: freshness unproven
+        FakeQuote(timestamp="not-a-timestamp"),
+    ],
+)
+def test_get_quote_refuses_an_unusable_book(monkeypatch, payload) -> None:
+    broker = _broker(monkeypatch)
+    FakeStockHistoricalDataClient.quote_payload = payload
+
+    assert broker.get_quote("AAPL") is None
 
 
 

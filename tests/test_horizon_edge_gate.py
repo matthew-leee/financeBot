@@ -379,6 +379,104 @@ def test_edge_gate_telemetry_reports_both_numbers_on_failure(tmp_path, capsys) -
 
 
 # ---------------------------------------------------------------------------
+# SPEC-W2-04: the ALL-IN net-edge hurdle supersedes the static cost estimate
+# ---------------------------------------------------------------------------
+
+
+class _SpreadStore(_Store):
+    """`_Store` with a deliberately wide (or missing) quoted spread."""
+
+    def __init__(self, *, spread_bps: float, spread_missing: bool = False, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.spread_bps = float(spread_bps)
+        self.spread_missing = spread_missing
+
+    def build_intraday_snapshot(self, *, symbols, as_of, lookback_minutes):
+        snapshot = super().build_intraday_snapshot(
+            symbols=symbols, as_of=as_of, lookback_minutes=lookback_minutes
+        )
+        snapshot.frame["spread_bps"] = self.spread_bps
+        snapshot.frame["spread_bps_missing"] = 1.0 if self.spread_missing else 0.0
+        return snapshot
+
+
+def test_all_in_cost_widens_the_hurdle_beyond_the_static_estimate(
+    tmp_path, capsys
+) -> None:
+    # 30 bps of edge clears the legacy 20 bps static hurdle, but a 22 bps quoted
+    # spread makes the true round trip 22 + 4 (slippage floor) + 5 (safety) =
+    # 31 bps, so the entry is refused (SPEC-W2-04 I1).
+    matrix = _alloc({"AAA": _target(expected_return=0.0030, horizon_days=1)})
+    executor, _, _ = _executor(
+        tmp_path,
+        _TelemetryBroker(equity=1000.0),
+        matrix,
+        _SpreadStore(spread_bps=22.0),
+    )
+
+    assert _buy(executor, matrix) is None
+    out = capsys.readouterr().out
+    assert "expected_edge_bps=30.0" in out
+    assert "required_edge_bps=31.0" in out
+    assert "all_in_cost_bps=31.0" in out
+    assert "net_edge_bps=-1.0" in out
+    breakdown = executor._last_edge_breakdown["AAA"]
+    assert breakdown.allowed is False
+    assert "net_edge_not_positive" in breakdown.reasons
+
+
+def test_tight_spread_keeps_the_static_hurdle_and_records_the_breakdown(
+    tmp_path,
+) -> None:
+    matrix = _alloc({"AAA": _target(expected_return=0.0030, horizon_days=1)})
+    executor, _, _ = _executor(
+        tmp_path,
+        _TelemetryBroker(equity=1000.0),
+        matrix,
+        _SpreadStore(spread_bps=5.0),
+    )
+
+    assert _buy(executor, matrix) is not None
+    breakdown = executor._last_edge_breakdown["AAA"]
+    assert breakdown.all_in_cost_bps == pytest.approx(14.0)
+    assert breakdown.net_edge_bps == pytest.approx(16.0)
+    assert breakdown.order_style == "limit"
+    assert executor._last_price_telemetry["AAA"]["quote_source"] == "spread_bps"
+
+
+def test_missing_quote_refuses_the_entry_and_never_prices_a_synthetic_book(
+    tmp_path, capsys
+) -> None:
+    # A venue that reports no quote at all must NOT be costed with a synthesized
+    # maximum-spread book: the executor refuses the entry with ``missing_quote``
+    # (SPEC-W2-04 I3). The same 30 bps edge still passes on a real 5 bps quote.
+    matrix = _alloc({"AAA": _target(expected_return=0.0030, horizon_days=1)})
+    executor, _, _ = _executor(
+        tmp_path,
+        _TelemetryBroker(equity=1000.0),
+        matrix,
+        _SpreadStore(spread_bps=0.0, spread_missing=True),
+    )
+
+    assert _buy(executor, matrix) is None
+    out = capsys.readouterr().out
+    assert "quote_source=missing_quote" in out
+    assert "reasons=missing_quote" in out
+    assert "skip entry AAA: edge gate" in out
+    assert executor._last_edge_breakdown["AAA"].allowed is False
+    # Confirm the OLD synthetic fallback is gone (it would have priced a book).
+    assert "missing_spread_penalty" not in out
+    # Control: the SAME edge passes on a genuinely tight quote.
+    control, _, _ = _executor(
+        tmp_path,
+        _TelemetryBroker(equity=1000.0),
+        matrix,
+        _SpreadStore(spread_bps=5.0),
+    )
+    assert _buy(control, matrix) is not None
+
+
+# ---------------------------------------------------------------------------
 # Required: reductions/exits are never gated
 # ---------------------------------------------------------------------------
 
@@ -876,22 +974,41 @@ def test_non_finite_intraday_price_falls_back_to_daily(tmp_path) -> None:
 def _real_daily_close_store(
     *, symbol: str = "AAA", available_at: datetime, price: float = 98.5
 ) -> PointInTimeFeatureStore:
-    """A real store holding ONE daily-close record (no hourly bars at all)."""
+    """A real store holding ONE daily close plus its contemporaneous quote.
+
+    The daily close proves the W1-08 price-freshness path; the bid/ask records
+    are what the SPEC-W2-04 hurdle needs to price a real round trip (a close is
+    a PRICE, not a quote -- without a book the entry is refused).
+    """
     store = PointInTimeFeatureStore(":mem:")
-    assert store.upsert_records(
-        [
+    records = [
+        PointInTimeRecord(
+            event_time=available_at,
+            available_at=available_at,
+            source="alpaca",
+            entity_id=symbol,
+            field="close",
+            value=price,
+            # No 'T' in the revision id == a DAILY close (not an hourly bar).
+            revision_id=available_at.date().isoformat(),
+        )
+    ]
+    for field, value in (
+        ("bid", round(price * 0.99975, 4)),
+        ("ask", round(price * 1.00025, 4)),
+    ):
+        records.append(
             PointInTimeRecord(
                 event_time=available_at,
                 available_at=available_at,
                 source="alpaca",
                 entity_id=symbol,
-                field="close",
-                value=price,
-                # No 'T' in the revision id == a DAILY close (not an hourly bar).
-                revision_id=available_at.date().isoformat(),
+                field=field,
+                value=value,
+                revision_id=f"quote-{available_at.isoformat()}",
             )
-        ]
-    ) == 1
+        )
+    assert store.upsert_records(records) == 3
     return store
 
 

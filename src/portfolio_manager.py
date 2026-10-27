@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import uuid
 from dataclasses import dataclass
@@ -73,12 +74,27 @@ FILLS_LOG_COLUMNS: list[str] = [
     "arrival_price",
     "slippage_bps",
     "liquidity_flag",
+    # SPEC-W2-04 / SPEC-W2-06: the causal audit trail. ``decision_time`` is the
+    # stamped decision (from the order intent) and ``fill_time`` is when the
+    # broker actually filled; ``reference_price`` is the quote the decision was
+    # priced against. ``fill_time > decision_time`` must hold for any honest
+    # execution path, and the pair is what makes slippage attribution truthful.
+    "decision_time",
+    "reference_price",
+    "fill_time",
+    "fill_price",
 ]
 
 
 @dataclass(frozen=True)
 class BrokerFill:
-    """Actual broker execution event."""
+    """Actual broker execution event.
+
+    ``decision_time`` / ``reference_price`` are optional: a real broker fill has
+    neither, and the portfolio manager resolves both from the order it submitted.
+    A replay fill model can set them directly so the fills log still carries the
+    decision that produced it.
+    """
 
     fill_id: str
     order_id: str
@@ -89,6 +105,8 @@ class BrokerFill:
     filled_at: datetime
     fees: float
     liquidity_flag: str | None = None
+    decision_time: datetime | None = None
+    reference_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +170,17 @@ def _get(obj: object, name: str, default=None):
     return getattr(obj, name, default)
 
 
+def _num_or_none(value: object) -> float | None:
+    """Best-effort finite float (None/NaN/text -> None)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 class PortfolioManager:
     """Owns order lifecycle, fill processing, FIFO inventory, and reconciliation."""
 
@@ -180,6 +209,14 @@ class PortfolioManager:
         self.realized_pnl: float = 0.0
         # order_id -> arrival/reference price for slippage attribution.
         self._order_ref_price: dict[str, float] = {}
+        # order_id -> ISO decision timestamp stamped by the executor. Persisted
+        # beside the reference price so a restart still attributes a fill to the
+        # decision that produced it (SPEC-W2-04 / SPEC-W2-06 I1).
+        self._order_decision_time: dict[str, str] = {}
+        # Count of fills that arrived at/ before their decision timestamp. Live
+        # broker clock skew is possible, so this is RECORDED (and logged) rather
+        # than raised here; the causal replay path raises (src/replay.py).
+        self.causality_violations: int = 0
         # id -> {"notional": float, "ts": iso} for UNFILLED buy commitments.
         # Settled-cash accounting subtracts these so two buys in one pass can
         # not both claim the same dollars. Keyed by client AND broker ids.
@@ -249,11 +286,25 @@ class PortfolioManager:
         if broker_order_id and side == "buy" and not reduce_only:
             self._record_pending_buy(client_order_id, broker_order_id, quantity, intent)
 
-        # Remember the reference price for later slippage math.
-        ref_price = limit_price if limit_price else self._reference_price(symbol)
+        # Remember the decision quote for later slippage math. The DECISION
+        # reference price (the mid the order was shaped around) wins over the
+        # limit price: measuring slippage against our own limit would hide the
+        # very move we are trying to measure. Falls back to the limit price and
+        # then to the broker's last price, as before.
+        intent_ref = _num_or_none(_get(intent, "reference_price"))
+        ref_price = (
+            intent_ref
+            if intent_ref and intent_ref > 0
+            else (limit_price if limit_price else self._reference_price(symbol))
+        )
+        decision_time = _to_utc(_get(intent, "decision_time"))
         if broker_order_id and ref_price:
             self._order_ref_price[str(broker_order_id)] = float(ref_price)
             self._order_ref_price[client_order_id] = float(ref_price)
+        if broker_order_id:
+            stamp = decision_time.isoformat()
+            self._order_decision_time[str(broker_order_id)] = stamp
+            self._order_decision_time[client_order_id] = stamp
 
         self._append_row(
             self.orders_log_path,
@@ -470,7 +521,14 @@ class PortfolioManager:
             realized_pnl = gross - fill.fees
 
         # Slippage vs. the order arrival/reference price (never a stale bar).
-        arrival_price = self._order_ref_price.get(fill.order_id)
+        # A fill model (replay) may carry its own reference price; otherwise the
+        # price recorded when the order was submitted is used.
+        fill_reference = _num_or_none(fill.reference_price)
+        arrival_price = (
+            fill_reference
+            if fill_reference and fill_reference > 0
+            else self._order_ref_price.get(fill.order_id)
+        )
         slippage_bps: float | str = ""
         if arrival_price and arrival_price > 0:
             if fill.side == "buy":
@@ -478,6 +536,29 @@ class PortfolioManager:
             else:
                 slippage = arrival_price - fill.filled_price
             slippage_bps = slippage / arrival_price * 10000.0
+
+        # Causal ordering (SPEC-W2-06 I1). A fill at or before its decision was
+        # priced on information the decision could not have had; record it loudly
+        # instead of publishing a silently impossible execution.
+        fill_time = _to_utc(fill.filled_at)
+        decision_raw = self._order_decision_time.get(fill.order_id)
+        decision_at: datetime | None = None
+        if fill.decision_time is not None:
+            decision_at = _to_utc(fill.decision_time)
+        elif decision_raw:
+            try:
+                decision_at = _to_utc(datetime.fromisoformat(str(decision_raw)))
+            except (TypeError, ValueError):
+                # Corrupt persisted stamp: the decision clock is unknown, so no
+                # causal claim can be made (recorded as blank, not guessed).
+                decision_at = None
+        if decision_at is not None and not fill_time > decision_at:
+            self.causality_violations += 1
+            print(
+                f"[pm] NON-CAUSAL FILL {fill.symbol}: fill_time="
+                f"{fill_time.isoformat()} <= decision_time="
+                f"{decision_at.isoformat()} (SPEC-W2-06 I1)"
+            )
 
         self.realized_pnl += realized_pnl
         self._append_row(
@@ -500,6 +581,12 @@ class PortfolioManager:
                     else ""
                 ),
                 "liquidity_flag": fill.liquidity_flag or "",
+                "decision_time": decision_at.isoformat() if decision_at else "",
+                "reference_price": (
+                    round(float(arrival_price), 6) if arrival_price else ""
+                ),
+                "fill_time": fill_time.isoformat(),
+                "fill_price": round(fill.filled_price, 6),
             },
         )
         # The trade row is a fill artifact: priced from the ACTUAL fill and
@@ -632,6 +719,16 @@ class PortfolioManager:
             elif hasattr(self.broker, "submit_order"):
                 result = self.broker.submit_order(intent)
             else:
+                # A broker that can only place MARKET orders must never receive a
+                # LIMIT intent: that would silently convert a price-bounded entry
+                # into an unbounded one (SPEC-W2-04).
+                if str(_get(intent, "order_style", "")).lower() == "limit":
+                    print(
+                        "[pm] Broker exposes no limit-order API; refusing to "
+                        f"downgrade the limit intent for {_get(intent, 'symbol')} "
+                        "to a market order."
+                    )
+                    return None
                 ok = self.broker.submit_market_order(
                     _get(intent, "symbol"),
                     float(_get(intent, "quantity", 0.0)),
@@ -745,6 +842,11 @@ class PortfolioManager:
             self._order_ref_price = {
                 k: float(v) for k, v in data.get("order_ref_price", {}).items()
             }
+            self._order_decision_time = {
+                str(k): str(v)
+                for k, v in data.get("order_decision_time", {}).items()
+            }
+            self.causality_violations = int(data.get("causality_violations", 0))
             self._pending_buy_notional = {
                 str(k): dict(v) for k, v in data.get("pending_buy_notional", {}).items()
             }
@@ -764,6 +866,8 @@ class PortfolioManager:
                         "processed_fill_ids": sorted(self.processed_fill_ids),
                         "realized_pnl": self.realized_pnl,
                         "order_ref_price": self._order_ref_price,
+                        "order_decision_time": self._order_decision_time,
+                        "causality_violations": self.causality_violations,
                         "pending_buy_notional": self._pending_buy_notional,
                         "fifo": self.fifo.to_dict(),
                     },

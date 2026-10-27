@@ -1,18 +1,24 @@
 """
-FinRobot daily report filter + Active Pivot hedge selection.
+FinRobot daily report filter + macro-overlay hedge selection.
 
 This module is read-only and defensive. It loads a daily sentiment report
 (produced out-of-band by FinRobot/an LLM) and provides two things:
 
   1. is_trade_allowed(): does a symbol clear the daily sentiment threshold?
-  2. select_hedge_asset(): when sentiment is weak, dynamically choose the inverse
-     ETF most negatively correlated to the target (Dynamic Correlation Hedging).
+  2. select_hedge_asset(): which inverse ETF is most negatively correlated to
+     the target over a trailing window (Dynamic Correlation Hedging).
 
-Behavior change (Active Pivot): a weak/missing sentiment score no longer means
-"do nothing". The execution loop consults is_trade_allowed() to decide whether
-to buy the target directly or PIVOT into a hedge chosen by select_hedge_asset().
-The selection itself still fails safe: if no correlation can be computed, it
-returns None and the caller declines to trade.
+SPEC-W2-01 / FBOT-03(a) semantics: sentiment is a VETO, never a pivot trigger.
+A weak/missing score makes the execution loop DECLINE the trade (no order, no
+PnL row). The retired "Active Pivot" -- buying an inverse ETF whenever sentiment
+was lukewarm -- is gone; those ETFs have daily-reset decay and were structurally
+negative after costs.
+
+select_hedge_asset() therefore has exactly ONE caller shape: the explicit macro
+hedge overlay in ``src/execution.py`` (``_apply_macro_hedge_overlay``), reachable
+only with ``config.MACRO_HEDGE_OVERLAY_ENABLED`` plus a confirmed RISK_OFF macro
+state, a correlation bound and a passing net-edge hurdle. It still fails safe: if
+no candidate clears the correlation bound it returns None and the caller declines.
 """
 
 from __future__ import annotations
@@ -27,10 +33,18 @@ import config
 
 
 def load_sentiment(path: str | None = None) -> dict:
-    """Load the daily sentiment JSON. Returns an empty dict on any failure."""
+    """Load the daily sentiment JSON. Returns an empty dict on any failure.
+
+    SPEC-W2-01: an explicit weak score is a VETO, never a signal to rotate
+    capital into an inverse ETF (see :func:`select_hedge_asset` for the only
+    remaining -- macro-overlay-gated -- hedge route).
+    """
     path = path or config.DAILY_SENTIMENT_PATH
     if not os.path.exists(path):
-        print(f"[sentiment] No report at {path}; weak-sentiment pivot will apply.")
+        print(
+            f"[sentiment] No report at {path}; missing-score semantics apply "
+            f"(SENTIMENT_MISSING_IS_PASS={config.SENTIMENT_MISSING_IS_PASS})."
+        )
         return {}
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -78,11 +92,12 @@ def is_trade_allowed(
 
     Missing/invalid scores follow ``config.SENTIMENT_MISSING_IS_PASS``:
       * True (default) -> NEUTRAL-PASS: trade the target normally, so a
-        partial daily report no longer forces pivot-heavy behavior.
-      * False -> legacy semantics: treat as weak and let the caller pivot.
+        partial daily report does not silence the whole allowed universe.
+      * False -> treat a missing score as weak (the caller then declines it).
 
-    An EXPLICIT score below min_score always blocks/pivots regardless of the
-    flag -- only absence is neutral, never bad news.
+    An EXPLICIT score below min_score ALWAYS vetoes regardless of the flag --
+    only absence is neutral, never bad news. The caller declines the trade; it
+    never pivots into a hedge (SPEC-W2-01).
     """
     score = get_score(report, symbol)
     if score is None:
@@ -144,6 +159,11 @@ def select_hedge_asset(
 
     Returns None if no candidate yields a computable correlation -- the caller
     then declines the trade instead of hedging blindly.
+
+    SPEC-W2-01: NOT called on the sentiment path. Its single caller is the
+    explicit macro hedge overlay in ``src/execution.py``, which additionally
+    requires ``config.MACRO_HEDGE_OVERLAY_ENABLED``, a confirmed RISK_OFF macro
+    state and a passing all-in net-edge hurdle.
     """
     safe_list = safe_list if safe_list is not None else config.INVERSE_SAFE_LIST
     lookback_days = lookback_days or config.HEDGE_CORR_LOOKBACK_DAYS

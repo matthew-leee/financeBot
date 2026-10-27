@@ -641,3 +641,139 @@ def test_reduction_exempt_from_edge_gate(tmp_path, mock_broker) -> None:
     assert intent is not None
     assert intent.side == "sell"
     assert intent.reduce_only is True
+
+
+# --- SPEC-W2-04: limit-order entries + per-decision EdgeBreakdown telemetry
+
+
+def _entry_intent(tmp_path, mock_broker, *, prices=None, target=None):
+    matrix = _alloc({"AAA": target or _target("AAA", 0.1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions([])
+    executor, _, _ = _executor(tmp_path, mock_broker, matrix, prices or {"AAA": 100.0})
+    decision = executor.risk_machine.permissions_for_state(RiskState.NORMAL)
+    intent = executor.process_symbol(
+        symbol="AAA", allocation=matrix, risk_decision=decision, now=NOW
+    )
+    return executor, intent
+
+
+def test_entry_intent_is_a_limit_order_with_a_finite_price(tmp_path, mock_broker) -> None:
+    import math
+
+    # Out-of-envelope target => urgency 1.0 => MARKETABLE limit, but still a
+    # limit that never crosses through the ask.
+    executor, intent = _entry_intent(tmp_path, mock_broker)
+
+    assert intent is not None
+    assert intent.order_style == "limit"
+    assert intent.limit_price is not None
+    assert math.isfinite(intent.limit_price) and intent.limit_price > 0.0
+    assert 100.0 <= intent.limit_price <= 100.0 * (1.0 + 5.0 / 2.0 / 10_000.0)
+    # Decision context is attached for the fill's causal audit trail.
+    assert intent.decision_time is not None
+    assert intent.decision_time == NOW
+    assert intent.reference_price == pytest.approx(100.0)
+    assert mock_broker.submitted  # the broker received it
+
+
+def test_passive_entry_limit_rests_inside_the_mid(tmp_path, mock_broker) -> None:
+    # Inside the envelope with a lukewarm timing signal (urgency ~0.51 <
+    # URGENCY_MARKETABLE_THRESHOLD): the entry is posted passively below the mid
+    # and marked post_only, so it can never cross the book on arrival.
+    matrix = _alloc({"AAA": _target("AAA", 0.1)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions(
+        [FakeBrokerPosition(symbol="AAA", qty=0.78, market_value=78.0, avg_entry_price=100.0)]
+    )
+    executor, _, _ = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
+    decision = executor.risk_machine.permissions_for_state(RiskState.NORMAL)
+
+    intent = executor.process_symbol(
+        symbol="AAA", allocation=matrix, risk_decision=decision, now=NOW
+    )
+
+    assert intent is not None
+    assert intent.order_style == "limit"
+    assert intent.limit_price is not None and intent.limit_price < 100.0
+    assert intent.post_only is True
+    breakdown = executor._last_edge_breakdown["AAA"]  # noqa: SLF001
+    assert breakdown.reasons == ("passive_limit",)
+
+
+def test_edge_breakdown_is_recorded_for_every_decision(tmp_path, mock_broker) -> None:
+    executor, intent = _entry_intent(tmp_path, mock_broker)
+
+    assert intent is not None
+    breakdown = executor._last_edge_breakdown["AAA"]  # noqa: SLF001
+    assert breakdown.allowed is True
+    assert breakdown.half_spread_bps == pytest.approx(2.5)  # 5 bps quoted spread
+    assert breakdown.slippage_bps_round_trip > 0.0
+    assert breakdown.net_edge_bps == pytest.approx(
+        breakdown.expected_return_bps - breakdown.all_in_cost_bps
+    )
+    assert breakdown.limit_price_buy == pytest.approx(intent.limit_price)
+    assert executor._last_price_telemetry["AAA"]["quote_source"] == "spread_bps"  # noqa: SLF001
+
+
+def test_exit_intent_is_a_market_order(tmp_path, mock_broker) -> None:
+    matrix = _alloc({"AAA": _target("AAA", 0.0, expected_return=None)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions(
+        [FakeBrokerPosition(symbol="AAA", qty=1.0, market_value=100.0, avg_entry_price=100.0)]
+    )
+    executor, _, _ = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
+    decision = executor.risk_machine.permissions_for_state(RiskState.NORMAL)
+
+    intent = executor.process_symbol(
+        symbol="AAA", allocation=matrix, risk_decision=decision, now=NOW
+    )
+
+    assert intent is not None
+    assert intent.reduce_only is True
+    assert intent.order_style == "market"
+    assert intent.limit_price is None
+    assert intent.post_only is False
+
+
+def test_fill_log_records_decision_time_reference_and_fill_truth(
+    tmp_path, mock_broker
+) -> None:
+    """SPEC-W2-04: every fill carries decision_time / reference_price /
+    fill_time / fill_price so slippage truth and causal ordering are auditable."""
+    import pandas as pd
+
+    from src.portfolio_manager import BrokerFill
+
+    executor, intent = _entry_intent(tmp_path, mock_broker)
+    assert intent is not None and intent.order_style == "limit"
+
+    pm = executor.portfolio_manager
+    client_order_id = mock_broker.submitted[-1][1]
+    broker_order_id = f"broker-{client_order_id}"
+    # The PM recorded the decision quote/clock under both ids, and persisted it.
+    assert pm._order_ref_price[broker_order_id] == pytest.approx(100.0)  # noqa: SLF001
+    assert pm._order_decision_time[broker_order_id] == intent.decision_time.isoformat()  # noqa: SLF001
+
+    fill_time = NOW + timedelta(minutes=1)
+    fill = BrokerFill(
+        fill_id="fill-1",
+        order_id=broker_order_id,
+        symbol="AAA",
+        side="buy",
+        filled_qty=float(intent.quantity),
+        filled_price=float(intent.limit_price),
+        filled_at=fill_time,
+        fees=0.0,
+        liquidity_flag="limit",
+    )
+    pm.apply_fill(fill)
+
+    row = pd.read_csv(pm.fills_log_path).iloc[0]
+    assert pd.Timestamp(row["decision_time"]) == pd.Timestamp(intent.decision_time)
+    assert pd.Timestamp(row["fill_time"]) == pd.Timestamp(fill_time)
+    assert pd.Timestamp(row["fill_time"]) > pd.Timestamp(row["decision_time"])
+    assert row["reference_price"] == pytest.approx(100.0)
+    assert row["fill_price"] == pytest.approx(intent.limit_price)
+    assert row["arrival_price"] == pytest.approx(100.0)
+    assert pm.causality_violations == 0

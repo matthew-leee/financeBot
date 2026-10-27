@@ -7,8 +7,29 @@ this.
 Every morning (before the stock store opens), a smart helper reads the news and
 writes a mood card for every toy: "SPY feels 7/10 happy today." The robot reads
 that card all day. If the helper oversleeps, the robot doesn't panic -- no
-feeling written just means "play normally," but a genuinely bad feeling still
-makes it buy umbrellas instead.
+feeling written just means "play normally."
+
+But a *grumpy* card (a score below 5 out of 10) used to make the robot do
+something odd: instead of just skipping the candy, it would run off and buy an
+**umbrella** -- a special fund that goes UP when the market goes DOWN. That
+trick is now **switched off by default**. A grumpy mood card is a simple
+"not today, thank you": no candy bought, no umbrella bought, no pretend profit
+written down. The robot just skips.
+
+Why did the umbrellas lose their job? Because an umbrella here is not free to
+hold. These particular umbrellas **leak a little every single day** (they are
+"daily-reset" funds: each morning they start over and quietly lose value), so
+carrying one for a mood that might cheer up tomorrow costs real money for no
+real protection. Measured honestly, after the store's fees, those automatic
+umbrella trips lost about **8% per trip** in the careful re-run. That is the
+wrong kind of rain protection.
+
+Umbrellas are not deleted, though. They are **locked in a cupboard** and only
+handed out when a *real storm is confirmed*: a grown-up must switch the cupboard
+on (`FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED=true`, off by default), the weather
+station must actually say "storm" (a confirmed risk-off / credit-stress
+reading), and the umbrella must still pass the cost checks below. Four keys,
+one cupboard. Otherwise the robot stays indoors.
 
 Two more tiny store rules the robot obeys:
 
@@ -16,12 +37,6 @@ Two more tiny store rules the robot obeys:
   allowance, the robot skips that candy instead of begging.
 - If the umbrella shop is closed, the robot WAITS for it to open. No leaving
   notes to buy an umbrella at yesterday's price.
-
-And here's the clever bit about umbrellas: they're only rented, never hoarded!
-If the mood card turns good again for your candy, the robot hands the umbrella
-back and buys the candy instead. And if you own candy but the card suddenly
-turns grumpy, it swaps back to the umbrella. One flip per day max -- no dizzy
-back-and-forth because the weather can't make up its mind.
 
 And every Sunday night, a librarian robot picks which candies are even ALLOWED
 on the shelves this week: it reads the government papers, the fresh newspapers,
@@ -152,22 +167,34 @@ Plus two grown-up rules about real banks:
 
 ---
 
-## The umbrella trick (hedging)
+## The umbrella trick, now under lock and key (hedging)
 
-Sometimes the turtle wants to own Apple, but the daily news feels scary. A
-fail-safe robot would just... do nothing. Ours does something smarter:
+An umbrella is a special fund that goes UP when the market goes DOWN. The old
+robot handed one out whenever the mood card was merely grumpy -- which is how
+it bought a leaky umbrella for a drizzle.
 
-> If the signal says BUY but the news says "meh", don't sit flat -- buy an
-> **umbrella** instead. An umbrella is a special fund that goes UP when the
-> market goes DOWN.
+Here is what happens now:
 
-Which umbrella? The one that historically moved most opposite to what we
-wanted to own. And the fancy dual engine checks with math (a covariance
-matrix -- think: a table of "who dances with whom") whether the umbrella
-actually helps enough. If not: no umbrella, stay inside.
+1. **A grumpy card means skip, not hedge.** If the signal says BUY but the
+   mood score is below 5, the robot places **no order at all** (and says so in
+   its diary: `declined_weak_sentiment`).
+2. **A missing card means normal play.** If the helper forgot to write a mood
+   for a toy, the robot plays normally -- it does not punish the toy for the
+   helper's nap.
+3. **An umbrella needs four keys** before the cupboard opens:
+   - the cupboard switch is on (`FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED=true`,
+     which defaults to **off**),
+   - the weather station confirms a real storm (risk-off / credit stress),
+   - the umbrella has historically moved *opposite* to what we wanted to own
+     (strictly negative correlation -- if it dances the same way as the rain,
+     buying it just doubles the soaking),
+   - and the umbrella clears the same all-in cost hurdle as any other buy.
+4. **Umbrellas we no longer need are sold automatically.** No forgotten
+   umbrellas rotting in the closet -- and no umbrella ever bought on a hunch.
 
-Umbrellas we don't need anymore are sold automatically. No forgotten umbrellas
-rotting in the closet.
+The fancy dual engine still does the math (a covariance matrix -- think: a
+table of "who dances with whom") when the cupboard *is* open. The difference is
+that the maths now has a veto, not an instruction to buy.
 
 ---
 
@@ -259,6 +286,60 @@ stops making new buys until it can actually answer.
 
 ---
 
+## What the robot stopped doing in Wave 2 ("stop the bleed")
+
+Wave 2 is not a new toy; it is a repair job. Five habits were costing real money
+for no proven edge, so they were retired or put behind a locked door.
+
+1. **No more hourly crypto window-shopping on Alpaca.** The robot used to look at
+   Bitcoin and Ether *every hour* and pay the store's crypto fee on every trip:
+   roughly **30-50 cents per $100 traded** (30-50 bps) before it even asked
+   whether the price had moved enough to matter. An hourly signal cannot earn
+   that back. Hourly spot-crypto buying is now **off by default**
+   (`FINANCEBOT_CRYPTO_SPOT_ENABLED=false`), and when switched on it prints a
+   loud "research only" warning. Sells are still allowed, so an old crypto toy
+   is never trapped. Crypto *prices* are still watched -- they are useful weather
+   information -- just not traded hourly.
+2. **Bond toys must check the interest-rate weather station first.**
+   `TLT`, `IEF`, `LQD` and `HYG` (the "bond toys") now read the rate/credit
+   weather station (`src/rate_guard.py`) before buying. If rates are climbing
+   fast or credit is cracking, their buy instruction is set to zero and the
+   diary says why (`rate_guard:<state>`). If the weather station itself is
+   stale or missing, the bonds are **blocked** -- a frozen feed is not a sunny
+   forecast. These were the toys that produced most of the historical losses.
+3. **The rabbit uses price tags and reads every cost first.** Before buying, the
+   rabbit (`src/edge.py`) now writes down the whole bill: the quoted spread,
+   the commission, the slippage, the venue fee and a small safety cushion. It
+   buys only if the expected gain is *bigger than the whole bill*. It also posts
+   a **limit order** -- "I will pay at most this much" -- instead of a market
+   order that takes whatever the shop feels like charging. If the quote is
+   missing, crossed or stale, it does not guess; it skips and says why.
+4. **Idle pocket money now earns a little interest.** Cash that is settled and
+   not needed for the turtle's plan is parked in **`SGOV`** (a very short-term
+   government T-bill fund), only during normal stock-market hours, only in whole
+   shares, and only above a safe cash buffer. The robot never spends money that
+   has not arrived yet. **The interest is booked on a separate line**
+   (`carry_pnl`), because "I earned a little interest" is not the same as "my
+   trading made money" -- only the trading number counts as skill.
+5. **Every change must win a fair tournament.** A same-bar backtest (deciding on
+   a bar and filling the order at that bar's own closing price) is now declared
+   **invalid evidence** -- it secretly peeks at the answer. Instead,
+   `research_ablation.py` runs the candidates side by side through the honest
+   time machine (`src/replay.py`), where a decision on bar N can only execute at
+   bar N+1's opening price, and every variant pays the *same* fee table. The
+   variants are V0 (the old bleeding robot), V1 (bleed stopped), V2 (V1 plus the
+   careful rabbit) and V3 (not available yet -- reported as unavailable, never
+   invented). `ops/deploy_gate.py` then reads the tournament report and **refuses
+   a deploy** if the evidence is thin, inconsistent or not clearly positive.
+
+What Wave 2 does **not** prove: that the robot now makes money. The tournament
+runs on a deterministic practice world, not live venue data; it needs at least
+100 round trips per variant before it may even claim significance; V3 does not
+exist yet; and the forward-paper window (6-8 weeks of real paper fills) is still
+ahead. Wave 2 removes known bleed and builds the honest measuring stick.
+
+---
+
 ## Practice, then real
 
 1. **Teacher first (`train.py`)** -- the robot studies old price charts and
@@ -273,13 +354,16 @@ stops making new buys until it can actually answer.
 3. **Real allowance** -- only after weeks of clean practice does a human turn
    the key, and even then it starts with the tiniest profile ($5 toys).
 
-There is a small practice hurdle (`backtest.py`) that lets the robot take the
-old pop quiz without downloading a fresh newspaper. It is a smoke test, not a
-time machine: it still buys at the same bar's closing price and invents the
-mood scores. The honest time machine is the offline research replay
-(`src/replay.py`, driven by the `research_replay.py` CLI);
-that path waits for the next real opening price, charges fees and slippage,
-and refuses to borrow.
+The small practice hurdle (`backtest.py`) is now **only a smoke test, never
+evidence**: its fills are causal -- it hands its target schedule to the same
+next-open replay engine (`replay_portfolio()`) and pays the declared fee
+table -- but it still invents the mood scores and keeps its old single-symbol
+sizing, so its numbers approve nothing. The honest time machine is the offline
+research replay (`src/replay.py`, driven by the `research_replay.py` CLI); that
+path waits for the next real opening price, charges fees and slippage, and
+refuses to borrow. The tournament runner (`research_ablation.py`) drives it for
+you and writes a report under `artifacts/ablation/` (a generated file, never
+committed).
 
 Two honesty fixes went into the homework:
 
@@ -352,7 +436,14 @@ there:
 | Big word | Small meaning |
 |---|---|
 | Equity / crypto | Piece-of-a-company / internet coins |
-| Hedge | Umbrella for rainy market days |
+| Hedge | Umbrella for rainy market days (now cupboard-locked, needs four keys) |
+| Daily-reset decay | The leak in the umbrella: it loses a little value every day |
+| Net edge | Expected gain minus the whole bill (spread + fee + slippage + cushion) |
+| Limit order | "I will pay at most this much" -- never "whatever the shop wants" |
+| `SGOV` | A safe parking spot for idle pocket money (short-term T-bills) |
+| Carry | Interest earned from parking cash -- booked separately, never counted as skill |
+| Ablation tournament | Four candidate robots run through the same honest replay and fee table |
+| Deploy gate | A read-only checker that refuses a deploy when the evidence is thin |
 | FIFO | Notebook rule: oldest cookies sell first |
 | Point-in-time | Never peeking at news before it existed |
 | Sharpe ratio | Report card: reward earned per unit of worry |
@@ -383,8 +474,17 @@ earn trust the same way, and passing these checks is evidence, never a promise:
 2. **Next-bar causal replay after all costs.** `research_replay.py` decides on
    bar N and may only execute at bar N+1's opening price, paying commission and
    adverse slippage. A change that only looks good at the same bar's closing
-   price is rejected.
-3. **Forward paper evidence.** The change then runs in paper mode against the
+   price is rejected -- the legacy same-bar fill path is retired and its numbers
+   are labelled invalid.
+3. **A fair, paired tournament.** `research_ablation.py` runs the candidate and
+   the baseline over the same window, the same symbols and one shared fee table,
+   then reports the paired difference with a seeded confidence interval. Under
+   `MIN_TRADES_FOR_CLAIM` (100) round trips, the report must say
+   `not_significant` -- sample size is not allowed to be argued away.
+4. **A read-only deploy gate.** `ops/deploy_gate.py` must pass on the saved
+   report before anything reaches `/opt/financebot`. It has no bypass flag; a
+   blocked gate prints its reasons and exits non-zero.
+5. **Forward paper evidence.** The change then runs in paper mode against the
    live venue and must keep its edge through real fills, spreads and latency --
    reconciled against the broker ledger (`models/account_ledger.db`), with
    arrival reference prices on the fills -- before any allowance grows.

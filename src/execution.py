@@ -9,18 +9,48 @@ probability always yields the same action. No hidden state, no randomness, no
 external "reasoning" call in the hot decision path -- the LLM/FinRobot layer is
 consumed as a pre-computed daily report (see src/sentiment.py).
 
-Active Pivot (Dynamic Correlation Hedging):
+Sentiment is a VETO, not a pivot trigger (SPEC-W2-01 / FBOT-03(a)):
   * Sentiment >= threshold -> buy the target asset directly.
-  * Sentiment <  threshold (or missing) on a BUY signal -> DO NOT block. Pivot
-    into the inverse ETF most negatively correlated to the target and buy that
-    instead. The hedge trade is logged under the INVERSE ticker so FIFO
-    inventory and the dashboard stay perfectly accurate.
+  * Missing score -> neutral-pass when ``config.SENTIMENT_MISSING_IS_PASS``
+    (unchanged legacy semantics).
+  * Explicit score < threshold -> DECLINE. No order, no inverse ETF, no PnL
+    row; telemetry emits the machine-readable ``declined_weak_sentiment``.
+    The retired "Active Pivot" (auto-buy the most negatively correlated inverse
+    ETF on lukewarm news) is gone: those ETFs have daily-reset decay and were
+    structurally negative after costs.
+
+Macro hedge overlay (the ONLY remaining route to an inverse ETF):
+  ``_apply_macro_hedge_overlay`` requires ALL of
+    1. ``config.MACRO_HEDGE_OVERLAY_ENABLED`` (env-gated, default False),
+    2. a confirmed RISK_OFF macro-breakdown state (SPEC-W2-03 vocabulary:
+       ``RISK_OFF_CONFIRMED`` or a stress rate regime that is confirmed
+       risk-off) whose ``as_of`` is FRESH (``stale`` false, within
+       ``MAX_DATA_STALENESS_SECONDS``; series within
+       ``RATE_GUARD_MAX_SERIES_AGE_HOURS``),
+    3. a candidate inverse ETF with correlation <= ``config.HEDGE_MAX_CORR``
+       and available price data,
+    4. a passing all-in net-edge hurdle computed by ``src.edge.evaluate_net_edge``
+       from a fresh quote (spread + commission + slippage + safety margin); a
+       caller-supplied expected/net bps without quote evidence fails closed and
+       the static ``ESTIMATED_ROUND_TRIP_COST_BPS`` is never the cost basis).
+  The legacy hedge helper survives only as a thin, overlay-guarded alias for
+  the frozen import contract; nothing on the default path calls it.
+
+Crypto spot execution is disabled by default (SPEC-W2-02 / FBOT-03(b)): the
+retired 1-hour BTC/USD + ETH/USD market-order loop costs ~30-50 bps round trip.
+Crypto prices/features are still ingested (macro risk signals) but the legacy
+loop submits no crypto entry orders unless ``config.CRYPTO_SPOT_EXECUTION_ENABLED``
+is explicitly enabled.
 
 Ordering of safety on every pass:
   1. Circuit breaker check FIRST (may sys.exit()).
-  2. Sentiment routing: direct buy vs. hedge pivot.
-  3. Position/size guardrails clamp anything the signal requests.
-  4. Every broker call is already try/except''d + rate-limited inside Broker.
+  2. Crypto spot posture gate (FBOT-03b).
+  3. Sentiment veto routing: direct buy vs. decline vs. macro overlay.
+  4. Position/size guardrails clamp anything the signal requests.
+  5. Every broker call is already try/except''d + rate-limited inside Broker.
+  6. SGOV settled-cash sweep LAST (SPEC-W2-05), with every open/pending BUY
+     commitment -- including this pass's entries -- reserved so the treasury
+     rotation can never spend cash a risk-increasing entry still needs.
 """
 
 from __future__ import annotations
@@ -30,11 +60,14 @@ import math
 import os
 import sys
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import config
 from src import guardrails
 from src.broker import Broker
+from src.edge import EdgeBreakdown, SymbolCostModel, evaluate_net_edge
 from src.data import build_features, fetch_bars
 from src.fifo import FIFOInventory
 from src.guardrails import (
@@ -54,7 +87,89 @@ from src.model_io import (
 )
 from src.sentiment import is_trade_allowed, load_sentiment, select_hedge_asset
 from src.trade_log import append_order_ack
-from src.universe import UniverseError, is_crypto_symbol, resolve_live_universe
+from src.treasury_sweep import SweepExecution, execute_sweep_after_entries
+from src.universe import UniverseError, resolve_live_universe
+
+
+# ---------------------------------------------------------------------------
+# Crypto asset detection (SPEC-W2-02 / FBOT-03b) -- ONE canonical helper
+# ---------------------------------------------------------------------------
+# The broker, the portfolio manager and the legacy loop all accept different
+# spellings of the same pair ("BTC/USD" as a target, "BTCUSD" as a broker
+# position), so the guard must normalize instead of comparing raw strings.
+
+# Quote currencies that may appear as a suffix on an unseparated/aliased pair.
+_CRYPTO_QUOTE_CURRENCIES: tuple[str, ...] = ("USDT", "USDC", "USD")
+
+
+def _crypto_bases() -> set[str]:
+    """Base assets of the configured crypto pairs (``BTC/USD`` -> ``{\"BTC\"}``)."""
+    bases: set[str] = set()
+    for raw in getattr(config, "CRYPTO_SYMBOLS", ()) or ():
+        text = str(raw).strip().upper()
+        if not text:
+            continue
+        for separator in ("/", "-", "_"):
+            if separator in text:
+                text = text.split(separator, 1)[0]
+                break
+        bases.add(text)
+    return bases
+
+
+def is_crypto_asset(symbol: object) -> bool:
+    """True for every spelling of a crypto pair, else False.
+
+    Canonical detector for the FBOT-03(b) guard. Accepts the broker/target forms
+    (``BTC/USD``, ``btc/usd``, ``BTCUSD``, ``ETH-USD``, ``ETHUSD``) as well as a
+    bare base asset (``BTC``) by normalizing to base + quote. This is
+    deliberately SYMBOL-based, never list-membership based: a crypto pair that
+    an operator accidentally adds to ``EQUITY_SYMBOLS`` is still detected.
+
+    ``config.CRYPTO_SYMBOLS`` is read at CALL time so a reloaded/monkeypatched
+    symbol list takes effect without re-importing this module.
+    """
+    text = str(symbol or "").strip().upper()
+    if not text:
+        return False
+    # Any pair carrying a slash is crypto (equities never contain one).
+    if "/" in text:
+        return True
+
+    configured = {
+        str(sym).strip().upper()
+        for sym in (getattr(config, "CRYPTO_SYMBOLS", ()) or ())
+    }
+    if text in configured:
+        return True
+
+    bases = _crypto_bases()
+    if text in bases:
+        return True
+    for quote in _CRYPTO_QUOTE_CURRENCIES:
+        for separator in ("-", "_", ""):
+            suffix = f"{separator}{quote}"
+            if len(text) > len(suffix) and text.endswith(suffix):
+                if text[: -len(suffix)] in bases:
+                    return True
+    return False
+
+
+def crypto_spot_execution_enabled() -> bool:
+    """True only when the retired crypto spot order path is explicitly armed."""
+    return bool(getattr(config, "CRYPTO_SPOT_EXECUTION_ENABLED", False))
+
+
+#: Crypto symbols whose universe exclusion has already been logged (once/process).
+_CRYPTO_EXCLUSION_LOGGED: set[str] = set()
+
+#: Treasury sweep symbols whose strategy-universe exclusion was logged once.
+_TREASURY_EXCLUSION_LOGGED: set[str] = set()
+
+
+def _legacy_skip(symbol: str, reason: str) -> None:
+    """Machine-readable skip line for the legacy per-symbol path (no telemetry)."""
+    print(f"[loop] {symbol}: skip {reason}")
 
 
 def decide_action(prob_up: float) -> str:
@@ -92,44 +207,654 @@ def _record_order_ack(broker, ticker: str, side: str, reference_price: float, qt
     )
 
 
-def _execute_buy(broker: Broker, ticker: str, price: float) -> None:
-    """Shared guarded-buy path for both direct and hedged buys."""
+def _execute_buy(broker: Broker, ticker: str, price: float) -> bool:
+    """Shared guarded-buy path for both direct and hedged buys.
+
+    Returns True only when the broker accepted an order.
+    """
     if price <= 0:
         print(f"[loop] {ticker}: invalid price, skip buy.")
-        return
+        return False
     if broker.get_position_qty(ticker) > 0:
         print(f"[loop] {ticker}: already long, holding.")
-        return
+        return False
     if not can_open_new_position(len(broker.get_open_positions())):
         print(f"[loop] {ticker}: max open positions reached, skip buy.")
-        return
+        return False
     # Guardrail clamps notional to MAX_POSITION_SIZE -> qty.
     qty = clamp_position_size(config.MAX_POSITION_SIZE, price)
     if broker.submit_market_order(ticker, qty, "buy"):
         # Logged under the executed ticker (target OR inverse hedge).
         _record_order_ack(broker, ticker, "buy", price, qty)
+        return True
+    return False
 
 
-def _pivot_to_hedge(symbol: str, broker: Broker) -> None:
+# ---------------------------------------------------------------------------
+# Macro hedge overlay (SPEC-W2-01) -- the ONLY remaining inverse-ETF route
+# ---------------------------------------------------------------------------
+# The retired Active Pivot bought an inverse ETF whenever daily sentiment was
+# "lukewarm". That is structurally negative after costs (daily-reset decay), so
+# inverse exposure now requires a genuine macro breakdown. Every condition below
+# is a hard gate; any missing/invalid input FAILS CLOSED (no hedge, no order).
+
+#: State tokens that are, by themselves, a confirmation that the macro regime is
+#: risk-off. The canonical token is ``RISK_OFF_CONFIRMED`` (SPEC-W2-03).
+_OVERLAY_CONFIRMED_STATES: frozenset[str] = frozenset({"RISK_OFF_CONFIRMED"})
+
+#: Rate-regime names (SPEC-W2-03 ``RateRegime`` vocabulary) that only authorize
+#: an overlay when the macro state ALSO confirms risk-off. A stress regime alone
+#: is information, not a hedge mandate.
+_OVERLAY_STRESS_REGIMES: frozenset[str] = frozenset(
+    {"CREDIT_STRESS", "RISING_REAL_YIELD", "BEAR_STEEPENER"}
+)
+
+
+@dataclass
+class HedgeOverlayDecision:
+    """Outcome of the macro-overlay guard (reason is machine-readable)."""
+
+    allowed: bool
+    reason: str
+    hedge: str | None = None
+    hedge_price: float | None = None
+    expected_edge_bps: float | None = None
+    all_in_cost_bps: float | None = None
+    net_edge_bps: float | None = None
+    submitted: bool = False
+
+
+def _coerce_flag(value: object) -> bool:
+    """Boolean coercion that fails CLOSED on unknown text."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "1", "yes", "y"}:
+            return True
+        return False
+    return bool(value)
+
+
+def _macro_value(macro_state: object, *names: str):
+    """First present attribute/key among ``names`` on any macro-state shape."""
+    if macro_state is None:
+        return None
+    for name in names:
+        if isinstance(macro_state, dict):
+            raw = macro_state.get(name)
+        else:
+            raw = getattr(macro_state, name, None)
+        if raw is not None:
+            return raw
+    return None
+
+
+def _macro_numeric(macro_state: object, *names: str) -> float | None:
+    """First finite float among ``names``; None when absent/invalid."""
+    return _num(_macro_value(macro_state, *names))
+
+
+def _fmt_bps(value: float | None) -> str:
+    """Format a bps figure for logs, tolerating an evidence-free value."""
+    return "n/a" if value is None else f"{value:.1f}"
+
+
+def _macro_state_tokens(macro_state: object) -> tuple[str, bool]:
+    """Normalize a macro state into ``(STATE_TOKEN, risk_off_confirmed)``.
+
+    Accepts the shapes the SPEC-W2-03 rate guard and the loop will supply:
+    a bare string (``"RISK_OFF_CONFIRMED"``, ``"credit_stress"``), a mapping
+    (``{"state": ..., "risk_off_confirmed": true}``, optionally as JSON), or a
+    dataclass-like object with ``state``/``regime`` + ``risk_off_confirmed``.
+    Enums are unwrapped through ``.value``. Unknown shapes normalize to
+    ``("", False)`` so the caller fails closed.
     """
-    Weak-sentiment BUY -> buy the most negatively correlated inverse ETF.
+    if macro_state is None:
+        return "", False
+    if isinstance(macro_state, str):
+        return macro_state.strip().upper(), False
 
-    Selection and pricing both go through the module-level fetch_bars so tests
-    can mock the price data deterministically.
+    raw_state = _macro_value(macro_state, "state", "regime", "macro_state")
+    if hasattr(raw_state, "value"):  # Enum (RateRegime.CREDIT_STRESS -> credit_stress)
+        raw_state = raw_state.value
+    token = str(raw_state or "").strip().upper()
+
+    raw_confirmed = _macro_value(
+        macro_state, "risk_off_confirmed", "risk_off", "confirmed"
+    )
+    return token, _coerce_flag(raw_confirmed) if raw_confirmed is not None else False
+
+
+def macro_state_is_confirmed_risk_off(macro_state: object) -> bool:
+    """True only for a CONFIRMED risk-off macro breakdown.
+
+    ``RISK_OFF_CONFIRMED`` is self-confirming. A stress rate regime
+    (``CREDIT_STRESS`` / ``RISING_REAL_YIELD`` / ``BEAR_STEEPENER``) counts only
+    together with an explicit risk-off confirmation flag, per SPEC-W2-01.
     """
-    hedge = select_hedge_asset(symbol, bar_fetcher=fetch_bars)
+    token, confirmed = _macro_state_tokens(macro_state)
+    if not token:
+        return False
+    if token in _OVERLAY_CONFIRMED_STATES:
+        return True
+    if token in _OVERLAY_STRESS_REGIMES:
+        return confirmed
+    return False
+
+
+def _resolve_macro_state(macro_state: object = None, pass_ctx: object = None):
+    """Resolve the macro state from an explicit argument or the pass context."""
+    if macro_state is not None:
+        return macro_state
+    if pass_ctx is not None:
+        return getattr(pass_ctx, "macro_state", None)
+    return None
+
+
+# Fields an overlay quote/edge source may carry. The first source that exposes
+# ANY of these is used, so a quote object, a pass context and the macro state
+# itself are all accepted shapes (never a reason to synthesize missing data).
+_OVERLAY_QUOTE_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("bid", ("bid", "bid_price")),
+    ("ask", ("ask", "ask_price")),
+    ("spread_bps", ("spread_bps", "quoted_spread_bps")),
+    ("reference_price", ("reference_price", "mid", "price", "last_price", "last")),
+    ("quote_age_seconds", ("quote_age_seconds", "age_seconds")),
+    ("quote_timestamp", ("quote_timestamp", "quote_as_of", "quote_ts")),
+    ("atr_bps", ("atr_bps", "hedge_atr_bps")),
+    ("horizon_days", ("horizon_days", "hedge_horizon_days")),
+    ("expected_edge_bps", ("expected_edge_bps", "expected_edge")),
+    ("expected_return", ("expected_return",)),
+    ("net_edge_bps", ("net_edge_bps",)),
+)
+
+# A dedicated quote object may label its timestamp generically; the macro state
+# itself may not (its ``as_of`` is the DECISION time, not the quote time).
+_GENERIC_QUOTE_TIMESTAMP_NAMES: tuple[str, ...] = ("as_of", "timestamp", "ts")
+
+
+def _evidence_read(source: object, names: tuple[str, ...]):
+    """First non-None field among ``names`` on a mapping OR attribute object."""
+    for name in names:
+        if isinstance(source, Mapping):
+            raw = source.get(name)
+        else:
+            raw = getattr(source, name, None)
+        if raw is not None:
+            return raw
+    return None
+
+
+def _macro_timestamp(value: object) -> datetime | None:
+    """Parse a timestamp into aware UTC, or None.
+
+    A naive timestamp is REFUSED rather than guessed: assuming UTC or local
+    time could turn a stale macro state into a fresh one.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _overlay_max_series_age_hours() -> float:
+    """Configured maximum age of the macro SERIES behind a state (SPEC-W2-03)."""
+    return float(getattr(config, "RATE_GUARD_MAX_SERIES_AGE_HOURS", 72.0))
+
+
+def _macro_freshness_reason(macro_state: object, now: datetime) -> str | None:
+    """Machine-readable staleness reason for a macro state, or None when fresh.
+
+    A macro breakdown is what authorizes inverse-ETF exposure, so its evidence
+    must be current: an explicit ``stale`` flag, a missing/naive ``as_of`` or an
+    ``as_of`` older than ``MAX_DATA_STALENESS_SECONDS`` never gets a hedge -- a
+    2020 macro state must not justify a 2026 order no matter how attractive the
+    claimed edge looks. Underlying series may be older than the decision, but
+    only up to ``RATE_GUARD_MAX_SERIES_AGE_HOURS`` when the state reports it.
+    """
+    stale_flag = _macro_value(macro_state, "stale", "is_stale", "data_stale")
+    if stale_flag is not None and _coerce_flag(stale_flag):
+        return "macro_state_stale"
+
+    as_of = _macro_timestamp(
+        _macro_value(
+            macro_state,
+            "as_of",
+            "macro_as_of",
+            "state_as_of",
+            "updated_at",
+            "timestamp",
+        )
+    )
+    if as_of is None:
+        return "macro_state_missing_as_of"
+
+    age_seconds = (now - as_of).total_seconds()
+    if age_seconds < 0.0:
+        age_seconds = 0.0  # clock skew: a future stamp is 0s old, never negative
+    max_age = float(getattr(config, "MAX_DATA_STALENESS_SECONDS", 900))
+    if age_seconds > max_age:
+        return "macro_state_stale"
+
+    series_age_hours = _macro_numeric(
+        macro_state, "max_series_age_hours", "series_age_hours"
+    )
+    if series_age_hours is not None and series_age_hours > _overlay_max_series_age_hours():
+        return "macro_state_stale"
+    series_age_seconds = _macro_numeric(
+        macro_state, "max_series_age_seconds", "series_age_seconds"
+    )
+    if (
+        series_age_seconds is not None
+        and series_age_seconds > _overlay_max_series_age_hours() * 3600.0
+    ):
+        return "macro_state_stale"
+    return None
+
+
+def _overlay_quote_source(
+    quote: object,
+    pass_ctx: object,
+    macro_state: object,
+) -> tuple[object | None, bool]:
+    """First object carrying overlay quote/edge evidence, plus an ``explicit`` flag.
+
+    Precedence: the explicit ``quote`` argument, then ``pass_ctx.overlay_quote``,
+    then the macro state itself. ``explicit`` is True for a dedicated quote
+    object (whose generic timestamp fields may be trusted) and False for the
+    macro state (whose ``as_of`` is the decision stamp, not the book time).
+    """
+    candidates: list[tuple[object | None, bool]] = [(quote, True)]
+    if pass_ctx is not None:
+        candidates.append((getattr(pass_ctx, "overlay_quote", None), True))
+    candidates.append((macro_state, False))
+
+    for candidate, explicit in candidates:
+        if candidate is None:
+            continue
+        for _field, names in _OVERLAY_QUOTE_FIELDS:
+            if _evidence_read(candidate, names) is not None:
+                return candidate, explicit
+    return None, False
+
+
+def _evidence_read_any(sources: list[object], names: tuple[str, ...]):
+    """First non-None field among ``names`` across ``sources`` (in order)."""
+    for source in sources:
+        if source is None:
+            continue
+        raw = _evidence_read(source, names)
+        if raw is not None:
+            return raw
+    return None
+
+
+def _overlay_edge_breakdown(
+    *,
+    macro_state: object,
+    pass_ctx: object,
+    quote: object,
+    expected_edge_bps: float | None,
+    symbol: str,
+    now: datetime,
+) -> tuple[EdgeBreakdown | None, str | None]:
+    """Evaluate the overlay's all-in net edge from real quote evidence.
+
+    SPEC-W2-01 I4 / SPEC-W2-04: the overlay hedge must clear the SAME all-in
+    hurdle as any long -- the quoted spread plus commission, ATR-scaled
+    slippage, venue fee and safety margin -- via :func:`evaluate_net_edge`.
+    The retired static ``ESTIMATED_ROUND_TRIP_COST_BPS`` is never used as the
+    cost basis here: without a fresh quote there is no honest cost estimate, so
+    the overlay fails CLOSED (``missing_quote`` / ``stale_quote``) instead of
+    assuming a 20 bps round trip.
+
+    Accepted evidence (first found wins): explicit ``bid``/``ask`` or a reported
+    ``spread_bps`` around a reference/mid price, a ``quote_age_seconds`` or
+    ``quote_timestamp``, a ``horizon_days`` and an expected edge in bps, a
+    fraction, or a net bps claim (converted with the modelled cost).
+
+    Returns ``(breakdown | None, reason | None)``; ``reason`` is None on a pass.
+    """
+    source, explicit = _overlay_quote_source(quote, pass_ctx, macro_state)
+    if source is None:
+        return None, "missing_quote"
+
+    # Quote fields come from the one object that carries the book; edge inputs
+    # (horizon/ATR/expected edge) may live on a different one, so they are
+    # merged across every evidence object rather than silently lost.
+    edge_sources: list[object] = [source]
+    if quote is not None and quote is not source:
+        edge_sources.append(quote)
+    if macro_state is not None and macro_state is not source:
+        edge_sources.append(macro_state)
+
+    bid = _num(_evidence_read(source, ("bid", "bid_price")))
+    ask = _num(_evidence_read(source, ("ask", "ask_price")))
+    spread_bps = _num(_evidence_read(source, ("spread_bps", "quoted_spread_bps")))
+    reference = _num(
+        _evidence_read(source, ("reference_price", "mid", "price", "last_price", "last"))
+    )
+    atr_bps = _num(
+        _evidence_read_any(edge_sources, ("atr_bps", "hedge_atr_bps"))
+    )
+    if atr_bps is None and pass_ctx is not None:
+        atr_bps = _num(getattr(pass_ctx, "overlay_atr_bps", None))
+    horizon_days = _evidence_read_any(
+        edge_sources, ("horizon_days", "hedge_horizon_days")
+    )
+    if horizon_days is None and pass_ctx is not None:
+        horizon_days = getattr(pass_ctx, "overlay_horizon_days", None)
+
+    if bid is not None and ask is not None and bid > 0.0 and ask > 0.0:
+        reference = reference if reference is not None and reference > 0.0 else (
+            (bid + ask) / 2.0
+        )
+    elif (
+        spread_bps is not None
+        and spread_bps >= 0.0
+        and reference is not None
+        and reference > 0.0
+    ):
+        # A genuinely REPORTED spread plus a reference price is real cost
+        # evidence. (Never a `MAX_SPREAD_BPS` penalty substituted for a quote.)
+        half_spread = reference * spread_bps / 2.0 / 10_000.0
+        bid, ask = reference - half_spread, reference + half_spread
+    else:
+        return None, "missing_quote"
+
+    if reference is None or reference <= 0.0:
+        return None, "missing_quote"
+
+    age_seconds = _num(
+        _evidence_read(source, ("quote_age_seconds", "age_seconds"))
+    )
+    if age_seconds is None:
+        timestamp_names = ("quote_timestamp", "quote_as_of", "quote_ts")
+        if explicit:
+            timestamp_names += _GENERIC_QUOTE_TIMESTAMP_NAMES
+        quoted_at = _macro_timestamp(_evidence_read(source, timestamp_names))
+        if quoted_at is not None:
+            age_seconds = max(0.0, (now - quoted_at).total_seconds())
+
+    expected = _num(expected_edge_bps)
+    if expected is None:
+        expected = _num(_evidence_read_any(edge_sources, ("expected_edge_bps", "expected_edge")))
+    if expected is None and pass_ctx is not None:
+        expected = _num(getattr(pass_ctx, "overlay_expected_edge_bps", None))
+    if expected is None:
+        expected_return = _num(_evidence_read_any(edge_sources, ("expected_return",)))
+        if expected_return is not None:
+            expected = expected_return * 10_000.0
+
+    claimed_net = _num(_evidence_read_any(edge_sources, ("net_edge_bps",)))
+    if claimed_net is not None and claimed_net <= 0.0:
+        return None, "net_edge_failed"
+    if expected is None and claimed_net is not None:
+        # A net-bps claim still needs the real cost to become an expected edge.
+        if bid is None or ask is None:
+            return None, "missing_quote"
+        mid = (bid + ask) / 2.0
+        modelled_spread = (ask - bid) / mid * 10_000.0 if mid > 0.0 else float("nan")
+        try:
+            modelled_cost = SymbolCostModel().all_in_round_trip_bps(
+                spread_bps=modelled_spread, atr_bps=atr_bps, symbol=symbol
+            )
+        except ValueError:
+            return None, "net_edge_missing"
+        expected = claimed_net + modelled_cost
+    if expected is None or not math.isfinite(expected):
+        return None, "net_edge_missing"
+
+    breakdown = evaluate_net_edge(
+        expected_return=expected / 10_000.0,
+        horizon_days=horizon_days,
+        reference_price=reference,
+        bid=bid,
+        ask=ask,
+        atr_bps=atr_bps,
+        urgency=0.0,
+        symbol=symbol,
+        costs=SymbolCostModel(),
+        quote_age_seconds=age_seconds,
+    )
+    if breakdown.allowed:
+        return breakdown, None
+
+    # Priority order: report WHY the real hurdle rejected the hedge.
+    for reason in (
+        "missing_quote",
+        "crossed_quote",
+        "stale_quote",
+        "invalid_horizon",
+        "invalid_expected_return",
+        "invalid_reference_price",
+        "spread_above_max",
+    ):
+        if reason in breakdown.reasons:
+            return breakdown, reason
+    return breakdown, "net_edge_failed"
+
+
+def macro_overlay_preconditions(
+    *,
+    macro_state: object = None,
+    pass_ctx: object = None,
+    expected_edge_bps: float | None = None,
+    quote: object = None,
+    now: datetime | None = None,
+    symbol: str = "",
+) -> HedgeOverlayDecision:
+    """Cheap gates that must pass BEFORE any hedge candidate is even considered.
+
+    SPEC-W2-01: the overlay flag, a CONFIRMED and FRESH risk-off macro state and
+    a passing all-in net-edge hurdle are preconditions -- the assembler must not
+    call the (correlation-computing) hedge selector unless they hold. No data is
+    fetched and no candidate is ranked here.
+
+    The net-edge hurdle is the real SPEC-W2-04 one (see
+    :func:`_overlay_edge_breakdown`); a caller-supplied ``expected_edge_bps`` or
+    ``net_edge_bps`` alone is NOT sufficient evidence without a fresh quote.
+    """
+    if not bool(getattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", False)):
+        return HedgeOverlayDecision(False, "overlay_disabled")
+
+    state = _resolve_macro_state(macro_state, pass_ctx)
+    if state is None:
+        return HedgeOverlayDecision(False, "macro_state_missing")
+    if not macro_state_is_confirmed_risk_off(state):
+        return HedgeOverlayDecision(False, "macro_not_risk_off")
+
+    now_utc = datetime.now(timezone.utc) if now is None else _macro_timestamp(now)
+    if now_utc is None:
+        return HedgeOverlayDecision(False, "invalid_timestamp")
+    stale_reason = _macro_freshness_reason(state, now_utc)
+    if stale_reason is not None:
+        return HedgeOverlayDecision(False, stale_reason)
+
+    breakdown, edge_reason = _overlay_edge_breakdown(
+        macro_state=state,
+        pass_ctx=pass_ctx,
+        quote=quote,
+        expected_edge_bps=expected_edge_bps,
+        symbol=symbol,
+        now=now_utc,
+    )
+    if edge_reason is not None:
+        return HedgeOverlayDecision(
+            False,
+            edge_reason,
+            expected_edge_bps=(
+                None if breakdown is None else breakdown.expected_return_bps
+            ),
+            all_in_cost_bps=(None if breakdown is None else breakdown.all_in_cost_bps),
+            net_edge_bps=(None if breakdown is None else breakdown.net_edge_bps),
+        )
+    assert breakdown is not None  # narrow for type checkers
+    return HedgeOverlayDecision(
+        True,
+        "ok",
+        expected_edge_bps=breakdown.expected_return_bps,
+        all_in_cost_bps=breakdown.all_in_cost_bps,
+        net_edge_bps=breakdown.net_edge_bps,
+    )
+
+
+def evaluate_macro_hedge_overlay(
+    symbol: str,
+    *,
+    macro_state: object = None,
+    pass_ctx: object = None,
+    expected_edge_bps: float | None = None,
+    quote: object = None,
+    now: datetime | None = None,
+    bar_fetcher=None,
+    exclude: set[str] | None = None,
+    hedge_market_open: bool = True,
+) -> HedgeOverlayDecision:
+    """Pure guard for inverse-ETF exposure (SPEC-W2-01 I3/I4).
+
+    Returns an ``allowed`` decision only when ALL of these hold: the overlay flag
+    is explicitly enabled, the macro state is confirmed risk-off AND fresh, the
+    net edge survives the real all-in round-trip cost, ``select_hedge_asset``
+    finds a candidate that clears ``config.HEDGE_MAX_CORR``, and that candidate
+    has usable price data (and, for an equity ETF hedge, its market is open).
+    """
+    preconditions = macro_overlay_preconditions(
+        macro_state=macro_state,
+        pass_ctx=pass_ctx,
+        expected_edge_bps=expected_edge_bps,
+        quote=quote,
+        now=now,
+        symbol=symbol,
+    )
+    if not preconditions.allowed:
+        return preconditions
+    expected = preconditions.expected_edge_bps
+    all_in = preconditions.all_in_cost_bps
+    net = preconditions.net_edge_bps
+
+    if bar_fetcher is None:
+        bar_fetcher = pass_ctx.get_bars if pass_ctx is not None else fetch_bars
+    # ``select_hedge_asset`` reads config.HEDGE_MAX_CORR at call time, so the
+    # correlation bound is enforced by the ONE place that does the math.
+    hedge = select_hedge_asset(symbol, bar_fetcher=bar_fetcher, exclude=exclude)
     if hedge is None:
-        print(f"[loop] {symbol}: no hedge available, declining trade.")
-        return
+        return HedgeOverlayDecision(
+            False, "no_hedge", expected_edge_bps=expected,
+            all_in_cost_bps=all_in, net_edge_bps=net,
+        )
 
-    hedge_bars = fetch_bars(hedge, lookback_days=config.HEDGE_CORR_LOOKBACK_DAYS)
-    if hedge_bars is None or hedge_bars.empty:
-        print(f"[loop] {symbol}: hedge {hedge} has no price, declining trade.")
-        return
+    # An equity-ETF hedge cannot fill while the equity market is closed (queued
+    # fills execute at stale reference prices): defer, never queue blind.
+    if not is_crypto_asset(hedge) and hedge_market_open is not True:
+        return HedgeOverlayDecision(
+            False, "hedge_market_closed", hedge=hedge,
+            expected_edge_bps=expected, all_in_cost_bps=all_in, net_edge_bps=net,
+        )
 
+    hedge_bars = bar_fetcher(hedge, lookback_days=config.HEDGE_CORR_LOOKBACK_DAYS)
+    if hedge_bars is None or getattr(hedge_bars, "empty", True):
+        return HedgeOverlayDecision(
+            False, "no_hedge_price", hedge=hedge,
+            expected_edge_bps=expected, all_in_cost_bps=all_in, net_edge_bps=net,
+        )
     hedge_price = float(hedge_bars["close"].iloc[-1])
-    print(f"[loop] {symbol}: PIVOT -> buying hedge {hedge} @ {hedge_price:.2f}.")
-    _execute_buy(broker, hedge, hedge_price)
+    if not math.isfinite(hedge_price) or hedge_price <= 0:
+        return HedgeOverlayDecision(
+            False, "no_hedge_price", hedge=hedge,
+            expected_edge_bps=expected, all_in_cost_bps=all_in, net_edge_bps=net,
+        )
+
+    return HedgeOverlayDecision(
+        True,
+        "ok",
+        hedge=hedge,
+        hedge_price=hedge_price,
+        expected_edge_bps=expected,
+        all_in_cost_bps=all_in,
+        net_edge_bps=net,
+    )
+
+
+def _apply_macro_hedge_overlay(
+    symbol: str,
+    broker: Broker,
+    *,
+    macro_state: object = None,
+    pass_ctx: object = None,
+    expected_edge_bps: float | None = None,
+    quote: object = None,
+    now: datetime | None = None,
+    bar_fetcher=None,
+    exclude: set[str] | None = None,
+    record_pair: bool = False,
+) -> HedgeOverlayDecision:
+    """Guarded inverse-ETF execution for a confirmed macro breakdown.
+
+    This is the helper the retired pivot was replaced with (SPEC-W2-01): it is
+    unreachable unless ``config.MACRO_HEDGE_OVERLAY_ENABLED`` is true AND the
+    macro state is a FRESH ``RISK_OFF_CONFIRMED`` state AND the hedge
+    correlation and real all-in net-edge hurdles pass. Overlay hedges go through
+    the SAME buy path as a long, so the per-order cap, position cap and pre-trade
+    risk gate all still apply (I4).
+    """
+    decision = evaluate_macro_hedge_overlay(
+        symbol,
+        macro_state=macro_state,
+        pass_ctx=pass_ctx,
+        expected_edge_bps=expected_edge_bps,
+        quote=quote,
+        now=now,
+        bar_fetcher=bar_fetcher,
+        exclude=exclude,
+        hedge_market_open=(
+            pass_ctx is None or getattr(pass_ctx, "market_open", None) is True
+        ),
+    )
+    if not decision.allowed:
+        return decision
+
+    print(
+        f"[loop] {symbol}: MACRO OVERLAY -> {decision.hedge} @ "
+        f"{decision.hedge_price:.2f} "
+        f"(expected={_fmt_bps(decision.expected_edge_bps)}bps "
+        f"cost={_fmt_bps(decision.all_in_cost_bps)}bps "
+        f"net={_fmt_bps(decision.net_edge_bps)}bps)."
+    )
+    if pass_ctx is not None:
+        telem = pass_ctx.telemetry
+        submitted_before = telem.submitted
+        _hardened_buy(broker, decision.hedge, decision.hedge_price, pass_ctx)
+        decision.submitted = telem.submitted > submitted_before
+        if decision.submitted and record_pair:
+            # Successful overlay: record provenance so the unwind/rotation
+            # lifecycle still applies to this hedge.
+            _record_pivot_pair(decision.hedge, symbol)
+    else:
+        decision.submitted = _execute_buy(broker, decision.hedge, decision.hedge_price)
+    return decision
+
+
+def _pivot_to_hedge(symbol: str, broker: Broker, *, macro_state: object = None):
+    """Legacy alias for the overlay helper (SPEC-W2-01).
+
+    The retired Active Pivot is unreachable from here: this delegates to
+    ``_apply_macro_hedge_overlay``, which refuses unless the overlay flag is on,
+    the macro state is confirmed risk-off and the net-edge hurdle passes. Kept
+    only because ``tests/test_legacy_contract.py`` freezes the legacy surface.
+    """
+    return _apply_macro_hedge_overlay(symbol, broker, macro_state=macro_state)
 
 
 def process_symbol(
@@ -137,6 +862,8 @@ def process_symbol(
     model: LoadedModel,
     broker: Broker,
     sentiment_report: dict | None = None,
+    *,
+    macro_state: object = None,
 ) -> None:
     """Run one deterministic decision cycle for a single symbol."""
     sentiment_report = sentiment_report if sentiment_report is not None else {}
@@ -164,13 +891,37 @@ def process_symbol(
     print(f"[loop] {symbol}: P(up)={prob_up:.3f} price={price:.2f} action={action}")
 
     if action == "buy":
+        # SPEC-W2-02 / FBOT-03b: the retired 1-hour crypto spot loop must never
+        # submit an entry order unless the operator explicitly re-armed it.
+        # Sells stay allowed below so a pre-existing crypto position is never
+        # trapped (de-risking is always free).
+        if is_crypto_asset(symbol) and not crypto_spot_execution_enabled():
+            _legacy_skip(symbol, "crypto_spot_disabled")
+            return
+
         if is_trade_allowed(sentiment_report, symbol):
             # Strong sentiment -> buy the target directly.
             _execute_buy(broker, symbol, price)
         else:
-            # Active Pivot: weak sentiment -> hedge instead of blocking.
-            print(f"[loop] {symbol}: sentiment weak, engaging Active Pivot.")
-            _pivot_to_hedge(symbol, broker)
+            # SPEC-W2-01: weak/missing sentiment is a VETO, not a pivot.
+            # The ONLY escape is the explicitly enabled macro-breakdown overlay,
+            # and its preconditions are checked BEFORE any hedge is selected.
+            gate = macro_overlay_preconditions(macro_state=macro_state)
+            if not gate.allowed:
+                print(
+                    f"[loop] {symbol}: declined_weak_sentiment "
+                    f"(macro_overlay={gate.reason}); no order."
+                )
+            else:
+                decision = _apply_macro_hedge_overlay(
+                    symbol, broker, macro_state=macro_state
+                )
+                if not decision.submitted:
+                    print(
+                        f"[loop] {symbol}: macro overlay hedge "
+                        f"{decision.hedge} not submitted "
+                        f"(macro_overlay={decision.reason})."
+                    )
 
     elif action == "sell":
         held_qty = broker.get_position_qty(symbol)
@@ -185,11 +936,12 @@ def process_symbol(
 # ===========================================================================
 # HARDENED LIVE LOOP (paper VPS deployment)
 # ===========================================================================
-# The legacy process_symbol / _execute_buy / _pivot_to_hedge helpers above are
-# preserved verbatim for their existing callers and unit tests. The hardened
-# per-pass path below adds: single-resolution universe + risk policy, once-per-
-# pass market clock + trusted broker snapshot, a projected pre-trade risk gate
-# with an in-memory ledger, pass-local market-data caching, and telemetry.
+# The legacy process_symbol / _execute_buy helpers above are preserved for
+# their existing callers and unit tests; the legacy hedge helper is now only an
+# overlay-guarded alias. The hardened per-pass path below adds: single-
+# resolution universe + risk policy, once-per-pass market clock + trusted broker
+# snapshot, a projected pre-trade risk gate with an in-memory ledger, pass-local
+# market-data caching, and telemetry.
 
 _LEDGER_EPS = 1e-9
 
@@ -346,6 +1098,22 @@ def _norm_key(symbol: object) -> str:
     return str(symbol).upper().replace("/", "")
 
 
+def _is_treasury_symbol(symbol: object) -> bool:
+    """True for the ``SGOV`` sweep symbol while the sweep is enabled.
+
+    Treasury cash management belongs to ``src/treasury_sweep.py``: the planner
+    owns both the buy and the cash-shortage sell. If the strategy universe also
+    processed a held ``SGOV`` position it would treat it as an orphaned non-target
+    and sell it on the next pass, churning the T-bill position. While the sweep
+    is disabled the symbol is NOT excluded, so an operator can still unwind it
+    through normal strategy handling.
+    """
+    if not bool(getattr(config, "SWEEP_ENABLED", False)):
+        return False
+    treasury = getattr(config, "SWEEP_SYMBOL", None)
+    return bool(treasury) and _norm_key(symbol) == _norm_key(treasury)
+
+
 def _order_notional(order: object) -> float:
     """Worst-case notional of a pending order (assume it fills)."""
     qty = _num(getattr(order, "qty", None))
@@ -360,6 +1128,43 @@ def _order_notional(order: object) -> float:
     if qty is not None:
         return abs(qty)
     return 0.0
+
+
+def _open_buy_order_notional(order: object) -> float | None:
+    """Cash a single open order may still spend, or ``None`` when unknowable.
+
+    Unlike :func:`_order_notional` (used for exposure math), this NEVER falls
+    back to ``abs(qty)``: a quantity without a price is not a dollar amount, and
+    under-reserving settled cash would let the treasury sweep spend money an
+    open buy order still needs. An unquantifiable buy returns ``None`` so the
+    caller can fail the sweep closed.
+    """
+    if "buy" not in str(getattr(order, "side", "")).lower():
+        return 0.0
+    qty = _num(getattr(order, "qty", None))
+    price: float | None = None
+    for name in ("limit_price", "filled_avg_price", "avg_entry_price"):
+        candidate = _num(getattr(order, name, None))
+        if candidate is not None and candidate > 0.0:
+            price = candidate
+            break
+    if qty is not None and qty > 0.0 and price is not None:
+        return abs(qty * price)
+    notional = _num(getattr(order, "notional", None))
+    if notional is not None and notional > 0.0:
+        return abs(notional)
+    return None
+
+
+def _open_buy_reserve(open_orders) -> float | None:
+    """Summed cash reserve of open BUY orders, or ``None`` when not provable."""
+    reserve = 0.0
+    for order in open_orders or []:
+        notional = _open_buy_order_notional(order)
+        if notional is None:
+            return None
+        reserve += notional
+    return reserve
 
 
 class _ProjectedLedger:
@@ -486,6 +1291,10 @@ class _PassTelemetry:
     def __init__(self) -> None:
         self.processed = 0
         self.submitted = 0
+        # Cash committed by BUY orders accepted in THIS pass. The SGOV treasury
+        # sweep reserves it as ``open_order_notional`` so it can never spend
+        # cash an entry still needs (SPEC-W2-05).
+        self.submitted_buy_notional = 0.0
         self.skipped: dict[str, int] = {}
 
     def skip(self, reason: str) -> None:
@@ -496,16 +1305,24 @@ class _Pass:
     """Everything a single loop pass needs, resolved exactly once per pass."""
 
     def __init__(self, *, policy, snapshot, market_open, sentiment,
-                 active_target_keys, now=None, degraded: str | None = None) -> None:
+                 active_target_keys, now=None, degraded: str | None = None,
+                 macro_state: object = None) -> None:
         self.policy = policy
         self.snapshot = snapshot
         self.market_open = market_open
         self.sentiment = sentiment
         self.active_target_keys = active_target_keys
         self.now = now or datetime.now(timezone.utc)
+        # SPEC-W2-01: the confirmed macro-breakdown state that MAY authorize an
+        # inverse-ETF overlay. Resolved once per pass (SPEC-W2-03 supplies it);
+        # None means "no breakdown evidence" -> the overlay fails closed.
+        self.macro_state = macro_state
         # SPEC-W1-10 gap 4: a pass whose rolling 24h breaker could not be
         # evaluated may never increase exposure.
         self.degraded = degraded
+        # SPEC-W2-05: the post-entry-pass treasury sweep plan (None until the
+        # sweep helper runs). Holds carry the exact reason no order was placed.
+        self.sweep_plan: object | None = None
         # SPEC-W1-10 / SPEC-W1-13 rolling-window telemetry for this pass. The
         # breaker overwrites both before any symbol is processed; the defaults
         # are the conservative side so a harness-built pass can never *claim* a
@@ -554,14 +1371,15 @@ def build_processing_universe(active_targets, snapshot, fifo_inv) -> list[str]:
     target's canonical symbol (e.g. BTC/USD) wins over a broker form (BTCUSD).
     Held positions/hedges remain visible for reconciliation and exit handling;
     the configured cap applies ONLY to active targets (already enforced upstream).
+
+    SPEC-W2-02 / FBOT-03b: while ``config.CRYPTO_SPOT_EXECUTION_ENABLED`` is
+    false, UNHELD crypto targets are excluded from the legacy order path, so the
+    retired 1-hour market-order loop cannot run at all. HELD crypto symbols stay
+    in the universe on purpose: excluding them would strand a pre-existing
+    position with no exit (reductions must always remain possible).
     """
-    processing: list[str] = []
-    seen: set[str] = set()
-    for sym in active_targets:
-        key = _norm_key(sym)
-        if key not in seen:
-            seen.add(key)
-            processing.append(sym)
+    crypto_enabled = crypto_spot_execution_enabled()
+
     held: list[str] = []
     for pos in getattr(snapshot, "positions", []):
         sym = getattr(pos, "symbol", None)
@@ -571,11 +1389,48 @@ def build_processing_universe(active_targets, snapshot, fifo_inv) -> list[str]:
         held.extend(fifo_inv.positions().keys())
     except Exception as exc:  # noqa: BLE001 -- inventory read must not crash startup
         print(f"[loop] Could not read FIFO inventory: {exc}")
+    held_keys = {_norm_key(sym) for sym in held}
+
+    processing: list[str] = []
+    seen: set[str] = set()
+    for sym in active_targets:
+        key = _norm_key(sym)
+        if key in seen:
+            continue
+        if _is_treasury_symbol(sym):
+            if key not in _TREASURY_EXCLUSION_LOGGED:
+                _TREASURY_EXCLUSION_LOGGED.add(key)
+                print(
+                    f"[loop] {sym}: treasury sweep symbol; excluded from the "
+                    "strategy order universe (src/treasury_sweep.py owns it)."
+                )
+            continue
+        if not crypto_enabled and is_crypto_asset(sym) and key not in held_keys:
+            # Once per symbol per process: the posture is a startup fact, not a
+            # per-pass log line.
+            if key not in _CRYPTO_EXCLUSION_LOGGED:
+                _CRYPTO_EXCLUSION_LOGGED.add(key)
+                print(
+                    f"[loop] {sym}: crypto spot execution disabled (FBOT-03b); "
+                    "excluded from the legacy order universe."
+                )
+            continue
+        seen.add(key)
+        processing.append(sym)
     for sym in held:
         key = _norm_key(sym)
-        if key not in seen:
-            seen.add(key)
-            processing.append(sym)
+        if key in seen:
+            continue
+        if _is_treasury_symbol(sym):
+            if key not in _TREASURY_EXCLUSION_LOGGED:
+                _TREASURY_EXCLUSION_LOGGED.add(key)
+                print(
+                    f"[loop] {sym}: treasury sweep symbol; excluded from the "
+                    "strategy order universe (src/treasury_sweep.py owns it)."
+                )
+            continue
+        seen.add(key)
+        processing.append(sym)
     return processing
 
 
@@ -583,6 +1438,17 @@ def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None)
     """Guarded buy honoring the trusted snapshot and projected risk gate."""
     snap = pass_ctx.snapshot
     telem = pass_ctx.telemetry
+
+    # SPEC-W2-02 / FBOT-03b: single choke point for every hardened ENTRY.
+    # Refusing crypto here also covers the macro-overlay hedge and the Gardener
+    # top-up (which submits its own order) even if a caller forgot its own gate.
+    if is_crypto_asset(ticker) and not crypto_spot_execution_enabled():
+        telem.skip("crypto_spot_disabled")
+        print(
+            f"[loop] {ticker}: crypto spot execution disabled (FBOT-03b); "
+            "entry refused."
+        )
+        return
 
     if not (snap.positions_ok and snap.open_orders_ok):
         telem.skip("broker_truth_unknown")
@@ -659,6 +1525,8 @@ def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None)
         pass_ctx.ledger.reserve_buy(ticker, order_notional)
         _record_order_ack(broker, ticker, "buy", price, qty)
         telem.submitted += 1
+        # SPEC-W2-05: remember this pass's cash commitment for the sweep reserve.
+        telem.submitted_buy_notional += order_notional
         # Sizing notebook: decomposition of this order (stats engine).
         _log_sizing({
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -676,15 +1544,15 @@ def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None)
         _record_target_origin(ticker)
 
 
-def _hardened_pivot(symbol, broker, pass_ctx) -> None:
-    """Weak-sentiment BUY -> buy the most negatively correlated inverse hedge."""
-    telem = pass_ctx.telemetry
+def _unexpressible_hedges(broker, pass_ctx) -> set[str]:
+    """Candidates that cannot be expressed at the current position cap.
 
-    # Tier-aware candidate filter: a hedge that cannot currently be expressed
-    # (non-fractionable with 1 share > position cap) is excluded BEFORE
-    # correlation ranking, so the runner-up gets selected instead of a
-    # guaranteed broker rejection. Fractionability comes from the broker's
-    # cached asset lookup; unknown -> not excluded (order-time guards still apply).
+    Tier-aware candidate filter: a hedge that cannot currently be expressed
+    (non-fractionable with 1 share > position cap) is excluded BEFORE
+    correlation ranking, so the runner-up gets selected instead of a guaranteed
+    broker rejection. Fractionability comes from the broker's cached asset
+    lookup; unknown -> not excluded (order-time guards still apply).
+    """
     exclude: set[str] = set()
     frac_fn = getattr(broker, "is_fractionable", None)
     if callable(frac_fn):
@@ -694,7 +1562,9 @@ def _hardened_pivot(symbol, broker, pass_ctx) -> None:
                 if frac_fn(cand) is False:
                     # Definitively non-fractionable: expressable only if one
                     # whole share fits inside the position cap.
-                    bars = pass_ctx.get_bars(cand, lookback_days=config.HEDGE_CORR_LOOKBACK_DAYS)
+                    bars = pass_ctx.get_bars(
+                        cand, lookback_days=config.HEDGE_CORR_LOOKBACK_DAYS
+                    )
                     price = (
                         float(bars["close"].iloc[-1])
                         if bars is not None and not getattr(bars, "empty", True)
@@ -704,37 +1574,25 @@ def _hardened_pivot(symbol, broker, pass_ctx) -> None:
                         exclude.add(cand.upper())
             except Exception:  # noqa: BLE001 -- unknown stays unknown
                 continue
+    return exclude
 
-    hedge = select_hedge_asset(symbol, bar_fetcher=pass_ctx.get_bars, exclude=exclude)
-    if hedge is None:
-        telem.skip("no_hedge")
-        print(f"[loop] {symbol}: no hedge available, declining trade.")
-        return
 
-    # Closed-shop guard: an equity-ETF hedge cannot fill cleanly while the
-    # equity market is closed (queued fills execute at stale reference prices).
-    # Defer the whole pivot to a post-open pass. Crypto-target processing is
-    # allowed around the clock, but its EQUITY hedge is not.
-    if "/" not in hedge and pass_ctx.market_open is not True:
-        telem.skip("hedge_market_closed")
-        print(
-            f"[loop] {symbol}: hedge {hedge} trades on the closed equity "
-            f"market; deferring pivot until open."
-        )
-        return
+def _hardened_pivot(symbol, broker, pass_ctx) -> HedgeOverlayDecision:
+    """Hardened wrapper around the macro-overlay guard (SPEC-W2-01).
 
-    hedge_bars = pass_ctx.get_bars(hedge, lookback_days=config.HEDGE_CORR_LOOKBACK_DAYS)
-    if hedge_bars is None or hedge_bars.empty:
-        telem.skip("no_hedge_price")
-        print(f"[loop] {symbol}: hedge {hedge} has no price, declining trade.")
-        return
-    hedge_price = float(hedge_bars["close"].iloc[-1])
-    print(f"[loop] {symbol}: PIVOT -> buying hedge {hedge} @ {hedge_price:.2f}.")
-    submitted_before = telem.submitted
-    _hardened_buy(broker, hedge, hedge_price, pass_ctx)
-    if telem.submitted > submitted_before:
-        # Successful pivot: record origin so unwind/rotation lifecycle applies.
-        _record_pivot_pair(hedge, symbol)
+    Renamed conceptually from the retired Active Pivot: this is NOT a reaction
+    to weak sentiment. It executes an inverse hedge only when the overlay flag is
+    on, the pass carries a confirmed RISK_OFF macro state, the correlation bound
+    holds and the net edge clears the all-in round-trip cost. Records pair
+    provenance on a successful submission so unwind/rotation still applies.
+    """
+    return _apply_macro_hedge_overlay(
+        symbol,
+        broker,
+        pass_ctx=pass_ctx,
+        exclude=_unexpressible_hedges(broker, pass_ctx),
+        record_pair=True,
+    )
 
 
 def _hardened_sell(broker, symbol, price, pass_ctx) -> None:
@@ -1408,6 +2266,15 @@ def _resize_buy(
 ) -> bool:
     """Gardener top-up: gate-checked buy of `notional` more of a held symbol."""
     telem = pass_ctx.telemetry
+    # SPEC-W2-02 / FBOT-03b: a top-up is an ENTRY (exposure increase), so the
+    # crypto spot posture applies exactly as it does to a fresh buy.
+    if is_crypto_asset(symbol) and not crypto_spot_execution_enabled():
+        telem.skip("crypto_spot_disabled")
+        print(
+            f"[gardener] {symbol}: crypto spot execution disabled (FBOT-03b); "
+            "top-up refused."
+        )
+        return False
     if not (pass_ctx.snapshot.positions_ok and pass_ctx.snapshot.open_orders_ok):
         telem.skip("broker_truth_unknown")
         return False
@@ -1443,6 +2310,8 @@ def _resize_buy(
         pass_ctx.ledger.reserve_buy(symbol, add_notional)
         _record_order_ack(broker, symbol, "buy", price, qty)
         telem.submitted += 1
+        # SPEC-W2-05: a Gardener top-up is a cash commitment too.
+        telem.submitted_buy_notional += add_notional
         _resize_mark(str(symbol).upper(), state, now)
         print(f"[gardener] {symbol}: TOP-UP {qty} @ {price:.2f} (~${add_notional:.2f}).")
         return True
@@ -1665,7 +2534,9 @@ def _stale_exit_check(
 def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
     """Hardened per-symbol decision cycle for the live loop."""
     telem = pass_ctx.telemetry
-    is_crypto = is_crypto_symbol(symbol)
+    # Canonical detector (slash OR alias spellings): a broker-held "BTCUSD"
+    # must be treated as crypto for the market-hours gate and the FBOT-03b guard.
+    is_crypto = is_crypto_asset(symbol)
 
     # Market-hours gating: skip equities BEFORE any market-data request when the
     # equity market is closed or the clock is unknown. Crypto stays eligible.
@@ -1789,6 +2660,16 @@ def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
             _save_verdicts(_v)
             return
 
+        # SPEC-W2-02 / FBOT-03b: no crypto ENTRY while the retired spot path is
+        # disabled (sells below stay allowed: de-risking is always free).
+        if is_crypto_asset(symbol) and not crypto_spot_execution_enabled():
+            telem.skip("crypto_spot_disabled")
+            print(
+                f"[loop] {symbol}: crypto spot execution disabled (FBOT-03b); "
+                "entry refused (no market-order churn)."
+            )
+            return
+
         if is_trade_allowed(pass_ctx.sentiment, symbol):
             # Same-day DISCARD negotiation: a morning strategist discard does
             # not silence the rabbit for 24h -- but re-entry needs the
@@ -1798,13 +2679,114 @@ def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
                 return
             _hardened_buy(broker, symbol, price, pass_ctx, prob_up=prob_up)
         else:
-            print(f"[loop] {symbol}: sentiment weak, engaging Active Pivot.")
-            _hardened_pivot(symbol, broker, pass_ctx)
+            # SPEC-W2-01: weak/missing sentiment is a VETO. An inverse hedge is
+            # only reachable through the explicitly enabled macro overlay, and
+            # its preconditions (flag + confirmed risk-off + net edge) are
+            # checked BEFORE the hedge selector can run. The retired
+            # unconditional pivot call is gone from this path.
+            gate = macro_overlay_preconditions(pass_ctx=pass_ctx)
+            if not gate.allowed:
+                telem.skip(gate.reason)
+                telem.skip("declined_weak_sentiment")
+                print(
+                    f"[loop] {symbol}: declined_weak_sentiment "
+                    f"(macro_overlay={gate.reason}); no order."
+                )
+                return
+            decision = _hardened_pivot(symbol, broker, pass_ctx)
+            if decision.allowed and decision.submitted:
+                return
+            reason = decision.reason if not decision.allowed else "not_submitted"
+            telem.skip(reason)
+            telem.skip("declined_weak_sentiment")
+            print(
+                f"[loop] {symbol}: declined_weak_sentiment "
+                f"(macro_overlay={reason}); no order."
+            )
     elif action == "sell":
         _hardened_sell(broker, symbol, price, pass_ctx)
         # A completed exit releases any stale pivot-origin record.
         if str(symbol).upper() in pairs:
             _clear_hedge_pair(str(symbol).upper())
+
+
+def _sweep_after_entry_pass(broker, pass_ctx) -> SweepExecution | None:
+    """Run the settled-cash ``SGOV`` sweep AFTER the legacy entry pass (SPEC-W2-05).
+
+    ``open_order_notional`` carries BOTH the pre-existing open BUY orders from the
+    trusted pass snapshot and every BUY this pass submitted
+    (``pass_ctx.telemetry.submitted_buy_notional``). That reserve is what stops
+    the treasury sweep from spending cash a risk-increasing entry still needs.
+
+    Fail-safe semantics:
+
+    * sweep disabled -> no broker read at all (the adapter short-circuits).
+    * degraded pass / untrusted positions / untrusted open orders / unknown
+      equity -> no sweep: a treasury buy is still a buy, and an unknown open
+      order commitment could hide cash an entry needs.
+    * an open BUY order whose notional cannot be quantified -> no sweep (the
+      reserve is unknown, never assumed zero).
+    * missing settled cash or ``SGOV`` quote -> the adapter's ``hold`` plan.
+
+    The sweep can never raise into the pass: submission errors are contained by
+    the adapter and this wrapper is called inside a try/except by ``run()``.
+    """
+    snapshot = pass_ctx.snapshot
+    if not bool(getattr(config, "SWEEP_ENABLED", False)):
+        return None
+    if pass_ctx.degraded:
+        print(
+            "[loop] sweep skipped: degraded pass ("
+            f"{pass_ctx.degraded}); no treasury order."
+        )
+        return None
+    if not (snapshot.positions_ok and snapshot.open_orders_ok):
+        print(
+            "[loop] sweep skipped: broker positions/open-order truth unknown; "
+            "no treasury order."
+        )
+        return None
+    if not snapshot.equity_ok or snapshot.equity is None:
+        print("[loop] sweep skipped: equity unknown; no treasury order.")
+        return None
+
+    open_reserve = _open_buy_reserve(getattr(snapshot, "open_orders", None))
+    if open_reserve is None:
+        print(
+            "[loop] sweep skipped: an open buy order has no quantifiable "
+            "notional; the cash reserve cannot be proven."
+        )
+        return None
+    reserve = float(open_reserve) + float(
+        getattr(pass_ctx.telemetry, "submitted_buy_notional", 0.0)
+    )
+
+    def _submit(intent):
+        # The deterministic client order id comes from the plan, so a duplicate
+        # submission is recognizable at the broker (I4).
+        return broker.submit_order_intent(intent, intent.client_order_id)
+
+    execution = execute_sweep_after_entries(
+        broker=broker,
+        now=pass_ctx.now,
+        submit=_submit,
+        equity=snapshot.equity,
+        positions=getattr(snapshot, "positions", None),
+        open_order_notional=reserve,
+        market_open=pass_ctx.market_open,
+    )
+    pass_ctx.sweep_plan = execution.plan
+    if execution.submitted and execution.intent is not None:
+        intent = execution.intent
+        pass_ctx.telemetry.submitted += 1
+        _record_order_ack(
+            broker,
+            intent.symbol,
+            intent.side,
+            intent.reference_price if intent.reference_price is not None else intent.limit_price,
+            intent.quantity,
+        )
+    return execution
 
 
 def _mark_pass_degraded(reason: str) -> str:
@@ -1878,6 +2860,7 @@ def _build_pass_context(
     active_target_keys,
     now: datetime | None = None,
     degraded: str | None = None,
+    macro_state: object = None,
 ) -> "_Pass":
     """Build the once-per-pass context and stamp the ops broker-truth heartbeat.
 
@@ -1900,6 +2883,7 @@ def _build_pass_context(
         active_target_keys=active_target_keys,
         now=moment,
         degraded=degraded,
+        macro_state=macro_state,
     )
 
 
@@ -2001,6 +2985,18 @@ def _enforce_circuit_breaker(broker, policy, snapshot, pass_ctx=None) -> str | N
 def run() -> None:
     """Main hardened loop. Runs until the circuit breaker trips or the process dies."""
     print("[loop] Starting financeBot execution loop.")
+    # SPEC-W2-02 I2: state the crypto spot posture ONCE, before any broker or
+    # universe work, so every boot log records whether the retired 1-hour
+    # BTC/USD + ETH/USD market-order path is armed.
+    config.log_crypto_execution_posture()
+    # Wave 2 global invariant 3: every residual retired-behaviour toggle is
+    # env-gated, defaults off, and is LOUD at startup.
+    if bool(getattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", False)):
+        print(
+            "[config] WARNING: MACRO HEDGE OVERLAY enabled -- inverse ETFs are "
+            "reachable only with a confirmed RISK_OFF macro state and a passing "
+            "net-edge hurdle; the Active Pivot stays retired."
+        )
 
     # Fail fast BEFORE constructing a broker or risking capital.
     try:
@@ -2113,6 +3109,14 @@ def run() -> None:
             except Exception as exc:  # noqa: BLE001 -- one symbol must not kill loop
                 pass_ctx.telemetry.skip("symbol_error")
                 print(f"[loop] Unhandled error on {symbol}: {exc}")
+
+        # SPEC-W2-05: treasury rotation runs AFTER the entry pass, with every
+        # open/pending BUY commitment reserved. Treasury management must never
+        # be able to fail the trading loop, so it is contained here.
+        try:
+            _sweep_after_entry_pass(broker, pass_ctx)
+        except Exception as exc:  # noqa: BLE001 -- treasury must not kill the loop
+            print(f"[loop] sweep skipped after error: {exc}")
 
         elapsed = time.time() - pass_start
         telem = pass_ctx.telemetry

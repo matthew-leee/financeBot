@@ -150,6 +150,125 @@ releases start being cut. Until then each entry maps to a push to `master`.
 - Legacy `backtest.py` now prints a concrete research limitation and points to
   the offline cost-aware research replay CLI instead of implying production
   validity.
+- **Wave 2 — macro rate-guard on duration/credit ETFs (`SPEC-W2-03`, `FBOT-03(c)`).**
+  `src/rate_guard.py` converts vintage-safe FRED records (`DGS10`, `DGS2`,
+  `DFII10`, `BAMLH0A0HYM2`) into one deterministic `RateGuardState` with
+  inclusive thresholds: `CREDIT_STRESS` (HY OAS change `>= +50` bps or level
+  `>= 600` bps) blocks `TLT/IEF/LQD/HYG`; `RISING_REAL_YIELD` (`>= +25` bps)
+  blocks `TLT/IEF/LQD`; `BEAR_STEEPENER` (slope `>= +25` bps and real-yield
+  change `>= +10` bps) blocks `TLT/IEF`; `BULL_FLATTENER` and `NEUTRAL` block
+  nothing. The guard **fails closed**: a missing series, a stamp older than
+  `RATE_GUARD_MAX_SERIES_AGE_HOURS=72`, fewer than 21 observations, or a stale
+  decision timestamp marks the state stale and blocks every guarded symbol with
+  `guard_reason="rate_guard:stale"`. `src/strategist.py` zeroes blocked
+  allocation rows and the executor re-checks the guard on entry. Thresholds are
+  published by `rate_guard_thresholds_dict()` and recorded in every ablation
+  report. Tests: `tests/test_rate_guard.py`, `tests/test_strategist.py`.
+- **Wave 2 — all-in net-edge hurdle and passive/marketable limit orders
+  (`SPEC-W2-04`, `FBOT-03(d)`).** `src/edge.py` rebuilds the entry hurdle per
+  decision from the live quote and a per-symbol cost model:
+  `all_in_cost_bps = full_spread_bps + 2*(commission_bps + slippage_bps +
+  venue_fee_bps) + safety_margin_bps`; the entry needs
+  `net_edge_bps = expected_return_bps - all_in_cost_bps > 0` **and**
+  `expected_return_bps >= MIN_TRADE_EDGE_BPS * horizon_days`, a usable quote and
+  `spread_bps <= MAX_SPREAD_BPS`. Every component is returned in an
+  `EdgeBreakdown` (`as_dict()` for telemetry). `all_in_round_trip_cost_bps` is
+  the single implementation also used by `src/replay.py::CostModel`, so live
+  and research cannot drift. Orders are always **limit** orders shaped from the
+  quote: `passive_limit` when urgency `< URGENCY_MARKETABLE_THRESHOLD` (0.65) or
+  the spread exceeds `MARKETABLE_MAX_SPREAD_BPS` (10 bps), posted
+  `PASSIVE_OFFSET_BPS` inside the mid; otherwise `marketable_limit` priced at
+  most 2 bps past the mid and capped at the opposite touch. Reductions/exits
+  are never gated and always marketable. Missing/crossed/stale quotes fail
+  closed with a named reason (`missing_quote`, `crossed_quote`, `stale_quote`,
+  `below_min_edge`, `net_edge_not_positive`, `spread_above_max`). Size is capped
+  at `MAX_PARTICIPATION_PCT` (2%) of bar volume. Tests: `tests/test_edge.py`,
+  `tests/test_horizon_edge_gate.py`, `tests/test_tactical_executor.py`.
+- **Wave 2 — `SGOV` settled-cash treasury sweep with carry separate from alpha
+  (`SPEC-W2-05`, `FBOT-03(e)`).** `src/treasury_sweep.py` provides a pure
+  planner (`plan_sweep()` → `SweepPlan`, submits nothing) plus one
+  side-effecting adapter (`execute_sweep_after_entries`) shared by both live
+  engines. Operating buffer = `max($100, 5% of equity)`;
+  `investable_cash = settled_cash - buffer - open_order_notional -
+  pending_fee_reserve`; buys `whole_shares(min(investable_cash, 80% of equity))`;
+  sells only when cash is short. Settled cash only (T+1 on the XNYS calendar),
+  XNYS market hours only (09:30-16:00, 13:00 early closes), whole shares, $100
+  minimum notional both ways, and idempotent per pass. Every sweep order is a
+  limit order priced with the `SPEC-W2-04` cost model. `src/accounting.py`
+  splits the ledger into `carry_pnl` (SGOV dividends + realized sweep PnL,
+  `source="sgov_sweep"`) and `trading_pnl`; `total_pnl == trading_pnl +
+  carry_pnl`. Carry is excluded from trading expectancy, Sharpe, ablation
+  deltas and promotion evidence; sweep fills count as `carry_fill_count` rather
+  than trading fills. Tests: `tests/test_treasury_sweep.py`,
+  `tests/test_accounting.py`.
+- **Wave 2 — four-way paired ablation harness (`SPEC-W2-08`, `FBOT-07`).**
+  `src/ablation.py` + `research_ablation.py` build one identical bar panel,
+  derive a causal target schedule per variant, and run V0/V1/V2 through the same
+  `replay_portfolio` with **one shared `CostModel` instance**. V3 is recorded as
+  `unavailable` until the Wave 3-5 signal stack exists and is never imputed.
+  Every variant must share the window and symbol set; a paired comparison
+  resamples the same seeded non-overlapping 5-day date blocks (10,000 resamples);
+  `trade_count >= MIN_TRADES_FOR_CLAIM` (100) is required before any
+  significance claim. Reports land under `artifacts/ablation/<run>/` and
+  `latest/` (gitignored). Ablation v1 (`2263305` + Wave 2 implementation,
+  window `2024-01-01`..`2025-12-31`, 523 sessions, 15 symbols, deterministic
+  synthetic fixture, run `20261027-114700`): V0 **+4.68 bps** over 416 trades
+  (CI [-135.88, 149.77]), V1 **+120.32 bps** over 144 (CI [28.47, 138.84]), V2
+  **+732.64 bps** over 669 trading round trips (CI [252.34, 1,208.21]); paired
+  V1-V0 **+115.64 bps** (CI [20.60, 279.42], P(positive) 0.9869) and V2-V1
+  **+612.32 bps** (CI [87.09, 1,190.12], P(positive) 0.9887), both significant;
+  V3 unavailable. Retired-behavior attribution after costs:
+  `active_pivot_inverse_etf` **-131.30 bps** (40 trades), `crypto_spot_churn`
+  **-6.71 bps** (256), `ungated_duration` **-27.48 bps** (24). Each V2
+  `SweepPlan` is applied to the SGOV target and executed by the replay (450
+  SGOV fills, 416 FIFO closes); carry **$6,431.68** is FIFO+mark reconciled
+  (`reconciliation_gap_usd ~ 0`, $547.39 sweep costs) and excluded from every
+  alpha number (`$17,688.88 total = $11,257.20 trading + $6,431.68 carry`).
+  Tests: `tests/test_ablation.py`.
+- **Wave 2 — read-only deployment gate (`SPEC-W2-09`, `FBOT-07`).**
+  `ops/deploy_gate.py --report <path>` is read-only and has no bypass flag. It
+  blocks a deploy unless the report exists and is valid JSON, `evidence_valid`
+  is true with non-zero costs, `window_consistent` and `symbols_consistent` are
+  true, the recorded `git_commit` is HEAD or an ancestor of the deployed HEAD,
+  the symbol set is non-empty (and matches `--expected-symbols` when supplied),
+  V0/V1/V2 each have `trade_count >= 100`, and `V1_vs_V0` / `V2_vs_V1` are
+  available, non-negative with a paired CI lower bound `>= 0`. Every present
+  shared-cost-model marker (`cost_model_shared`,
+  `cost_model_shared_across_variants`, `cost_model_shared_instance`; top-level
+  or under `consistency`) must be literally true, so a contradictory report is
+  blocked and an instance-only true is accepted. Targeting V3 additionally
+  requires V3 to be available. Exit codes: `0` allowed, `1` blocked (each
+  reason printed), `2` invalid invocation or `--force`. Break-glass decisions
+  belong in `OPERATIONS.md`, not in CI. Tests: `tests/test_deploy_gate.py`.
+- **Wave 2 — research deliverables `RD-02` and `RD-03` (`SPEC-W2-10`, `SPEC-W2-11`).**
+  `artifacts/research/RD-02-venue-costs.md` (machine-readable
+  `research/rd02_cost_table.json`, reproduced by
+  `.venv/bin/python -m research.rd02_analysis --print-markdown`) compares venue
+  all-in costs at $5/$100/$5,000: Alpaca crypto spot **69.15 bps** at $100 and
+  **79.62 bps** at $5,000 vs Alpaca equities **24.32 bps** vs Hyperliquid perps
+  **8.00 bps** (lower bound; live book unverified). Hyperliquid funding is
+  converted once from the venue's **0.01 % per 8 h = 1 bp/8 h = 0.125 bps/hour =
+  3.0 bps/day = 10.95 % simple APR**, so the 11.0 bps funding-arb round trip
+  breaks even in **3.67 days** (the earlier 1.25 bps/hour / 30 bps/day /
+  11.6 % APR / 0.37-day reading was a 10x error). Polymarket taker costs are
+  **545.54 bps** (geopolitics) / **808.69 bps** (fee-bearing) at $100, with the
+  full spread derived from captured bid/ask against the midpoint
+  (`(ask - bid) / mid * 1e4`, the `src/edge.py` convention).
+  `artifacts/research/RD-03-verdicts.md` (machine-readable
+  `research/rd03_verdicts_fixture.json`, reproduced by
+  `.venv/bin/python -m research.rd03_analysis`) reports the KEEP/DISCARD verdict
+  quality and the Gardener sizing analysis: the verdict is a stale-position
+  judge (81% DISCARD, 12% fabricated by `pair-rotate`, cache last-write-wins).
+  Costs are subtracted from decision-aligned performance for both KEEP and
+  DISCARD, and the KEEP-vs-DISCARD comparison is a shared-date paired bootstrap:
+  the DISCARD point estimate is +46.3 bps at h=1 (95 % CI [-13.1, 118.1], which
+  includes zero; the retired `-net` formula credited cost and overstated it at
+  +65.9 bps), it flips to -23.9 bps on journal-recovered records and collapses to
+  +5.6 bps excluding decaying inverse ETPs; `P(KEEP>DISCARD) = 0.30`. All labels
+  are `not_significant` (max n=34), and Gardener sizing added +$199.91 net
+  (pooled +$1.80/event; dominant `new_buy` mode t=0.47, CI [-$8.00,
+  +$12.87]) while its inverse-vol multiplier parked TLT/LQD/HYG at
+  $4,742-$5,000 per position and produced -$279.40 to -$436.94 of bond drawdown.
 
 ### Changed
 - **Ops units installed on the live host (2026-10-26)** — no longer repo-only.
@@ -312,8 +431,129 @@ releases start being cut. Until then each entry maps to a push to `master`.
   hard rules: never wrap `workflow_agent` in `codemode`, a `STOPPED at the step
   limit` run is not a completed task, and orphaned edits from a
   cancelled/timed-out call stay unreviewed until a task closes them.
+- **Wave 2 — the research cost model is now the one shared truth (`SPEC-W2-07`).**
+  `src/replay.py::CostModel` carries the full stack (`spread_bps` charged once,
+  `commission_bps` plus per-symbol overrides, `slippage_bps`, `venue_fee_bps`,
+  `borrow_bps_per_day` only when a holding period is declared,
+  `ai_cost_per_decision_usd` charged once per **decision** and allocated across
+  its fills) and exposes `total_cost_bps(...)`. Every report records
+  `cost_inputs`; an all-zero model requires the explicit
+  `CostModel.zero_costs(allow_zero_costs=True)` construction and stamps the
+  report `evidence_valid=False`; `research_replay.py` refuses a zero-cost run
+  without `--allow-zero-costs`. Live (`src/edge.py`) and research import the
+  same `all_in_round_trip_cost_bps` implementation.
+- **Wave 2 — `backtest.py` is demoted to a smoke surface.** Its dual-horizon
+  run now delegates to `replay_portfolio()`; the same-bar fill path and
+  `_ZeroSlippageModel` are retired. A same-bar result is printed with an
+  explicit invalidity notice instead of implying research validity.
+
+### Removed
+- **Wave 2 — the Active Pivot default inverse-ETF auto-buy (`SPEC-W2-01`, `FBOT-03(a)`).**
+  A BUY signal meeting weak daily sentiment (`< SENTIMENT_MIN_SCORE`, 5.0) now
+  places **no order at all**: no target, no hedge, no PnL row. The decline is
+  machine-readable (`declined_weak_sentiment`), and the old pivot helper is
+  reachable only as `_apply_macro_hedge_overlay()` behind
+  `MACRO_HEDGE_OVERLAY_ENABLED=true` **and** a confirmed `RISK_OFF_CONFIRMED`
+  macro state **and** a correlation `<= HEDGE_MAX_CORR` **and** a passing
+  all-in net-edge hurdle. `process_symbol` no longer references the pivot
+  helper. The retired behavior measures **-131.30 bps** net expectancy per
+  trade over 40 trades in the causal replay. Tests:
+  `tests/test_pivot_guards.py`, `tests/test_execution_hybrid.py`.
+- **Wave 2 — 1-hour Alpaca spot crypto market-order churn (`SPEC-W2-02`, `FBOT-03(b)`).**
+  `CRYPTO_SPOT_EXECUTION_ENABLED` defaults to **false**
+  (`FINANCEBOT_CRYPTO_SPOT_ENABLED`, strictly parsed; an unknown value raises at
+  startup). The legacy loop skips a symbol containing `/` (or in
+  `CRYPTO_SYMBOLS`, case/alias-normalized) with `crypto_spot_disabled`, prints
+  one startup banner, and leaves **sells** allowed so an existing position is
+  never trapped. Re-enabling prints a loud research/forensics-only warning.
+  Crypto *data* ingestion is unchanged. The retired churn measures **-6.71 bps**
+  net expectancy over 256 trades. Tests: `tests/test_crypto_guard.py`.
+- **Wave 2 — same-bar close fills in `backtest.py` (`SPEC-W2-06`, `SPEC-W2-07`, `FBOT-07`).**
+  The `_ZeroSlippageModel` helper and the same-bar dual-horizon replay path are
+  retired from every research path: a decision stamped at `t` may only execute
+  at the first bar strictly after `t`, at that bar's open. `backtest.py` remains
+  only as a legacy smoke/regression surface and delegates its dual-horizon run
+  to `replay_portfolio()`; its same-bar numbers are labelled invalid evidence.
+  Tests: `tests/test_backtest.py`, `tests/test_replay.py`.
 
 ### Fixed
+- **Wave 2 reviewer gap `SPEC-W2-08` — V2 counted `plan_sweep` calls but never
+  applied or executed them, and carry was a coarse idle-cash estimate.**
+  `build_production_targets` now tracks a simulated SGOV sleeve and applies
+  every `SweepPlan` (buy adds whole shares, sell removes them, hold carries the
+  existing weight) to V2's SGOV target. The replay therefore produces genuine
+  SGOV fills (450 fills, 236 buys / 214 sells, 416 FIFO closes), and
+  `_carry_for_variant` derives carry from those fills (FIFO, commissions/venue
+  fees included) plus the final SGOV mark instead of guessing one entry/exit.
+  The sub-book identity `cash_in - cash_out + final mark == FIFO + mark` is
+  asserted (`reconciliation_gap_usd ~ 0`), `compute_carry_vs_trading_pnl` splits
+  total PnL into trading and carry, and SGOV fills are removed from FIFO trading
+  round trips, expectancy/hit-rate/profit-factor, trading fills and trading
+  turnover. `net_sharpe`/`cagr` are computed on the marked equity curve with the
+  replayed SGOV carry PnL path subtracted (ex-carry), with
+  `net_sharpe_total_including_carry` / `cagr_total_including_carry` reported
+  alongside; carry is therefore excluded from both alpha and risk-adjusted
+  trading return. Regression:
+  `tests/test_ablation.py::test_v2_executes_sgov_sweep_in_targets_and_blotter_and_reconciles_carry`
+  (target SGOV weights vary, blotter has SGOV buys+sells, carry reconciles and
+  is excluded from `net_expectancy_bps`/`per_symbol`/turnover).
+- **Wave 2 reviewer gap `SPEC-W2-09` — the deploy gate ignored
+  `cost_model_shared_instance` and could pass a contradictory report.**
+  `ops/deploy_gate.py` now inspects all three aliases (`cost_model_shared`,
+  `cost_model_shared_across_variants`, `cost_model_shared_instance`) at the top
+  level and inside `consistency`. At least one must be present and every present
+  marker must be literally `True`; `cost_model_shared=True` plus
+  `cost_model_shared_instance=False` is rejected, and an instance-only `True`
+  is accepted. Regression:
+  `test_cost_model_shared_instance_false_blocks_even_when_alias_true`,
+  `test_cost_model_shared_instance_only_true_is_accepted`.
+- **Wave 2 reviewer gap `SPEC-W2-10` — Polymarket spreads divided by the ask
+  instead of the midpoint.** The captured quotes now use the shared
+  `src/edge.py:404-405` convention `(ask - bid) / ((ask + bid) / 2) * 1e4`:
+  geopolitics bid 0.18 / ask 0.19 -> **540.540541 bps** (was 526.316) and
+  fee-bearing bid 0.379 / ask 0.391 -> **311.688312 bps** (was 306.905).
+  `research/rd02_analysis.py::midpoint_spread_bps` is the single derivation,
+  `quote_spread_mismatches` is part of `recompute_mismatches` (so the CLI and
+  tests reject any row whose stored spread disagrees with its raw quote), and all
+  dependent per-size costs, USD costs, break-evens and report prose were
+  regenerated (geopolitics **545.54 bps** at $5/$100; fee-bearing **808.69
+  bps**). Regression:
+  `tests/test_research_rd02.py::test_raw_captured_quote_to_spread_bps_matches_midpoint_formula`.
+- **Wave 2 reviewer gap `SPEC-W2-10` — Hyperliquid funding was converted 10x too
+  large.** The venue quotes `0.01 % per 8 h`, i.e. `1 bp/8 h = 0.125 bps/hour =
+  3.0 bps/day = 10.95 % simple APR`; the table/report had recorded
+  `1.25 bps/hour`, `30 bps/day`, `11.6 % APR` (which annualises to 109.5 %) and a
+  `0.37`-day break-even. `research/rd02_analysis.py::funding_conversion` is now
+  the single derivation, `recompute_mismatches` rejects any stored funding field
+  that disagrees with it, the FK/spot-hedge `11.0 bps` round trip breaks even in
+  `11.0 / 3.0 = 3.67 days`, and
+  `tests/test_research_rd02.py::test_funding_hourly_daily_apr_and_breakeven_consistency`
+  proves the hourly → daily → APR → break-even chain.
+- **Wave 2 reviewer gap `SPEC-W2-11` — DISCARD verdicts were credited with
+  trading costs, and KEEP vs DISCARD used an independent bootstrap.**
+  `VerdictOutcome.aligned_net` is now `aligned_excess - cost_bps/1e4` for both
+  decisions, so a DISCARD with `-1 %` raw excess and `8 bps` cost scores
+  `+100 - 8 = +92 bps` (never `+108 bps`).
+  `paired_bootstrap_keep_vs_discard` resamples shared non-overlapping 5-date
+  blocks with replacement and carries both verdict sides together; the RD-03
+  artifact was regenerated (DISCARD h=1: `+46.3 bps`, CI `[-13.1, 118.1]`,
+  paired `P(KEEP>DISCARD) = 0.30`, spread `-31.0 bps`). Tests:
+  `test_discard_aligned_net_subtracts_cost`,
+  `test_paired_bootstrap_resamples_shared_dates`.
+- **Wave 2 reviewer gap `SPEC-W2-12` — docs/vault evidence was stale.** README,
+  CHANGELOG, OPERATIONS, the vault Findings and the Vision mirror now quote the
+  `20261027-114700` production-parity ablation
+  (V0 `+4.68` / V1 `+120.32` / V2 `+732.64` bps; paired `+115.64` / `+612.32`
+  bps; retired attribution `-131.30` / `-6.71` / `-27.48` bps), the corrected
+  RD-02 funding/midpoint-spread math and the corrected RD-03 numbers. `Overview.md` marks replay
+  fidelity and legacy bleed `CLOSED (Wave 2)` with module anchors, and
+  `Handoff.md` now names Wave 3 as the next task. `cmp -s` verifies the Vision
+  mirror is byte-identical. The last README references that still labelled the
+  **current** hedge-selection path "Active Pivot" (the `src/sentiment.py` module
+  row, the `INVERSE_SAFE_LIST` note, the closed-market deferral bullet and the
+  test-coverage bullet) now name the Macro Hedge Overlay, per `SPEC-W2-12`
+  step 1 ("remove Active Pivot prose"); only the V0 baseline row, the
+  retirement section and the explicit "retired" note keep the old name.
 - **`SPEC-W1-10` final re-audit finding — a recovered `equity_anchor` now
   survives the tick AFTER the recovery (was: one-tick recovery, then silent
   window loss).** `TacticalExecutor.rolling_pnl_status()` consulted
@@ -543,6 +783,14 @@ releases start being cut. Until then each entry maps to a push to `master`.
   documented as a trade ratio, not a portfolio Sharpe.
 
 ### Notes
+- **Wave 2 evidence status:** the latest ablation report (`20261027-114700`) is
+  a deterministic synthetic fixture, not live venue data. V0/V1/V2 clear the
+  100-round-trip floor; V3 is explicitly `unavailable`. SGOV carry is excluded
+  from every alpha number. The forward-paper window (>=100 fills over 6-8 weeks)
+  is not complete, so Wave 2 proves the measurement machinery and the removal of
+  known bleed -- **not profitability**. The named `SPEC-W2-10`/`-11`/`-12`
+  reviewer gaps are fixed; the full reviewer re-score for
+  `SPEC-W2-01`..`SPEC-W2-12` and any deploy decision remain open.
 - **No known open defects in this release.** The two issues reported on
   2026-10-26 are fixed and verified, not deferred: the alert unit's `%s`
   systemd-specifier expansion (`printf "%%s\n"`, reinstalled + re-drilled,

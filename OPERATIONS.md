@@ -34,23 +34,65 @@ test suite were re-verified 2026-10-26 — see §3, §4b and §5b.
 | `/root/financeBot` | **Development copy** (git repo, agent workspace) | Edit here, run tests here, commit/push here |
 | `/opt/financebot` | **Live deployment** (owned by `financebot`, run by systemd) | **Deploy target only — never edit or commit here.** It carries a stale `.git` copy; ignore it |
 
-Editing `/root` alone changes nothing in production. Deploy explicitly:
+Editing `/root` alone changes nothing in production. Deploy explicitly.
+
+### Mandatory Wave 2 deployment gate (`SPEC-W2-09`, `FBOT-07`)
+
+A deploy is **blocked** until a valid paired-ablation artifact exists. The
+gate is read-only and has no bypass flag. Run all four steps in order:
 
 ```bash
-# From /root/financeBot after tests pass and the commit is pushed:
+# 1. Full suite must be green.
+.venv/bin/python -m pytest -q
+
+# 2. The paired ablation must be regenerated from the candidate tree.
+.venv/bin/python research_ablation.py --variants V0,V1,V2 \
+  --window 2024-01-01:2025-12-31
+
+# 3. The gate must pass on the saved report.
+.venv/bin/python ops/deploy_gate.py --report artifacts/ablation/latest/report.json
+
+# 4. Only after step 3 exits 0 may the tree be synced.
 rsync -a --exclude '.venv' --exclude 'models/' \
   --exclude 'active_universe.json' --exclude 'daily_sentiment.json' \
-  --exclude '*.csv' --exclude '__pycache__' \
+  --exclude '*.csv' --exclude '__pycache__' --exclude 'artifacts/' \
   /root/financeBot/ /opt/financebot/
 chown -R financebot:financebot /opt/financebot
 systemctl restart financebot
 journalctl -u financebot -n 15 --output=cat
 ```
 
+Exit codes from `ops/deploy_gate.py`: `0` allowed, `1` blocked (each reason
+printed), `2` invalid invocation or a forbidden `--force`. A blocked gate means
+"do not deploy", not "deploy anyway and watch". Break-glass decisions require
+an explicit owner decision recorded in §7; there is no CI bypass.
+
+**Recorded ablation evidence (run `20261027-114700`, production-parity
+harness).** Window `2024-01-01`..`2025-12-31`, 523 sessions, 15 symbols,
+deterministic synthetic fixture, one shared `CostModel`: V0 **+4.68 bps** net
+expectancy over 416 trades (CI [-135.88, 149.77]), V1 **+120.32 bps** over 144
+(CI [28.47, 138.84]), V2 **+732.64 bps** over 669 trading round trips
+(CI [252.34, 1,208.21]); paired V1-V0 **+115.64 bps** (CI [20.60, 279.42],
+P(positive) 0.9869) and V2-V1 **+612.32 bps** (CI [87.09, 1,190.12],
+P(positive) 0.9887), both significant; V3 `unavailable`. Retired-behavior
+attribution after costs: `active_pivot_inverse_etf` **-131.30 bps** (40 trades),
+`crypto_spot_churn` **-6.71 bps** (256), `ungated_duration` **-27.48 bps** (24).
+V2's SGOV sweep is now actually executed by the replay (450 SGOV fills, 416 FIFO
+closes); carry **$6,431.68** is FIFO+mark reconciled from those fills
+(`reconciliation_gap_usd ~ 0`, $547.39 of sweep costs) and excluded from every
+alpha number, while total PnL is reported as
+`$17,688.88 total = $11,257.20 trading + $6,431.68 carry`. The deploy gate also
+requires every present shared-cost-model marker -- `cost_model_shared`,
+`cost_model_shared_across_variants`, `cost_model_shared_instance`, top-level or
+under `consistency` -- to be literally `true`; a contradictory marker blocks.
+Regenerate the report from the candidate tree in step 2; these numbers are the
+current gate input, not a profitability claim.
+
 Verify the restart log shows:
 `[risk] Evidence gate …` / `OVERRIDE ACTIVE` (if growth_live), `slots follow
 universe -> max_open_positions=N`, `[startup] risk profile=… active_targets=N`,
-then `[telemetry]` lines.
+then `[telemetry]` lines. A Wave 2 build additionally logs the crypto-spot
+disabled banner and the SGOV sweep status.
 
 ---
 
@@ -1176,6 +1218,50 @@ Rules for the closure batch:
 4. `docs`-only commits from the opencode session (`f0a5b6d`, this file) are
    separate by design; leave them alone.
 
+### Wave 2 posture flags and operational notes (2026-10-27)
+
+The Wave 2 code adds three default-on/off switches and a treasury sweep. The
+values below are the **code defaults**, not yet installed in
+`/etc/financebot.env`; a deploy must decide them explicitly:
+
+| Flag | Code default | Live env value | Effect |
+|---|---|---|---|
+| `FINANCEBOT_CRYPTO_SPOT_ENABLED` | `false` | not set | Legacy 1-hour crypto market orders are skipped; crypto *data* is still ingested. Sells are always allowed. |
+| `FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED` | `false` | not set | Inverse-ETF overlay stays locked unless explicitly armed. |
+| `FINANCEBOT_RATE_GUARD_ENABLED` | `true` | not set | `TLT/IEF/LQD/HYG` are gated on the FRED rate/credit regime; stale/missing series fail closed. |
+| `FINANCEBOT_SWEEP_ENABLED` | `true` | not set | Idle settled cash sweeps into `SGOV` during XNYS hours only. Carry is booked as `carry_pnl`, never alpha. |
+
+Operational notes:
+
+- **The live tree still runs the pre-Wave-1 build** (§5b). Wave 2 changes only
+  take effect after the four-step deploy gate above passes and the tree is
+  synced. Do not flip a Wave 2 flag in `/etc/financebot.env` without a recorded
+  decision in §7.
+- **`SGOV` sweep and buffers.** The sweep keeps `max($100, 5% of equity)` as an
+  operating buffer, respects open-order notional plus a pending fee reserve,
+  never spends unsettled cash, and only runs during XNYS hours. A sweep fill is
+  a **carry** event: it appears in `carry_pnl` / `carry_fill_count`, not in
+  trading fills or promotion evidence. If `SGOV` is missing from the active
+  universe or its quote is stale/wide, the planner returns `hold` and submits
+  nothing.
+- **Rate-guard staleness.** If the FRED feed freezes for more than 72 hours,
+  every guarded bond symbol is blocked with `guard_reason="rate_guard:stale"`.
+  That is intentional: a frozen feed is not a forecast. Re-run the feed or
+  accept the block; do not override the guard to "get the bonds trading".
+- **Ablation evidence is gitignored.** `artifacts/ablation/` is generated and
+  never committed; the committed evidence is the reproducible command plus the
+  `artifacts/research/*.md` deliverables. A deploy gate needs the generated
+  report present on the deploying host, so regenerate it as part of step 2.
+- **The Wave 2 reviewer re-score and the deploy decision are still open.** The
+  named gaps for `SPEC-W2-08` (applied/executed SGOV sweep with FIFO carry
+  reconciliation), `SPEC-W2-09` (every shared-cost-model marker must be true),
+  `SPEC-W2-10` (midpoint spread derivation + regenerated RD-02 costs),
+  `SPEC-W2-11` (DISCARD cost alignment + shared-date paired bootstrap) and
+  `SPEC-W2-12` (docs/vault sync) are fixed, and the suite is 1315 passed. Docs,
+  code and tests being complete does not authorize a deploy: the reviewer must
+  re-score every `SPEC-W2-01`..`SPEC-W2-12` PASS/FAIL with `file:line` or
+  test-id evidence, and the owner must record a deploy decision.
+
 ---
 
 ## 6. Incident log (read before restarting anything)
@@ -1256,14 +1342,25 @@ Rules for the closure batch:
 5. **Size rollback** — audit verdict: `growth_live` + override exceeds the
    demonstrated edge. Recommended posture: `soak` ($5) or `small_live` ($1k)
    until expectancy is re-earned.
-6. **Verdict-quality experiment** (do this before any strategy rewrite):
-   compute forward returns of strategist KEEP vs DISCARD symbols from the
-   42 cached verdicts. Positive spread ⇒ the LLM layer has signal; zero ⇒ the
-   strategist is noise. The pi WIP replay tooling (`src/replay.py`,
-   `research_replay.py`) may already supply the harness — check first.
+6. **Verdict-quality experiment** — ✅ **Completed (`SPEC-W2-11`, 2026-10-27):**
+   `artifacts/research/RD-03-verdicts.md` measures the 42 cached verdicts. The
+   DISCARD h=1 point estimate is **+46.3 bps** (95 % CI **[-13.1, 118.1]**, which
+   includes zero; paired `P(KEEP>DISCARD) = 0.30`, spread **-31.0 bps**); it flips
+   to **-23.9 bps** on the journal-recovered sample and collapses to **+5.6 bps**
+   once decaying inverse ETPs are excluded. Every label is `not_significant`
+   (max n = 34 < 100) and `confidence` is uncalibrated. Verdict: retire the
+   RSS-fed consult + `pair-rotate` fake verdict and rebuild on Wave 3-5, not a
+   threshold tweak. Reproduce: `.venv/bin/python -m research.rd03_analysis`.
 7. **Sizing-notebook analysis** — 500+ `sizing_log.csv` rows: did
    conviction/vol sizing beat flat $5k, risk-adjusted? (May piggyback on the
-   WIP `tests/test_portfolio_sharpe.py` work.)
+   WIP `tests/test_portfolio_sharpe.py` work.) **Partially answered
+   (`SPEC-W2-11`, 2026-10-27):** RD-03 §8 measures 111 resizable events against
+   the no-resize counterfactual — sizing added **+$199.91** net at h=1 (pooled
+   +$1.80/event, `not_significant`), the trims cost **-$652.15** at h=20, and the
+   inverse-vol multiplier parked `TLT`/`LQD`/`HYG` at **$4,742-$5,000** per
+   position and produced **-$279.40 to -$436.94** of bond drawdown. The flat-$5k
+   risk-adjusted comparison remains open; the recommendation is a
+   correlation/factor-aware aggregate risk budget (Wave 5 / `FBOT-06`).
 8. **PSQH name-collision fix** — designed and live-verified (use the exact
    quoted fund name from Alpaca's asset `name` in the news query; bare tickers
    collide, e.g. PSQ vs PSQ Holdings). Not built yet.

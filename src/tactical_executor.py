@@ -26,29 +26,56 @@ Live model-role contract (SPEC-W1-07):
     feature snapshot, needs no artifact, and is therefore never silently
     required (or silently ignored) by the executor.
 
-Entry gates (SPEC-W1-08 + SPEC-W1-10). An entry -- ANY order that raises
-absolute exposure, which includes opening/adding to a LONG **and** opening/
-adding to a SHORT (plus every side flip) -- is refused unless ALL of these hold:
+Entry gates (SPEC-W1-08 + SPEC-W1-10 + SPEC-W2-03). An entry -- ANY order that
+raises absolute exposure, which includes opening/adding to a LONG **and**
+opening/adding to a SHORT (plus every side flip) -- is refused unless ALL of
+these hold:
 
-  1. ``horizon_days`` is a real ``int`` >= 1 (never guess a horizon),
-  2. the allocation ``as_of`` is within ``config.ALLOCATION_STALE_SECONDS``,
-  3. the DIRECTIONAL ``expected_edge_bps`` -- ``expected_return * 1e4`` for a
+  1. the target is not rate-guard blocked (``guard_reason`` empty) AND, for a
+     symbol in ``config.RATE_GUARD_SYMBOLS``, a fresh PIT re-evaluation at
+     ``now`` does not block it (a stale matrix can never re-enter duration or
+     credit; missing macro data fails closed),
+  2. ``horizon_days`` is a real ``int`` >= 1 (never guess a horizon),
+  3. the allocation ``as_of`` is within ``config.ALLOCATION_STALE_SECONDS``,
+  4. the DIRECTIONAL ``expected_edge_bps`` -- ``expected_return * 1e4`` for a
      long increase, negated for a short increase (a short profits when the
      price falls) -- is finite and clears
-     ``max(MIN_TRADE_EDGE_BPS * horizon_days, ESTIMATED_ROUND_TRIP_COST_BPS)``,
-  4. the open-order count AND the rolling 24h PnL are both KNOWN (unknown
+     ``max(MIN_TRADE_EDGE_BPS * horizon_days, ESTIMATED_ROUND_TRIP_COST_BPS)``
+     AND the ALL-IN net-edge hurdle of ``src/edge.py`` (SPEC-W2-04): the
+     directional edge must exceed the per-symbol round-trip cost built from the
+     live quote (spread), commission, volatility-scaled slippage, venue fee and
+     ``TRADE_SAFETY_MARGIN_BPS``. A missing quote is priced at the WORST
+     acceptable spread (``MAX_SPREAD_BPS``), never at zero, and the exact
+     ``EdgeBreakdown`` is printed and stored per decision (I5),
+  5. the open-order count AND the rolling 24h PnL are both KNOWN (unknown
      telemetry can never look healthy -- ``-1`` / ``None`` fail closed),
-  5. the order price is at most ``MAX_DATA_STALENESS_SECONDS`` old, and its
+  6. the order price is at most ``MAX_DATA_STALENESS_SECONDS`` old, and its
      source (``intraday_close`` vs ``daily_close``) is reported.
 
+Order shape (SPEC-W2-04 I2): every ENTRY intent is a LIMIT order with a finite
+``limit_price`` shaped inside the live quote (passive when urgency is below
+``URGENCY_MARKETABLE_THRESHOLD`` or the spread is wider than
+``MARKETABLE_MAX_SPREAD_BPS``, otherwise a marketable limit that never crosses
+the far touch). Only reductions/exits may be ``market`` orders, because a
+de-risking order must never fail to fill because the book moved.
+
 Pure REDUCTIONS toward zero (covering a short, trimming a long, a full exit) are
-never gated by 1-4: de-risking is always worth the trip. Both edge numbers are
+never gated by 1-5: de-risking is always worth the trip. Both edge numbers are
 printed on every evaluation of the hurdle so the entry test is auditable (I6),
 and the price/age used for an order is recorded in telemetry (I4). A price whose
 age is UNKNOWN is treated as stale (never as freshly 0s old), and a missing
 quote spread falls back to the bar range instead of pretending a zero spread.
 An equity-curve sample cap never truncates the chain of samples around the 24h
 anchor, and a breaker trip is persisted before the process exits (SPEC-W1-14).
+
+Treasury sweep (SPEC-W2-05): ``run_once`` runs the settled-cash ``SGOV`` sweep
+EXACTLY ONCE, after every strategy symbol, with the notional of this pass's BUY
+orders reserved (``src/treasury_sweep.py::execute_sweep_after_entries``). The
+sweep is treasury rotation, never alpha: it uses settled cash only, a whole-share
+LIMIT order, the buffer/position-cap envelope, and it holds (no order) when
+settled cash or the live quote is unavailable. A held treasury position is
+excluded from the strategy processing universe so the strategy never sells it
+back on the next pass.
 """
 
 from __future__ import annotations
@@ -57,16 +84,29 @@ import json
 import math
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import pandas as pd
 
 import config
+from src.edge import (
+    EdgeBreakdown,
+    SymbolCostModel,
+    cap_quantity_by_participation,
+    evaluate_net_edge,
+)
+from src.execution import is_crypto_asset
 from src.guardrails import RiskState
 from src.model_io import ModelArtifactError
+from src.rate_guard import (
+    evaluate_rate_guard,
+    guard_reason_for_symbol,
+    is_rate_guard_symbol,
+)
 from src.strategist import AllocationMatrix
+from src.treasury_sweep import SweepOrderIntent, SweepPlan, execute_sweep_after_entries
 
 TacticalAction = Literal["buy", "sell", "hold"]
 OrderStyle = Literal["market", "limit", "notional"]
@@ -85,6 +125,26 @@ _REQUIRED_LIVE_MODEL_ROLES = REQUIRED_LIVE_MODEL_ROLES
 DETERMINISTIC_ROLE_CONTRACT: dict[str, str] = {
     "regime": "deterministic: src/strategist.py _classify_regime(features); no artifact",
 }
+
+
+def _symbol_key(symbol: object) -> str:
+    """Normalized comparison key for a symbol (case/slash insensitive)."""
+    return str(symbol or "").strip().upper().replace("/", "")
+
+
+def _treasury_symbol_key() -> str | None:
+    """The treasury (``SGOV``) sweep symbol while the sweep is enabled.
+
+    A held treasury position is managed by the sweep planner, never by the
+    strategy: leaving it in the processing universe would make the very next
+    pass submit a target-weight sell toward zero and churn the T-bill position
+    the sweep just bought. When the sweep is disabled the symbol is left to
+    normal strategy handling so an operator can still unwind it.
+    """
+    if not bool(getattr(config, "SWEEP_ENABLED", False)):
+        return None
+    key = _symbol_key(getattr(config, "SWEEP_SYMBOL", None))
+    return key or None
 
 
 @dataclass(frozen=True)
@@ -111,6 +171,15 @@ class OrderIntent:
     reduce_only: bool
     target_weight_after: float
     reason: str
+    # True when the limit must REST inside the book (never cross). The broker
+    # maps it to a native post-only flag where the venue has one and otherwise
+    # relies on the passive limit price (src/broker.py).
+    post_only: bool = False
+    # Decision-time audit trail (SPEC-W2-04 / SPEC-W2-06): when the order was
+    # decided and the quote it was decided against. The portfolio manager
+    # records both on the fill so slippage truth and causal ordering survive.
+    decision_time: datetime | None = None
+    reference_price: float | None = None
 
 
 def _sigmoid(x: float) -> float:
@@ -270,6 +339,102 @@ def compute_tactical_signal(
     )
 
 
+def _feature_float(features: object, name: str) -> float | None:
+    """Read a finite float from a feature row/Series (NaN/None/text -> None)."""
+    try:
+        raw = features.get(name, None)  # type: ignore[union-attr]
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def quote_for_edge(
+    features: object, last_price: float | None
+) -> tuple[float | None, float | None, str]:
+    """Resolve ``(bid, ask, source)`` for the net-edge hurdle.
+
+    Order of preference:
+
+    1. explicit ``bid``/``ask`` columns from the venue (both must be positive
+       and uncrossed) -> ``source='quote'``;
+    2. ``last_price`` + the REPORTED ``spread_bps`` -> ``source='spread_bps'``;
+    3. otherwise the quote is UNKNOWN -> ``(None, None, 'missing_quote')``.
+
+    There is deliberately NO "worst acceptable spread" fallback: inventing a
+    bid/ask around ``last_price`` with ``MAX_SPREAD_BPS`` made an untradeable
+    (halted/stale/no-quote) venue look like an executable book, so a large
+    expected return could pass the hurdle with no quote at all (SPEC-W2-04 I3).
+    Unknown quotes now propagate as missing and :func:`evaluate_net_edge` fails
+    closed with ``missing_quote``.
+
+    Returns ``(None, None, source)`` when the quote is unusable.
+    """
+    bid = _feature_float(features, "bid")
+    ask = _feature_float(features, "ask")
+    if (
+        bid is not None
+        and ask is not None
+        and bid > 0.0
+        and ask > 0.0
+        and ask >= bid
+    ):
+        return bid, ask, "quote"
+
+    spread_missing = (_feature_float(features, "spread_bps_missing") or 0.0) >= 0.5
+    spread_bps = _feature_float(features, "spread_bps")
+    if spread_missing or spread_bps is None or spread_bps < 0.0:
+        return None, None, "missing_quote"
+
+    price = _finite_price(last_price)
+    if price is None:
+        return None, None, "missing_quote"
+    half = spread_bps / 2.0 / 10_000.0
+    return price * (1.0 - half), price * (1.0 + half), "spread_bps"
+
+
+def _finite_price(value: object) -> float | None:
+    """Positive finite price, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if math.isfinite(price) and price > 0.0 else None
+
+
+def _entry_limit_price(
+    *,
+    side: Literal["buy", "sell"],
+    signal: TacticalSignal,
+    edge: EdgeBreakdown | None,
+    latest_price: float,
+) -> float:
+    """Finite limit price for an ENTRY (I2: never a market order).
+
+    Preference: an explicit signal limit (e.g. a passive crypto quote) -> the
+    net-edge breakdown's quote-shaped limit -> a passive offset off the last
+    price. The last fallback can only fire when the book is unknown, and the
+    entry gate will already have refused such a decision.
+    """
+    signal_limit = _finite_price(signal.limit_price)
+    if signal_limit is not None:
+        return signal_limit
+    if edge is not None:
+        shaped = edge.limit_price_buy if side == "buy" else edge.limit_price_sell
+        shaped = _finite_price(shaped)
+        if shaped is not None:
+            return shaped
+    offset = float(config.PASSIVE_OFFSET_BPS) / 10_000.0
+    return float(latest_price) * (1.0 - offset if side == "buy" else 1.0 + offset)
+
+
 def convert_weight_delta_to_order_intent(
     *,
     symbol: str,
@@ -277,11 +442,22 @@ def convert_weight_delta_to_order_intent(
     snapshot: object,
     latest_price: float,
     signal: TacticalSignal,
+    edge: EdgeBreakdown | None = None,
+    bar_volume: float | None = None,
 ) -> OrderIntent | None:
-    """Convert a desired weight change into a hard-capped order intent."""
+    """Convert a desired weight change into a hard-capped order intent.
+
+    Entries are always LIMIT orders with a finite ``limit_price``
+    (SPEC-W2-04 I2); reductions/exits are ``market`` because a de-risking order
+    must not fail to fill. Quantity is capped twice: by the hard per-order
+    notional guardrail (``MAX_POSITION_SIZE``) and -- when the bar volume is
+    known -- by ``MAX_PARTICIPATION_PCT`` of that volume, so a model can never
+    ask for more size than the market can absorb.
+    """
     from src.guardrails import clamp_position_size
 
-    if latest_price is None or latest_price <= 0 or math.isnan(latest_price):
+    price = _finite_price(latest_price)
+    if price is None:
         return None
     equity = float(getattr(snapshot, "equity", 0.0))
     if equity <= 0:
@@ -291,25 +467,43 @@ def convert_weight_delta_to_order_intent(
     # MANDATORY: re-apply the hard per-order notional cap. Strategist weights are
     # model logic and may never override MAX_POSITION_SIZE.
     capped_notional = min(desired_notional, config.MAX_POSITION_SIZE)
-    quantity = clamp_position_size(capped_notional, latest_price)
+    quantity = clamp_position_size(capped_notional, price)
+    # MANDATORY: never demand more than the market's declared participation cap.
+    quantity = cap_quantity_by_participation(quantity, bar_volume)
     if quantity <= 0:
         return None
 
     side: Literal["buy", "sell"] = "buy" if delta_weight > 0 else "sell"
     current_weight = snapshot.weight(symbol)
     sign = 1.0 if delta_weight > 0 else -1.0
-    target_weight_after = current_weight + sign * capped_notional / equity
+    target_weight_after = current_weight + sign * min(quantity * price, config.MAX_POSITION_SIZE) / equity
     reduce_only = abs(target_weight_after) < abs(current_weight)
+
+    if reduce_only:
+        order_style: OrderStyle = "market"
+        limit_price: float | None = None
+    else:
+        order_style = "limit"
+        limit_price = _entry_limit_price(
+            side=side, signal=signal, edge=edge, latest_price=price
+        )
 
     return OrderIntent(
         symbol=symbol,
         side=side,
         quantity=quantity,
-        order_style=signal.limit_price and "limit" or "market",
-        limit_price=signal.limit_price,
+        order_style=order_style,
+        limit_price=limit_price,
         reduce_only=reduce_only,
         target_weight_after=target_weight_after,
         reason=f"{signal.reason} | delta_w={delta_weight:.4f}",
+        post_only=(
+            order_style == "limit"
+            and signal.limit_price is None
+            and edge is not None
+            and bool(edge.reasons)
+            and edge.reasons[0] == "passive_limit"
+        ),
     )
 
 
@@ -369,6 +563,7 @@ class TacticalExecutor:
         allocation_refresh_interval: timedelta | None = None,
         model_registry: object | None = None,
         equity_curve_path: str | None = None,
+        cost_model: SymbolCostModel | None = None,
     ) -> None:
         self.strategist = strategist
         # SECURITY/SAFETY: verify the live model-role contract FIRST -- before
@@ -407,11 +602,40 @@ class TacticalExecutor:
         self._last_open_order_count: int = -1
         self._last_rolling_pnl_missing: bool = True
         self._last_rolling_window_complete: bool = False
+        # SPEC-W2-04: the per-symbol cost model behind the all-in net-edge
+        # hurdle. Defaults come from config (single source of truth), with the
+        # crypto venue fee applied per instrument. An injected model lets a
+        # research harness price a different venue without touching the gate.
+        self._cost_model = cost_model or SymbolCostModel(
+            commission_bps=config.EQUITY_COMMISSION_BPS,
+            slippage_min_bps=config.SLIPPAGE_MIN_BPS,
+            k_atr=config.SLIPPAGE_ATR_COEFF,
+            safety_margin_bps=config.TRADE_SAFETY_MARGIN_BPS,
+            venue_fee_bps=config.DEFAULT_VENUE_FEE_BPS,
+            ai_cost_per_decision_usd=config.AI_COST_PER_DECISION_USD,
+            per_symbol_commission_bps={
+                symbol: config.CRYPTO_COMMISSION_BPS
+                for symbol in config.CRYPTO_SYMBOLS
+            },
+        )
+        if not isinstance(self._cost_model, SymbolCostModel):
+            raise TypeError("cost_model must be a SymbolCostModel instance.")
+        # symbol -> the last EdgeBreakdown evaluated for that symbol (I5: the
+        # hurdle is auditable, not just a printed line).
+        self._last_edge_breakdown: dict[str, EdgeBreakdown] = {}
+        # SPEC-W2-05: the last post-entry-pass SGOV sweep plan (hold reasons
+        # included), so operations/tests can audit the treasury decision.
+        self._last_sweep_plan: SweepPlan | None = None
         # Latched True once any broker risk telemetry read failed/degraded.
         self.degraded: bool = False
         # Rolling-window telemetry: the anchor actually used by the last
         # ``rolling_pnl_status`` call (None when the window is unknown).
         self.last_rolling_anchor_ts: datetime | None = None
+        # SPEC-W2-02 I2: the dual engine is a separate startup path from
+        # ``src.execution.run()``, so it must state the crypto spot posture too.
+        # ``log_crypto_execution_posture`` is once-per-process, so constructing
+        # several executors (tests, research harnesses) cannot spam the log.
+        config.log_crypto_execution_posture()
 
     # -- live model-role contract (SPEC-W1-07 D3) ---------------------------
 
@@ -423,6 +647,30 @@ class TacticalExecutor:
     @model_registry.setter
     def model_registry(self, value: object | None) -> None:
         self._model_registry = value
+
+    @property
+    def cost_model(self) -> SymbolCostModel:
+        """The per-symbol cost model behind the all-in net-edge hurdle."""
+        return self._cost_model
+
+    def last_edge_breakdown(self, symbol: str) -> EdgeBreakdown | None:
+        """The last ``EdgeBreakdown`` evaluated for ``symbol`` (SPEC-W2-04 I5).
+
+        Exposed so telemetry/reporting can recompute a decision's hurdle exactly
+        instead of re-deriving it from prose; ``None`` means no entry decision has
+        been evaluated for that symbol yet.
+        """
+        return self._last_edge_breakdown.get(str(symbol))
+
+    @property
+    def last_sweep_plan(self) -> SweepPlan | None:
+        """The last post-entry-pass ``SGOV`` sweep plan (SPEC-W2-05).
+
+        ``None`` means no sweep was evaluated yet (or the executor skipped it
+        because risk telemetry was degraded). A ``hold`` plan carries the exact
+        machine-readable reason no treasury order was placed.
+        """
+        return self._last_sweep_plan
 
     def _verify_live_model_roles(
         self,
@@ -473,8 +721,15 @@ class TacticalExecutor:
             self.run_once(now=now)
             time.sleep(self.loop_interval_seconds)
 
-    def run_once(self, *, now: datetime) -> list[OrderIntent]:
-        """One full execution pass. Returns the order intents that were submitted."""
+    def run_once(self, *, now: datetime) -> list[OrderIntent | SweepOrderIntent]:
+        """One full execution pass. Returns the order intents that were submitted.
+
+        Ordering is part of the contract (SPEC-W2-05): every strategy entry/
+        exit is processed first, then the settled-cash ``SGOV`` treasury sweep
+        runs exactly once with this pass's risk-increasing order notional
+        reserved, so the sweep can never starve an entry submitted alongside it.
+        A submitted sweep intent is appended to the returned list LAST.
+        """
         pm = self.portfolio_manager
         pm.poll_and_apply_fills()
         reconciliation = pm.reconcile_with_broker()
@@ -513,7 +768,82 @@ class TacticalExecutor:
             except Exception as exc:  # noqa: BLE001 -- one symbol must not kill loop
                 print(f"[executor] error processing {symbol}: {exc}")
                 continue
+
+        # SPEC-W2-05: treasury rotation runs AFTER the entry pass. The sweep is
+        # handed the notional of every buy submitted in this pass, so cash an
+        # entry still needs is reserved (and the portfolio manager's settled-cash
+        # gate is a second line of defence for commitments from earlier passes).
+        sweep_intent = self._sweep_idle_cash(now=now, snapshot=snapshot, entries=submitted)
+        if sweep_intent is not None:
+            submitted.append(sweep_intent)
         return submitted
+
+    def _sweep_idle_cash(
+        self,
+        *,
+        now: datetime,
+        snapshot: object,
+        entries: list[OrderIntent],
+    ) -> SweepOrderIntent | None:
+        """Plan + submit the ``SGOV`` sweep after the entry pass (SPEC-W2-05).
+
+        ``open_order_notional`` is the sum of ``quantity * limit_price`` for every
+        BUY submitted in this pass. A buy whose notional cannot be quantified
+        makes the reserve UNKNOWN (``None``) instead of guessing: the planner
+        then holds, because under-reserving could spend cash a pending entry
+        still needs. Buys are reserved regardless of ``reduce_only`` -- covering
+        a short consumes cash exactly like opening a long.
+
+        Commitments from EARLIER passes are not visible in ``entries``; they are
+        enforced by ``PortfolioManager.submit_order_intent`` (the settled-cash
+        gate subtracts its durable ``pending_buy_notional`` map before every
+        BUY), so a duplicate sweep buy is refused even if this plan proposes one.
+
+        Missing settled cash (``PortfolioManager``/broker doubles without
+        ``get_withdrawable_cash``) or a missing ``SGOV`` quote is a no-op: the
+        shared adapter returns a ``hold`` plan, so no existing unit-test double
+        changes behavior.
+        """
+        # Per-pass telemetry: the property never reports a stale plan from an
+        # earlier pass after a skipped/degraded evaluation.
+        self._last_sweep_plan = None
+        if self.degraded:
+            # A degraded broker/risk telemetry pass opens no new treasury exposure.
+            print("[executor] sweep skipped: risk telemetry degraded")
+            return None
+
+        reserve: float | None = 0.0
+        for intent in entries:
+            if str(getattr(intent, "side", "")).strip().lower() != "buy":
+                continue
+            quantity = self._finite_float(getattr(intent, "quantity", None))
+            limit_price = self._finite_float(getattr(intent, "limit_price", None))
+            if (
+                quantity is None
+                or quantity <= 0.0
+                or limit_price is None
+                or limit_price <= 0.0
+            ):
+                # An unquantifiable cash commitment must not be swept around.
+                reserve = None
+                break
+            reserve += quantity * limit_price
+
+        execution = execute_sweep_after_entries(
+            broker=self.broker,
+            now=now,
+            submit=self.portfolio_manager.submit_order_intent,
+            equity=getattr(snapshot, "equity", None),
+            positions=getattr(snapshot, "positions", None),
+            open_order_notional=reserve,
+            # The dual engine does not fetch a broker clock per pass; the planner
+            # evaluates the XNYS session from ``now`` and fails closed outside it.
+            market_open=None,
+        )
+        self._last_sweep_plan = execution.plan
+        if execution.submitted and execution.intent is not None:
+            return execution.intent
+        return None
 
     def build_risk_metrics(self, snapshot, reconciliation, *, now: datetime):
         """Assemble live RiskMetrics from portfolio + dependency telemetry.
@@ -1248,12 +1578,21 @@ class TacticalExecutor:
         return self._allocation
 
     def build_processing_universe(self, allocation: AllocationMatrix | None) -> set[str]:
-        """Build the complete execution universe (prevents orphaned hedges)."""
+        """Build the complete execution universe (prevents orphaned hedges).
+
+        The treasury sweep symbol is excluded while ``config.SWEEP_ENABLED`` is
+        true: a held ``SGOV`` position is owned by the sweep planner, and routing
+        it through ``process_symbol`` (target weight ``None`` -> 0) would sell it
+        on the next pass and churn the treasury position.
+        """
         symbols: set[str] = set(config.CORE_UNIVERSE) | set(config.HEDGE_UNIVERSE)
         if allocation is not None:
             symbols |= allocation.symbols()
         symbols |= self.portfolio_manager.current_position_symbols()
         symbols |= self.portfolio_manager.internal_fifo_symbols()
+        treasury = _treasury_symbol_key()
+        if treasury is not None:
+            symbols = {symbol for symbol in symbols if _symbol_key(symbol) != treasury}
         return symbols
 
     def process_symbol(
@@ -1266,16 +1605,20 @@ class TacticalExecutor:
     ) -> OrderIntent | None:
         """Process one symbol toward its allocation target inside risk rules.
 
-        Entry gating order (see the module docstring): horizon -> allocation
-        freshness -> horizon-scaled edge hurdle -> known risk telemetry -> price
-        freshness. Every refusal prints an explicit ``[executor] skip ...``
-        reason; passing the edge hurdle always prints BOTH numbers (I6).
+        Entry gating order (see the module docstring): rate guard -> horizon ->
+        allocation freshness -> all-in net-edge hurdle (quote + cost model) ->
+        known risk telemetry -> price freshness. Every refusal prints an
+        explicit ``[executor] skip ...`` reason; passing the edge hurdle always
+        prints BOTH the directional edge and the required edge (I6) plus the
+        full ``EdgeBreakdown`` (I5).
 
-        Reductions/exits skip gates 1-4 entirely (``increases_exposure`` is only
-        true when the target raises ABSOLUTE exposure -- opening/adding to a long
-        or a short, or flipping sides -- so covering a short or trimming a long
-        is treated as the reduction it is). They still need a fresh price: an
-        order is never priced off a stale close (I4).
+        The intraday snapshot is loaded FIRST because the net-edge hurdle needs
+        the live quote. Reductions/exits skip the edge gate entirely
+        (``increases_exposure`` is only true when the target raises ABSOLUTE
+        exposure -- opening/adding to a long or a short, or flipping sides -- so
+        covering a short or trimming a long is treated as the reduction it is).
+        They still need a fresh price: an order is never priced off a stale close
+        (I4).
         """
         target = allocation.get(symbol) if allocation is not None else None
         if target is None:
@@ -1299,14 +1642,6 @@ class TacticalExecutor:
             abs(target_weight) > abs(current_weight) + _EPS
             or current_weight * target_weight < -_EPS
         )
-        if increases_exposure and not self._entry_gates_pass(
-            symbol=symbol,
-            target=target,
-            allocation=allocation,
-            now=now,
-            desired_delta_weight=desired_delta_weight,
-        ):
-            return None
 
         intraday = self.feature_store.build_intraday_snapshot(
             symbols=[symbol],
@@ -1352,6 +1687,19 @@ class TacticalExecutor:
         else:
             urgency = signal.urgency
 
+        if increases_exposure and not self._entry_gates_pass(
+            symbol=symbol,
+            target=target,
+            allocation=allocation,
+            now=now,
+            desired_delta_weight=desired_delta_weight,
+            features=features,
+            last_price=latest_price,
+            price_age_seconds=price_age,
+            urgency=urgency,
+        ):
+            return None
+
         allowed_delta = self.apply_risk_state_rules(
             desired_delta_weight=desired_delta_weight,
             current_weight=current_weight,
@@ -1382,9 +1730,44 @@ class TacticalExecutor:
             snapshot=snapshot,
             latest_price=latest_price,
             signal=signal,
+            edge=self._last_edge_breakdown.get(symbol) if increases_exposure else None,
+            # The intraday snapshot exposes the latest bar's volume (when the
+            # venue reports it) so the participation cap is a real liquidity
+            # constraint, not a notional-only guess.
+            bar_volume=_feature_float(features, "bar_volume"),
         )
         if intent is None:
             return None
+
+        # SPEC-W2-04 I2: EVERY entry is a limit order with a finite price. This
+        # is the last line of defence -- if the shape is ever wrong we refuse the
+        # order instead of letting the broker fall back to a market order.
+        if increases_exposure:
+            limit_price = _finite_price(intent.limit_price)
+            if intent.order_style != "limit" or limit_price is None:
+                print(
+                    f"[executor] skip entry {symbol}: non-limit order shape "
+                    f"(order_style={intent.order_style}, "
+                    f"limit_price={intent.limit_price!r}); a market entry is "
+                    "retired (SPEC-W2-04 I2)"
+                )
+                return None
+            # SPEC-W2-02 / FBOT-03b: crypto entries are limits too (the retired
+            # 1-hour spot loop paid the dominant part of its edge to market-order
+            # churn), and they additionally passed the net-edge hurdle above.
+            if is_crypto_asset(symbol) and intent.post_only is False:
+                print(
+                    f"[executor] crypto entry {symbol}: limit order at "
+                    f"{limit_price:.6g} (market-order churn retired, FBOT-03b)"
+                )
+
+        # Attach the decision context so the portfolio manager can record
+        # decision_time / reference_price on the eventual fill (SPEC-W2-04).
+        intent = replace(
+            intent,
+            decision_time=self._to_utc(now),
+            reference_price=float(latest_price),
+        )
 
         if not self.risk_machine.is_order_allowed(
             state=getattr(risk_decision, "state", RiskState.NORMAL),
@@ -1410,8 +1793,12 @@ class TacticalExecutor:
         allocation: AllocationMatrix | None,
         now: datetime,
         desired_delta_weight: float = 0.0,
+        features: object | None = None,
+        last_price: float | None = None,
+        price_age_seconds: float | None = 0.0,
+        urgency: float = 0.0,
     ) -> bool:
-        """Horizon + allocation-freshness + edge-hurdle + telemetry gate.
+        """Rate-guard + horizon + allocation-freshness + net-edge + telemetry.
 
         Returns False (and prints the exact refusal reason) for any missing,
         invalid or stale input: an entry must be justified, never assumed.
@@ -1421,7 +1808,43 @@ class TacticalExecutor:
         profits when the price falls, so its expected return is negated before
         being compared to the hurdle. Without that, a model that expects a loss
         could justify opening a short with a *negative* edge.
+
+        The effective hurdle is the STRICTER of
+
+        * ``max(MIN_TRADE_EDGE_BPS * horizon_days, ESTIMATED_ROUND_TRIP_COST_BPS)``
+          (the SPEC-W1-08 contract, preserved), and
+        * the all-in round-trip cost of ``src/edge.py`` for this symbol and this
+          live quote (spread + commission + slippage + venue fee + safety margin).
+
+        The quote comes from :func:`quote_for_edge`: explicit ``bid``/``ask``
+        first, then ``last_price`` + a reported ``spread_bps``. When the venue
+        reports no usable quote the book is UNKNOWN, and the entry is refused
+        (``missing_quote``) rather than priced off a synthesized maximum spread.
         """
+        if features is None:
+            features = {}
+        if last_price is None:
+            last_price = 0.0
+        # SPEC-W2-03 / FBOT-03(c): a row the strategist's rate guard blocked is
+        # refused immediately -- before any horizon/edge/telemetry work -- so a
+        # stale or hostile macro state can never be re-entered from an old
+        # allocation (I1/I2).
+        guard_reason = (
+            getattr(target, "guard_reason", None) if target is not None else None
+        )
+        if guard_reason:
+            print(f"[executor] skip entry {symbol}: {guard_reason}")
+            return False
+
+        # Entry-time re-check: the allocation may predate a macro shock. For a
+        # guarded instrument, re-evaluate the PIT rate state at the order clock.
+        rate_guard_reason = self._rate_guard_entry_block_reason(
+            symbol=symbol, now=now
+        )
+        if rate_guard_reason is not None:
+            print(f"[executor] skip entry {symbol}: {rate_guard_reason}")
+            return False
+
         horizon = getattr(target, "horizon_days", None) if target is not None else None
         if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
             print(f"[executor] skip entry {symbol}: missing/invalid horizon_days")
@@ -1454,8 +1877,50 @@ class TacticalExecutor:
             expected_edge_bps = direction * _expected_edge_bps(raw_expected, horizon)
         except (TypeError, ValueError):
             expected_edge_bps = float("nan")
-        required_edge_bps = _edge_hurdle_bps(horizon)
-        if not math.isfinite(expected_edge_bps) or expected_edge_bps < required_edge_bps:
+
+        # SPEC-W2-04: rebuild the hurdle from the live quote and the per-symbol
+        # cost model. The breakdown is stored keyed by symbol so the order
+        # shaping and any later analysis can reuse the exact same numbers (I5).
+        bid, ask, quote_source = quote_for_edge(features, last_price)
+        breakdown = evaluate_net_edge(
+            expected_return=raw_expected,
+            horizon_days=horizon,
+            reference_price=float(last_price),
+            bid=bid,
+            ask=ask,
+            atr_bps=_feature_float(features, "atr_bps"),
+            urgency=urgency,
+            symbol=symbol,
+            costs=self._cost_model,
+            quote_age_seconds=price_age_seconds,
+            direction=direction,
+        )
+        self._last_edge_breakdown[symbol] = breakdown
+        self._last_price_telemetry.setdefault(symbol, {})["quote_source"] = quote_source
+
+        required_edge_bps = max(
+            _edge_hurdle_bps(horizon),
+            float(breakdown.all_in_cost_bps),
+        )
+        reasons_text = ",".join(breakdown.reasons)
+        print(
+            f"[executor] edge breakdown {symbol}: quote_source={quote_source} "
+            f"half_spread_bps={breakdown.half_spread_bps:.2f} "
+            f"commission_rt_bps={breakdown.commission_bps_round_trip:.2f} "
+            f"slippage_rt_bps={breakdown.slippage_bps_round_trip:.2f} "
+            f"safety_margin_bps={breakdown.safety_margin_bps:.2f} "
+            f"all_in_cost_bps={breakdown.all_in_cost_bps:.2f} "
+            f"net_edge_bps={breakdown.net_edge_bps:.2f} "
+            f"order_style={breakdown.order_style} "
+            f"limit_price_buy={breakdown.limit_price_buy} "
+            f"limit_price_sell={breakdown.limit_price_sell} "
+            f"reasons={reasons_text}"
+        )
+        if (
+            not breakdown.allowed
+            or not math.isfinite(expected_edge_bps)
+            or expected_edge_bps < required_edge_bps
+        ):
             print(
                 f"[executor] skip entry {symbol}: edge gate "
                 f"expected_edge_bps={expected_edge_bps:.1f} "
@@ -1484,6 +1949,33 @@ class TacticalExecutor:
             print(f"[executor] skip entry {symbol}: rolling 24h window incomplete")
             return False
         return True
+
+    def _rate_guard_entry_block_reason(
+        self, *, symbol: str, now: datetime
+    ) -> str | None:
+        """Entry-time PIT rate-guard re-check for a guarded symbol.
+
+        Returns the block reason (``rate_guard:stale`` or
+        ``rate_guard:<regime>``) when the instrument must not be entered, else
+        ``None``. Symbols outside ``config.RATE_GUARD_SYMBOLS`` and the disabled
+        flag short-circuit without touching the store.
+
+        Any evaluation failure fails CLOSED (stale): when the macro state is
+        unknowable, duration/credit entries are the positions we must not add.
+        """
+        if not bool(getattr(config, "RATE_GUARD_ENABLED", False)):
+            return None
+        if not is_rate_guard_symbol(symbol):
+            return None
+        try:
+            state = evaluate_rate_guard(self.feature_store, as_of=now, now=now)
+        except Exception as exc:  # noqa: BLE001 -- fail closed, never crash
+            print(
+                f"[executor] rate guard evaluation failed for {symbol}: {exc}; "
+                "failing closed to rate_guard:stale"
+            )
+            return "rate_guard:stale"
+        return guard_reason_for_symbol(state, symbol)
 
     # -- order price resolution + freshness (SPEC-W1-08 I4) ------------------
 

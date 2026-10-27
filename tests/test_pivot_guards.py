@@ -1,7 +1,16 @@
-"""Pivot guards: closed-market hedge deferral + non-fractionable sizing."""
+"""Hedge-overlay guards: closed-market deferral + non-fractionable sizing.
+
+SPEC-W2-01 retired the unconditional Active Pivot: weak sentiment is a veto.
+The hedge mechanics below (correlation selection, closed-market deferral,
+tier-aware fractionability) still exist, but only under the explicit macro
+overlay (``MACRO_HEDGE_OVERLAY_ENABLED`` + confirmed RISK_OFF + net edge). These
+tests therefore ENABLE the overlay and supply a confirmed macro state; the
+default-path decline behavior is covered in ``tests/test_execution_hybrid.py``.
+"""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import numpy as np
@@ -91,14 +100,56 @@ def _bars_from_returns(returns: np.ndarray, *, start: float, freq: str = "1D") -
     )
 
 
-def _ctx(market_open: bool, sentiment: dict, active: tuple[str, ...]) -> execution._Pass:
+def _ctx(
+    market_open: bool,
+    sentiment: dict,
+    active: tuple[str, ...],
+    macro_state: dict | None = None,
+) -> execution._Pass:
     return execution._Pass(
         policy=_policy(),
         snapshot=_snap(),
         market_open=market_open,
         sentiment=sentiment,
         active_target_keys={execution._norm_key(s) for s in active},
+        macro_state=macro_state,
     )
+
+
+def _enable_overlay(monkeypatch) -> None:
+    """Opt into the macro-breakdown overlay (disabled by default, SPEC-W2-01)."""
+    monkeypatch.setattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", True)
+
+
+def _enable_crypto_spot(monkeypatch) -> None:
+    """Re-arm the retired crypto spot path (FBOT-03b) for mechanics coverage.
+
+    These tests use BTC/USD + ETH/USD targets to exercise hedge MECHANICS
+    (correlation selection, closed-market deferral, fractionability). With the
+    default-off crypto posture the hardened loop refuses crypto entries before
+    any hedge logic, so the mechanics can only be reached with the flag on.
+    """
+    monkeypatch.setattr(config, "CRYPTO_SPOT_EXECUTION_ENABLED", True)
+
+
+def _risk_off(edge_bps: float = 60.0) -> dict:
+    """Confirmed, FRESH RISK_OFF state with a real quote and a passing edge.
+
+    60 bps expected vs the 11 bps all-in cost of a 2 bps quote => net +49 bps.
+    The overlay now requires a fresh ``as_of`` (``stale`` false) and real
+    bid/ask evidence, so a fixture without them would (correctly) hold.
+    """
+    return {
+        "state": "RISK_OFF_CONFIRMED",
+        "risk_off_confirmed": True,
+        "as_of": datetime.now(timezone.utc),
+        "stale": False,
+        "expected_edge_bps": edge_bps,
+        "bid": 99.99,
+        "ask": 100.01,
+        "quote_age_seconds": 0.0,
+        "horizon_days": 1,
+    }
 
 
 def _snap():
@@ -130,26 +181,41 @@ def _policy(**kw):
     return RiskPolicy(**data)
 
 
-# --- closed-market hedge deferral -------------------------------------------
+# --- closed-market hedge deferral (overlay-gated) ---------------------------
 
 
 def test_pivot_to_equity_hedge_deferred_when_market_closed(monkeypatch) -> None:
+    _enable_overlay(monkeypatch)
+    _enable_crypto_spot(monkeypatch)
     universe = _correlation_universe("BTC/USD")
     monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
     broker = Broker()
-    ctx = _ctx(market_open=False, sentiment={"BTC": {"score": 1.0}}, active=("BTC/USD",))
+    ctx = _ctx(
+        market_open=False,
+        sentiment={"BTC": {"score": 1.0}},
+        active=("BTC/USD",),
+        macro_state=_risk_off(),
+    )
 
     execution.process_symbol_hardened("BTC/USD", Model(0.99), broker, ctx)
 
     assert broker.orders == []  # deferred, not queued at a stale price
     assert ctx.telemetry.skipped.get("hedge_market_closed") == 1
+    assert ctx.telemetry.skipped.get("declined_weak_sentiment") == 1
 
 
 def test_pivot_proceeds_when_hedge_market_open(monkeypatch) -> None:
+    _enable_overlay(monkeypatch)
+    _enable_crypto_spot(monkeypatch)
     universe = _correlation_universe("BTC/USD")
     monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
     broker = Broker()
-    ctx = _ctx(market_open=True, sentiment={"BTC": {"score": 1.0}}, active=("BTC/USD",))
+    ctx = _ctx(
+        market_open=True,
+        sentiment={"BTC": {"score": 1.0}},
+        active=("BTC/USD",),
+        macro_state=_risk_off(),
+    )
 
     execution.process_symbol_hardened("BTC/USD", Model(0.99), broker, ctx)
 
@@ -157,6 +223,81 @@ def test_pivot_proceeds_when_hedge_market_open(monkeypatch) -> None:
     symbol, qty, side = broker.orders[0]
     assert symbol == "RWM" and side == "buy"
     assert qty > 0
+
+
+def test_hardened_pivot_not_called_without_confirmed_macro(monkeypatch) -> None:
+    """The hedge selector must not even be reached on an unconfirmed breakdown."""
+    calls: list[tuple] = []
+
+    def _spy(*args, **kwargs):
+        calls.append(args)
+        return execution.HedgeOverlayDecision(False, "spy")
+
+    _enable_overlay(monkeypatch)
+    monkeypatch.setattr(execution, "_hardened_pivot", _spy)
+    universe = _correlation_universe("AAPL")
+    monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
+    broker = Broker()
+    ctx = _ctx(
+        market_open=True,
+        sentiment={"AAPL": {"score": 1.0}},
+        active=("AAPL",),
+        # A stress REGIME without risk-off confirmation is not a hedge mandate.
+        macro_state={"state": "CREDIT_STRESS", "risk_off_confirmed": False},
+    )
+
+    execution.process_symbol_hardened("AAPL", Model(0.99), broker, ctx)
+
+    assert calls == []
+    assert broker.orders == []
+    assert ctx.telemetry.skipped.get("macro_not_risk_off") == 1
+    assert ctx.telemetry.skipped.get("declined_weak_sentiment") == 1
+
+
+def test_hardened_pivot_reached_once_preconditions_pass(monkeypatch) -> None:
+    """Positive control: confirmed risk-off + edge DOES reach the hedge selector."""
+    calls: list[tuple] = []
+
+    def _spy(*args, **kwargs):
+        calls.append(args)
+        return execution.HedgeOverlayDecision(True, "ok", hedge="PSQ", submitted=True)
+
+    _enable_overlay(monkeypatch)
+    monkeypatch.setattr(execution, "_hardened_pivot", _spy)
+    universe = _correlation_universe("AAPL")
+    monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
+    broker = Broker()
+    ctx = _ctx(
+        market_open=True,
+        sentiment={"AAPL": {"score": 1.0}},
+        active=("AAPL",),
+        macro_state=_risk_off(),
+    )
+
+    execution.process_symbol_hardened("AAPL", Model(0.99), broker, ctx)
+
+    assert len(calls) == 1
+    assert ctx.telemetry.skipped.get("declined_weak_sentiment") is None
+
+
+def test_weak_sentiment_without_overlay_places_no_hedge(monkeypatch, capsys) -> None:
+    """Default path: weak sentiment is a VETO even with a hedge universe ready."""
+    monkeypatch.setattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", False)
+    universe = _correlation_universe("AAPL")
+    monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
+    broker = Broker()
+    ctx = _ctx(
+        market_open=True,
+        sentiment={"AAPL": {"score": 1.0}},
+        active=("AAPL",),
+        macro_state=_risk_off(),  # ignored unless the flag is on
+    )
+
+    execution.process_symbol_hardened("AAPL", Model(0.99), broker, ctx)
+
+    assert broker.orders == []
+    assert ctx.telemetry.skipped.get("declined_weak_sentiment") == 1
+    assert "declined_weak_sentiment" in capsys.readouterr().out
 
 
 # --- non-fractionable whole-share sizing -------------------------------------
@@ -228,6 +369,41 @@ def _snap_with_positions(positions) -> SimpleNamespace:
     )
 
 
+def test_legacy_pivot_helper_never_invoked(monkeypatch) -> None:
+    """Behavioural twin of the AST guard: the wrapper is dead code on the path."""
+
+    def _fail(*args, **kwargs):  # pragma: no cover - must never run
+        raise AssertionError("_pivot_to_hedge must not be called")
+
+    monkeypatch.setattr(execution, "_pivot_to_hedge", _fail)
+    universe = _correlation_universe("AAPL")
+    monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
+
+    class _FakeBroker:
+        orders: list[tuple] = []
+
+        def get_position_qty(self, symbol):
+            return 0.0
+
+        def get_open_positions(self):
+            return []
+
+        def submit_market_order(self, symbol, qty, side):  # pragma: no cover
+            self.orders.append((symbol, qty, side))
+            return True
+
+    class _FakeModel:
+        prob_up = 0.99
+
+        def predict_up_proba(self, features_row):
+            return self.prob_up
+
+    broker = _FakeBroker()
+    execution.process_symbol("AAPL", _FakeModel(), broker, {"AAPL": {"score": 1.0}})
+
+    assert broker.orders == []
+
+
 def test_pair_state_round_trip_and_corrupt_tolerance(tmp_path) -> None:
     path = str(tmp_path / "pairs.json")
     execution._save_hedge_pairs({"RWM": "BTC/USD"}, {"AAPL": "2026-08-27"}, {"BTC/USD"}, path)
@@ -242,10 +418,17 @@ def test_pair_state_round_trip_and_corrupt_tolerance(tmp_path) -> None:
 
 
 def test_pivot_success_records_pair(tmp_path, monkeypatch, mock_broker=None) -> None:
+    _enable_overlay(monkeypatch)
+    _enable_crypto_spot(monkeypatch)
     universe = _correlation_universe("BTC/USD")
     monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
     broker = Broker()
-    ctx = _ctx(market_open=True, sentiment={"BTC": {"score": 1.0}}, active=("BTC/USD",))
+    ctx = _ctx(
+        market_open=True,
+        sentiment={"BTC": {"score": 1.0}},
+        active=("BTC/USD",),
+        macro_state=_risk_off(),
+    )
     path = str(tmp_path / "hedge_pairs.json")
     monkeypatch.setattr(config, "HEDGE_PAIRS_PATH", path)
 
@@ -370,6 +553,8 @@ def test_rotation_damped_once_per_day(tmp_path, monkeypatch) -> None:
 
 
 def test_pivot_skips_non_fractionable_and_picks_runner_up(monkeypatch) -> None:
+    _enable_overlay(monkeypatch)
+    _enable_crypto_spot(monkeypatch)
     # SETH wins the raw correlation contest but is non-fractionable and one
     # share ($33) exceeds the $5 cap -> selection must fall to the runner-up.
     universe = _correlation_universe("ETH/USD")
@@ -384,7 +569,12 @@ def test_pivot_skips_non_fractionable_and_picks_runner_up(monkeypatch) -> None:
             return symbol != "SETH"  # only SETH is non-fractionable
 
     broker = FracBroker()
-    ctx = _ctx(market_open=True, sentiment={"ETH": {"score": 1.0}}, active=("ETH/USD",))
+    ctx = _ctx(
+        market_open=True,
+        sentiment={"ETH": {"score": 1.0}},
+        active=("ETH/USD",),
+        macro_state=_risk_off(),
+    )
 
     execution.process_symbol_hardened("ETH/USD", Model(0.99), broker, ctx)
 

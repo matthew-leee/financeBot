@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import backtest
 import config
@@ -83,12 +84,41 @@ def test_simulate_respects_historical_sentiment_gate() -> None:
 
     trades = backtest.simulate(bars, model, sentiment, "SPY", min_score=5.0)
 
-    assert list(trades.columns) == ["timestamp", "ticker", "side", "price", "size", "pnl"]
+    assert list(trades.columns) == backtest.SIMULATE_COLUMNS
 
-    # No buy may ever be logged on a blocked (score < 5) calendar day.
+    # No buy DECISION may ever be taken on a blocked (score < 5) calendar day.
     buys = trades[trades["side"] == "buy"]
-    for ts in pd.to_datetime(buys["timestamp"]):
+    assert not buys.empty
+    for ts in pd.to_datetime(buys["decision_time"]):
         assert ts.date() != pd.Timestamp("2026-01-02").date()
+
+    # SPEC-W2-06 I1: every fill is priced on the bar AFTER its decision bar.
+    assert (
+        pd.to_datetime(trades["timestamp"]) > pd.to_datetime(trades["decision_time"])
+    ).all()
+
+
+def test_simulate_never_fills_on_the_decision_bar() -> None:
+    bars = _bars_over_days(days=5, per_day=6)
+    sentiment = _sentiment_frame()
+    trades = backtest.simulate(bars, StubModel(), sentiment, "SPY", min_score=5.0)
+
+    assert not trades.empty
+    fills = pd.to_datetime(trades["timestamp"])
+    decisions = pd.to_datetime(trades["decision_time"])
+    assert (fills > decisions).all()
+    bar_list = list(bars.index)
+    # The FIRST (signal-driven) fill is the open of the bar right after the
+    # decision bar -- the legacy loop's next-bar contract.
+    first_decision, first_fill = decisions.iloc[0], fills.iloc[0]
+    assert first_fill == bar_list[bar_list.index(first_decision) + 1]
+    # Every fill (including a later rebalance) is priced at ITS OWN bar's open
+    # and strictly after its decision -- never at the decision bar's price.
+    for decision, fill, price in zip(decisions, fills, trades["price"]):
+        assert fill in bar_list
+        assert fill > decision
+        assert price == pytest.approx(round(float(bars.loc[fill, "open"]), 6))
+        assert price != pytest.approx(float(bars.loc[decision, "close"]))
 
 
 def test_simulate_crypto_symbol_uses_base_asset_sentiment() -> None:
@@ -166,3 +196,137 @@ def test_generate_handles_multiple_symbols(tmp_path) -> None:
         seed=3,
     )
     assert set(df["ticker"].unique()) == {"AAPL", "MSFT", "BTC", "ETH"}
+
+
+# ===========================================================================
+# SPEC-W2-06: run_dual_backtest delegates to the ONE causal replay engine
+# ===========================================================================
+
+
+class _StrategyRow:
+    def __init__(self, symbol: str, target_weight: float) -> None:
+        self.symbol = symbol
+        self.target_weight = target_weight
+
+
+class _Allocation:
+    def __init__(self, weights: dict[str, float]) -> None:
+        self.rows = {sym: _StrategyRow(sym, w) for sym, w in weights.items()}
+
+
+class _StaticStrategist:
+    """Deterministic daily allocation double (no model artifacts, no network)."""
+
+    def __init__(self, weights: dict[str, float]) -> None:
+        self._weights = weights
+        self.calls: list = []
+
+    def generate_allocation(self, *, as_of):
+        self.calls.append(as_of)
+        return _Allocation(self._weights)
+
+
+def _causal_panel() -> pd.DataFrame:
+    index = pd.date_range("2026-06-01 13:30", periods=3, freq="h", tz="UTC")
+    return pd.DataFrame(
+        {
+            "timestamp": list(index),
+            "symbol": ["AAA"] * 3,
+            "open": [100.0, 101.0, 102.0],
+            "close": [101.0, 102.0, 103.0],
+            "volume": [1_000.0] * 3,
+        }
+    )
+
+
+def test_run_dual_backtest_returns_causal_replay_result() -> None:
+    from src.replay import ReplayResult, assert_causal_fills
+
+    strategist = _StaticStrategist({"AAA": 1.0})
+    result = backtest.run_dual_backtest(
+        price_panel=_causal_panel(),
+        strategist=strategist,
+        initial_cash=10_000.0,
+        min_trade_notional=0.0,
+    )
+
+    assert isinstance(result, ReplayResult)
+    assert len(strategist.calls) == 1  # one decision for one trading day
+    assert not result.trades.empty
+    assert_causal_fills(result.trades)
+    trade = result.trades.iloc[0]
+    # The decision is stamped at its ACTUAL as_of (the day's first bar, 13:30)
+    # and executes at the next bar's OPEN (101.0) -- never at the decision bar
+    # and never through a backdated 1 ns stamp.
+    assert trade["decision_time"] == _causal_panel()["timestamp"].iloc[0]
+    assert trade["decision_time"] == strategist.calls[0]
+    assert trade["timestamp"] == _causal_panel()["timestamp"].iloc[1]
+    assert trade["reference_price"] == pytest.approx(101.0)
+    assert trade["timestamp"] > trade["decision_time"]
+    assert result.metrics["evidence_valid"] is True
+    assert result.diagnostics["cost_inputs"]["spread_bps"] > 0.0
+    assert "rate_guard_thresholds" in result.diagnostics
+
+
+def test_run_dual_backtest_charges_the_declared_cost_model() -> None:
+    from src.replay import CostModel
+
+    zero = backtest.run_dual_backtest(
+        price_panel=_causal_panel(),
+        strategist=_StaticStrategist({"AAA": 1.0}),
+        initial_cash=10_000.0,
+        min_trade_notional=0.0,
+        cost_model=CostModel.zero_costs(),
+    )
+    costed = backtest.run_dual_backtest(
+        price_panel=_causal_panel(),
+        strategist=_StaticStrategist({"AAA": 1.0}),
+        initial_cash=10_000.0,
+        min_trade_notional=0.0,
+        cost_model=CostModel(
+            spread_bps=20.0, commission_bps=5.0, slippage_bps=10.0
+        ),
+    )
+
+    assert zero.metrics["evidence_valid"] is False
+    assert costed.metrics["evidence_valid"] is True
+    assert costed.metrics["total_costs"] > zero.metrics["total_costs"]
+    assert costed.metrics["final_equity"] < zero.metrics["final_equity"]
+
+
+def test_run_dual_backtest_derives_a_causal_open_without_an_open_column() -> None:
+    """A close-only panel is still replayed causally.
+
+    The execution reference for a bar without an ``open`` is the PREVIOUS
+    close (knowable when the bar starts), never the filling bar's own close.
+    """
+    from src.replay import assert_causal_fills
+
+    panel = _causal_panel().drop(columns=["open"])
+    result = backtest.run_dual_backtest(
+        price_panel=panel,
+        strategist=_StaticStrategist({"AAA": 1.0}),
+        initial_cash=10_000.0,
+        min_trade_notional=0.0,
+    )
+
+    assert_causal_fills(result.trades)
+    trade = result.trades.iloc[0]
+    closes = _causal_panel().set_index("timestamp")["close"]
+    decision_close = float(closes.loc[trade["decision_time"]])
+    fill_close = float(closes.loc[trade["timestamp"]])
+    # Priced at the carried-forward previous close, not the fill bar's close.
+    assert trade["reference_price"] == pytest.approx(decision_close)
+    assert trade["reference_price"] != pytest.approx(fill_close)
+    assert trade["timestamp"] > trade["decision_time"]
+
+
+def test_run_dual_backtest_rejects_short_targets() -> None:
+    # The replay engine is long-only (documented): a short target is a hard
+    # error, never a silently-flattened position.
+    with pytest.raises(ValueError, match="negative weight"):
+        backtest.run_dual_backtest(
+            price_panel=_causal_panel(),
+            strategist=_StaticStrategist({"AAA": -0.5}),
+            initial_cash=10_000.0,
+        )

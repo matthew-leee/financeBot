@@ -733,6 +733,10 @@ def _mixed_daily_close_records(symbol: str = "AAPL", days: int = _MIXED_DAYS):
     event_time = last bar completion of the UTC date (20:00 UTC here) and
     revision_id = the date only (``'YYYY-MM-DD'``), i.e. no ``'T'``: that is the
     ONLY thing telling a daily close apart from an hourly bar.
+
+    Each day also carries a contemporaneous bid/ask record: a close is a PRICE,
+    not an executable quote, and the SPEC-W2-04 hurdle refuses an entry whose
+    book is unknown (``missing_quote``).
     """
     records = []
     for i in range(days):
@@ -749,6 +753,18 @@ def _mixed_daily_close_records(symbol: str = "AAPL", days: int = _MIXED_DAYS):
                 revision_id=day.date().isoformat(),
             )
         )
+        for field, value in (("bid", 99.99 + i), ("ask", 100.01 + i)):
+            records.append(
+                PointInTimeRecord(
+                    event_time=stamp,
+                    available_at=stamp,
+                    source="alpaca",
+                    entity_id=symbol,
+                    field=field,
+                    value=value,
+                    revision_id=f"quote-{day.isoformat()}",
+                )
+            )
     return records
 
 

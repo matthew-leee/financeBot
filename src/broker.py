@@ -35,6 +35,40 @@ import config
 # API error rate fed to the risk state machine. Small + bounded on purpose.
 _API_ERROR_WINDOW: int = 20
 
+# Account fields that expose cash still waiting to SETTLE (T+1 sale proceeds).
+# Nothing else can turn a raw ``cash`` balance into a provably settled one.
+_UNSETTLED_PROCEEDS_ATTRS: tuple[str, ...] = (
+    "unsettled_proceeds",
+    "unsettled_cash",
+    "cash_unsettled",
+)
+
+
+def _finite_float(value: object) -> "float | None":
+    """Best-effort finite float (NaN/inf/text/bool/None -> None)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _resolve_time_in_force(*, symbol: str, post_only: bool, tif: object):
+    """Map our intent to an Alpaca ``TimeInForce`` member.
+
+    Crypto trades 24/7, so a resting passive (post-only emulated) limit must be
+    ``GTC`` or it would expire before the book returns. Equities use ``DAY``:
+    Alpaca exposes no equity post-only flag, so a post-only equity intent rests
+    as a DAY limit whose price is already inside the spread (see
+    ``submit_order_intent``, which logs the emulation).
+    """
+    if "/" in str(symbol):
+        return tif.GTC  # type: ignore[attr-defined]
+    del post_only  # equity TIF does not change; kept for the explicit contract
+    return tif.DAY  # type: ignore[attr-defined]
+
 
 @dataclass(frozen=True)
 class BrokerRiskSnapshot:
@@ -156,34 +190,76 @@ class Broker:
 
     def get_withdrawable_cash(self) -> "float | None":
         """
-        Settled/spendable cash, or None when unknown (callers fail closed).
+        Provably SETTLED/spendable cash, or None when it cannot be proven.
 
-        Preference ladder, first available wins:
-          1. ``cash_withdrawable`` -- explicit withdrawable balance when the
-             account payload exposes it,
+        Preference ladder, first usable value wins:
+          1. ``cash_withdrawable`` -- explicit withdrawable balance,
           2. ``non_marginable_buying_power`` -- on cash accounts this reflects
              SETTLED funds only (T+1 settlement aware),
-          3. ``cash`` -- last resort, may include unsettled proceeds.
+          3. ``cash`` MINUS the account's unsettled proceeds -- accepted only
+             when the payload actually reports them (``unsettled_proceeds`` /
+             ``unsettled_cash`` / ``cash_unsettled``); a raw ``cash`` balance is
+             NOT assumed settled, because on a T+1 cash account it can include
+             sale proceeds that are not spendable yet (SPEC-W2-05 I2).
 
-        On a T+1 cash account this is THE number buys must respect; unsettled
-        sell proceeds are invisible here by construction.
+        A cash-only payload with no settlement proof returns None so callers
+        (the treasury sweep, the settled-funds gate) fail closed instead of
+        spending money the account does not yet have. On a T+1 cash account
+        this is THE number buys must respect.
         """
         self._throttle()
         try:
             acct = self._client.get_account()
             self._note(True, health=True)
-            for attr in ("cash_withdrawable", "non_marginable_buying_power", "cash"):
+
+            def _attribute(name: str):
                 try:
-                    raw = getattr(acct, attr, None)
-                except Exception:  # noqa: BLE001 -- odd payloads degrade to next attr
-                    continue
+                    return getattr(acct, name, None)
+                except Exception:  # noqa: BLE001 -- odd payload -> unusable field
+                    return None
+
+            for attr in ("cash_withdrawable", "non_marginable_buying_power"):
+                raw = _attribute(attr)
                 if raw is None:
                     continue
-                val = float(raw)
-                if math.isfinite(val):
-                    return val
-            print("[broker] get_withdrawable_cash: no usable cash attribute.")
-            return None
+                value = _finite_float(raw)
+                if value is not None:
+                    return value
+                # A present-but-unusable settled field must never silently
+                # degrade into the unsettled raw balance below.
+                print(
+                    f"[broker] get_withdrawable_cash: {attr}={raw!r} is not a "
+                    "finite number; settlement unproven."
+                )
+                return None
+
+            cash = _finite_float(_attribute("cash"))
+            if cash is None:
+                print("[broker] get_withdrawable_cash: no usable cash attribute.")
+                return None
+
+            unsettled_total = 0.0
+            settlement_proven = False
+            for attr in _UNSETTLED_PROCEEDS_ATTRS:
+                raw = _attribute(attr)
+                if raw is None:
+                    continue
+                unsettled = _finite_float(raw)
+                if unsettled is None or unsettled < 0.0:
+                    print(
+                        f"[broker] get_withdrawable_cash: {attr}={raw!r} is "
+                        "invalid; settlement unproven."
+                    )
+                    return None
+                unsettled_total += unsettled
+                settlement_proven = True
+            if not settlement_proven:
+                print(
+                    "[broker] get_withdrawable_cash: raw cash only and no "
+                    "unsettled-proceeds field; settlement unproven -> None."
+                )
+                return None
+            return max(0.0, cash - unsettled_total)
         except Exception as exc:  # noqa: BLE001
             self._note(False, health=True)
             print(f"[broker] get_withdrawable_cash failed: {exc}")
@@ -299,6 +375,61 @@ class Broker:
             print(f"[broker] get_last_price failed for {symbol}: {exc}")
             return None
 
+    def get_quote(self, symbol: str) -> "dict | None":
+        """Fresh, timestamped bid/ask quote, or None when no usable book.
+
+        A quote is the only input that can price a LIMIT order honestly: a last
+        TRADE has no bid/ask and may be arbitrarily old (SPEC-W2-05 I5). Returns
+        ``{"bid", "ask", "timestamp"}`` only when both legs are positive,
+        uncrossed and carry an aware timestamp; otherwise None so the caller
+        holds instead of resting an order at a stale price.
+        """
+        self._throttle()
+        is_crypto = "/" in symbol
+        try:
+            if is_crypto:
+                from alpaca.data.historical import CryptoHistoricalDataClient
+                from alpaca.data.requests import CryptoLatestQuoteRequest
+
+                client = CryptoHistoricalDataClient()
+                resp = client.get_crypto_latest_quote(
+                    CryptoLatestQuoteRequest(symbol_or_symbols=symbol)
+                )
+            else:
+                from alpaca.data.historical import StockHistoricalDataClient
+                from alpaca.data.requests import StockLatestQuoteRequest
+
+                client = StockHistoricalDataClient(
+                    api_key=self._key, secret_key=self._secret
+                )
+                resp = client.get_stock_latest_quote(
+                    StockLatestQuoteRequest(symbol_or_symbols=symbol)
+                )
+            quote = resp[symbol] if isinstance(resp, dict) else resp
+            bid = _finite_float(getattr(quote, "bid_price", None))
+            ask = _finite_float(getattr(quote, "ask_price", None))
+            timestamp = _parse_iso(getattr(quote, "timestamp", None))
+            if (
+                bid is None
+                or ask is None
+                or bid <= 0.0
+                or ask <= 0.0
+                or ask < bid
+                or timestamp is None
+            ):
+                self._note(False, health=False)
+                print(
+                    f"[broker] get_quote unusable for {symbol} "
+                    f"(bid={bid!r} ask={ask!r} timestamp={timestamp!r})."
+                )
+                return None
+            self._note(True, health=False)
+            return {"bid": bid, "ask": ask, "timestamp": timestamp}
+        except Exception as exc:  # noqa: BLE001
+            self._note(False, health=False)
+            print(f"[broker] get_quote failed for {symbol}: {exc}")
+            return None
+
     # -- fills ---------------------------------------------------------------
 
     def list_recent_fills(self, limit: int = 100) -> list:
@@ -396,18 +527,45 @@ class Broker:
 
         The intent quantity is already hard-capped to MAX_POSITION_SIZE upstream
         in the tactical executor (convert_weight_delta_to_order_intent). This
-        method just translates the intent into the correct Alpaca request and
+        method only translates the intent into the correct Alpaca request and
         tags it with the caller's client_order_id for reconciliation.
+
+        Order-shape contract (SPEC-W2-04): an intent that says ``limit`` MUST
+        carry a finite positive ``limit_price`` -- it is REFUSED otherwise. The
+        old code silently downgraded a price-less limit intent to a market order,
+        which is exactly the unbounded-cost behavior Wave 2 retires. Only an
+        explicit ``order_style='market'`` (reductions/exits) routes as a market
+        order; an unknown style is refused, never guessed.
         """
         symbol = getattr(intent, "symbol", None)
         side = str(getattr(intent, "side", "")).lower()
         qty = float(getattr(intent, "quantity", 0.0) or 0.0)
         order_style = str(getattr(intent, "order_style", "market") or "market").lower()
         limit_price = getattr(intent, "limit_price", None)
+        post_only = bool(getattr(intent, "post_only", False))
 
         if not symbol or qty <= 0 or side not in {"buy", "sell"}:
             print(f"[broker] Refusing invalid order intent for {symbol!r}.")
             return None
+        if order_style not in {"limit", "market"}:
+            print(
+                f"[broker] Refusing intent for {symbol}: unknown order_style="
+                f"{order_style!r} (only 'limit'/'market' are routable)."
+            )
+            return None
+        limit_value: float | None = None
+        if order_style == "limit":
+            try:
+                limit_value = float(limit_price)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                limit_value = None
+            if limit_value is None or not math.isfinite(limit_value) or limit_value <= 0.0:
+                print(
+                    f"[broker] Refusing LIMIT intent for {symbol}: limit_price="
+                    f"{limit_price!r} (a limit order never silently becomes a "
+                    "market order)."
+                )
+                return None
 
         self._throttle()
         try:
@@ -415,15 +573,25 @@ class Broker:
             from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
 
             order_side = OrderSide.BUY if side == "buy" else OrderSide.SELL
-            tif = TimeInForce.GTC if "/" in symbol else TimeInForce.DAY
+            tif = _resolve_time_in_force(
+                symbol=symbol, post_only=post_only, tif=TimeInForce
+            )
 
-            if order_style == "limit" and limit_price is not None:
+            if order_style == "limit":
+                if post_only and "/" not in symbol:
+                    # Alpaca has no native post-only flag for equities: emulation
+                    # is the PRICE itself (a passive limit inside the spread),
+                    # stated loudly rather than pretended.
+                    print(
+                        f"[broker] post_only emulated by price for equity "
+                        f"{symbol}: no native post-only flag (limit={limit_value})."
+                    )
                 req = LimitOrderRequest(
                     symbol=symbol,
                     qty=qty,
                     side=order_side,
                     time_in_force=tif,
-                    limit_price=float(limit_price),
+                    limit_price=limit_value,
                     client_order_id=client_order_id,
                 )
             else:

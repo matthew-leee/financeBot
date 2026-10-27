@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pandas as pd
@@ -87,14 +88,43 @@ def _policy(**kw):
     return RiskPolicy(**data)
 
 
-def _ctx(*, snapshot=None, market_open=True, policy=None, active=("AAPL",), sentiment=None):
+def _ctx(
+    *,
+    snapshot=None,
+    market_open=True,
+    policy=None,
+    active=("AAPL",),
+    sentiment=None,
+    macro_state=None,
+):
     return execution._Pass(
         policy=policy or _policy(),
         snapshot=snapshot or _snap(),
         market_open=market_open,
         sentiment=sentiment or {"AAPL": {"score": 8.0}, "BTC": {"score": 8.0}},
         active_target_keys={execution._norm_key(s) for s in active},
+        macro_state=macro_state,
     )
+
+
+def _enable_macro_overlay(monkeypatch) -> None:
+    """Enable the SPEC-W2-01 overlay so hedge mechanics are reachable."""
+    monkeypatch.setattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", True)
+
+
+def _risk_off_state(edge_bps: float = 60.0) -> dict:
+    """Confirmed, FRESH RISK_OFF state with real quote evidence (SPEC-W2-01)."""
+    return {
+        "state": "RISK_OFF_CONFIRMED",
+        "risk_off_confirmed": True,
+        "as_of": datetime.now(timezone.utc),
+        "stale": False,
+        "expected_edge_bps": edge_bps,
+        "bid": 99.99,
+        "ask": 100.01,
+        "quote_age_seconds": 0.0,
+        "horizon_days": 1,
+    }
 
 
 # --- market-hours gating ---------------------------------------------------
@@ -111,6 +141,8 @@ def test_closed_equity_market_skips_equity_bars_and_orders(monkeypatch) -> None:
 
 
 def test_crypto_remains_eligible_while_equity_market_closed(monkeypatch) -> None:
+    # SPEC-W2-02 re-arms the retired crypto spot path only via the explicit flag.
+    monkeypatch.setattr(config, "CRYPTO_SPOT_EXECUTION_ENABLED", True)
     calls: list[str] = []
     monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: calls.append(symbol) or _bars())
     broker = Broker()
@@ -120,6 +152,21 @@ def test_crypto_remains_eligible_while_equity_market_closed(monkeypatch) -> None
     assert calls == ["BTC/USD"]
     assert len(broker.orders) == 1
     assert broker.orders[0][0] == "BTC/USD"
+
+
+def test_crypto_entry_refused_while_equity_market_closed_and_spot_disabled(
+    monkeypatch,
+) -> None:
+    """FBOT-03b: disabled crypto spot refuses the entry even around the clock."""
+    monkeypatch.setattr(config, "CRYPTO_SPOT_EXECUTION_ENABLED", False)
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+    broker = Broker()
+    ctx = _ctx(market_open=False, active=("BTC/USD",))
+
+    execution.process_symbol_hardened("BTC/USD", Model(0.99), broker, ctx)
+
+    assert broker.orders == []
+    assert ctx.telemetry.skipped.get("crypto_spot_disabled") == 1
 
 
 def test_clock_failure_fails_closed_for_equities(monkeypatch) -> None:
@@ -233,13 +280,43 @@ def test_hedge_opens_only_through_existing_selection_and_risk_gate(monkeypatch) 
     def fake_select(symbol, bar_fetcher, exclude=None):
         return "PSQ"
 
+    _enable_macro_overlay(monkeypatch)
     monkeypatch.setattr(execution, "select_hedge_asset", fake_select)
     monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
     broker = Broker()
 
-    execution.process_symbol_hardened("AAPL", Model(0.99), broker, _ctx(sentiment={"AAPL": {"score": 1.0}}))
+    execution.process_symbol_hardened(
+        "AAPL",
+        Model(0.99),
+        broker,
+        _ctx(
+            sentiment={"AAPL": {"score": 1.0}},
+            macro_state=_risk_off_state(),
+        ),
+    )
 
     assert broker.orders and broker.orders[0][0] == "PSQ"
+
+
+def test_hedge_never_opens_on_weak_sentiment_alone(monkeypatch) -> None:
+    """SPEC-W2-01: no overlay flag => weak sentiment buys nothing at all."""
+
+    def fake_select(symbol, bar_fetcher, exclude=None):
+        return "PSQ"
+
+    monkeypatch.setattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", False)
+    monkeypatch.setattr(execution, "select_hedge_asset", fake_select)
+    monkeypatch.setattr(execution, "fetch_bars", lambda symbol, lookback_days: _bars())
+    broker = Broker()
+    ctx = _ctx(
+        sentiment={"AAPL": {"score": 1.0}},
+        macro_state=_risk_off_state(),
+    )
+
+    execution.process_symbol_hardened("AAPL", Model(0.99), broker, ctx)
+
+    assert broker.orders == []
+    assert ctx.telemetry.skipped.get("declined_weak_sentiment") == 1
 
 
 def test_each_symbol_bars_fetched_at_most_once_per_pass(monkeypatch) -> None:
@@ -256,11 +333,20 @@ def test_each_symbol_bars_fetched_at_most_once_per_pass(monkeypatch) -> None:
         bar_fetcher("PSQ", lookback_days=30)
         return "PSQ"
 
+    _enable_macro_overlay(monkeypatch)
     monkeypatch.setattr(execution, "fetch_bars", fake_fetch)
     monkeypatch.setattr(execution, "select_hedge_asset", fake_select)
     broker = Broker()
 
-    execution.process_symbol_hardened("AAPL", Model(0.99), broker, _ctx(sentiment={"AAPL": {"score": 1.0}}))
+    execution.process_symbol_hardened(
+        "AAPL",
+        Model(0.99),
+        broker,
+        _ctx(
+            sentiment={"AAPL": {"score": 1.0}},
+            macro_state=_risk_off_state(),
+        ),
+    )
 
     assert calls["AAPL"] == 1
     assert calls["PSQ"] == 1

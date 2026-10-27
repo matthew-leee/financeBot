@@ -40,8 +40,8 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import Literal, Protocol
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal, Mapping, Protocol
 
 import numpy as np
 import pandas as pd
@@ -51,6 +51,7 @@ import config
 # Re-exported so callers/tests can catch the fail-closed dispatch error from
 # either module, and so registry errors (same class) propagate unchanged.
 from src.model_io import ModelArtifactError
+from src.rate_guard import apply_rate_guard, evaluate_rate_guard
 
 __all__ = [
     "AllocationMatrix",
@@ -98,6 +99,42 @@ _FALSY_ENV = frozenset({"0", "false", "f", "no", "n", "off"})
 def _nan_return_series(index: pd.Index) -> pd.Series:
     """All-NaN expected returns: the fail-closed 'no usable edge' sentinel."""
     return pd.Series(np.nan, index=index, dtype="float64")
+
+
+def _parse_matrix_datetime(value: object) -> datetime | None:
+    """Parse an ISO-8601 timestamp from a persisted allocation matrix."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _optional_matrix_float(value: object) -> float | None:
+    """Coerce a persisted optional numeric field (``None`` stays ``None``)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _diagnostic_number(value: float | None) -> float | str:
+    """Diagnostics serialize ``None`` as an explicit ``"unknown"`` string."""
+    return "unknown" if value is None else float(value)
 
 
 @dataclass(frozen=True)
@@ -188,6 +225,12 @@ class TargetAllocation:
     hedge_ratio: float | None = None
     expected_return: float | None = None
     expected_volatility: float | None = None
+    # Set by the macro rate/credit guard (SPEC-W2-03) when this symbol is
+    # blocked, e.g. ``"rate_guard:stale"`` or ``"rate_guard:credit_stress"``.
+    # The tactical executor refuses an exposure-increasing order whenever it is
+    # non-empty, so a blocked target can never be re-entered from a stale
+    # matrix. ``None`` means the row is not rate-guard blocked.
+    guard_reason: str | None = None
 
     def __post_init__(self) -> None:
         horizon = self.horizon_days
@@ -257,10 +300,79 @@ class AllocationMatrix:
                     "hedge_ratio": r.hedge_ratio,
                     "expected_return": r.expected_return,
                     "expected_volatility": r.expected_volatility,
+                    "guard_reason": r.guard_reason,
                 }
                 for sym, r in self.rows.items()
             },
         }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "AllocationMatrix":
+        """Rehydrate a matrix persisted with :meth:`to_dict` (JSON round-trip).
+
+        The inverse is intentionally strict about the fields that drive live
+        risk decisions: a missing/invalid top-level ``as_of`` or a malformed
+        row raises instead of guessing. Optional guard metadata
+        (``guard_reason``) defaults to ``None`` so matrices written before
+        SPEC-W2-03 still load, and a blocked row keeps its reason after a JSON
+        round-trip so the executor's entry refusal survives a restart.
+        """
+        if not isinstance(payload, Mapping):
+            raise TypeError(
+                "AllocationMatrix.from_dict expects a mapping, got "
+                f"{type(payload).__name__}."
+            )
+        matrix_as_of = _parse_matrix_datetime(payload.get("as_of"))
+        if matrix_as_of is None:
+            raise ValueError(
+                "AllocationMatrix.from_dict requires an ISO-8601 'as_of' "
+                "timestamp (staleness checks may never be skipped)."
+            )
+
+        raw_rows = payload.get("rows") or {}
+        if not isinstance(raw_rows, Mapping):
+            raise ValueError(
+                "AllocationMatrix.from_dict received non-mapping 'rows' "
+                f"({type(raw_rows).__name__})."
+            )
+        rows: dict[str, TargetAllocation] = {}
+        for key, raw in raw_rows.items():
+            if not isinstance(raw, Mapping):
+                raise ValueError(
+                    f"AllocationMatrix.from_dict row {key!r} is not a mapping."
+                )
+            row_as_of = _parse_matrix_datetime(raw.get("as_of")) or matrix_as_of
+            rows[str(key)] = TargetAllocation(
+                symbol=str(raw.get("symbol") or key),
+                target_weight=float(raw.get("target_weight", 0.0)),  # type: ignore[arg-type]
+                min_weight=float(raw.get("min_weight", 0.0)),  # type: ignore[arg-type]
+                max_weight=float(raw.get("max_weight", 0.0)),  # type: ignore[arg-type]
+                direction_bias=str(raw.get("direction_bias") or "flat"),  # type: ignore[arg-type]
+                volatility_ceiling=float(raw.get("volatility_ceiling", 0.0)),  # type: ignore[arg-type]
+                rebalance_priority=float(raw.get("rebalance_priority", 0.0)),  # type: ignore[arg-type]
+                horizon_days=int(raw.get("horizon_days", 1)),  # type: ignore[arg-type]
+                as_of=row_as_of,
+                hedge_for=raw.get("hedge_for"),  # type: ignore[arg-type]
+                hedge_ratio=_optional_matrix_float(raw.get("hedge_ratio")),
+                expected_return=_optional_matrix_float(raw.get("expected_return")),
+                expected_volatility=_optional_matrix_float(
+                    raw.get("expected_volatility")
+                ),
+                guard_reason=raw.get("guard_reason"),  # type: ignore[arg-type]
+            )
+
+        raw_diagnostics = payload.get("diagnostics") or {}
+        diagnostics = (
+            dict(raw_diagnostics) if isinstance(raw_diagnostics, Mapping) else {}
+        )
+        return cls(
+            as_of=matrix_as_of,
+            rows=rows,
+            covariance_version=str(payload.get("covariance_version") or ""),
+            feature_snapshot_id=str(payload.get("feature_snapshot_id") or ""),
+            regime=str(payload.get("regime") or ""),
+            diagnostics=diagnostics,
+        )
 
 
 class FeatureStoreLike(Protocol):
@@ -481,24 +593,77 @@ class InterdayStrategist:
                         hedge_ratio=None,
                     )
 
+        # Macro rate/credit guard (FBOT-03(c), SPEC-W2-03). Evaluation happens
+        # only when a guarded instrument is actually present: the gate uses
+        # PIT macro records and is intentionally not run for metals/equities.
+        # A stale/missing macro state blocks EVERY guarded symbol (fail closed).
+        rate_guard_state = None
+        guard_symbols = {
+            str(symbol).strip().upper()
+            for symbol in getattr(config, "RATE_GUARD_SYMBOLS", ())
+        }
+        if (
+            bool(getattr(config, "RATE_GUARD_ENABLED", False))
+            and guard_symbols
+            and any(str(symbol).strip().upper() in guard_symbols for symbol in rows)
+        ):
+            rate_guard_state = evaluate_rate_guard(
+                self.feature_store,
+                as_of=snapshot.as_of,
+                now=snapshot.as_of,
+            )
+            rows = apply_rate_guard(rows, rate_guard_state)
+            # Persist the GUARDED desired weights below: a blocked instrument's
+            # desired weight is 0, so next run's turnover/hedge lifecycle must
+            # not believe the pre-guard exposure still exists.
+            for guarded_symbol, guarded_row in rows.items():
+                if guarded_symbol in combined.index:
+                    combined[guarded_symbol] = guarded_row.target_weight
+
+        diagnostics: dict[str, float | str] = {
+            "n_core": float(int((core_weights.abs() > _EPS).sum())),
+            "n_hedge": float(int((hedge_weights.abs() > _EPS).sum())),
+            # Gross/net are measured AFTER the guard zeroes blocked rows so the
+            # replay report describes the risk the executor will actually see.
+            "gross_exposure": float(sum(abs(r.target_weight) for r in rows.values())),
+            "net_exposure": float(sum(r.target_weight for r in rows.values())),
+            "horizon_days": float(cfg.horizon_days),
+            "expected_return_source": self.last_expected_return_source,
+            "model_artifact_errors": float(self.model_artifact_errors),
+            "allow_model_fallback": "true" if self.allow_model_fallback else "false",
+        }
+        if rate_guard_state is not None:
+            diagnostics.update(
+                {
+                    "rate_guard_regime": rate_guard_state.regime.value,
+                    "rate_guard_stale": (
+                        "true" if rate_guard_state.stale else "false"
+                    ),
+                    "rate_guard_blocked_symbols": ",".join(
+                        rate_guard_state.blocked_symbols
+                    ),
+                    "rate_guard_slope_2s10s_bps": _diagnostic_number(
+                        rate_guard_state.slope_2s10s_bps
+                    ),
+                    "rate_guard_real_yield_change_20d_bps": _diagnostic_number(
+                        rate_guard_state.real_yield_change_20d_bps
+                    ),
+                    "rate_guard_hy_oas_bps": _diagnostic_number(
+                        rate_guard_state.hy_oas_bps
+                    ),
+                    "rate_guard_hy_oas_change_20d_bps": _diagnostic_number(
+                        rate_guard_state.hy_oas_change_20d_bps
+                    ),
+                }
+            )
+
         matrix = AllocationMatrix(
             as_of=snapshot.as_of,
             rows=rows,
             covariance_version=self._covariance_version(covariance),
             feature_snapshot_id=snapshot.lineage.get("as_of", ""),
             regime=regime,
-            diagnostics={
-                "n_core": float(int((core_weights.abs() > _EPS).sum())),
-                "n_hedge": float(int((hedge_weights.abs() > _EPS).sum())),
-                "gross_exposure": float(combined.abs().sum()),
-                "net_exposure": float(combined.sum()),
-                "horizon_days": float(cfg.horizon_days),
-                "expected_return_source": self.last_expected_return_source,
-                "model_artifact_errors": float(self.model_artifact_errors),
-                "allow_model_fallback": (
-                    "true" if self.allow_model_fallback else "false"
-                ),
-            },
+            diagnostics=diagnostics,
         )
 
         # Persist state for turnover smoothing + hedge lifecycle next run.

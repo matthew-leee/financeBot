@@ -161,6 +161,144 @@ def test_cli_missing_required_columns_fails_cleanly(tmp_path: Path, capsys: pyte
     assert "missing columns" in capsys.readouterr().err
 
 
+def main_with_costs(tmp_path: Path, *cost_flags: str, output: str = "out") -> int:
+    bars_path, targets_path = write_inputs(tmp_path)
+    return research_replay.main(
+        [
+            "--bars",
+            str(bars_path),
+            "--targets",
+            str(targets_path),
+            "--initial-cash",
+            "10000",
+            "--periods-per-year",
+            "252",
+            "--output-dir",
+            str(tmp_path / output),
+            *cost_flags,
+        ]
+    )
+
+
+def test_cli_refuses_an_all_zero_cost_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SPEC-W2-07 I1: no research run may silently assume free trading."""
+    exit_code = main_with_costs(
+        tmp_path,
+        "--spread-bps",
+        "0",
+        "--commission-bps",
+        "0",
+        "--slippage-bps",
+        "0",
+    )
+
+    assert exit_code == 2
+    assert "ALL-ZERO" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_allow_zero_costs_marks_evidence_invalid(tmp_path: Path) -> None:
+    exit_code = main_with_costs(
+        tmp_path,
+        "--spread-bps",
+        "0",
+        "--commission-bps",
+        "0",
+        "--slippage-bps",
+        "0",
+        "--allow-zero-costs",
+    )
+
+    assert exit_code == 0
+    metadata = json.loads((tmp_path / "out" / "metadata.json").read_text())
+    assert metadata["evidence_valid"] is False
+    assert metadata["costs"]["is_zero_cost"] is True
+    assert metadata["costs"]["allow_zero_costs"] is True
+
+
+def test_cli_records_every_cost_input_and_rate_guard_thresholds(tmp_path: Path) -> None:
+    exit_code = main_with_costs(
+        tmp_path,
+        "--spread-bps",
+        "7",
+        "--commission-bps",
+        "1",
+        "--slippage-bps",
+        "3",
+        "--venue-fee-bps",
+        "0.5",
+        "--ai-cost-per-decision-usd",
+        "0.25",
+    )
+
+    assert exit_code == 0
+    metadata = json.loads((tmp_path / "out" / "metadata.json").read_text())
+    costs = metadata["costs"]
+    assert costs["spread_bps"] == 7.0
+    assert costs["commission_bps"] == 1.0
+    assert costs["slippage_bps"] == 3.0
+    assert costs["venue_fee_bps"] == 0.5
+    assert costs["ai_cost_per_decision_usd"] == 0.25
+    assert costs["round_trip_bps"] > 0.0
+    assert metadata["evidence_valid"] is True
+    # SPEC-W2-03 I5: the thresholds in force travel with the report.
+    assert metadata["rate_guard_thresholds"]
+    assert "RATE_GUARD_HY_OAS_LEVEL_BPS" in metadata["rate_guard_thresholds"]
+
+
+def test_cli_accepts_a_cost_model_json_document(tmp_path: Path) -> None:
+    document = tmp_path / "costs.json"
+    document.write_text(
+        json.dumps(
+            {
+                "spread_bps": 6.0,
+                "commission_bps": 2.0,
+                "slippage_bps": 4.0,
+                "venue_fee_bps": 0.0,
+                "ai_cost_per_decision_usd": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert main_with_costs(tmp_path, "--cost-model", str(document)) == 0
+    metadata = json.loads((tmp_path / "out" / "metadata.json").read_text())
+    assert metadata["costs"]["spread_bps"] == 6.0
+    assert metadata["costs"]["commission_bps"] == 2.0
+    assert metadata["costs"]["slippage_bps"] == 4.0
+
+    # Inline JSON works the same way, and an explicit flag still wins.
+    inline = json.dumps(
+        {"spread_bps": 9.0, "commission_bps": 0.0, "slippage_bps": 1.0}
+    )
+    assert (
+        main_with_costs(
+            tmp_path,
+            "--cost-model",
+            inline,
+            "--spread-bps",
+            "11",
+            output="out-inline",
+        )
+        == 0
+    )
+    inline_meta = json.loads((tmp_path / "out-inline" / "metadata.json").read_text())
+    assert inline_meta["costs"]["spread_bps"] == 11.0
+
+
+def test_cli_rejects_unknown_cost_model_fields(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exit_code = main_with_costs(
+        tmp_path, "--cost-model", json.dumps({"spread_bps": 4.0, "magic_bps": 1.0})
+    )
+
+    assert exit_code == 2
+    assert "unknown fields" in capsys.readouterr().err
+
+
 def test_cli_does_not_import_alpaca() -> None:
     source = Path(research_replay.__file__).read_text()
     assert "import alpaca" not in source.lower()

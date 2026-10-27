@@ -2781,6 +2781,30 @@ def verify_promotion_evidence(
         ledger.close()
 
     # (5) Evidence conditions, in the SPEC-W1-11 decision-table order.
+
+    # (5a) SPEC-W2-05 I3 -- carry != alpha. ``TradingEvidence.realized_pnl`` is
+    # the trading-only figure and sweep fills are not promotion fills. Verify
+    # the split instead of trusting a field name: if a future refactor folds
+    # SGOV dividends/interest/realized PnL back into "trading" PnL, promotion
+    # must FAIL rather than silently count rate income as alpha.
+    carry_pnl = getattr(evidence, "carry_pnl", Decimal("0"))
+    trading_pnl = getattr(evidence, "trading_pnl", evidence.realized_pnl)
+    total_pnl = getattr(evidence, "total_pnl", None)
+    if trading_pnl != evidence.realized_pnl:
+        problems.append(
+            f"  - promotion PnL is not trading-only: realized_pnl="
+            f"{_format_decimal(evidence.realized_pnl)} but trading_pnl="
+            f"{_format_decimal(trading_pnl)} in {db_path}. SGOV carry must never "
+            f"be counted as trading alpha (SPEC-W2-05 I3)."
+        )
+    if total_pnl is not None and (trading_pnl + carry_pnl) != total_pnl:
+        problems.append(
+            f"  - carry/trading PnL split is inconsistent in {db_path}: "
+            f"total={_format_decimal(total_pnl)}, trading="
+            f"{_format_decimal(trading_pnl)}, carry={_format_decimal(carry_pnl)}; "
+            f"total must equal trading + carry (SPEC-W2-05 I3)."
+        )
+
     unreconciled_ids = [
         gap[len(_UNRECONCILED_GAP_PREFIX):]
         for gap in evidence.reconciliation_gaps
@@ -2809,11 +2833,14 @@ def verify_promotion_evidence(
         )
 
     if evidence.fill_count < required_fills:
+        carry_fill_count = int(getattr(evidence, "carry_fill_count", 0) or 0)
         problems.append(
             f"  - accounting ledger {db_path} holds {evidence.fill_count} executed "
             f"fill(s) (need >= {required_fills}); {evidence.reference_price_count} "
             f"fill(s) carried an arrival reference price. Order submissions are not "
-            f"fills. Accumulate real fills in a lower tier, then rebuild with:\n"
+            f"fills, and {carry_fill_count} SGOV sweep fill(s) are reported as "
+            f"carry (never as trading fills). Accumulate real fills in a lower "
+            f"tier, then rebuild with:\n"
             f"{_ledger_build_hint(db_path, paper)}"
         )
 
@@ -2848,8 +2875,11 @@ def verify_promotion_evidence(
         problems.append(
             f"  - ledger net realized PnL is "
             f"{_format_decimal(evidence.realized_pnl)}"
-            f" (pnl_source={evidence.pnl_source}, {db_path}); it must be > 0. Feed "
-            f"truth is ledger-only -- a positive 'pnl' column in a CSV is not "
+            f" (pnl_source={evidence.pnl_source}, {db_path}); it must be > 0. This "
+            f"is TRADING PnL only: SGOV carry "
+            f"{_format_decimal(carry_pnl)} is reported separately and excluded "
+            f"(SPEC-W2-05 I3), so sweeping idle cash can never earn a promotion. "
+            f"Feed truth is ledger-only -- a positive 'pnl' column in a CSV is not "
             f"evidence. Inspect the ledger by rebuilding it with:\n"
             f"{_ledger_build_hint(db_path, paper)}"
         )
@@ -2892,6 +2922,9 @@ def verify_promotion_evidence(
         f"accountable fill(s) from {db_path} "
         f"[{evidence.window_start.isoformat() if evidence.window_start else 'n/a'} .. "
         f"{evidence.window_end.isoformat() if evidence.window_end else 'n/a'}], "
-        f"net realized PnL {_format_decimal(evidence.realized_pnl)} "
-        f"(pnl_source={evidence.pnl_source}), p95 slippage {p95_text}."
+        f"net realized trading PnL {_format_decimal(evidence.realized_pnl)} "
+        f"(pnl_source={evidence.pnl_source}; SGOV carry "
+        f"{_format_decimal(carry_pnl)} excluded, "
+        f"{getattr(evidence, 'carry_fill_count', 0)} sweep fill(s)), "
+        f"p95 slippage {p95_text}."
     )

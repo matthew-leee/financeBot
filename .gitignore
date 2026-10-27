@@ -39,6 +39,14 @@ order_intents*.jsonl
 order_acks_log.csv
 reports/
 
+# SPEC-W2-08 I5: ablation evidence is generated, never committed. The report
+# directory (including the ``latest/`` convenience copy) is gitignored, while
+# ``artifacts/research/*.md`` deliverables remain trackable (SPEC-W2-10/11).
+artifacts/ablation/
+
+# Real-browser UI audit screenshots/evidence are generated per session.
+artifacts/ui-audit/
+
 # SPEC-W1-12: no runtime data or model artifact may ever be staged.
 # `models/*.json` only covers the top level, so registries, backups, temp files,
 # sqlite sidecars and the point-in-time feature store need explicit patterns.

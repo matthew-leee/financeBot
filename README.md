@@ -1,13 +1,17 @@
-# financeBot -- Hybrid XGBoost + Active Pivot Trading Bot
+# financeBot -- Hybrid XGBoost + Dual-Horizon Trading Bot
 
 A micro-live algorithmic trading bot for equities + crypto via `alpaca-py`.
 
 The core decision engine is a locally-trained **XGBoost** model serialized to
 JSON (Option A: zero API/token cost, deterministic, backtestable). A daily
 **FinRobot/LLM sentiment report** shapes execution: strong sentiment buys the
-target directly, while weak sentiment triggers an **Active Pivot** into an
-inverse ETF chosen by **Dynamic Correlation Hedging**. Realized PnL is tracked
-with a strict **FIFO** inventory queue and visualized on a decoupled, read-only
+target directly, while a weak score (`< SENTIMENT_MIN_SCORE`, i.e. `< 5.0`) is a
+**veto** -- the symbol places **no order at all**. Inverse ETFs are not a
+default hedge any more: they are reachable only through the macro-breakdown
+overlay, which stays disabled unless `FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED=true`
+**and** a fresh `RISK_OFF_CONFIRMED` macro state **and** a passing all-in
+net-edge hurdle agree (Wave 2, `FBOT-03(a)`). Realized PnL is tracked with a
+strict **FIFO** inventory queue and visualized on a decoupled, read-only
 **Streamlit + Plotly** dashboard.
 
 ## Decision Flow
@@ -20,13 +24,17 @@ with a strict **FIFO** inventory queue and visualized on a decoupled, read-only
             fetch bars ─ features ─ P(up) ─ threshold ─ action
                               │
               action == BUY:
+                crypto spot retired? ── yes ─> skip (crypto_spot_disabled)
+                              │ no
                 sentiment >= MIN ?  ── yes ─> buy TARGET directly
-                                    └─ no  ─> ACTIVE PIVOT:
-                                              select inverse ETF with strongest
-                                              negative correlation ─> buy HEDGE
+                                    └─ no  ─> DECLINE: no order, no trade row
+                                              (telemetry: declined_weak_sentiment)
                               │
-              guardrails (size clamp / position cap) ─ alpaca order
+              (macro overlay only: inverse ETF, default-OFF flag + confirmed
+               RISK_OFF_CONFIRMED + negative correlation + net-edge pass)
                               │
+              guardrails (size clamp / position cap) ─ all-in net-edge hurdle
+                              │                        ─ limit order
               broker ACCEPT   ─ append row to order_acks_log.csv
                               (submission truth under the EXECUTED ticker:
                                target or hedge; reference price, NEVER pnl)
@@ -34,51 +42,419 @@ with a strict **FIFO** inventory queue and visualized on a decoupled, read-only
               broker FILL     ─ accounting ledger (authoritative PnL)
                               └ fills_log.csv / trades_log.csv (fill paths)
 
-    backtest.py ── bars ─ align+generate historical_sentiment.csv ─ replay
-                             └─ metrics (PnL/WinRate/Drawdown/Sharpe) + CSV
+    backtest.py ── legacy smoke test only: same-bar historical replay
+                             └─ NOT evidence (see "Causal replay", FBOT-07)
+
+    research_ablation.py ── V0/V1/V2 causal next-open replay, shared CostModel
+                             └─ artifacts/ablation/<run>/report.{json,md}
+                                → ops/deploy_gate.py (read-only deploy veto)
 
     dashboard.py ── read-only view of the broker-activity accounting ledger
                      + daily_sentiment.json; legacy CSV/FIFO only as estimates
 
-## Active Pivot / Dynamic Correlation Hedging
+## Sentiment veto & the Macro Hedge Overlay (retired "Active Pivot")
 
-Previously the sentiment gate was **fail-closed**: a score `< 5.0` blocked the
-trade entirely. It is now an **active** router:
+**The Active Pivot default is gone (`SPEC-W2-01`, `FBOT-03(a)`).** It used to
+buy the most negatively correlated inverse ETF whenever a BUY signal met a
+"lukewarm" mood card. Inverse ETFs reset daily, so that paid decay and
+volatility drag for a signal that carried no edge -- the Wave 2 causal replay
+prices the retired behavior at **-131.30 bps** net expectancy per trade over
+40 trades (see `artifacts/ablation/latest/report.md`, run `20261027-114700`).
 
-- **Strong sentiment** (`score >= SENTIMENT_MIN_SCORE`) -> buy the target asset.
-- **Weak / missing sentiment** on a BUY signal -> **do not sit flat**. Pivot the
-  capital into a hedge selected dynamically:
-  1. Fetch trailing `HEDGE_CORR_LOOKBACK_DAYS` (default 30) of **daily returns**
-     for the target and every candidate in `INVERSE_SAFE_LIST`.
-  2. Compute the Pearson correlation of each candidate vs. the target on their
-     overlapping dates.
-  3. Select the inverse ETF with the **strongest (most negative) correlation**.
-  4. Buy that hedge, and log the trade **under the inverse ticker** (e.g. `PSQ`
-     instead of `AAPL`) so FIFO inventory and the dashboard stay accurate.
-- **Fails safe**: a candidate only qualifies if its correlation is *below*
-  `HEDGE_MAX_CORR` (default `0.0`, i.e. **strictly negative**). If no candidate
-  yields a computable correlation (no data, zero variance) or every candidate
-  merely co-moves with the target, `select_hedge_asset()` returns `None` and the
-  loop declines the trade rather than hedging blindly -- buying the
-  least-positively-correlated name would ADD exposure, not offset it.
+Current contract, on every BUY signal:
 
-Config:
+| Daily sentiment score | Action |
+|---|---|
+| missing (symbol absent from the report) | neutral pass -- target trades normally (`SENTIMENT_MISSING_IS_PASS=true`) |
+| `>= SENTIMENT_MIN_SCORE` (default `5.0`) | buy the target directly |
+| `< SENTIMENT_MIN_SCORE` | **veto**: no target, no hedge, no PnL row |
 
-    INVERSE_SAFE_LIST = ["SH", "PSQ", "BITI", "SARK", "SETH", "RWM", "DOG"]
-    HEDGE_CORR_LOOKBACK_DAYS = 30
-    HEDGE_MAX_CORR = 0.0      # env: FINANCEBOT_HEDGE_MAX_CORR
+A veto is machine-readable and never silent: the loop prints
+`[loop] <SYMBOL>: declined_weak_sentiment (macro_overlay=<reason>); no order.`
+and the pass telemetry records `skipped["declined_weak_sentiment"] += 1`.
 
-Key functions in `src/sentiment.py`:
+**Inverse exposure remains possible only as a validated macro-breakdown
+overlay.** All four conditions are enforced before any hedge is selected or
+priced:
 
-- `is_trade_allowed(report, symbol)` -- does the target clear the daily gate?
-- `daily_returns(bars)` -- day-resampled close returns (feed-agnostic).
-- `select_hedge_asset(target, safe_list, bar_fetcher, lookback_days)` -- the
-  correlation selector (injectable `bar_fetcher` for testing). Optional
-  `max_corr` overrides the reject threshold for experiments; when omitted it
-  reads `config.HEDGE_MAX_CORR` at call time, so env overrides apply live.
+1. `FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED=true` (default **false**; parsed
+   strictly -- a typo raises at startup instead of silently arming the path).
+2. A confirmed risk-off macro state (`RISK_OFF_CONFIRMED`, or a confirmed
+   stress rate regime from `src/rate_guard.py`).
+3. A candidate whose trailing correlation with the target is `<= HEDGE_MAX_CORR`
+   (default `0.0`, i.e. **strictly negative**). Buying a name that merely
+   co-moves with the target would ADD exposure, not offset it.
+4. A passing all-in net-edge hurdle (`src/edge.py`, `SPEC-W2-04`) plus the hard
+   position cap -- an overlay hedge is a long like any other.
 
-Execution routing lives in `src/execution.py` (`process_symbol`, `_execute_buy`,
-`_pivot_to_hedge`).
+```
+INVERSE_SAFE_LIST = ["SH", "PSQ", "BITI", "SARK", "SETH", "RWM", "DOG"]  # overlay-only
+HEDGE_CORR_LOOKBACK_DAYS = 30
+HEDGE_MAX_CORR = 0.0      # env: FINANCEBOT_HEDGE_MAX_CORR
+MACRO_HEDGE_OVERLAY_ENABLED = false   # env: FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED
+```
+
+The list above is **not** a default hedge menu. Key functions in
+`src/sentiment.py`: `is_trade_allowed()` (the veto gate), `daily_returns()`
+(day-resampled close returns, feed-agnostic) and `select_hedge_asset()` (the
+correlation selector, injectable `bar_fetcher` for tests). Execution routing
+lives in `src/execution.py` (`process_symbol` -> `_execute_buy` for the direct
+path, `macro_overlay_preconditions` + `_apply_macro_hedge_overlay` for the
+overlay).
+
+## Wave 2 — Stop the Bleed & Causal Truth (`FBOT-03`, `FBOT-07`)
+
+Wave 2 removes the known negative-expectancy behaviors and makes causal,
+cost-inclusive replay + paired ablation the only accepted evidence for later
+strategy decisions (`specs/WAVE-2-stop-bleed-and-replay.md`,
+`SPEC-W2-01`..`SPEC-W2-12`). Full suite: **1315 passed** (2026-10-27). The
+named `SPEC-W2-08`/`-09`/`-10`/`-11`/`-12` reviewer gaps are fixed; the full
+reviewer re-score and the live deploy remain open; nothing here is a
+profitability claim.
+
+### 1. Sentiment `< 5.0` is a veto, not a pivot (`SPEC-W2-01`)
+
+See "Sentiment veto & the Macro Hedge Overlay" above. Invariants: zero broker
+orders and zero trade rows for a weak score; the missing-score neutral pass is
+unchanged; `select_hedge_asset()` is unreachable unless the overlay flag and
+`RISK_OFF_CONFIRMED` both hold; every decline is counted as
+`declined_weak_sentiment` in the pass telemetry. Tests:
+`tests/test_pivot_guards.py`, `tests/test_execution_hybrid.py`,
+`tests/test_run_loop.py`.
+
+### 2. Alpaca 1-hour spot crypto churn is retired (`SPEC-W2-02`)
+
+The legacy loop used to evaluate `BTC/USD` and `ETH/USD` on 1-hour bars and
+submit **market** orders at 30-50 bps round trip -- far above any edge this
+model family has at that horizon (`FBOT-03(b)`). It is now off by default:
+
+```
+CRYPTO_SPOT_EXECUTION_ENABLED = false   # env: FINANCEBOT_CRYPTO_SPOT_ENABLED
+```
+
+- Parsed strictly (`true/false/1/0/empty` only). `yes`, `on` or any other value
+  raises at startup instead of truthy-coercing into an armed churn loop.
+- Startup emits exactly one banner: `[config] crypto spot execution DISABLED
+  (FBOT-03b)`. Re-enabling logs a loud research/forensics-only warning.
+- The symbol check is structural (`/` in the symbol or `CRYPTO_SYMBOLS`
+  membership, case/alias normalized), so an accidentally mis-filed ticker
+  cannot slip past it.
+- **Sells stay allowed**, so a pre-existing crypto position is never trapped.
+- Crypto **data** ingestion is untouched: prices/features remain macro risk
+  signals for the dual engine. Dual-engine crypto *entries* must still clear
+  the all-in net-edge hurdle and be `limit` orders.
+- Measured cost basis (RD-02): Alpaca crypto spot all-in round trip **69.15 bps
+  at $100** and **79.62 bps at $5,000** on BTC/USD (50 bps of that is the
+  Tier-1 taker fee); the realised retired loop paid **14.47 bps/day** of churn
+  drag. Prefer the Hyperliquid track (`FBOT-09`).
+
+Tests: `tests/test_crypto_guard.py`.
+
+### 3. Macro Rate-Guard on `TLT`, `IEF`, `LQD`, `HYG` (`SPEC-W2-03`)
+
+`src/rate_guard.py` turns vintage-safe FRED records into one deterministic
+`RateGuardState` and zeroes the target of the instruments the regime is hostile
+to (`FBOT-03(c)`). Duration exposure without a rate/credit gate has no
+demonstrated edge -- it was the historical loss cluster.
+
+Inputs (all point-in-time, `available_at <= as_of`, latest knowable revision
+wins): `DGS10`, `DGS2`, `DFII10` (10-year TIPS real yield) and `BAMLH0A0HYM2`
+(HY OAS, FRED percent -> bps exactly once). Derived:
+
+```
+slope_2s10s_bps       = (DGS10 - DGS2) * 100
+real_yield_change_bps = (DFII10(t) - DFII10(t-20 obs)) * 100
+hy_oas_bps            = BAMLH0A0HYM2 * 100
+hy_oas_change_bps     = (OAS(t) - OAS(t-20 obs)) * 100
+```
+
+Regime (first match wins, thresholds inclusive):
+
+| Regime | Trigger | Blocked |
+|---|---|---|
+| `CREDIT_STRESS` | HY OAS change `>= +50` bps **or** level `>= 600` bps | `TLT`, `IEF`, `LQD`, `HYG` |
+| `RISING_REAL_YIELD` | real-yield change `>= +25` bps | `TLT`, `IEF`, `LQD` |
+| `BEAR_STEEPENER` | 2s10s slope `>= +25` bps **and** real-yield change `>= +10` bps | `TLT`, `IEF` |
+| `BULL_FLATTENER` | 2s10s slope `<= -25` bps **and** real-yield change `<= -10` bps | none (informational) |
+| `NEUTRAL` | otherwise | none |
+
+**The guard fails closed.** A missing series, an observation/availability stamp
+older than `RATE_GUARD_MAX_SERIES_AGE_HOURS = 72` (tolerates a weekend, refuses
+a frozen feed), fewer than 21 observations for the 20-observation change, or a
+decision timestamp itself older than `MAX_DATA_STALENESS_SECONDS` marks the
+state `stale` and blocks **every** guarded symbol with
+`guard_reason="rate_guard:stale"`. An inverted curve (`DGS2 > DGS10`) is not
+by itself a block -- only the defined regimes are.
+
+Wiring: `src/strategist.py` applies the guard to the allocation rows before
+they are returned (blocked rows get `target_weight = 0`, `expected_return =
+None`, `guard_reason="rate_guard:<state>"`), and the executor re-checks the
+guard on entry so a stale allocation cannot sneak through. The enabled flag is
+an env-gated research escape hatch, **default on**:
+
+```
+RATE_GUARD_ENABLED = true               # env: FINANCEBOT_RATE_GUARD_ENABLED
+RATE_GUARD_SYMBOLS = ("TLT", "IEF", "LQD", "HYG")
+RATE_GUARD_MAX_SERIES_AGE_HOURS = 72
+RATE_GUARD_LOOKBACK_TRADING_DAYS = 20
+RATE_GUARD_HY_OAS_CHANGE_BPS = 50.0
+RATE_GUARD_HY_OAS_LEVEL_BPS = 600.0
+RATE_GUARD_REAL_YIELD_CHANGE_BPS = 25.0
+RATE_GUARD_STEEPENER_SLOPE_BPS = 25.0
+```
+
+`rate_guard_thresholds_dict()` publishes the thresholds actually in force, and
+every ablation report records them so a threshold ablation stays reproducible.
+Tests: `tests/test_rate_guard.py`, `tests/test_strategist.py`.
+
+### 4. All-in net-edge hurdle & passive/marketable limit orders (`SPEC-W2-04`)
+
+The old entry test compared the modelled edge against a static 20 bps guess.
+`src/edge.py` now rebuilds the hurdle per decision from the live quote and a
+per-symbol cost model (`FBOT-03(d)`):
+
+```
+all_in_cost_bps = full_spread_bps          # charged once per round trip
+                + 2 * commission_bps_per_side
+                + 2 * slippage_bps_per_side
+                + 2 * venue_fee_bps_per_side
+                + safety_margin_bps        # decision buffer, not a fee
+
+enter  <=>  net_edge_bps = expected_return_bps - all_in_cost_bps  > 0
+            and expected_return_bps >= MIN_TRADE_EDGE_BPS * horizon_days
+            and usable quote (bid/ask present, not crossed, not stale)
+            and spread_bps <= MAX_SPREAD_BPS
+```
+
+Every component is returned in an `EdgeBreakdown` (`as_dict()` for telemetry),
+so a decision can be recomputed exactly afterwards. The same formula is the ONE
+implementation (`all_in_round_trip_cost_bps`) imported by
+`src/replay.py::CostModel`, so live and research can never drift apart.
+
+**Order pricing** is a limit order shaped from the quote -- never a market
+order -- and never through the far touch:
+
+- `passive_limit` when urgency `< URGENCY_MARKETABLE_THRESHOLD` (0.65) or the
+  quoted spread exceeds `MARKETABLE_MAX_SPREAD_BPS` (10 bps): posted
+  `PASSIVE_OFFSET_BPS` (2 bps) inside the mid.
+- `marketable_limit` otherwise: priced at most 2 bps past the mid, capped at
+  the opposite touch (buy at `min(ask, mid*(1+offset))`).
+- Reductions/exits are never blocked by the hurdle and always marketable --
+  de-risking must not fail on a moved book.
+
+For an **entry**, a missing, crossed or stale quote fails **closed** with a
+named reason (`missing_quote`, `crossed_quote`, `stale_quote`, `below_min_edge`,
+`net_edge_not_positive`, `spread_above_max`); nothing fabricates a free fill.
+The one deliberate `SPEC-W2-04` exception is the **de-risking path**: an exit
+(`reduce_only=True`) returns `allowed=True` with `order_style="market"` because
+I4 says a reduction must never be blocked by a moved book; the quote
+diagnostics are still retained in `reasons` for forensics, so the bypass is
+disclosed rather than silent. Order size is also capped at
+`MAX_PARTICIPATION_PCT` (2%) of the bar volume. Tests: `tests/test_edge.py`
+(`test_missing_quote_fails_closed`, `test_exit_is_market_and_ungated`),
+`tests/test_horizon_edge_gate.py`, `tests/test_tactical_executor.py`.
+
+### 5. `SGOV` settled-cash treasury sweep (`SPEC-W2-05`)
+
+Idle settled cash now earns the front-end T-bill yield instead of 0%.
+`src/treasury_sweep.py` is a **pure planner** (`plan_sweep()` returns a
+`SweepPlan` and submits nothing) plus one side-effecting adapter
+(`execute_sweep_after_entries`) shared by both live engines (`FBOT-03(e)`).
+
+```
+operating_buffer = max(SWEEP_MIN_CASH_BUFFER_ABS = $100, 5% of equity)
+investable_cash  = settled_cash - operating_buffer
+                   - open_order_notional - pending_fee_reserve
+buy_notional     = whole_shares(min(investable_cash, 80% of equity))
+sell_notional    = min(SGOV position, max(0, -investable_cash))   # cash short only
+```
+
+- **Settled cash only.** Unsettled sale proceeds are never spendable and never
+  trigger a sell; T+1 settlement is computed on the XNYS calendar.
+- **XNYS market hours only** (`zoneinfo("America/New_York")`, 09:30-16:00, 13:00
+  early closes) -- no crypto-side or after-hours sweep. A missing/halted/wide
+  quote yields `hold`, never a market order.
+- **Whole shares**, `$100` minimum notional both ways (below it the round trip
+  is pure churn), hard `80%` of equity cap, and idempotent per pass (open-order
+  reserve plus cash buffer prevent a double buy).
+- **Runs after the entry pass** with that pass's submitted notional as the
+  reserve, so the sweep cannot spend cash a pending entry still needs.
+- Every sweep order is a **limit** order priced with the `SPEC-W2-04` cost
+  model -- treasury rotation never crosses the book.
+
+**Carry is not alpha.** `src/accounting.py` splits the ledger into
+`carry_pnl` (SGOV dividends + realized sweep PnL, `source="sgov_sweep"`) and
+`trading_pnl`; `total_pnl == trading_pnl + carry_pnl`. Carry is excluded from
+trading expectancy, Sharpe, ablation deltas and promotion evidence, and sweep
+fills are counted as `carry_fill_count` rather than trading fills. The ablation
+report prints it on its own excluded column.
+
+```
+SWEEP_ENABLED = true                    # env: FINANCEBOT_SWEEP_ENABLED
+SWEEP_SYMBOL = "SGOV"
+SWEEP_MIN_CASH_BUFFER_ABS = 100.0
+SWEEP_MIN_CASH_BUFFER_PCT = 0.05
+SWEEP_MAX_ALLOCATION_PCT = 0.80
+SWEEP_MIN_NOTIONAL = 100.0
+SWEEP_SETTLEMENT_LAG_DAYS = 1
+```
+
+Tests: `tests/test_treasury_sweep.py`, `tests/test_accounting.py`.
+
+### 6. Causal replay is the only accepted evidence (`SPEC-W2-06`, `SPEC-W2-07`)
+
+**Legacy `backtest.py` same-bar results are invalid evidence.** It used to fill
+at the close of the very bar that produced the signal -- look-ahead that
+inflates every headline number. The same-bar fill path and its
+`_ZeroSlippageModel` helper are retired from every research path; `backtest.py`
+now delegates its dual-horizon run to `replay_portfolio()` and remains only as
+a legacy regression/smoke surface.
+
+`src/replay.py::replay_portfolio` is the **single causal execution path**
+(`FBOT-07`): a decision stamped at `t` is executable only at the first bar with
+timestamp strictly `> t`, at that bar's **open**, adjusted by half-spread and
+slippage. A pending order retries at the next available open; it never
+back-fills from a previous close. Replay is deterministic (seeded, no wall
+clock) and never borrows.
+
+`src/replay.py::CostModel` carries the complete cost stack (`SPEC-W2-07`):
+`spread_bps` (full spread, charged once), `commission_bps` and per-symbol
+overrides, `slippage_bps`, `venue_fee_bps`, `borrow_bps_per_day` (only when a
+holding period is declared) and `ai_cost_per_decision_usd` (charged once per
+**decision**, allocated across its fills). It exposes `total_cost_bps(...)` and
+an additive round-trip total, and records `cost_inputs` in every report.
+
+Costs are never zero by default. An all-zero model must be constructed
+`CostModel.zero_costs(allow_zero_costs=True)` (tests/fixtures only) and the
+report is then stamped `evidence_valid=False`; `research_replay.py` refuses a
+zero-cost run unless `--allow-zero-costs` is passed explicitly. A $10 order at
+30 bps all-in pays exactly $0.03.
+
+Canonical command (unchanged interface, stricter evidence):
+
+```bash
+.venv/bin/python research_replay.py --bars bars.csv --targets targets.csv \
+  --initial-cash 100000 --commission-bps 10 --slippage-bps 5 \
+  --periods-per-year 252 --output-dir replay-output
+```
+
+Tests: `tests/test_replay.py`, `tests/test_cost_model.py`,
+`tests/test_backtest.py`, `tests/test_research_replay.py`.
+
+### 7. Four-way paired ablation (`SPEC-W2-08`)
+
+`src/ablation.py` + `research_ablation.py` build one identical bar panel,
+derive a causal target schedule per variant from bars that already closed, and
+run every variant through the *same* `replay_portfolio` with **one shared
+`CostModel` instance**:
+
+| Variant | Definition |
+|---|---|
+| `V0` | Baseline legacy -- Active Pivot inverse auto-buy, 1h/daily crypto churn, ungated duration/credit exposure, market orders |
+| `V1` | Legacy minus bleed -- weak sentiment veto, crypto spot retired, `src/rate_guard.py` gate on duration/credit; market orders still |
+| `V2` | Dual-Horizon (net-edge hurdle + conservative limit entries + `SGOV` sweep) on top of V1 |
+| `V3` | Dual-Horizon + Intel v2 + System 1 + `SGOV` -- **`unavailable` in Wave 2**, reported as such, never imputed |
+
+```bash
+.venv/bin/python research_ablation.py --variants V0,V1,V2 \
+  --window 2024-01-01:2025-12-31
+# writes artifacts/ablation/<YYYYmmdd-HHMMSS>/report.{json,md} and latest/
+```
+
+Evidence rules: every variant uses the same window and symbol set (checked
+before a report exists), a paired comparison resamples the **same** seeded
+non-overlapping date blocks (5 trading days, 10,000 resamples),
+`trade_count >= MIN_TRADES_FOR_CLAIM` (100) is required before any significance
+claim, and no report may be written outside `artifacts/ablation/` (gitignored).
+V2's limit entries are modelled conservatively: the full spread and slippage
+are still charged and no passive price improvement is credited. Each
+`src.treasury_sweep.plan_sweep` result is **applied** to V2's SGOV target
+(buy/sell/hold), so `replay_portfolio` executes genuine SGOV fills; the plan is
+evaluated for the *next replayed open* (the decision-bar close is a decision
+stamp, not an execution session). Carry is FIFO-reconciled from those fills plus
+the final SGOV mark (`reconciliation_gap_usd ~ 0`) and excluded from trading
+expectancy, hit rate, profit factor and turnover, which count only non-SGOV
+trading round trips. `net_sharpe`/`cagr` subtract the replayed carry PnL path
+from the marked equity curve (ex-carry); the total-equity versions are reported
+as `net_sharpe_total_including_carry` / `cagr_total_including_carry`.
+
+Ablation v1 (`2263305` + the Wave 2 implementation, window
+`2024-01-01`..`2025-12-31`, 523 sessions, 15 symbols, deterministic synthetic
+fixture, run `20261027-114700`): V0 **+4.68 bps** net expectancy over 416 trades
+(CI [-135.88, 149.77]), V1 **+120.32 bps** over 144 (CI [28.47, 138.84]), V2
+**+732.64 bps** over 669 trading round trips (CI [252.34, 1,208.21]); paired
+deltas V1-V0 **+115.64 bps** (CI [20.60, 279.42], `P(positive) = 0.9869`) and
+V2-V1 **+612.32 bps** (CI [87.09, 1,190.12], `P(positive) = 0.9887`), both
+`significant`; V3 `unavailable`. Retired-behavior attribution is negative after
+costs: `active_pivot_inverse_etf` **-131.30 bps** (40 trades), `crypto_spot_churn`
+**-6.71 bps** (256), `ungated_duration` **-27.48 bps** (24). Caveat: this is a
+deterministic **synthetic fixture**, not live venue data. V2's SGOV carry
+(**$6,431.68**: 450 replayed sweep fills, 416 FIFO closes, $547.39 of sweep
+costs) is excluded from every alpha number, and total PnL is split as
+`$17,688.88 total = $11,257.20 trading + $6,431.68 carry`.
+
+### 8. Read-only deployment gate (`SPEC-W2-09`)
+
+```bash
+.venv/bin/python ops/deploy_gate.py --report artifacts/ablation/latest/report.json
+```
+
+`ops/deploy_gate.py` is boring on purpose: read-only, no "passed" marker, no
+bypass flag. It blocks a deploy unless the report exists and is valid JSON,
+`evidence_valid is true` with non-zero costs, `window_consistent` and
+`symbols_consistent` both true, the recorded `git_commit` is
+HEAD or an ancestor of the deployed HEAD, the symbol set is non-empty (and
+matches `--expected-symbols` when supplied), `V0`/`V1`/`V2` each have
+`trade_count >= 100`, and `V1_vs_V0` / `V2_vs_V1` are available, non-negative,
+with a paired CI lower bound `>= 0`. Targeting `V3` additionally requires V3 to
+be available.
+
+Shared-cost-model evidence is checked across all three alias names
+(`cost_model_shared`, `cost_model_shared_across_variants`,
+`cost_model_shared_instance`), at the top level **or** inside `consistency`.
+At least one must be present and every present marker must be literally `true`;
+`cost_model_shared=true` plus `cost_model_shared_instance=false` is blocked,
+while an instance-only `true` is accepted.
+
+Exit codes: `0` allowed, `1` blocked (each reason printed), `2` invalid
+invocation or `--force` (there is no force-through). Break-glass deploy
+decisions belong in `OPERATIONS.md`, not in CI. Tests:
+`tests/test_deploy_gate.py`, `tests/test_ablation.py`.
+
+### 9. Research deliverables `RD-02` / `RD-03` (`SPEC-W2-10`, `SPEC-W2-11`)
+
+| Deliverable | Artifact | Machine-readable / reproduce |
+|---|---|---|
+| `RD-02` venue costs at our order sizes | `artifacts/research/RD-02-venue-costs.md` | `research/rd02_cost_table.json`, `.venv/bin/python -m research.rd02_analysis --print-markdown` |
+| `RD-03` KEEP/DISCARD verdict quality + Gardener sizing | `artifacts/research/RD-03-verdicts.md` | `research/rd03_verdicts_fixture.json`, `.venv/bin/python -m research.rd03_analysis` |
+
+**RD-02 headline** (checked 2026-10-27): Alpaca crypto spot all-in **69.15 bps**
+($100) / **79.62 bps** ($5,000) vs Alpaca equities **24.32 bps** vs Hyperliquid
+perp maker/maker **8.00 bps**; Polymarket CLOB is unusable for taker edges
+(**545.54 bps** geopolitics / **808.69 bps** fee-bearing at $100, full spread
+measured against the midpoint per `src/edge.py`). Hyperliquid
+funding converts exactly as **0.01 % per 8 h = 1 bp/8 h = 0.125 bps/hour =
+3.0 bps/day = 10.95 % simple APR**, so the 11.0 bps funding-arb round trip
+breaks even in **11.0 / 3.0 = 3.67 days** of baseline carry. Hyperliquid live
+book depth and funding premium are **not verified** (read API unavailable on the
+analysis host, marked `lower bound`) -- testnet measurement gates `FBOT-09`.
+
+**RD-03 headline** (2026-10-27): the strategist verdict is a stale-position
+judge, not a portfolio verdict -- 81% of cached records are `DISCARD`, 12% of
+those are fabricated by the `pair-rotate` path (hard-coded `confidence=0.6`, no
+consult), the cache is last-write-wins so 8 known KEEP consults were overwritten,
+and the +46.3 bps DISCARD point estimate at h=1 (95 % CI [-13.1, 118.1], already
+including zero; the old +65.9 bps figure credited the 8 bps cost to DISCARD
+instead of charging it) flips sign on the journal-recovered sample (-23.9 bps)
+and collapses to +5.6 bps once decaying inverse ETPs are excluded. The KEEP vs
+DISCARD comparison is a shared-date paired bootstrap (`P(KEEP>DISCARD) = 0.30`,
+paired spread -31.0 bps). Every label is `not_significant` (max n = 34 < 100);
+`confidence` is uncalibrated. Gardener sizing added +$199.91 net (pooled
++$1.80/event; the dominant `new_buy` mode is +$2.53/event, t = 0.47, CI
+[-$8.00, +$12.87]) while its inverse-vol multiplier parked TLT/LQD/HYG at
+$4,742-$5,000 per position and produced -$279.40 to -$436.94 of bond drawdown. Recommendation:
+retire the RSS-fed consult + fake verdict, rebuild on Wave 3-5, make the verdict
+store append-only, cap the Gardener risk budget.
 
 ## Dual-Horizon Engine (additive, opt-in)
 
@@ -544,10 +920,10 @@ Two execution-path guards close real-money gaps observed in paper soak:
   excluded before correlation ranking (`select_hedge_asset(exclude=...)`) --
   the runner-up hedge is chosen instead of a guaranteed broker rejection.
   Exclusion is tier-aware: names return automatically at larger caps.
-- **Closed-market hedge deferral** (`hedge_market_closed`): an Active Pivot to
-  an equity-ETF hedge while the equity market is closed would queue a fill at
-  stale reference prices. Such pivots are now deferred to the first post-open
-  pass instead. Crypto-target processing itself remains 24/7.
+- **Closed-market hedge deferral** (`hedge_market_closed`): a Macro Hedge
+  Overlay pivot into an equity-ETF hedge while the equity market is closed would
+  queue a fill at stale reference prices. Such pivots are now deferred to the
+  first post-open pass instead. Crypto-target processing itself remains 24/7.
 
 ### Daily sentiment pipeline (Gemini via OpenRouter)
 
@@ -783,7 +1159,7 @@ fills, fees, and slippage are validated exactly as in production. Legacy
 | `src/model_io.py`          | Save/load native XGBoost JSON + feature/threshold sidecar           |
 | `src/guardrails.py`        | Legacy guardrails + immutable runtime risk profiles/policies         |
 | `src/broker.py`            | Rate-limited alpaca-py broker adapter: orders, clock, snapshots, health |
-| `src/sentiment.py`         | Daily-report loader + Active Pivot correlation hedge selection       |
+| `src/sentiment.py`         | Daily-report loader + Macro Hedge Overlay inverse-ETF hedge selection |
 | `src/fifo.py`              | FIFO inventory queue: realized PnL, avg price, positions, persistence|
 | `src/trade_log.py`         | CSV writers: `TRADE_LOG_COLUMNS` (fill truth) and `ORDER_ACK_LOG_COLUMNS` (order submission ACK, never PnL) |
 | `src/startup_contract.py`  | Pre-broker live startup gate: required model roles + fresh price/feature coverage |
@@ -795,8 +1171,17 @@ fills, fees, and slippage are validated exactly as in production. Legacy
 | `src/strategist.py`        | Interday Strategist: max-Sharpe core, covariance, hedge overlay, macro regime |
 | `src/tactical_executor.py` | Intraday Executor: envelopes → order intents inside risk state (24h rolling PnL, horizon edge gate) |
 | `src/portfolio_manager.py` | Broker truth: fills, FIFO, reconciliation, orders/fills logs |
+| `src/rate_guard.py`        | Wave 2 macro rate/credit guard: FRED vintage-safe regime gate on duration/credit ETFs |
+| `src/edge.py`              | Wave 2 all-in net-edge hurdle + passive/marketable limit pricing + cost breakdown |
+| `src/treasury_sweep.py`    | Wave 2 SGOV settled-cash sweep planner + side-effecting adapter (carry != alpha) |
+| `src/ablation.py`          | Wave 2 four-way paired ablation harness (V0/V1/V2 causal replay, V3 unavailable) |
+| `src/replay.py`            | Causal next-bar replay engine + shared `CostModel` (the only accepted evidence path) |
 | `audit_account.py`          | Read-only account backfill, reconciliation, and report CLI           |
 | `research_replay.py`        | Offline target-weight replay over local bars with costs and comparator |
+| `research_ablation.py`      | Wave 2 ablation CLI: writes `artifacts/ablation/<run>/report.{json,md}` |
+| `ops/deploy_gate.py`        | Wave 2 read-only deploy veto: refuses a deploy without valid ablation evidence |
+| `research/rd02_analysis.py` | RD-02 venue-cost comparison (machine-readable table + markdown) |
+| `research/rd03_analysis.py` | RD-03 verdict-quality + Gardener sizing analysis |
 | `src/macro.py`             | FRED/BLS/EDGAR PIT connectors + feature-store population      |
 | `deploy/financebot.service`| systemd unit: restart policy, `OnFailure=` alert hook, MemoryMax, env-file, hardening |
 | `deploy/financebot-alert@.service` | alert target for `OnFailure=`: always a journal `[ALERT]` line, optional bounded webhook |
@@ -901,7 +1286,7 @@ existing universes (`EQUITY_SYMBOLS`, `CRYPTO_SYMBOLS`, `CORE_UNIVERSE`).
 - Symbols containing `/` are classified as crypto; all others are equities.
 - One invalid symbol invalidates the whole file; no partial files are silently accepted.
 - The code-defined candidate set has 45 equity/ETF targets plus `BTC/USD` and `ETH/USD` (47 total), but it is activated only by file contents or `FINANCEBOT_USE_DEFAULT_LIVE_UNIVERSE=true`.
-- `INVERSE_SAFE_LIST` is not merged into targets; inverse ETFs are hedges selected by Active Pivot and remain subject to risk checks.
+- `INVERSE_SAFE_LIST` is not merged into targets; inverse ETFs are hedges selected by the Macro Hedge Overlay (the retired "Active Pivot" name) and remain subject to risk checks.
 
 Live universe precedence:
 
@@ -1123,6 +1508,29 @@ bars). Legacy engine keeps its `BUY_THRESHOLD` proxy for now.
 - Broker snapshot failures fail closed: unknown positions or open orders block new submissions and trigger cancel/retry; unknown equity permits only verified reductions/closures.
 - Per-pass telemetry logs elapsed time, active target count, processed count, submitted count, broker error rate when available, and skipped reason counts.
 
+### Wave 2 guardrails (`SPEC-W2-01`..`SPEC-W2-09`)
+
+Every retired behavior is either deleted or **environment-gated with a safe
+default and a loud log line**. No default-on path silently re-enables bleed.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `MACRO_HEDGE_OVERLAY_ENABLED` (`FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED`) | `false` | Arm the inverse-ETF overlay. Still requires `RISK_OFF_CONFIRMED`, negative correlation, and a net-edge pass. |
+| `CRYPTO_SPOT_EXECUTION_ENABLED` (`FINANCEBOT_CRYPTO_SPOT_ENABLED`) | `false` | Re-enable the legacy 1-hour crypto market-order path. Prints a loud research/forensics warning. Sells are always allowed. |
+| `RATE_GUARD_ENABLED` (`FINANCEBOT_RATE_GUARD_ENABLED`) | `true` | Gate `TLT/IEF/LQD/HYG` on the FRED rate/credit regime. Fails closed on stale/missing series. |
+| `SWEEP_ENABLED` (`FINANCEBOT_SWEEP_ENABLED`) | `true` | Park idle settled cash in `SGOV`; carry is booked as `carry_pnl`, never alpha. |
+| `RATE_GUARD_MAX_SERIES_AGE_HOURS` | `72` | A series stamp older than this marks the guard stale and blocks every guarded symbol. |
+| `RATE_GUARD_LOOKBACK_TRADING_DAYS` | `20` | Observations used for the real-yield and HY-OAS change. |
+| `MIN_TRADES_FOR_CLAIM` | `100` | Round trips a variant needs before an ablation may claim significance. |
+| `ABLATION_BOOTSTRAP_RESAMPLES` / `ABLATION_BOOTSTRAP_BLOCK_DAYS` | `10000` / `5` | Seeded block-bootstrap settings for the per-variant CI and paired deltas. |
+| `ABLATION_ARTIFACTS_DIR` | `artifacts/ablation` | Generated evidence root. A report outside it is refused. |
+
+Cost constants (`EQUITY_COMMISSION_BPS=0`, `CRYPTO_COMMISSION_BPS=15`,
+`DEFAULT_SPREAD_BPS=4`, `DEFAULT_VENUE_FEE_BPS=0`, `AI_COST_PER_DECISION_USD=0`)
+are the single source of truth imported by both `src/edge.py` and
+`src/replay.py::CostModel`. A script must not hardcode its own round-trip
+assumption.
+
 ### Environment variables
 
 | Variable | Type | Default / precedence |
@@ -1161,6 +1569,13 @@ bars). Legacy engine keeps its `BUY_THRESHOLD` proxy for now.
 | `FINANCEBOT_ACCOUNT_LEDGER_PATH` | path | dashboard's read-only account ledger; otherwise the sole `models/account_ledger*.db` file is discovered |
 | `FINANCEBOT_CURATOR_TARGET_SIZE` | int | weekly pool size (default 32) |
 | `FINANCEBOT_CURATOR_LIQUIDITY_FLOOR_USD` | float | quant liquidity floor (default $50M) |
+| `FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED` | bool | default `false`; arm the inverse-ETF macro overlay (still needs confirmed risk-off + negative correlation + net-edge pass) |
+| `FINANCEBOT_CRYPTO_SPOT_ENABLED` | bool | default `false`; re-enable the retired 1-hour crypto market-order path; strict parse (`true/false/1/0/empty` only) |
+| `FINANCEBOT_RATE_GUARD_ENABLED` | bool | default `true`; FRED rate/credit regime gate on `TLT`, `IEF`, `LQD`, `HYG` |
+| `FINANCEBOT_SWEEP_ENABLED` | bool | default `true`; SGOV settled-cash sweep during XNYS hours only |
+| `FINANCEBOT_RATE_GUARD_MAX_SERIES_AGE_HOURS` | float | default `72.0`; staleness budget per FRED series |
+| `FINANCEBOT_RATE_GUARD_LOOKBACK_TRADING_DAYS` | int | default `20`; observations for real-yield/HY-OAS change |
+| `FINANCEBOT_MIN_TRADES_FOR_CLAIM` | int | default `100`; significance floor per ablation variant |
 
 Also see `README_SIMPLE.md` for a plain-language tour of the whole system.
 
@@ -1209,15 +1624,16 @@ data is reported as unavailable rather than as zero.
 
 ## Backtester
 
-    python backtest.py             # legacy smoke test only; randomized sentiment
+    python backtest.py             # legacy smoke test only; same-bar fills are INVALID evidence
     python backtest.py --seed 42   # deterministic legacy smoke test
 
 `backtest.py` is **legacy research scaffolding, not the production strategy**.
-It fills at the same bar close that generated the signal and invents
-date-aligned sentiment scores. It does not model next-bar execution,
-commissions, slippage, cash limits, or a real historical news feed, so its
-numbers cannot support a profitability claim. It remains for legacy regression
-tests only.
+Its same-bar fill path (`_ZeroSlippageModel`) is retired from every accepted
+research path because it fills at the close of the very bar that generated the
+signal -- look-ahead that inflates every headline number. The dual-horizon run
+now delegates to `replay_portfolio()` and prints an explicit invalidity notice.
+It remains only for legacy regression and smoke tests; **do not cite its
+numbers as evidence** (`SPEC-W2-06`, `FBOT-07`).
 
 - Downloads held-out bars once, then **auto-generates `historical_sentiment.csv`
   aligned to the actual bar dates** (static dates never intersect a trailing
@@ -1225,7 +1641,7 @@ tests only.
 - `--seed` makes `generate_historical_sentiment()` deterministic via a seeded RNG.
 - Prints Total PnL, Win Rate, Max Drawdown, Sharpe; saves `backtest_results.csv`.
 
-The canonical offline replay command is:
+The canonical causal replay command is:
 
     python research_replay.py --bars bars.csv --targets targets.csv \
       --initial-cash 100000 --commission-bps 10 --slippage-bps 5 \
@@ -1236,7 +1652,28 @@ It requires `timestamp,symbol,open,close[,volume]` bars and a targets CSV with
 `--allocation SPY=0.6,BTC/USD=0.4`, `--symbol-commission-bps SYMBOL=BPS`,
 `--whole-share-symbols`, `--min-trade-notional`, `--max-gross-exposure`, and
 `--skip-buy-and-hold`. The command writes trades, orders, equity curve,
-comparator files, and `metadata.json` to the output directory.
+comparator files, and `metadata.json` to the output directory. Costs are never
+zero by default; an all-zero model must be constructed explicitly and stamps
+the report `evidence_valid=False`, and `research_replay.py` refuses a zero-cost
+run without `--allow-zero-costs`.
+
+The canonical **paired ablation** command (Wave 2, `SPEC-W2-08`) is:
+
+    python research_ablation.py --variants V0,V1,V2 \
+      --window 2024-01-01:2025-12-31
+
+It writes `artifacts/ablation/<YYYYmmdd-HHMMSS>/report.{json,md}` and updates
+`latest/`. The report must share one `CostModel` instance, one window and one
+symbol set across variants; a paired comparison resamples the same seeded
+non-overlapping date blocks; `trade_count >= 100` is required before any
+significance claim; V3 is recorded as `unavailable` until Waves 3-5 exist.
+The deploy gate then reads the report:
+
+    python ops/deploy_gate.py --report artifacts/ablation/latest/report.json
+
+Exit `0` = allowed, `1` = blocked (reasons printed), `2` = invalid invocation
+or a forbidden `--force`. There is no bypass flag; break-glass decisions belong
+in `OPERATIONS.md`.
 
 The audit CLI is deliberately read-only against Alpaca:
 
@@ -1527,9 +1964,18 @@ registry is opened, so a hand-edited registry that maps `expected_return` to a
 
     python -m pytest -q
 
-Current state (2026-10-26): **`962 passed, 0 failed, 0 errors, 0 skipped`**
-(one benign `websockets.legacy` `DeprecationWarning`). The two
-tests that were red —
+Current state (2026-10-27): **`1315 passed, 0 failed, 0 errors, 0 skipped`**
+(one benign `websockets.legacy` `DeprecationWarning`; ~257 s). Wave 2 added
+regression suites for the retired behaviors and the new machinery:
+`tests/test_pivot_guards.py`, `tests/test_crypto_guard.py`,
+`tests/test_rate_guard.py`, `tests/test_edge.py`,
+`tests/test_horizon_edge_gate.py`, `tests/test_treasury_sweep.py`,
+`tests/test_ablation.py`, `tests/test_cost_model.py`,
+`tests/test_deploy_gate.py`, `tests/test_research_rd02.py`,
+`tests/test_research_rd03.py`, plus additions to `test_replay.py`,
+`test_backtest.py`, `test_accounting.py`, `test_strategist.py` and
+`test_tactical_executor.py`. The Wave 1 history below is retained because the
+fail-closed rules still apply: the two tests that were red —
 `tests/test_run_loop.py::test_run_loop_pivots_to_hedge_on_weak_sentiment` and
 `::test_run_loop_direct_buy_on_strong_sentiment` — were fixed **at the fixture,
 not by relaxing the gate**: their `_wire_loop` harness now seeds a completed 24h
@@ -1543,7 +1989,7 @@ fails closed on an incomplete window; see `OPERATIONS.md` §5b.
 - Coverage includes: broker adapter methods, broker risk snapshots, market-clock gating, env runtime defaults,
   immutable risk profiles, guardrail typing/clamping, dynamic circuit breaker cancellation + `sys.exit()`,
   leakage-free features, active-universe schema/precedence/strict failures,
-  projected pre-trade risk gates, sentiment scoring, **Active Pivot hedge selection**
+  projected pre-trade risk gates, sentiment scoring, **Macro Hedge Overlay hedge selection**
   (deterministic mocked correlations picking a specific inverse ETF), FIFO edge
   cases (partial / full / empty / oversized / persistence), date-aligned
   sentiment generation, backtest merge alignment, inventory summary math,
@@ -1672,8 +2118,28 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
 
 ## Notes / Next Steps
 
-- Tune `INVERSE_SAFE_LIST` / `HEDGE_CORR_LOOKBACK_DAYS` for your hedge universe.
+**Wave 2 status (2026-10-27):** code, tests and docs are complete and the suite
+is green at **1315 passed**. The named reviewer gaps for `SPEC-W2-08` (applied
+and FIFO-reconciled SGOV sweep), `SPEC-W2-09` (all shared-cost-model markers),
+`SPEC-W2-10` (midpoint spread derivation + regenerated RD-02 costs),
+`SPEC-W2-11` (DISCARD cost alignment + shared-date paired bootstrap) and
+`SPEC-W2-12` (docs/vault sync) are fixed; the full Wave 2 **reviewer
+re-score** (`SPEC-W2-01`..`SPEC-W2-12` scored PASS/FAIL with `file:line`/test-id
+evidence) and the deploy decision are still open. The latest ablation report
+(run `20261027-114700`) is a deterministic synthetic fixture, not live venue
+data; the forward-paper window (>=100 fills over 6-8 weeks) has not run. Nothing
+here is a profitability claim.
+
+- Do not re-enable the retired behaviors without new paired evidence:
+  `MACRO_HEDGE_OVERLAY_ENABLED`, `CRYPTO_SPOT_EXECUTION_ENABLED` and the sweep
+  flag are env-gated and loudly logged, not silently default-on.
+- Tune `INVERSE_SAFE_LIST` / `HEDGE_CORR_LOOKBACK_DAYS` only inside the overlay
+  path; they no longer control a default hedge menu.
 - Tune features in `src/data.FEATURE_COLUMNS` and hyperparameters in
   `src/validation.DEFAULT_PARAMS`; both flow through validation automatically.
+- Rate-guard thresholds are recorded in every ablation report; change them with
+  a paired run, not by editing constants in place.
 - The FinRobot daily report is consumed as a pre-computed file; generating it is
   out-of-band by design to keep the LLM out of the latency-critical path.
+- Re-run the ablation and the deploy gate after any strategy change; a green
+  pytest run alone is never deploy evidence.

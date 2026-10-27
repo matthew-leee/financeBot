@@ -23,15 +23,24 @@ has been replayed. Callers must provide archived targets or a causal adapter.
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Mapping
 
 import numpy as np
 import pandas as pd
 
+import config
 from src.analytics import sharpe_from_returns
+from src.edge import all_in_round_trip_cost_bps
+from src.rate_guard import rate_guard_thresholds_dict
 
 TRADE_COLUMNS: list[str] = [
+    # ``decision_time`` is the timestamp the target became knowable; ``timestamp``
+    # is the execution bar. Invariant I1 of SPEC-W2-06 requires
+    # ``timestamp > decision_time`` strictly, enforced by ``assert_causal_fills``.
+    "decision_time",
     "timestamp",
     "symbol",
     "side",
@@ -40,7 +49,9 @@ TRADE_COLUMNS: list[str] = [
     "reference_price",
     "notional",
     "commission",
+    "spread",
     "slippage",
+    "venue_fee",
     "total_cost",
     "cost",
     "target_weight",
@@ -69,55 +80,343 @@ ORDER_COLUMNS: list[str] = [
 _EPS = 1e-12
 
 
+def _timezone_key(value: object) -> tuple[bool, str | None]:
+    """Return ``(is_aware, tz_name)`` for one timestamp-like index element.
+
+    Unparseable values degrade to ``(False, None)`` so that the normal
+    ``errors="coerce"`` pass reports them as invalid timestamps.
+    """
+    if isinstance(value, pd.Timestamp):
+        zone = value.tz
+        return (zone is not None, str(zone) if zone is not None else None)
+    if isinstance(value, datetime):
+        info = value.tzinfo
+        aware = info is not None and value.utcoffset() is not None
+        return (aware, str(info) if aware else None)
+    if isinstance(value, str):
+        try:
+            parsed = pd.Timestamp(value)
+        except (ValueError, TypeError):
+            return (False, None)
+        zone = parsed.tz
+        return (zone is not None, str(zone) if zone is not None else None)
+    return (False, None)
+
+
+def _parse_utc_index(index: object, *, context: str) -> pd.DatetimeIndex:
+    """Parse a timestamp index to UTC, rejecting a MIXED-timezone index.
+
+    A naive index is normalized once (interpreted as UTC) and a single
+    consistent tz-aware index is converted once. But a partially-aware index,
+    or one that mixes distinct zones/offsets, has no single honest reading:
+    coercing it with ``utc=True`` would silently shift some rows by hours and
+    corrupt decision/fill ordering. SPEC-W2-06 requires that case to raise
+    instead of guessing.
+    """
+    if not isinstance(index, pd.DatetimeIndex):
+        signatures = {_timezone_key(value) for value in index}
+        aware_zones = {zone for is_aware, zone in signatures if is_aware}
+        has_naive = any(not is_aware for is_aware, _zone in signatures)
+        if (has_naive and aware_zones) or len(aware_zones) > 1:
+            zones = ", ".join(sorted(str(zone) for zone in aware_zones))
+            naive = ", naive" if has_naive else ""
+            raise ValueError(
+                f"{context} mix timezones ({zones}{naive}); normalize every "
+                "timestamp to a single timezone (preferably UTC) before "
+                "replaying."
+            )
+    return pd.to_datetime(index, utc=True, errors="coerce")
+
+
 @dataclass(frozen=True)
 class CostModel:
-    """Explicit per-fill costs.
+    """Complete additive cost model for research replay (SPEC-W2-07).
 
-    ``commission_bps`` is charged on fill notional. ``slippage_bps`` moves the
-    fill price against the trade. There are no implicit "realistic" defaults:
-    callers must choose and record both numbers.
+    Units (read this before picking numbers):
+
+    * ``spread_bps`` -- the FULL quoted bid-to-ask spread. It is charged ONCE per
+      round trip: ``execution_price`` moves the buy fill up by half of it and the
+      sell fill down by half of it.
+    * ``commission_bps`` / ``slippage_bps`` / ``venue_fee_bps`` -- PER SIDE.
+    * ``ai_cost_per_decision_usd`` -- a fixed dollar amount per DECISION, never
+      per fill (one target row == one decision).
+    * ``borrow_bps_per_day`` -- per-day borrow cost on the notional of a short
+      position; only charged when the caller declares ``holding_days``.
+    * ``safety_margin_bps`` -- the live hurdle's decision buffer, recorded only so
+      live and replay can be compared exactly; it defaults to 0 for research.
+
+    Costs are NEVER zero by default (invariant I4 of SPEC-W2-06): the defaults
+    carry a real spread and a real slippage floor from ``config``. A genuinely
+    zero-cost model must be built with :meth:`CostModel.zero_costs`, which
+    requires the explicit ``allow_zero_costs`` opt-in and marks the resulting
+    report ``evidence_valid = False`` (invariant I1 of SPEC-W2-07).
+
+    The round-trip formula itself lives in :func:`src.edge.all_in_round_trip_cost_bps`
+    so the live net-edge hurdle and this replay can never disagree (I6 of
+    SPEC-W2-04).
     """
 
-    commission_bps: float = 0.0
-    slippage_bps: float = 0.0
+    spread_bps: float = config.DEFAULT_SPREAD_BPS
+    commission_bps: float = config.EQUITY_COMMISSION_BPS
+    slippage_bps: float = config.SLIPPAGE_MIN_BPS
+    venue_fee_bps: float = config.DEFAULT_VENUE_FEE_BPS
+    ai_cost_per_decision_usd: float = config.AI_COST_PER_DECISION_USD
+    borrow_bps_per_day: float = 0.0
     per_symbol_commission_bps: Mapping[str, float] = field(default_factory=dict)
+    allow_zero_costs: bool = False
+    safety_margin_bps: float = 0.0
 
     def __post_init__(self) -> None:
+        _validate_nonnegative_finite("spread_bps", self.spread_bps)
         _validate_nonnegative_finite("commission_bps", self.commission_bps)
         _validate_nonnegative_finite("slippage_bps", self.slippage_bps)
-        if self.slippage_bps >= 10_000.0:
-            raise ValueError("slippage_bps must be less than 10000 (a non-positive fill price).")
-        per_symbol = {str(symbol): float(value) for symbol, value in self.per_symbol_commission_bps.items()}
+        _validate_nonnegative_finite("venue_fee_bps", self.venue_fee_bps)
+        _validate_nonnegative_finite(
+            "ai_cost_per_decision_usd", self.ai_cost_per_decision_usd
+        )
+        _validate_nonnegative_finite("borrow_bps_per_day", self.borrow_bps_per_day)
+        _validate_nonnegative_finite("safety_margin_bps", self.safety_margin_bps)
+        if self.slippage_bps >= 10_000.0 or self.spread_bps >= 20_000.0:
+            raise ValueError(
+                "spread_bps/slippage_bps must be small enough to keep a positive "
+                "fill price (slippage < 10000, spread < 20000)."
+            )
+        per_symbol = {
+            str(symbol): float(value)
+            for symbol, value in self.per_symbol_commission_bps.items()
+        }
         for symbol, value in per_symbol.items():
-            _validate_nonnegative_finite(f"per_symbol_commission_bps[{symbol!r}]", value)
+            _validate_nonnegative_finite(
+                f"per_symbol_commission_bps[{symbol!r}]", value
+            )
         object.__setattr__(self, "per_symbol_commission_bps", per_symbol)
+        if self.is_zero_cost and not self.allow_zero_costs:
+            raise ValueError(
+                "CostModel is all-zero: a research run may not silently assume free "
+                "trading. Set explicit costs, or opt in with allow_zero_costs=True "
+                "(CostModel.zero_costs()) and the resulting report is marked "
+                "evidence_valid=False."
+            )
+
+    # -- construction -------------------------------------------------------
+
+    @classmethod
+    def zero_costs(cls, **overrides: object) -> "CostModel":
+        """Explicit zero-cost model for tests/unit fixtures (NOT evidence).
+
+        Any run using this model must be labelled ``evidence_valid=False``. It is
+        a separate constructor precisely so a zero-cost model cannot appear by
+        accident (SPEC-W2-06 I4 / SPEC-W2-07 I1).
+        """
+        defaults: dict = {
+            "spread_bps": 0.0,
+            "commission_bps": 0.0,
+            "slippage_bps": 0.0,
+            "venue_fee_bps": 0.0,
+            "ai_cost_per_decision_usd": 0.0,
+            "borrow_bps_per_day": 0.0,
+        }
+        defaults.update(overrides)
+        defaults["allow_zero_costs"] = True
+        return cls(**defaults)
+
+    # -- properties ---------------------------------------------------------
+
+    @property
+    def is_zero_cost(self) -> bool:
+        """True when this model charges nothing at all (invalid evidence).
+
+        A per-symbol commission override counts: a model that is free for SPY
+        but charges crypto fees is NOT zero-cost.
+        """
+        return not any(
+            (
+                self.spread_bps,
+                self.commission_bps,
+                self.slippage_bps,
+                self.venue_fee_bps,
+                self.ai_cost_per_decision_usd,
+                self.borrow_bps_per_day,
+                self.safety_margin_bps,
+                *self.per_symbol_commission_bps.values(),
+            )
+        )
+
+    @property
+    def evidence_valid(self) -> bool:
+        """A zero-cost run cannot support a profitability claim."""
+        return not self.is_zero_cost
 
     @property
     def round_trip_bps(self) -> float:
-        """Total bps paid to open and later close one unit of base notional."""
-        return 2.0 * (self.commission_bps + self.slippage_bps)
+        """Base round-trip bps: full spread + 2x (commission, slippage, venue)."""
+        return all_in_round_trip_cost_bps(
+            spread_bps=self.spread_bps,
+            commission_bps_per_side=self.commission_bps,
+            slippage_bps_per_side=self.slippage_bps,
+            safety_margin_bps=self.safety_margin_bps,
+            venue_fee_bps_per_side=self.venue_fee_bps,
+        )
+
+    # -- helpers ------------------------------------------------------------
 
     def commission_bps_for(self, symbol: str) -> float:
         """Commission in bps for ``symbol``, falling back to the model default."""
         return float(self.per_symbol_commission_bps.get(symbol, self.commission_bps))
 
+    def slippage_bps_for(self, symbol: str, notional: float | None = None) -> float:
+        """Per-side slippage in bps for ``symbol`` at ``notional``.
+
+        The current model is a flat per-side number: no market-impact curve is
+        claimed, and the parameter is kept so a future impact model does not
+        change this contract. The notional is validated so a NaN/negative size
+        cannot silently zero the cost.
+        """
+        if notional is not None:
+            _validate_nonnegative_finite("notional", float(notional))
+        return float(self.slippage_bps)
+
+    def round_trip_cost_bps(self, symbol: str = "", *, atr_bps: float | None = None) -> float:
+        """All-in round-trip bps for ``symbol`` (the live hurdle's formula)."""
+        del atr_bps  # flat slippage model; accepted for API symmetry with src.edge
+        return all_in_round_trip_cost_bps(
+            spread_bps=self.spread_bps,
+            commission_bps_per_side=self.commission_bps_for(symbol),
+            slippage_bps_per_side=self.slippage_bps_for(symbol),
+            safety_margin_bps=self.safety_margin_bps,
+            venue_fee_bps_per_side=self.venue_fee_bps,
+        )
+
     def execution_price(self, side: str, reference_price: float) -> float:
-        """Apply slippage to an execution reference price."""
+        """Apply HALF the quoted spread plus slippage to a reference price.
+
+        ``reference_price`` is the bar's mid. A buy pays the half-spread and the
+        slippage; a sell receives the half-spread less the slippage.
+        """
         if not np.isfinite(reference_price) or reference_price <= 0.0:
             raise ValueError(f"reference_price must be positive, got {reference_price!r}.")
-        slip = self.slippage_bps / 10_000.0
+        one_way = (self.spread_bps / 2.0 + self.slippage_bps) / 10_000.0
         if side == "buy":
-            return float(reference_price) * (1.0 + slip)
+            return float(reference_price) * (1.0 + one_way)
         if side == "sell":
-            return float(reference_price) * (1.0 - slip)
+            return float(reference_price) * (1.0 - one_way)
         raise ValueError(f"side must be 'buy' or 'sell', got {side!r}.")
 
     def commission(self, symbol: str, notional: float) -> float:
         """Commission charged on the absolute fill notional."""
         return abs(float(notional)) * (self.commission_bps_for(symbol) / 10_000.0)
 
+    def venue_fee(self, notional: float) -> float:
+        """Venue/regulatory fee charged on the absolute fill notional."""
+        return abs(float(notional)) * (self.venue_fee_bps / 10_000.0)
+
+    def borrow_cost_usd(self, notional: float, holding_days: float) -> float:
+        """Borrow cost for holding ``notional`` of a short for ``holding_days``."""
+        days = _validate_nonnegative_finite("holding_days", holding_days)
+        return abs(float(notional)) * (self.borrow_bps_per_day / 10_000.0) * days
+
+    def total_cost_usd(
+        self,
+        symbol: str,
+        notional: float,
+        *,
+        include_ai_decision: bool = False,
+        holding_days: float = 0.0,
+    ) -> float:
+        """Complete dollar cost of trading ``notional`` of ``symbol``.
+
+        Additive contract (SPEC-W2-07):
+
+            spread_bps * notional/1e4
+          + commission_bps(symbol) * notional/1e4
+          + slippage_bps(symbol, notional) * notional/1e4
+          + venue_fee_bps * notional/1e4
+          + ai_cost_per_decision_usd            (only when requested)
+          + borrow_bps_per_day * notional/1e4 * holding_days
+
+        ``spread_bps`` here is the round-trip spread (both sides); commission,
+        slippage and venue fee are charged once each for this leg, exactly as the
+        replay actually pays them. USD only (documented limitation: no FX).
+        """
+        # A negative notional is a caller bug (a short is a SIDE, not a negative
+        # size), so it is rejected rather than silently turned into a cost.
+        amount = _validate_nonnegative_finite("notional", float(notional))
+        days = _validate_nonnegative_finite("holding_days", holding_days)
+        per_notional = (
+            self.spread_bps
+            + self.commission_bps_for(symbol)
+            + self.slippage_bps_for(symbol, amount)
+            + self.venue_fee_bps
+            + self.safety_margin_bps
+        )
+        cost = per_notional * amount / 10_000.0
+        if include_ai_decision:
+            cost += float(self.ai_cost_per_decision_usd)
+        if days:
+            cost += self.borrow_bps_per_day * amount / 10_000.0 * days
+        return float(cost)
+
+    def total_cost_bps(
+        self,
+        symbol: str,
+        notional: float,
+        *,
+        include_ai_decision: bool = False,
+        holding_days: float = 0.0,
+    ) -> float:
+        """``total_cost_usd`` expressed in bps of ``notional``.
+
+        A zero notional has no meaningful bps ratio: the result is ``inf`` when
+        any dollar cost remains (the fixed AI decision cost), else ``0.0``. That
+        is the documented "division explained" case from SPEC-W2-07 -- a free
+        trade is only ever reported when it really is free.
+        """
+        amount = _validate_nonnegative_finite("notional", float(notional))
+        cost = self.total_cost_usd(
+            symbol,
+            amount,
+            include_ai_decision=include_ai_decision,
+            holding_days=holding_days,
+        )
+        if amount == 0.0:
+            return 0.0 if cost == 0.0 else float("inf")
+        return float(cost / amount * 10_000.0)
+
+    def cost_inputs(self) -> dict:
+        """JSON-serialisable record of every input this model charged.
+
+        Every report records this so a reader can recompute the fee schedule
+        instead of trusting a prose claim (SPEC-W2-06 I4 / SPEC-W2-07 I3).
+        """
+        return {
+            "spread_bps": float(self.spread_bps),
+            "commission_bps": float(self.commission_bps),
+            "slippage_bps": float(self.slippage_bps),
+            "venue_fee_bps": float(self.venue_fee_bps),
+            "ai_cost_per_decision_usd": float(self.ai_cost_per_decision_usd),
+            "borrow_bps_per_day": float(self.borrow_bps_per_day),
+            "safety_margin_bps": float(self.safety_margin_bps),
+            "per_symbol_commission_bps": dict(self.per_symbol_commission_bps),
+            "allow_zero_costs": bool(self.allow_zero_costs),
+            "round_trip_bps": self.round_trip_bps,
+            "is_zero_cost": self.is_zero_cost,
+            "evidence_valid": self.evidence_valid,
+            "currency": "USD",
+        }
+
     def cost(self, notional: float) -> float:
-        """Backward-compatible base-model commission helper."""
+        """DEPRECATED -- use :meth:`total_cost_usd` instead.
+
+        The old helper charged commission only, silently ignoring spread,
+        slippage, venue fees and AI spend. It is kept working for backward
+        compatibility but emits a ``DeprecationWarning`` so no new code adopts it.
+        """
+        warnings.warn(
+            "CostModel.cost() is deprecated and only charges commission; use "
+            "CostModel.total_cost_usd(symbol, notional) or total_cost_bps().",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return abs(float(notional)) * (self.commission_bps / 10_000.0)
 
 
@@ -168,9 +467,23 @@ class ReplayResult:
             self.orders = pd.DataFrame(columns=ORDER_COLUMNS)
 
 
-def _validate_nonnegative_finite(name: str, value: float) -> None:
-    if not np.isfinite(value) or value < 0.0:
+# SPEC-W2-06 I5 compatibility shim: the retired backtest entry points expose
+# ``BacktestResult``; the only accepted evidence type is this canonical replay
+# result, so both names must resolve to the SAME class (never a divergent copy).
+BacktestResult = ReplayResult
+
+
+def _validate_nonnegative_finite(name: str, value: float) -> float:
+    """Reject NaN/inf/negative cost or size inputs; return the float when valid."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} must be a finite non-negative number, got {value!r}."
+        ) from exc
+    if isinstance(value, bool) or not np.isfinite(number) or number < 0.0:
         raise ValueError(f"{name} must be a finite non-negative number, got {value!r}.")
+    return float(number)
 
 
 def _validate_positive_finite(name: str, value: float) -> None:
@@ -268,7 +581,9 @@ def _align_frames(
             raise TypeError(f"bars for {raw_symbol!r} must be a pandas DataFrame.")
 
         frame = bars.copy()
-        parsed_index = pd.to_datetime(frame.index, utc=True, errors="coerce")
+        parsed_index = _parse_utc_index(
+            frame.index, context=f"Bars for {raw_symbol}"
+        )
         if parsed_index.isna().any():
             raise ValueError(f"Bars for {raw_symbol} contain invalid timestamps.")
         if parsed_index.duplicated().any():
@@ -321,7 +636,7 @@ def _prepare_targets(
     if targets.empty:
         raise ValueError("targets must contain at least one decision row.")
 
-    parsed_index = pd.to_datetime(targets.index, utc=True, errors="coerce")
+    parsed_index = _parse_utc_index(targets.index, context="targets")
     if parsed_index.isna().any():
         raise ValueError("targets contain invalid timestamps.")
     if parsed_index.duplicated().any():
@@ -443,6 +758,7 @@ def _record_order(
 
 def _execute_fill(
     *,
+    decision_time: pd.Timestamp,
     ts: pd.Timestamp,
     symbol: str,
     side: str,
@@ -451,11 +767,22 @@ def _execute_fill(
     costs: CostModel,
     target_weight: float,
 ) -> dict:
+    """Price one fill and attribute every cost component separately.
+
+    ``fill_price`` already carries half the quoted spread plus slippage, so the
+    cash movement is honest on its own. The ``spread`` / ``slippage`` columns
+    split that price impact back out (for attribution), and ``venue_fee`` is
+    charged on top of the price like commission is.
+    """
     fill_price = costs.execution_price(side, reference_price)
     notional = qty * fill_price
     commission = costs.commission(symbol, notional)
-    slippage = abs(qty) * abs(fill_price - reference_price)
+    spread_cost = abs(qty) * reference_price * (costs.spread_bps / 2.0) / 10_000.0
+    slippage = abs(qty) * reference_price * (costs.slippage_bps / 10_000.0)
+    venue_fee = costs.venue_fee(notional)
+    total_cost = commission + spread_cost + slippage + venue_fee
     return {
+        "decision_time": decision_time,
         "timestamp": ts,
         "symbol": symbol,
         "side": side,
@@ -464,11 +791,45 @@ def _execute_fill(
         "reference_price": round(reference_price, 10),
         "notional": round(notional, 10),
         "commission": round(commission, 10),
+        "spread": round(spread_cost, 10),
         "slippage": round(slippage, 10),
-        "total_cost": round(commission + slippage, 10),
-        "cost": round(commission + slippage, 10),
+        "venue_fee": round(venue_fee, 10),
+        "total_cost": round(total_cost, 10),
+        "cost": round(total_cost, 10),
         "target_weight": round(target_weight, 8),
     }
+
+
+def assert_causal_fills(trades: pd.DataFrame) -> None:
+    """Enforce SPEC-W2-06 I1: every ``fill_time > decision_time`` STRICTLY.
+
+    Raises :class:`RuntimeError` naming the first offending row. This is the
+    single guard that makes a same-bar fill impossible to publish: the replay
+    calls it on its own blotter before returning, and tests call it on crafted
+    frames to prove the check bites.
+    """
+    if trades is None or len(trades) == 0:
+        return
+    missing = {"decision_time", "timestamp"} - set(trades.columns)
+    if missing:
+        raise ValueError(f"trades are missing causality columns: {sorted(missing)}.")
+    decision_times = pd.to_datetime(trades["decision_time"], utc=True, errors="coerce")
+    fill_times = pd.to_datetime(trades["timestamp"], utc=True, errors="coerce")
+    if decision_times.isna().any() or fill_times.isna().any():
+        raise ValueError("trades contain an unparseable decision_time/timestamp.")
+    # ``to_datetime`` may return a Series; compare positionally so a weird index
+    # cannot hide a violation.
+    decisions = list(decision_times)
+    fills = list(fill_times)
+    for position, (decision, fill) in enumerate(zip(decisions, fills)):
+        if not fill > decision:
+            raise RuntimeError(
+                "non-causal fill: fill_time "
+                f"{fill.isoformat()} <= decision_time {decision.isoformat()} "
+                f"(row {position}, symbol={trades.iloc[position]['symbol']!r}). "
+                "A decision may only be executed at a STRICTLY later bar "
+                "(SPEC-W2-06 I1)."
+            )
 
 
 def _known_portfolio_value(cash: float, positions: Mapping[str, float], last_closes: Mapping[str, float]) -> float:
@@ -495,14 +856,22 @@ def replay_portfolio(
     symbol_rules: Mapping[str, SymbolRules] | None = None,
     default_symbol_rules: SymbolRules | None = None,
 ) -> ReplayResult:
-    """Replay a sparse target-weight schedule over local bars.
+    """Replay a sparse target-weight schedule over local bars (CAUSAL, costed).
 
-    A target row at ``t`` is executable only at an open strictly after ``t``.
-    When a symbol has no bar at that open, the order stays pending and can retry
-    at the next available open. Cash clamps and participation caps also remain
-    pending. A buy that is below the configured minimum order is recorded and
-    skipped until a new target event. Marks use the current close when available
-    and the last prior close otherwise; stale marks are named in the equity curve.
+    A target row at ``t`` is executable only at an open strictly after ``t``
+    (SPEC-W2-06 I1): the blotter carries both ``decision_time`` and
+    ``timestamp`` and :func:`assert_causal_fills` refuses to return a same-bar
+    fill. When a symbol has no bar at that open, the order stays pending and can
+    retry at the next available open. Cash clamps and participation caps also
+    remain pending. A buy that is below the configured minimum order is recorded
+    and skipped until a new target event. Marks use the current close when
+    available and the last prior close otherwise; stale marks are named in the
+    equity curve.
+
+    Every fill pays the full :class:`CostModel` (half-spread + slippage in the
+    price, commission and venue fee on the notional) and every target event pays
+    the fixed AI cost once. ``diagnostics``/``metrics`` carry the exact cost
+    inputs plus ``evidence_valid`` (False for an explicit zero-cost model).
     """
     _validate_positive_finite("initial_cash", initial_cash)
     _validate_positive_finite("periods_per_year", periods_per_year)
@@ -539,11 +908,19 @@ def replay_portfolio(
         "off_grid_target_events": int((~target_frame.index.isin(index)).sum()),
         "unexecuted_target_events": 0,
         "deferred_order_events": 0,
+        "ai_decisions": 0,
+        "ai_spend_usd": 0.0,
+        # SPEC-W2-06 I4 / SPEC-W2-07 I1: a zero-cost model is not evidence.
+        "evidence_valid": bool(costs.evidence_valid),
+        "cost_inputs": costs.cost_inputs(),
+        # SPEC-W2-03 I5: record the macro thresholds that were in force.
+        "rate_guard_thresholds": rate_guard_thresholds_dict(),
     }
 
     pending = False
     active_event_ts: pd.Timestamp | None = None
     active_weights = pd.Series(0.0, index=symbols, dtype=float)
+    ai_spend_usd = 0.0
 
     for ts in index:
         event_position = target_frame.index.searchsorted(ts, side="left") - 1
@@ -555,6 +932,19 @@ def replay_portfolio(
                 active_weights = pd.Series(0.0, index=symbols, dtype=float)
             else:
                 active_weights = _scaled_event_weights(target_frame.loc[event_ts], max_gross_exposure)
+                # SPEC-W2-07 I2: AI spend is charged PER DECISION (one target
+                # event), never per fill, and it leaves the account like any
+                # other cost so the equity curve nets it out.
+                decision_cost = float(costs.ai_cost_per_decision_usd)
+                if decision_cost > 0.0:
+                    cash -= decision_cost
+                    ai_spend_usd += decision_cost
+                    diagnostics["ai_decisions"] += 1
+                    if cash < -1e-7:
+                        raise RuntimeError(
+                            "AI decision cost exhausted the replay cash; refusing to "
+                            "mark an account that cannot pay for its own decisions."
+                        )
             pending = True
 
         if pending:
@@ -624,6 +1014,7 @@ def replay_portfolio(
                         unresolved = True
                         continue
                     trade = _execute_fill(
+                        decision_time=active_event_ts,
                         ts=ts,
                         symbol=symbol,
                         side="sell",
@@ -632,7 +1023,11 @@ def replay_portfolio(
                         costs=costs,
                         target_weight=float(active_weights[symbol]),
                     )
-                    cash += fill_qty * trade["price"] - trade["commission"]
+                    cash += (
+                        fill_qty * trade["price"]
+                        - trade["commission"]
+                        - trade["venue_fee"]
+                    )
                     positions[symbol] = current - fill_qty
                     trades.append(trade)
                     _record_order(
@@ -713,9 +1108,16 @@ def replay_portfolio(
                 for candidate in buy_candidates:
                     symbol = candidate["symbol"]
                     reference_price = candidate["reference_price"]
-                    commission_rate = costs.commission_bps_for(symbol) / 10_000.0
-                    slip_rate = costs.slippage_bps / 10_000.0
-                    unit_cash += candidate["qty"] * reference_price * (1.0 + slip_rate) * (1.0 + commission_rate)
+                    # Half-spread + slippage move the fill price; commission and
+                    # venue fees are both charged on the FILL notional, so the
+                    # per-share budget must use the fill price for all three.
+                    fill_price = costs.execution_price("buy", reference_price)
+                    per_share = fill_price * (
+                        1.0
+                        + costs.commission_bps_for(symbol) / 10_000.0
+                        + costs.venue_fee_bps / 10_000.0
+                    )
+                    unit_cash += candidate["qty"] * per_share
                 scale = min(1.0, cash / unit_cash) if unit_cash > 0.0 else 0.0
                 if scale < 1.0 - _EPS:
                     unresolved = True
@@ -747,9 +1149,19 @@ def replay_portfolio(
 
                     fill_price = costs.execution_price("buy", reference_price)
                     commission = costs.commission(symbol, desired_qty * fill_price)
-                    cash_out = desired_qty * fill_price + commission
+                    venue_fee = costs.venue_fee(desired_qty * fill_price)
+                    cash_out = desired_qty * fill_price + commission + venue_fee
                     if cash_out > cash + _EPS:
-                        affordable = cash / ((fill_price) * (1.0 + costs.commission_bps_for(symbol) / 10_000.0))
+                        per_share = fill_price * (
+                            1.0
+                            + costs.commission_bps_for(symbol) / 10_000.0
+                            + costs.venue_fee_bps / 10_000.0
+                        )
+                        # Haircut by one part in 1e12 so float round-off cannot
+                        # push the recomputed cash_out a hair above cash.
+                        affordable = (
+                            (cash / per_share) * (1.0 - 1e-12) if per_share > 0.0 else 0.0
+                        )
                         desired_qty = _quantize_down(affordable, rules)
                         if desired_qty <= _EPS:
                             unresolved = True
@@ -757,10 +1169,12 @@ def replay_portfolio(
                             continue
                         fill_price = costs.execution_price("buy", reference_price)
                         commission = costs.commission(symbol, desired_qty * fill_price)
-                        cash_out = desired_qty * fill_price + commission
+                        venue_fee = costs.venue_fee(desired_qty * fill_price)
+                        cash_out = desired_qty * fill_price + commission + venue_fee
                     if cash_out > cash + 1e-9:
                         raise RuntimeError("cash-aware buy sizing failed to keep cash non-negative.")
                     trade = _execute_fill(
+                        decision_time=active_event_ts,
                         ts=ts,
                         symbol=symbol,
                         side="buy",
@@ -769,7 +1183,11 @@ def replay_portfolio(
                         costs=costs,
                         target_weight=candidate["target_weight"],
                     )
-                    cash -= desired_qty * trade["price"] + trade["commission"]
+                    cash -= (
+                        desired_qty * trade["price"]
+                        + trade["commission"]
+                        + trade["venue_fee"]
+                    )
                     if cash < 0.0 and cash > -1e-7:
                         cash = 0.0
                     positions[symbol] += desired_qty
@@ -850,6 +1268,9 @@ def replay_portfolio(
     equity_curve = pd.DataFrame(equity_rows, columns=EQUITY_COLUMNS)
     blotter = pd.DataFrame(trades, columns=TRADE_COLUMNS)
     order_frame = pd.DataFrame(orders, columns=ORDER_COLUMNS)
+    # SPEC-W2-06 I1: refuse to publish a blotter containing a same-bar fill.
+    assert_causal_fills(blotter)
+    diagnostics["ai_spend_usd"] = round(float(ai_spend_usd), 10)
     metrics = portfolio_metrics(
         equity_curve["equity"],
         periods_per_year=periods_per_year,
@@ -859,10 +1280,26 @@ def replay_portfolio(
     metrics["total_commission"] = round(
         float(blotter["commission"].sum()) if not blotter.empty else 0.0, 10
     )
+    metrics["total_spread"] = round(
+        float(blotter["spread"].sum()) if not blotter.empty else 0.0, 10
+    )
     metrics["total_slippage"] = round(
         float(blotter["slippage"].sum()) if not blotter.empty else 0.0, 10
     )
-    metrics["total_costs"] = round(metrics["total_commission"] + metrics["total_slippage"], 10)
+    metrics["total_venue_fees"] = round(
+        float(blotter["venue_fee"].sum()) if not blotter.empty else 0.0, 10
+    )
+    metrics["ai_spend_usd"] = round(float(ai_spend_usd), 10)
+    metrics["total_costs"] = round(
+        metrics["total_commission"]
+        + metrics["total_spread"]
+        + metrics["total_slippage"]
+        + metrics["total_venue_fees"]
+        + metrics["ai_spend_usd"],
+        10,
+    )
+    metrics["evidence_valid"] = bool(costs.evidence_valid)
+    metrics["round_trip_cost_bps"] = float(costs.round_trip_bps)
     metrics["total_trades"] = int(len(blotter))
     metrics["final_cash"] = round(float(equity_curve.iloc[-1]["cash"]) if not equity_curve.empty else initial_cash, 10)
     metrics["max_gross_exposure"] = float(max_gross_exposure)
@@ -895,7 +1332,7 @@ def constant_weight_targets(
         raise ValueError(f"weight must be within [0, 1], got {weight!r}.")
     if len(symbols) == 0:
         raise ValueError("symbols must contain at least one symbol.")
-    parsed = pd.to_datetime(index, utc=True)
+    parsed = _parse_utc_index(index, context="index")
     if len(parsed) == 0:
         raise ValueError("index must contain at least one timestamp.")
     return pd.DataFrame(
@@ -915,7 +1352,13 @@ def buy_and_hold_comparator(
     max_gross_exposure: float = 1.0,
     symbol_rules: Mapping[str, SymbolRules] | None = None,
 ) -> ReplayResult:
-    """Buy once at the first available open and hold without rebalancing."""
+    """Buy once at the first available open AFTER the first bar; then hold.
+
+    SPEC-W2-06 I1: the buy-and-hold decision is stamped at ``index[0]`` (its
+    actual, knowable timestamp) and therefore fills at ``index[1]``'s open. A
+    comparator that filled at ``index[0]`` would need the ``-1 ns`` backdating
+    trick this module now refuses everywhere.
+    """
     index, frames = _align_frames(bars_by_symbol)
     symbols = sorted(frames)
     if allocation is None:
@@ -932,7 +1375,11 @@ def buy_and_hold_comparator(
             scale = max_gross_exposure / sum(weights.values())
             weights = {symbol: value * scale for symbol, value in weights.items()}
 
-    decision_ts = index[0] - pd.Timedelta(nanoseconds=1)
+    # SPEC-W2-06 I1: the decision is stamped at the FIRST bar itself, never
+    # backdated. ``replay_portfolio`` only activates an event at a bar strictly
+    # later than its stamp, so this buys at ``index[1]``'s open -- timestamp
+    # laundering (``index[0] - 1ns``) is not required and is forbidden.
+    decision_ts = index[0]
     targets = pd.DataFrame([weights], index=pd.DatetimeIndex([decision_ts]))
     return replay_portfolio(
         frames,
@@ -955,7 +1402,7 @@ def cash_baseline(
     """All-cash comparator with one marked row per supplied timestamp."""
     _validate_positive_finite("initial_cash", initial_cash)
     _validate_positive_finite("periods_per_year", periods_per_year)
-    parsed = pd.to_datetime(index, utc=True)
+    parsed = _parse_utc_index(index, context="index")
     if parsed.isna().any():
         raise ValueError("index contains invalid timestamps.")
     equity_curve = pd.DataFrame(
@@ -977,6 +1424,11 @@ def cash_baseline(
     metrics["periods_per_year"] = float(periods_per_year)
     metrics["total_cost"] = 0.0
     metrics["total_costs"] = 0.0
+    metrics["total_commission"] = 0.0
+    metrics["total_spread"] = 0.0
+    metrics["total_slippage"] = 0.0
+    metrics["total_venue_fees"] = 0.0
+    metrics["ai_spend_usd"] = 0.0
     metrics["total_trades"] = 0
     return ReplayResult(
         trades=pd.DataFrame(columns=TRADE_COLUMNS),
