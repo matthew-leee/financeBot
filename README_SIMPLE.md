@@ -386,6 +386,45 @@ So the robot now gets a **name book** (`src/intel/ontology.py`):
 
 ---
 
+## The rulebook, the phonebook, and the job that is paused
+
+**The rulebook** ([`specs/ACCEPTANCE-PROTOCOL.md`](specs/ACCEPTANCE-PROTOCOL.md))
+decides when work on the robot may be called "done", in a few plain rules:
+
+- The only two verdicts are **works (`PASS`)** and **does not work (`FAIL`)**.
+  "It is blocked" is still a `FAIL` with a note — there is no third grade.
+- Before anyone starts a job, they must write down what it will do, what it
+  must refuse (bad data, tampered evidence, wrong callers), and the **exact
+  command** that proves each part. No proof plan, no job.
+- The person who wrote the code never grades their own work. The checker runs
+  the proof commands themselves and tries extra paths the builder never showed.
+- Real-world documents (like SEC filings) support a claim only when the copy
+  on file records where it came from, when it was fetched and its fingerprint.
+  Even then the paperwork **supports** the evidence, subject to a check against
+  the source — the metadata on its own never proves the facts. A web address
+  or a label is not a document. Fixtures prove how the code behaves; they do
+  not prove the world.
+- A job gets at most three fix-and-recheck tries, plus **only** an explicit
+  bounded exception granted by the owner — no more by default. The try counter
+  is **not** reset by starting a new session or a new branch.
+
+**The phonebook** ([`specs/ACCEPTANCE-COVERAGE.md`](specs/ACCEPTANCE-COVERAGE.md))
+lists all 73 to-dos across the six waves (14 + 12 + 12 + 11 + 11 + 13). For
+each one it says: where its rules live, what proof exists or is missing, and
+what must be true before it may be picked up. Being listed in the phonebook is
+not the same as being done.
+
+**The job that is paused:** the name-book task above (`W3-02`) is **paused and
+its verdict is `FAIL`**. It used up its fix-and-recheck tries — three regular
+rounds plus one owner-authorized exception round, four checks in all, every one
+`FAIL` — and two problems are still open: evidence on file could be tampered
+with and still accepted, and one perfectly valid name (a `PSQH` alias) was
+wrongly refused. Nothing new may be built on top of it, and no fifth try is
+authorized until the owner decides. This is kept honest in the phonebook and in
+`artifacts/research/W3-02-blocked-preservation.md`.
+
+---
+
 ## Practice, then real
 
 1. **Teacher first (`train.py`)** -- the robot studies old price charts and

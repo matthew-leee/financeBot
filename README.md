@@ -1285,6 +1285,41 @@ flow (strategist → executor → portfolio manager → fills) so hedge exits, p
 fills, fees, and slippage are validated exactly as in production. Legacy
 `simulate()` is unchanged.
 
+## Acceptance protocol, dispatch template & coverage inventory
+
+Every numbered spec item across the six waves (73 items: `SPEC-W1-01` ..
+`SPEC-W6-13`) is dispatched and accepted under one central rulebook:
+
+- [`specs/ACCEPTANCE-PROTOCOL.md`](specs/ACCEPTANCE-PROTOCOL.md) — the
+  acceptance protocol: binary `PASS`/`FAIL` verdicts (`FAIL — blocked:<reason>`
+  is a descriptive `FAIL`, never a third state), reviewer independence
+  (builders cannot self-certify), the evidence/provenance standard (mocked
+  offline tests vs externally captured data; authenticity ≠ byte integrity;
+  paired valid-input acceptance + tamper rejection), the 3-round fix/audit cap
+  with counters persisting across sessions/branches, and the
+  preservation-snapshot / budget rules.
+- [`specs/ACCEPTANCE-TEMPLATE.md`](specs/ACCEPTANCE-TEMPLATE.md) — the per-item
+  dispatch contract, required before an item is dispatched: scope and
+  non-goals, dependencies, baseline SHA (commit, or tree + complete manifest
+  incl. untracked paths), trust boundary and caller model, invariant →
+  positive valid-input acceptance + negative/adversarial refusal, **exact
+  per-ID targeted evidence command** with expected assertion/artifact,
+  provenance/assumptions/permissions, reviewer + escalation/budgets,
+  definition of done, unresolved questions.
+- [`specs/ACCEPTANCE-COVERAGE.md`](specs/ACCEPTANCE-COVERAGE.md) — the 73-ID
+  inventory (Item | Spec / section | Recorded state | Exact targeted evidence /
+  gap | Before-dispatch requirement), one row per `SPEC-*` ID.
+
+**Usage.** Before dispatching (or resuming) a `SPEC-*` item: complete the
+`specs/ACCEPTANCE-TEMPLATE.md` contract for that item, cross-check its
+`specs/ACCEPTANCE-COVERAGE.md` row for the exact targeted evidence command and
+recorded state, then have the independent reviewer execute that command plus
+its own requirement-linked probes. A green test run alone never marks an item
+`PASS`; a missing or ambiguous evidence command is
+`FAIL — blocked: missing evidence contract` (commands and thresholds are never
+invented to fill the gap). Wave-level whole-suite commands belong to the
+end-of-wave gate only. The inventory is a map, not proof of completion.
+
 ## Repository Layout
 
 | Path                       | Role                                                                 |
@@ -1341,6 +1376,7 @@ fills, fees, and slippage are validated exactly as in production. Legacy
 | `tests/test_risk_profiles.py` | Immutable risk policy formulas and override validation             |
 | `tests/test_execution_hardening.py` | Legacy VPS loop risk-gate, clock-gate, and cache tests      |
 | `active_universe.example.json` | Operator template for `active_universe.json`                     |
+| `specs/`                   | Wave specs (`WAVE-<N>-<slug>.md`) + central acceptance protocol/template/coverage inventory |
 
 ## Data & State Files
 

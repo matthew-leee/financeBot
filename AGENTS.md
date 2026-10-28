@@ -26,10 +26,29 @@ definition of done). Work is organized into **6 sequential Execution Waves**:
 | 5 | `specs/WAVE-5-system1-tactical-rubric.md` | `FBOT-06`, `RD-04`, `RD-06` |
 | 6 | `specs/WAVE-6-polymarket-and-hyperliquid.md` | `FBOT-08`, `FBOT-09`, completes `FBOT-07` |
 
+**Central acceptance protocol (binding on all 73 `SPEC-*` items).**
+`specs/ACCEPTANCE-PROTOCOL.md` is the single acceptance rulebook for every
+current and future spec item across the six waves; it inherits from, and never
+narrows, `Vision.md`. `specs/ACCEPTANCE-TEMPLATE.md` is the per-item dispatch
+contract that must be completed before an item is dispatched;
+`specs/ACCEPTANCE-COVERAGE.md` inventories all 73 item IDs (W1=14, W2=12,
+W3=12, W4=11, W5=11, W6=13) with recorded state and exact targeted
+evidence/gap per ID. The inventory is a map, not proof of completion. Historic
+accepted criteria and evidence for Wave 1, Wave 2 and `SPEC-W3-01` stand
+unchanged; an accepted item's current validation reopens when a later
+dependency, fixture, contract or cross-item change regresses it, even without
+a direct change to its own files, **or when requirement-linked counterevidence
+surfaces against its recorded proof**. Historical verdicts stay anchored at
+their original recorded SHA and are never rewritten by a later re-check.
+Verdicts stay binary (`PASS` / `FAIL`;
+`FAIL — blocked:<reason>` is a descriptive `FAIL`, never a third accepted
+state and never a waiver), and fix-round counters persist across sessions and
+branches.
+
 ### No spec, no code
 
 Before any wave's code is implemented or accepted, its detailed specification
-must exist at `/root/financeBot/specs/WAVE-<N>-<slug>.md` and must define all four
+must exist at `/root/financeBot/specs/WAVE-<N>-<slug>.md` and must define all five
 of the following. A wave task that is not traceable to a numbered spec item is
 out of scope and must be rejected, not improvised.
 
@@ -48,6 +67,13 @@ out of scope and must be rejected, not improvised.
 4. **Explicit acceptance checklist** — numbered items `SPEC-W<N>-01`,
    `SPEC-W<N>-02`, ... Each item is binary, independently verifiable, and names
    the command that proves it.
+5. **A completed per-item dispatch contract** — `specs/ACCEPTANCE-TEMPLATE.md`
+   filled in for the item (scope/non-goals, baseline anchor, trust boundary and
+   caller model, paired positive/negative acceptance per invariant, exact
+   targeted evidence command + expected assertion/artifact, provenance,
+   reviewer/escalation/budgets, definition of done, open questions). The
+   `specs/ACCEPTANCE-COVERAGE.md` inventory is a map of the 73 IDs, not proof
+   that anything is complete.
 
 ### End-of-Wave Reviewer Audit Gate
 
@@ -84,10 +110,14 @@ Summary: 12 PASS / 2 FAIL — wave NOT accepted, no commit, no Wave N+1.
 ```
 
 **This gate is incremental.** Per-item closure is proven by `reviewer-task`
-before a task is accepted (next section), so this audit re-verifies only the
-items whose files changed since their last recorded `PASS`, plus `Vision.md`
-alignment and cross-item regressions; an item unchanged since its `PASS` is
-inherited with its original evidence and the commit that proved it. The
+before a task is accepted (next section), so this audit re-verifies the items
+whose files changed since their last recorded `PASS`, **plus every item
+re-opened by a dependency, fixture, contract or cross-item change or by
+requirement-linked counterevidence — even when its own files did not change**,
+plus `Vision.md` alignment and cross-item regressions; an item unchanged since
+its `PASS` and not re-opened is inherited with its original evidence and the
+commit that proved it. Historical verdicts stay anchored at their original
+recorded SHA and are never rewritten by a later re-check. The
 `reviewer` role has shell access and **must execute the evidence commands
 itself** — pasted output from the architect is not evidence.
 
@@ -113,14 +143,20 @@ accepted change.
 **2. Per-task closure contract.** For every `implementer` task the architect
 must, before accepting it:
 
-- State the spec item IDs the task closes and the **exact evidence command per
-  ID**, taken from that item's `### PASS evidence` block in
-  `specs/WAVE-<N>-<slug>.md` (e.g. `SPEC-W1-01` →
+- State the spec item IDs the task closes and the **exact targeted evidence
+  command per ID**, taken from the item's completed
+  `specs/ACCEPTANCE-TEMPLATE.md` contract / its row in
+  `specs/ACCEPTANCE-COVERAGE.md`, or the item's own `### PASS evidence` block
+  in `specs/WAVE-<N>-<slug>.md` where one exists (e.g. `SPEC-W1-01` →
   `.venv/bin/python -m pytest tests/test_calendar_validation.py -q`). A task
   that names no spec item is out of scope under "No spec, no code".
-  Where the spec carries only one (WAVE-3..WAVE-6 do) wave-level
-  `### PASS evidence` block instead of a per-item block, take each ID's exact
-  evidence command from that single wave-level block.
+  Wave-level `### PASS evidence` blocks (WAVE-3..WAVE-6 carry one each) hold
+  **wave-gate** commands — whole-suite or multi-item checks run at the
+  end-of-wave gate only. They are never the per-item default and never stand in
+  for an item's targeted command. If an item's targeted evidence command or
+  expected outcome is missing or ambiguous, that item is
+  `FAIL — blocked: missing evidence contract` — never invent a command,
+  threshold or expected value to fill the gap.
 - Dispatch `reviewer-task` with a brief scoped to **those IDs only**: the spec
   section for those IDs, `git diff <commit-at-task-start>..HEAD`, the touched
   files, and the evidence commands. Never hand it the whole wave.
@@ -141,10 +177,20 @@ must, before accepting it:
 - The verdict is `PASS` or `FAIL` **per ID**, each with `file:line` evidence and
   the output of the evidence command the reviewer ran itself.
 - On `FAIL` the `implementer` fixes **only the named gaps**, then `reviewer-task`
-  re-checks **only the failed IDs**. Already-`PASS`ed IDs are inherited, not
-  re-audited.
+  re-checks **the failed IDs plus every ID affected or re-opened by the fix** —
+  a dependency, fixture, contract or cross-item change inside the fix, or
+  requirement-linked counterevidence, re-opens an inherited ID even when its
+  own files did not change. Already-`PASS`ed IDs that are not re-opened are
+  inherited, not re-audited; historical verdicts stay anchored at their
+  original recorded SHA.
 - A task is not "done" and may not be committed while any of its IDs is
-  `FAIL`.
+  `FAIL`. The single narrow exception is the owner-authorized preservation
+  snapshot of the failed W3-02 work: commit
+  `2773981ed2731a6eb97293f74d4850ba380722eb` on branch `w3-02-ontology-blocked`,
+  made and owned by the **architect** to preserve bytes. That commit records a
+  `FAIL` — not accepted, no wave advance, no production or deploy authority —
+  and sets no precedent; every normal acceptance commit keeps the rule above
+  unchanged.
 - **Targeted pytest rule.** Inside per-item `implementer` and `reviewer-task`
   tasks, run ONLY the targeted test file(s) for that item (e.g.
   `.venv/bin/python -m pytest tests/intel/test_<module>.py -q`), NEVER the full
@@ -156,10 +202,16 @@ must, before accepting it:
   item gets an immutable commit SHA anchor right away and working trees never
   accumulate multi-hour uncommitted diffs.
 - **Hard 3-round stopping rule.** At most **3** fix<->audit rounds per spec
-  item. If an item is not `PASS` after 3 rounds, stop and ask the owner. A new
-  defect class outside the item's stated invariants discovered during a
-  re-audit is recorded as a backlog item rather than expanding the current
-  task in an unbounded loop.
+  item. If an item is not `PASS` after 3 rounds, stop and ask the owner; a
+  further round needs an explicit, bounded owner authorization — the counters
+  are durable and the loop is never endless. **The cap never narrows what
+  blocks:** a newly discovered **in-scope** safety, correctness, fail-open or
+  regression defect (inside the item's stated invariants or its requirement
+  mapping `Vision.md` ID → behavior) **always blocks** the affected item, even
+  when found late in a re-audit. Only genuine **out-of-scope enhancements** go
+  to the backlog. A defect in an out-of-scope **dependency** is routed as a
+  blocking dependency escalation to the architect/owner — never silently
+  deferred, and no safety issue is ever silenced by this rule.
 
 **3. Evidence ownership.** The reviewer runs the evidence commands itself.
 Output pasted by the architect may supplement a review but may never substitute
@@ -196,13 +248,18 @@ by the frontier gate, and `src/execution.py` / `src/guardrails.py` — both list
 triggers — were touched with **no** frontier escalation at all: the first
 `reviewer` call on them was the wave gate itself.
 
-**5. The wave gate is incremental.** The end-of-wave `reviewer` audit verifies
-only: (a) items whose files changed since their last `PASS`, determined from
-`git diff <last-pass-commit>..HEAD`; (b) `Vision.md` alignment — no requirement
-ID narrowed, no scope reduction; (c) cross-item invariants and regressions. An
-item unchanged since a recorded `PASS` is inherited with its original evidence
-**and the commit at which it was proven**; it is re-opened only when the diff
-since its `PASS` touches its files. The wave report must show, per ID, exactly
+**5. The wave gate is incremental.** The end-of-wave `reviewer` audit verifies:
+(a) items whose files changed since their last `PASS`, determined from
+`git diff <last-pass-commit>..HEAD`, **plus items re-opened under the reopen
+rule below**; (b) `Vision.md` alignment — no requirement ID narrowed, no scope
+reduction; (c) cross-item invariants and regressions. An item unchanged since a
+recorded `PASS` is inherited with its original evidence **and the commit at
+which it was proven**; it is re-opened when the diff since its `PASS` touches
+its files, **or when a dependency, fixture, contract or cross-item change
+regresses it, or requirement-linked counterevidence surfaces against its
+recorded proof — even when its own files are unchanged**. Historical verdicts
+stay anchored at the SHA that proved them and are never rewritten; a re-check
+records a new current-validation verdict alongside, not instead of, history. The wave report must show, per ID, exactly
 one of `PASS (inherited @ <commit>)`, `PASS (verified @ <commit>)`, or `FAIL`.
 Carrying those tokens is an annotation appended to the frozen report template's
 `PASS` cell — `SPEC-WN-01 PASS (verified @ <commit>)  src/file.py:12-34` — not a
@@ -244,7 +301,9 @@ cost a real wave:
   a task actually closes them. Never fold them into a batch on the assumption
   that they are finished.
 - A fix batch may not edit files belonging to spec items that were already
-  `PASS`ing, unless that item is re-opened under rule 5.
+  `PASS`ing, unless that item is re-opened under rule 5 (own-file change,
+  dependency/fixture/contract/cross-item change, or requirement-linked
+  counterevidence).
 - Reviewers must not emit raw curly-brace JSON objects in prose
   responses (use markdown tables or bullet lists instead) so the tool output
   wrapper never truncates the markdown.
@@ -286,7 +345,11 @@ of the five is incomplete and the wave cannot be accepted on it.
 
 ## Version Control & Documentation Discipline (MANDATORY)
 Every code change, without exception, is complete only when ALL of the following are done in the same working session:
-1. **Tests first:** run the full suite (`python -m pytest -q`) and get it green before declaring anything done. Never claim completion on an untested change.
+1. **Tests first:** run the targeted test(s) for the changed spec item green
+   before declaring that item done, and run the full suite
+   (`python -m pytest -q`) before declaring a wave done or whenever shared
+   core files are modified (Targeted pytest rule above). Never claim
+   completion on an untested change.
 2. **Version control:** stage and commit the change to git with a descriptive conventional-style message (what + why). Push to `master` — pushes to master are pre-authorized standing workflow for this repo.
 3. **Changelog:** add an entry under `CHANGELOG.md` → `[Unreleased]` using Keep-a-Changelog categories (`Added` / `Changed` / `Fixed` / `Removed`). One line per user-visible behavior change; internal-only refactors still warrant a line.
 4. **README updates:** update BOTH `README.md` (technical accuracy: modules, config/env vars, schemas, architecture lists) AND `README_SIMPLE.md` when behavior is user-visible (plain-language explanation).

@@ -504,3 +504,129 @@ production-readiness claim is made until the wave gates run.
   module-level function of that name exists (only the `Ontology.entities_by_cik`
   method), so `from src.intel.ontology import *` raises `AttributeError`.
   Recorded as backlog per the round-2 scope decision; not a W3-02 invariant.
+
+---
+
+## D-023 — Central acceptance protocol + dispatch template + coverage inventory (2026-10-28, Task P2A)
+
+**Status:** accepted (Markdown-only documentation; part of Task P2 of the
+user-approved plan `docs/superpowers/plans/2026-10-28-acceptance-protocol.md`).
+No code, test or fixture is changed by this decision.
+
+**Decision:** every current and future `SPEC-*` item across the six waves
+inherits one central acceptance rulebook (`specs/ACCEPTANCE-PROTOCOL.md`), a
+completed per-item dispatch contract (`specs/ACCEPTANCE-TEMPLATE.md`), and a
+73-ID inventory (`specs/ACCEPTANCE-COVERAGE.md`, produced by the parallel
+P2B docs task). Historic accepted criteria and evidence for Wave 1, Wave 2 and
+`SPEC-W3-01` are not rewritten.
+
+**Why:** the acceptance rules were spread across `AGENTS.md`, `Vision.md` and
+the wave specs and contradicted each other in practice — the WAVE-3..WAVE-6
+wave-level `### PASS evidence` blocks could be read as per-item commands (so a
+whole-suite command silently became the per-item default), and W3-02's
+`BLOCKED` wording needed one unambiguous verdict grammar. One rulebook + one
+template + one inventory makes dispatch requirements (exact per-ID targeted
+evidence before work starts) and verdict recording checkable without
+rewriting accepted history.
+
+**Structural fixes (at the source, not layered on):** `AGENTS.md` now states
+that wave-level `PASS` commands belong to the end-of-wave gate only; per-item
+evidence comes from the completed contract / coverage row (or the item's own
+`### PASS evidence` block); a missing or ambiguous evidence command is
+`FAIL — blocked: missing evidence contract` and is never filled by inventing a
+command or threshold; and the "Tests first" rule matches the targeted-pytest
+rule (targeted tests per item; full `pytest -q` at the wave gate or on shared
+core changes). The no-`workflow_agent`-inside-`codemode` guard is untouched.
+
+**Language rationale (Rust-first policy):** Markdown-only documentation
+artifact — no new runtime language is introduced. Python 3.11+ remains the
+implementation language for the recorded ecosystem reasons (D-001); nothing
+here changes that exception.
+
+**Tradeoffs:** docs-only scope means the coverage inventory's completeness
+depends on the parallel P2B task; an inventory row is a map, not proof of
+completion (protocol §1).
+
+---
+
+## D-024 — Verdict grammar: `PASS`/`FAIL` only; `FAIL — blocked:<reason>` is descriptive (2026-10-28, Task P2A)
+
+**Status:** accepted (codifying existing `AGENTS.md` End-of-Wave gate; no
+change to any recorded verdict).
+
+**Decision:** every spec item is scored `PASS` or `FAIL` only.
+`FAIL — blocked:<reason>` is a descriptive `FAIL` — the reason is recorded,
+the verdict stays `FAIL`. It is never a third accepted state and never a
+waiver. Fix/audit round counters (max 3 rounds per item, plus only explicit
+bounded owner exceptions) **persist across sessions and branches**; they are
+not reset by resuming elsewhere. Consequences already in force:
+`SPEC-W3-02` has consumed its rounds (recorded: 4 audits, all `FAIL`), no
+further fix round is authorized without an explicit owner decision, its two
+open defects and the paused owner question (`26644941`) remain open, and its
+verdict remains `FAIL` — not accepted, not deployable. Frontier-reviewer
+escalation for previously-`FAIL`ed and risk-path items remains mandatory
+before acceptance.
+
+**Tradeoffs:** strict binary verdicts can block progress on tooling failures
+(`AGENTS.md` records that as `FAIL — tooling blocker: <command>` — still a
+`FAIL`); that friction is accepted because a third state historically became a
+waiver.
+
+---
+
+## D-025 — Corrections: no "40-step cap", no unsupported "empty set" claims, no model benchmarking (2026-10-28, Task P2A)
+
+**Status:** accepted (correction entry; no historical record is rewritten).
+
+**Decision:** three classes of unsupported claim are not carried forward:
+
+1. **"40-step cap" — unsupported.** No 40-step cap exists. The configured
+   implementer role step cap is **150** with a sizing target `<= 80`, unchanged
+   by any of this work. The figure "40" is the **measured step consumption** of
+   one round-1 `implementer` run (`artifacts/research/W3-02-task-report.md`),
+   alongside `reviewer-task` 13 steps — consumption, not a configuration. The
+   source session recorded **0** step-limit stops. No diagnosis beyond these
+   recorded numbers is inferred.
+2. **"Empty set" claims — unsupported until executed.** Any claim that a set
+   difference is empty (e.g. spec-ID coverage vs the inventory), or that no
+   defects/gaps exist, is unsupported until an actually executed, citable
+   validator run prints that result. An inventory table or a prose assertion is
+   not proof of an empty set.
+3. **No model benchmarking assertions.** Nothing in this decision set claims
+   that any role model outperforms another; model/pricing figures in
+   `Vision.md` remain owner-supplied planning inputs to be re-verified, per the
+   Vision's model-routing section.
+
+**Tradeoffs:** recorded numbers are kept as-is and read narrowly, which leaves
+some run economics "as measured, unexplained" — that is deliberate honesty,
+not a gap to fill with a plausible story.
+
+---
+
+## D-025 correction (2026-10-28, P2 doc-fix round 1) — what the "empty set" claim actually was
+
+**Status:** accepted correction (append-only; supersedes the *characterization*
+in D-025 item 2, rewrites no historical record).
+
+**What D-025 item 2 got wrong.** Item 2 read the former chat's "empty set"
+claim as an ID-set-difference audit claim (spec-ID coverage vs the inventory).
+That misreads the record. The actual incorrect diagnosis in the former chat was
+a blanket unsatisfiability claim: **"real CIK evidence + offline tests is
+impossible — the feasible set is empty."**
+
+**Why that diagnosis was wrong.** The tests-only network ban (tests never call
+live or paper external APIs) does **not** forbid the separately permitted
+public read-only source capture **outside** the test suite. Honestly
+provenanced captured data may be committed, and the offline test suite then
+verifies against that committed capture. So "real evidence + offline tests"
+is feasible in principle, and the blanket "impossible / empty feasible set"
+claim is unsupported and is not carried forward.
+
+**What this correction does not do.** It does not claim the current code is
+fixed, does not recapture or re-verify any public evidence, and makes no claim
+of any actual CIK proof. The two open `SPEC-W3-02` findings (evidence tampering,
+`PSQH` alias rejection) remain open and `FAIL`.
+
+**Unchanged.** D-025 item 1 (no 40-step cap; implementer cap 150, sizing
+`<= 80`; "40"/"13" are measured consumption; **0** step-limit stops) and item 3
+(no model benchmarking assertions) stand as written.

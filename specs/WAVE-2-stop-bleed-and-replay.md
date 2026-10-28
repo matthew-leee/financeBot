@@ -10,6 +10,16 @@ baseline_commit: af8b537705d7b1fd7b0c7df46b09ea4f650ba895
 depends_on: "WAVE-1-foundation-and-ops.md (all SPEC-W1-* PASS)"
 authority: Vision.md (repository copy)
 ---
+<!-- acceptance-protocol-link:start -->
+**Acceptance protocol — applies to every item in this file.** Central protocol:
+[`specs/ACCEPTANCE-PROTOCOL.md`](ACCEPTANCE-PROTOCOL.md) · per-item coverage inventory:
+[`specs/ACCEPTANCE-COVERAGE.md`](ACCEPTANCE-COVERAGE.md) · pre-dispatch template:
+[`specs/ACCEPTANCE-TEMPLATE.md`](ACCEPTANCE-TEMPLATE.md). Every `SPEC-W*-NN` item is inventoried in
+the coverage file with its recorded state, targeted evidence command and pre-dispatch contract. This
+notice is documentation-only: it does **not** rewrite, re-score or lower any historical acceptance
+(closed Wave 1 / Wave 2 / `SPEC-W3-01` history and the recorded `SPEC-W3-02` `FAIL` stand unchanged);
+`Vision.md` remains the authoritative destination contract.
+<!-- acceptance-protocol-link:end -->
 
 # Wave 2 — Stop the Bleed, Macro Rate-Guard, SGOV Sweep & Causal Replay/Ablation
 

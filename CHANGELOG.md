@@ -7,6 +7,27 @@ releases start being cut. Until then each entry maps to a push to `master`.
 ## [Unreleased]
 
 ### Added
+- **Central acceptance protocol + per-item dispatch template (docs-only).**
+  `specs/ACCEPTANCE-PROTOCOL.md` — one acceptance rulebook for every current
+  and future `SPEC-*` item across the six waves (73 IDs): binary `PASS`/`FAIL`
+  verdicts with `FAIL — blocked:<reason>` as a descriptive `FAIL` (never a
+  third state or waiver), reviewer independence (builders author tests but
+  cannot self-certify; reviewers execute evidence plus own probes), the
+  evidence/provenance standard (offline mocked tests vs externally captured
+  data; URL/hash/label alone is not authenticity; authenticity ≠ byte
+  integrity; paired valid-input acceptance + tamper rejection examples that
+  decide no current CIK design), 3-round fix/audit cap with counters
+  persisting across sessions/branches (W3-02 exhausted: 4 audits `FAIL`, no
+  fix round authorized), reopen-on-regression for accepted items, and the
+  immutable-anchor / narrow preservation-exception / budget rules.
+  `specs/ACCEPTANCE-TEMPLATE.md` — the required pre-dispatch contract (scope /
+  non-goals / dependencies / baseline SHA, trust boundary + caller model,
+  invariant → positive + negative/adversarial acceptance pairs, exact per-ID
+  targeted evidence command + expected assertion/artifact, provenance /
+  assumptions / permissions, reviewer + escalation / budgets, definition of
+  done, unresolved questions). Companion 73-ID inventory is
+  `specs/ACCEPTANCE-COVERAGE.md` (separate parallel docs task). Linked and
+  integrated from `AGENTS.md`, `README.md` and `README_SIMPLE.md`.
 - **Wave 3 entity & ETF macro-driver ontology (`FBOT-04(a)`, `RD-08`,
   `SPEC-W3-02`)** — `src/intel/ontology.py` plus `tests/intel/test_ontology.py`
   and CIK fixtures:
@@ -340,6 +361,17 @@ releases start being cut. Until then each entry maps to a push to `master`.
   $4,742-$5,000 per position and produced -$279.40 to -$436.94 of bond drawdown.
 
 ### Changed
+- **`AGENTS.md` acceptance-evidence contradictions resolved (docs-only).**
+  Wave-level `### PASS evidence` commands (WAVE-3..WAVE-6) are now explicitly
+  **wave-gate** commands and never the per-item default; per-item dispatch
+  takes its exact targeted evidence command from the completed
+  `specs/ACCEPTANCE-TEMPLATE.md` contract / `specs/ACCEPTANCE-COVERAGE.md`
+  row (or the item's own `### PASS evidence` block), and a missing or
+  ambiguous command is `FAIL — blocked: missing evidence contract` —
+  commands/thresholds are never fabricated. The "Tests first" rule now matches
+  the targeted-pytest rule (targeted tests per item; full `pytest -q` at the
+  end-of-wave gate or on shared-core changes). The
+  no-`workflow_agent`-inside-`codemode` guard is unchanged.
 - **Wave 2 workflow protocol — five measured efficiency fixes (`AGENTS.md`,
   "Per-Task Reviewer Gate").** Process/documentation text only (no code, no
   in-tree config), encoding the Wave 2 run audit:

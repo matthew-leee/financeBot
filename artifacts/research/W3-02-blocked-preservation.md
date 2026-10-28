@@ -107,3 +107,47 @@ step-limit stops).
 - Manifest equality (section 1) and source-unchanged re-verification: pass.
 
 Companion plan record: `docs/superpowers/plans/2026-10-28-acceptance-protocol.md`.
+
+## 7. Post-capture record — actual snapshot commit/tree (Task P2A append, 2026-10-28)
+
+**W3-02 status is unchanged: `FAIL` — NOT accepted, NOT deployable.** Nothing
+in this section accepts the preserved work.
+
+- **Actual snapshot (filled in by the architect after independent archival
+  review):** commit
+  `2773981ed2731a6eb97293f74d4850ba380722eb` on branch
+  `w3-02-ontology-blocked`, tree
+  `284d481d425c25f5da9b7e9c7ff3762f5a372b49`. Committed after the independent
+  archival review and the targeted evidence run recorded in §6 (39/39 tests
+  passed). The commit is a preservation checkpoint under the narrow
+  owner-authorized exception only: no acceptance, no wave advance, no deploy
+  authority.
+- **What the §1 manifest describes (read carefully):** the 13-file source/dest
+  byte manifest records the P1 capture state **before the later docs-only
+  changes**. The P2 acceptance-protocol work (P2A/P2B) deliberately edits the
+  four doc files in that manifest — `CHANGELOG.md`, `README.md`,
+  `README_SIMPLE.md`, `Decisions.md` — plus this record and the companion plan,
+  and the parallel P2B task adds `specs/ACCEPTANCE-COVERAGE.md` and a marked
+  `<!-- acceptance-protocol-link:start -->` … `<!-- acceptance-protocol-link:end -->`
+  notice block to the six `specs/WAVE-*.md` files. Therefore those four docs'
+  **worktree** hashes diverge from the §1 dest column by design after P2A/P2B;
+  the **source-side** hashes in §1 remain the record of the original
+  `/root/financeBot` state and stay binding. The other 9 manifest paths
+  (`artifacts/research/W3-02-*`, `artifacts/research/WAVE-3-execution-ledger.md`,
+  `src/intel/ontology.py`, `tests/intel/test_ontology.py`,
+  `tests/intel/fixtures/*`) must remain byte-identical to §1 and to the
+  snapshot tree.
+- **Snapshot record vs ongoing branch:** §1–§6 describe the tree at capture
+  time. The branch continues past the snapshot with docs-only work; that does
+  not alter the snapshot record itself and does not change any W3-02 verdict.
+- **Ongoing rules restated:** the pause of the source session is untouched
+  (§3 hash re-verifiable at
+  `/root/.pi/agent/sessions/--root-pi-projects-financeBot--/2026-10-28T03-31-37-806Z_01a18090-38cd-709c-ae5c-9561fd69a689.jsonl`);
+  original `/root/financeBot`, the source session and
+  `/root/pi-projects/pi-workflow-tools` stay read-only; a clean isolated branch
+  does not imply the main tree is clean.
+- **Verification aid:** Task P2A produced a read-only stdlib audit validator in
+  scratch (`/tmp/financebot-acceptance-audit-<id>.py`; exact path in the P2A
+  session report). It re-checks the §1 source hashes, the index/session
+  anchors, `Vision.md`, code/tests/fixture immutability against the snapshot
+  tree, and the 73-ID coverage — for the architect/reviewer after P2B lands.

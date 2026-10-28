@@ -10,6 +10,16 @@ baseline_commit: af8b537705d7b1fd7b0c7df46b09ea4f650ba895
 verified_baseline: "10 failed, 390 passed (tests/test_calendar_validation.py ×5, tests/test_data.py ×1, tests/test_execution_hybrid.py ×2, tests/test_macro_connectors.py ×2)"
 authority: Vision.md (repository copy)
 ---
+<!-- acceptance-protocol-link:start -->
+**Acceptance protocol — applies to every item in this file.** Central protocol:
+[`specs/ACCEPTANCE-PROTOCOL.md`](ACCEPTANCE-PROTOCOL.md) · per-item coverage inventory:
+[`specs/ACCEPTANCE-COVERAGE.md`](ACCEPTANCE-COVERAGE.md) · pre-dispatch template:
+[`specs/ACCEPTANCE-TEMPLATE.md`](ACCEPTANCE-TEMPLATE.md). Every `SPEC-W*-NN` item is inventoried in
+the coverage file with its recorded state, targeted evidence command and pre-dispatch contract. This
+notice is documentation-only: it does **not** rewrite, re-score or lower any historical acceptance
+(closed Wave 1 / Wave 2 / `SPEC-W3-01` history and the recorded `SPEC-W3-02` `FAIL` stand unchanged);
+`Vision.md` remains the authoritative destination contract.
+<!-- acceptance-protocol-link:end -->
 
 # Wave 1 — Foundation, Dual-Horizon Integrity & Zero-Blind-Spot Operations
 
