@@ -7,6 +7,75 @@ releases start being cut. Until then each entry maps to a push to `master`.
 ## [Unreleased]
 
 ### Added
+- **Wave 3 entity & ETF macro-driver ontology (`FBOT-04(a)`, `RD-08`,
+  `SPEC-W3-02`)** — `src/intel/ontology.py` plus `tests/intel/test_ontology.py`
+  and CIK fixtures:
+  * Deterministic, fail-closed entity resolution (`resolve` /
+    `resolve_exact` / `driver_exposure`, `ONTOLOGY_VERSION = "1.0.0"`): the
+    `PSQ` (ProShares Short QQQ) vs `PSQ Holdings, Inc.` (`PSQH`) collision is
+    structurally impossible, ambiguous common-word tickers (`SH`, `DOG`,
+    `AI`, `MO`, `ALL`, `KEY`) raise `AmbiguousEntity` unless pinned by a
+    class-qualified hint / hint + asset class / disambiguating name (a bare
+    hint alone never pins), a bare ticker hint never overrides a foreign name
+    in the text (`NoCanonicalEntity`), a bare ticker inside free text resolves
+    only as a full-string mention or with canonical name/alias evidence for
+    the same entity (`"PSQ-Ventures ..."`, `"PSQ ventures ..."` and every
+    other spelling are rejected -- a total rule, not a pattern), and unknown
+    symbols are rejected, never auto-created.
+  * CIK-authoritative identity that is never invented: real, source-provenanced
+    SEC filing-index evidence for the ProShares Trust share classes
+    `PSQ`/`SH`/`DOG`/`RWM` (CIK `0001174610`) and PSQ Holdings Inc (`PSQH`,
+    CIK `0001847064`) is bundled as transcribed excerpts with source URLs and
+    check date (`tests/intel/fixtures/sec_fund_metadata_evidence.json`,
+    injectable via `load_sec_fund_metadata` ->
+    `build_ontology(sec_fund_metadata=...)`), alongside the unchanged official
+    `company_tickers.json`-format mapping seam (`load_company_tickers` ->
+    `build_ontology(company_tickers=...)`). With no source the CIK stays
+    `None`; sources must agree; mapping `title`s are verified against entity
+    names on every path (raw payload and preloaded loader rows alike --
+    `load_company_tickers` preserves source title + provenance, conflicting
+    source titles reject, bare `{TICKER: cik}` maps are refused); all-zero and
+    unsourced CIKs are refused. Trust has one explicit boundary (round-3
+    reviewer fix, owner-authorized): `CikEvidence` rows are minted at the
+    acquisition boundary only (validated loaders / bundled captured
+    identities -- a hand-built row, arbitrary source string or missing titles
+    can never attest identity), the public `Ontology` constructor binds only
+    the approved offline captured identities and compares every row against
+    them (registrant titles vs the registrant binding, series/issuer titles vs
+    the entity, a missing series name only with an explicit verified series
+    identity, a known ticker+CIK pair never reused with a fake `legal_name`),
+    SEC fund-metadata rows outside the captured set are refused (honest
+    limitation: extending them needs a new approved capture), and new CIKs
+    enter only through the unchanged official `company_tickers.json` mapping
+    seam. A CIK may only be shared
+    by ETF share classes of one registrant (CIK = registrant, ticker+series =
+    ETF); any other shared CIK or name surface is a build/construction-time
+    `OntologyIntegrityError`. The checked-in company-mapping example is
+    explicitly synthetic seam test data (provenance:
+    `tests/intel/fixtures/company_tickers_synthetic_example.PROVENANCE.md`).
+  * Injected Alpaca asset-name seam (`alpaca_asset_names`) so news queries use
+    the exact quoted fund name (OPERATIONS.md §7 item 8), with
+    conflict-fails-closed semantics and normalised-key collision refusal
+    (never last-write-wins).
+  * Required ETF driver seed (data with per-link `rationale`):
+    `TLT`/`IEF` -> `rates:us10y`/`rates:real10y`, `LQD` ->
+    `credit:ig_oas`/`rates:us10y`, `HYG` -> `credit:hy_oas`/`equity:spx`,
+    `SGOV` -> `rates:us3m`, `PSQ`/`SH`/`DOG`/`RWM` -> `equity:ndx`/`spx`/`dji`/`rut`,
+    `SETH`/`BITI` -> `crypto:eth`/`btc`, `GLD` -> `commodity:gold`, `USO` ->
+    `commodity:oil`; configured-universe coverage of
+    `config.CORE_UNIVERSE ⊕ config.HEDGE_UNIVERSE` fails CI on any
+    `ontology_gap`.
+  * Evidence: `.venv/bin/python -m pytest tests/intel/test_ontology.py -q`
+    (39 passed after the owner-authorized round-3 fix round: the public
+    `Ontology` constructor runs the same validation as the factory **and**
+    compares every CIK binding against the official captured identities
+    (hand-built `CikEvidence` rows are refused, so a caller-created row can
+    never attest itself), custom bindings
+    carry fingerprint-qualified versions `1.0.0+<fingerprint>` so changed
+    driver weights can never share the canonical `1.0.0`, and the canonical
+    seed digest is pinned immutably so a source driver edit can never keep
+    `1.0.0` across fresh processes). Wave 3 execution
+    state: `artifacts/research/WAVE-3-execution-ledger.md`.
 - **Wave 1 core hardening (`FBOT-01`, `SPEC-W1-01`..`SPEC-W1-11`)** — code,
   tests and docs, in independently tested pieces:
   * `src/startup_contract.py` (`verify_live_startup_contract`,

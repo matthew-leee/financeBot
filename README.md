@@ -481,6 +481,118 @@ $4,742-$5,000 per position and produced -$279.40 to -$436.94 of bond drawdown. R
 retire the RSS-fed consult + fake verdict, rebuild on Wave 3-5, make the verdict
 store append-only, cap the Gardener risk budget.
 
+## Wave 3 — Political-Economical Intelligence Engine v2 (`FBOT-04`, in progress)
+
+Wave 3 replaces naive `"{symbol} stock"` news scraping with an immutable,
+point-in-time (PIT), entity-resolved, primary-source intelligence pipeline in
+`src/intel/`. Spec: `specs/WAVE-3-intel-engine-v2.md` (`SPEC-W3-01`..`SPEC-W3-12`).
+Status: `SPEC-W3-01` (append-only PIT store + immutable event models) and
+`SPEC-W3-02` (entity & ETF macro-driver ontology) are implemented; connectors,
+the 4-Gate filter and feature derivation follow per spec. Wave execution state:
+`artifacts/research/WAVE-3-execution-ledger.md`.
+
+### Canonical entity & ETF macro-driver ontology (`src/intel/ontology.py`, `SPEC-W3-02`)
+
+The ontology owns **identity**: every headline, filing and macro fact must
+resolve to exactly one canonical entity before it may be used (entity
+precision before sentiment). The canonical seed binding reports
+`ONTOLOGY_VERSION = "1.0.0"`, which is persisted on every derived event; any
+custom binding reports a content-fingerprint-qualified version instead.
+
+- **API:** `resolve(text, *, ticker_hint=None, asset_class=None) -> tuple[Entity, ...]`,
+  `resolve_exact(ticker, *, asset_class=None) -> Entity`,
+  `driver_exposure(entity_id) -> tuple[DriverLink, ...]`. Fail-closed errors:
+  `AmbiguousEntity`, `NoCanonicalEntity`, `OntologyIntegrityError`.
+- **Collisions are structurally impossible (RD-08 `PSQ`/`PSQH` case):**
+  `resolve("PSQ")` -> `etf:US:PSQ` (ProShares Short QQQ) while
+  `resolve("PSQ Holdings")` -> `equity:US:PSQH` (PSQ Holdings, Inc.). Longest
+  surface matching means the company name always consumes the bare ticker
+  inside it; a bare ticker hint never overrides a foreign name in the text
+  (`NoCanonicalEntity`), and two entities can never share a name surface
+  (`OntologyIntegrityError` at build **and** construction time -- the public
+  `Ontology` constructor runs the same validation as `build_ontology`). A CIK
+  may only be shared by ETF share classes of one registrant (the CIK names the
+  registrant; ticker + series names the ETF -- e.g. `PSQ`/`SH`/`DOG`/`RWM`
+  are series of ProShares Trust, CIK `0001174610`); any other shared CIK is
+  refused.
+- **Bare tickers in free text are rejected, not guessed:** a bare ticker
+  token inside larger text is never sufficient evidence on its own -- only a
+  **full-string** ticker mention (`resolve("PSQ")`) or canonical name/alias
+  evidence for the same entity (`"ProShares Short QQQ (PSQ) ..."`) resolves
+  it. Everything else (`"PSQ-Ventures ..."`, `"PSQ ventures ..."`, `"PSQ, up
+  2% today"`) raises `NoCanonicalEntity` -- a total conservative rule, not a
+  name-shape pattern that the next spelling can bypass (D-017).
+- **Ticker-identical names carry no evidence (D-018):** a name or alias equal
+  to its entity's ticker (casefolded) -- e.g. an injected Alpaca asset name
+  `"sh"` -- is excluded as a disambiguation surface in every path, so prose
+  and bare tokens can never become name evidence for the collision-prone
+  tickers.
+- **Ambiguous tickers are never guessed:** `SH`, `DOG`, `AI`, `MO`, `ALL`,
+  `KEY` collide with common words/initials in free text. A bare mention raises
+  `AmbiguousEntity` unless pinned by a **class-qualified** `ticker_hint`
+  (`"etf:SH"` / full entity id), a `ticker_hint` **together with**
+  `asset_class`, or a disambiguating entity name in the text -- a bare hint
+  alone never pins. Lowercase prose (`"dog owners"`) never resolves to a
+  ticker entity; bare uppercase ambiguous tokens never silently resolve to
+  nothing (they stay `AmbiguousEntity`). Unknown symbols raise
+  `NoCanonicalEntity` and are never auto-created (I5).
+- **CIK is authoritative and never invented; trust has one explicit
+  boundary:** CIKs and issuer identities enter only through (a) the approved
+  offline captured SEC identities bundled with the canonical seed
+  (`tests/intel/fixtures/sec_fund_metadata_evidence.json` -- transcribed
+  excerpts with source URLs and check date, explicitly not raw API responses;
+  injectable via `load_sec_fund_metadata()` -> `build_ontology(sec_fund_metadata=...)`,
+  limited to that captured set -- untrusted extra SEC rows are refused and
+  extending the set requires a new approved capture) and (b) the official SEC
+  `company_tickers.json` mapping
+  (`load_company_tickers()` -> `build_ontology(company_tickers=...)`), the
+  controlled official-injection seam where the payload is necessarily
+  externally trusted at the acquisition boundary and structurally validated
+  (row shape, SEC source URL/type, mandatory issuer titles vs entity
+  identity). With no source, `cik` stays `None`; sources must agree; every
+  source title is checked against its documented source binding (series and
+  issuer titles against the entity, registrant titles -- e.g. `PROSHARES
+  TRUST` -- against the registrant identity, so a conflicting registrant can
+  never hide behind a correct series title and a missing series name binds
+  only with an explicit verified series identity); bare `{TICKER: cik}` maps
+  are refused (they cannot be title-validated); all-zero and unsourced
+  `extra_entities` CIKs are refused. `CikEvidence` rows are minted at the
+  acquisition boundary only -- a hand-built row (arbitrary source string,
+  missing titles, or well-formed content) can never attest identity -- and
+  the public `Ontology` constructor binds only the captured identities,
+  comparing every row against them, so a known ticker + CIK pair is never
+  reused with an arbitrary fake `legal_name` (the bundled rows carry names:
+  registrant vs individual ETF series distinct). New identities enter only
+  through `build_ontology`'s mapping seam. The checked-in company-mapping
+  example is **explicitly synthetic** seam test data with no authority claims:
+  `tests/intel/fixtures/company_tickers_synthetic_example.PROVENANCE.md`.
+- **Alpaca-name seam (OPERATIONS.md §7 item 8):** the exact quoted asset name
+  from Alpaca is injected via `build_ontology(alpaca_asset_names=...)` and
+  becomes disambiguation surface for its entity; conflicting injections fail
+  closed, and a name equal to its ticker (casefolded) is never a
+  disambiguation surface (D-018).
+- **ETF macro-driver map is data (I4):** required seed with a `rationale` per
+  `DriverLink` — `TLT`/`IEF` -> `rates:us10y` −1, `rates:real10y` −1;
+  `LQD` -> `credit:ig_oas` −1, `rates:us10y` −1; `HYG` -> `credit:hy_oas` −1,
+  `equity:spx` +1; `SGOV` -> `rates:us3m` +1; `PSQ`/`SH`/`DOG`/`RWM` ->
+  `equity:ndx`/`spx`/`dji`/`rut` −1; `SETH`/`BITI` -> `crypto:eth`/`btc` −1;
+  `GLD` -> `commodity:gold` +1; `USO` -> `commodity:oil` +1. Driver links are
+  data: the canonical seed reports version `1.0.0`, and any custom binding
+  (changed weight, alias, injected CIK/name or extra entity) reports a
+  content-fingerprint-qualified version (`1.0.0+<fingerprint>`) so two
+  different bindings can never share a version string. The canonical content
+  digest is pinned immutably (`_CANONICAL_SEED_DIGEST`) and never recomputed
+  from the seed table, so a source driver edit fails `build_ontology` outright
+  and any other binding reports a lifted version -- editing the seed can never
+  keep `1.0.0` across fresh processes (D-016).
+- **Configured-universe coverage (I3):**
+  `tests/intel/test_ontology.py::test_every_configured_symbol_has_ontology_entry`
+  fails CI with an explicit `ontology_gap:` listing if any symbol in
+  `config.CORE_UNIVERSE ⊕ config.HEDGE_UNIVERSE` lacks an entry.
+- **Offline & deterministic (I2):** no network, no randomness, no LLM. The
+  same text always maps to the same entity set.
+- Evidence: `.venv/bin/python -m pytest tests/intel/test_ontology.py -q`.
+
 ## Dual-Horizon Engine (additive, opt-in)
 
 A second, additive engine layers a **slow interday Strategist** and a **fast
@@ -1208,6 +1320,8 @@ fills, fees, and slippage are validated exactly as in production. Legacy
 | `research/rd02_analysis.py` | RD-02 venue-cost comparison (machine-readable table + markdown) |
 | `research/rd03_analysis.py` | RD-03 verdict-quality + Gardener sizing analysis |
 | `src/macro.py`             | FRED/BLS/EDGAR PIT connectors + feature-store population      |
+| `src/intel/`               | Wave 3 intel package: append-only PIT store (`store.py`), immutable models (`models.py`), entity & ETF macro-driver ontology (`ontology.py`, `SPEC-W3-02`) |
+| `tests/intel/`             | Wave 3 offline tests + fixtures (explicitly SYNTHETIC `company_tickers.json` format example + source-provenanced SEC fund-metadata evidence extracts, each with a PROVENANCE sidecar) |
 | `deploy/financebot.service`| systemd unit: restart policy, `OnFailure=` alert hook, MemoryMax, env-file, hardening |
 | `deploy/financebot-alert@.service` | alert target for `OnFailure=`: always a journal `[ALERT]` line, optional bounded webhook |
 | `deploy/financebot-watchdog.{service,timer}` | independent dead-man's switch every 5 min (silent bot ⇒ exit 2 ⇒ alert) |
