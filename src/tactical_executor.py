@@ -44,9 +44,11 @@ these hold:
      AND the ALL-IN net-edge hurdle of ``src/edge.py`` (SPEC-W2-04): the
      directional edge must exceed the per-symbol round-trip cost built from the
      live quote (spread), commission, volatility-scaled slippage, venue fee and
-     ``TRADE_SAFETY_MARGIN_BPS``. A missing quote is priced at the WORST
-     acceptable spread (``MAX_SPREAD_BPS``), never at zero, and the exact
-     ``EdgeBreakdown`` is printed and stored per decision (I5),
+     ``TRADE_SAFETY_MARGIN_BPS``. Only the venue's REAL ``bid``/``ask`` is a
+     quote: a missing/crossed/stale book, or a row carrying only
+     ``spread_bps``, is REFUSED (never priced at a synthesized spread), and the
+     exact ``EdgeBreakdown`` is printed and stored per decision -- including
+     for an entry refused before the hurdle (I5),
   5. the open-order count AND the rolling 24h PnL are both KNOWN (unknown
      telemetry can never look healthy -- ``-1`` / ``None`` fail closed),
   6. the order price is at most ``MAX_DATA_STALENESS_SECONDS`` old, and its
@@ -60,11 +62,16 @@ the far touch). Only reductions/exits may be ``market`` orders, because a
 de-risking order must never fail to fill because the book moved.
 
 Pure REDUCTIONS toward zero (covering a short, trimming a long, a full exit) are
-never gated by 1-5: de-risking is always worth the trip. Both edge numbers are
+never gated by 1-5: de-risking is always worth the trip. That includes the
+REDUCTION LEG of a side flip whose entry leg was refused (the old position is
+taken to flat rather than left open). Both edge numbers are
 printed on every evaluation of the hurdle so the entry test is auditable (I6),
 and the price/age used for an order is recorded in telemetry (I4). A price whose
-age is UNKNOWN is treated as stale (never as freshly 0s old), and a missing
-quote spread falls back to the bar range instead of pretending a zero spread.
+age is UNKNOWN is treated as stale (never as freshly 0s old); a quote whose
+``quote_age_seconds`` is unknown is stale too, and is never laundered by a fresh
+price age. A forced liquidation overrides a stale intraday price with the
+position's own mark or average entry price so the risk-ordered exit still
+reaches the broker.
 An equity-curve sample cap never truncates the chain of samples around the 24h
 anchor, and a breaker trip is persisted before the process exits (SPEC-W1-14).
 
@@ -354,48 +361,227 @@ def _feature_float(features: object, name: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _feature_raw(features: object, name: str):
+    """Raw feature value (uncoerced), or None when absent/unreadable.
+
+    Needed to tell "the row never stated an age" from "the row stated an age
+    that is unusable" (``NaN``/text): only the latter is unprovable evidence.
+    """
+    try:
+        return features.get(name, None)  # type: ignore[union-attr]
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _feature_float_unless_missing(features: object, name: str) -> float | None:
+    """Read a feature that is UNKNOWN when its ``<name>_missing`` flag is set.
+
+    The store writes ``<field>_missing = 1.0`` and fills the VALUE with ``0.0``
+    when a field is absent. For a participation cap a filled ``0.0`` would mean
+    "this bar traded nothing", which would cap every order to zero, so the
+    indicator has to be honoured: unknown liquidity means NO cap (the historical
+    behaviour), never a phantom empty market.
+    """
+    if (_feature_float(features, f"{name}_missing") or 0.0) >= 0.5:
+        return None
+    return _feature_float(features, name)
+
+
 def quote_for_edge(
-    features: object, last_price: float | None
+    features: object, last_price: float | None  # noqa: ARG001 - API symmetry
 ) -> tuple[float | None, float | None, str]:
     """Resolve ``(bid, ask, source)`` for the net-edge hurdle.
 
-    Order of preference:
+    ONLY the venue's own recorded book is acceptable:
 
-    1. explicit ``bid``/``ask`` columns from the venue (both must be positive
-       and uncrossed) -> ``source='quote'``;
-    2. ``last_price`` + the REPORTED ``spread_bps`` -> ``source='spread_bps'``;
-    3. otherwise the quote is UNKNOWN -> ``(None, None, 'missing_quote')``.
+    * either ``bid``/``ask`` absent, flagged missing, non-positive or
+      non-finite -> ``(None, None, 'missing_quote')``;
+    * ``ask < bid`` -> ``(bid, ask, 'crossed_quote')`` so
+      :func:`evaluate_net_edge` refuses it *as crossed*, not as missing;
+    * otherwise -> ``(bid, ask, 'quote')``.
 
-    There is deliberately NO "worst acceptable spread" fallback: inventing a
-    bid/ask around ``last_price`` with ``MAX_SPREAD_BPS`` made an untradeable
-    (halted/stale/no-quote) venue look like an executable book, so a large
-    expected return could pass the hurdle with no quote at all (SPEC-W2-04 I3).
-    Unknown quotes now propagate as missing and :func:`evaluate_net_edge` fails
-    closed with ``missing_quote``.
-
-    Returns ``(None, None, source)`` when the quote is unusable.
+    There is deliberately NO fallback of any kind. Neither ``spread_bps`` nor a
+    fabricated bid/ask around ``last_price`` may stand in for a book: a lone
+    ``spread_bps`` describes no executable prices, and synthesizing one (with
+    ``MAX_SPREAD_BPS`` or with the reported spread) made an untradeable
+    (halted/stale/no-quote) venue look executable, so a large expected return
+    could clear the hurdle with no quote at all (SPEC-W2-04 I3). ``last_price``
+    is therefore unused -- it is kept in the signature only because every caller
+    resolves the thought-experiment "quote for this price" together.
     """
+    bid_missing = (_feature_float(features, "bid_missing") or 0.0) >= 0.5
+    ask_missing = (_feature_float(features, "ask_missing") or 0.0) >= 0.5
+    if bid_missing or ask_missing:
+        return None, None, "missing_quote"
     bid = _feature_float(features, "bid")
     ask = _feature_float(features, "ask")
-    if (
-        bid is not None
-        and ask is not None
-        and bid > 0.0
-        and ask > 0.0
-        and ask >= bid
-    ):
-        return bid, ask, "quote"
-
-    spread_missing = (_feature_float(features, "spread_bps_missing") or 0.0) >= 0.5
-    spread_bps = _feature_float(features, "spread_bps")
-    if spread_missing or spread_bps is None or spread_bps < 0.0:
+    if bid is None or ask is None or bid <= 0.0 or ask <= 0.0:
         return None, None, "missing_quote"
+    if ask < bid:
+        return bid, ask, "crossed_quote"
+    return bid, ask, "quote"
 
-    price = _finite_price(last_price)
-    if price is None:
-        return None, None, "missing_quote"
-    half = spread_bps / 2.0 / 10_000.0
-    return price * (1.0 - half), price * (1.0 + half), "spread_bps"
+
+#: Feature columns that may STATE the book's own age (SPEC-W2-05: ALL of them
+#: are evidence, so a flattering ``0.0`` cannot hide a stated 7,200s age).
+_QUOTE_AGE_FEATURE_NAMES: tuple[str, ...] = ("quote_age_seconds", "age_seconds")
+
+#: Feature columns that may carry the book's OWN timestamp (SPEC-W2-04 I3).
+_QUOTE_TIMESTAMP_FEATURE_NAMES: tuple[str, ...] = (
+    "quote_timestamp",
+    "quote_as_of",
+    "quote_ts",
+    "timestamp",
+    "as_of",
+    "ts",
+)
+
+
+def _quote_timestamp_datetimes(features: object) -> tuple[list[datetime], bool]:
+    """Parse every PRESENT quote timestamp on ``features`` (SPEC-W2-04 I3).
+
+    Returns ``(stamps_utc, unprovable)``. A stated-but-malformed stamp
+    (``"invalid"``, a naive datetime, a number) is unprovable evidence, not
+    absent evidence: letting it fall back to a stated ``quote_age_seconds=0.0``
+    laundered a bad stamp into the freshest book, so ``unprovable=True`` fails
+    the whole age closed.
+    """
+    stamps: list[datetime] = []
+    for name in _QUOTE_TIMESTAMP_FEATURE_NAMES:
+        try:
+            raw = features.get(name, None)  # type: ignore[union-attr]
+        except (AttributeError, TypeError, ValueError):
+            raw = None
+        if raw is None:
+            continue
+        if isinstance(raw, pd.Timestamp):
+            raw = raw.to_pydatetime()
+        if isinstance(raw, datetime):
+            parsed = raw
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            except ValueError:
+                return [], True
+        else:
+            return [], True
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return [], True
+        stamps.append(parsed.astimezone(timezone.utc))
+    return stamps, False
+
+
+def _quote_timestamp_is_unprovable(features: object) -> bool:
+    """True when a PRESENT quote timestamp cannot be proven aware/parseable (I3)."""
+    return _quote_timestamp_datetimes(features)[1]
+
+
+def _finite_float(value: object) -> float | None:
+    """``value`` as a FINITE float, else ``None`` (Sub-task 0A-9 / I3).
+
+    ``None``, ``bool``, a non-numeric string, ``NaN`` and both infinities are
+    not ages: they must never be appended to an age list, where ``max()``
+    silently ignores ``NaN`` (``max([0.0, float('nan')])`` is ``0.0``) and let a
+    non-finite price age be laundered into the freshest possible book.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _effective_quote_age_seconds(
+    features: object,
+    price_age_seconds: float | None,
+    *,
+    now: datetime | None = None,
+) -> float | None:
+    """Age the QUOTE is charged at: the worst of price age and quote age (I3).
+
+    ``quote_age_seconds`` is REQUIRED evidence, never assumed:
+
+    * A present-but-unparseable/naive quote timestamp -> ``None`` BEFORE the age
+      is read: a malformed stamp cannot be laundered by a ``0.0`` age.
+    * Missing, NaN or flagged missing (``quote_age_seconds_missing >= 0.5``)
+      -> ``None``. An unprovable age is stale, never fresh, so
+      :func:`evaluate_net_edge` refuses the entry with ``stale_quote``.
+    * There is deliberately NO fallback to ``price_age_seconds``: a fresh bar
+      close says nothing about how old the book is, so inheriting the price age
+      let a 30-day-old quote pass as if it were 0s old.
+    * EVERY stated-age alias present (``quote_age_seconds`` /
+      ``age_seconds``) is evidence, never just the first one found: a row that
+      stated ``quote_age_seconds=0`` next to ``age_seconds=7200`` was charged
+      0s and an hour-old book priced a fresh entry (SPEC-W2-05). A
+      present-but-non-finite alias is unprovable -> ``None``.
+    * Otherwise the effective age is the WORST of every stated age, the price
+      age and every stamp age, so a fresh price cannot launder an older book. A
+      NEGATIVE age on either side (future-dated stamp) is returned as-is so the
+      staleness check fails closed, and an unknown PRICE age stays ``None``.
+    * A PRESENT quote timestamp is independent evidence (SPEC-W2-04 I3, 0A-7):
+      its own age is charged alongside the stated one, so an ancient stamp
+      (``2000-01-01``) paired with a flattering ``quote_age_seconds=0.0`` is
+      still rejected as ``stale_quote``. A future-dated stamp returns its own
+      (negative) age -- never a clamped ``0.0`` -- and an unverifiable stamp
+      (no decision clock, unparseable, naive) returns ``None``.
+    """
+    stamps, unprovable = _quote_timestamp_datetimes(features)
+    if unprovable:
+        return None
+    if (_feature_float(features, "quote_age_seconds_missing") or 0.0) >= 0.5:
+        return None
+
+    # SPEC-W2-05: EVERY stated-age alias present is evidence. Reading only the
+    # first one let ``{"quote_age_seconds": 0, "age_seconds": 7200}`` charge a
+    # 2-hour-old book 0s of age. A present-but-non-finite alias is an
+    # unprovable claim -> ``None`` (fails closed as ``stale_quote``).
+    stated_ages: list[float] = []
+    for name in _QUOTE_AGE_FEATURE_NAMES:
+        raw = _feature_raw(features, name)
+        if raw is None:
+            continue
+        value = _feature_float(features, name)
+        if value is None:
+            return None
+        stated_ages.append(float(value))
+    if not stated_ages:
+        return None
+
+    # SPEC-W2-04 I3 (0A-7): a stated timestamp must agree with the decision
+    # clock. Without a clock it cannot be verified, so it is unprovable -- an
+    # unstamped row keeps its previous behaviour (no timestamp means no check).
+    ages: list[float] = list(stated_ages)
+    if stamps:
+        if now is None:
+            return None
+        clock = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        clock = clock.astimezone(timezone.utc)
+        ages.extend((clock - stamp).total_seconds() for stamp in stamps)
+
+    # SPEC-W2-04 I3 / Sub-task 0A-9: a STATED price age must be a real finite
+    # number. ``float('nan')`` paired with a flattering ``quote_age_seconds=0.0``
+    # was silently dropped by ``max()`` (which returns 0.0 for
+    # ``max([0.0, nan])``), and ``"invalid"`` raised ``ValueError`` out of the
+    # gate; either way a fresh-entry verdict was minted from an unprovable book.
+    # A non-finite / unparseable age is UNPROVABLE, so the whole age is unknown
+    # (``None`` -> ``stale_quote``), never silently ignored -- and an omitted
+    # ``None`` age keeps its previous meaning (unknown, no extra leg).
+    if price_age_seconds is not None:
+        price_age = _finite_float(price_age_seconds)
+        if price_age is None:
+            return None
+        ages.append(price_age)
+        # The WORST leg drives the verdict: the most negative age if any leg is
+        # future-dated, else the oldest one.
+        return min(ages) if any(age < 0.0 for age in ages) else max(ages)
+
+    if any(age < 0.0 for age in ages):
+        # Future-dated: not provably fresh, so fail closed as ``stale_quote``.
+        return min(ages)
+    # An UNKNOWN price age is not evidence: the age stays unknown, never fresh.
+    return None
 
 
 def _finite_price(value: object) -> float | None:
@@ -409,30 +595,113 @@ def _finite_price(value: object) -> float | None:
     return price if math.isfinite(price) and price > 0.0 else None
 
 
+def _position_field(position: object, name: str) -> object:
+    """Read a field from a position that may be a dataclass OR a mapping."""
+    if position is None:
+        return None
+    if isinstance(position, dict):
+        return position.get(name)
+    return getattr(position, name, None)
+
+
+def _liquidation_reference_price(
+    *, snapshot: object, symbol: str, latest_price: float | None
+) -> tuple[float | None, str | None]:
+    """Best positive finite price for a RISK-MANDATED exit (SPEC-W2-04 I4).
+
+    A forced liquidation must leave the position even when the intraday price
+    is stale or unknown, so it may fall back to evidence the portfolio already
+    holds:
+
+    1. the position's own mark (``|market_value| / |quantity|``),
+    2. its ``avg_entry_price``,
+    3. the stale-but-positive ``latest_price`` (better an old real price than no
+       exit at all).
+
+    Returns ``(price, source)``; ``(None, None)`` when nothing usable exists, in
+    which case the caller still refuses the order. Non-positive or non-finite
+    values are never used: a zero/NaN fallback would price the liquidation at
+    nonsense and is rejected exactly like a missing price.
+    """
+    positions = getattr(snapshot, "positions", None)
+    position = None
+    if isinstance(positions, dict):
+        position = positions.get(symbol)
+    if position is not None:
+        quantity = _finite_price(_abs_or_none(_position_field(position, "quantity")))
+        market_value = _position_field(position, "market_value")
+        try:
+            value = abs(float(market_value)) if market_value is not None else None
+        except (TypeError, ValueError):
+            value = None
+        if quantity is not None and value is not None and math.isfinite(value):
+            mark = value / quantity
+            if mark > 0.0 and math.isfinite(mark):
+                return mark, "position_mark"
+        avg_entry = _finite_price(_position_field(position, "avg_entry_price"))
+        if avg_entry is not None:
+            return avg_entry, "position_avg_entry_price"
+    stale_price = _finite_price(latest_price)
+    if stale_price is not None:
+        return stale_price, "stale_intraday_price"
+    return None, None
+
+
+def _abs_or_none(value: object) -> float | None:
+    """Absolute value of a finite float (signed positions included), else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return abs(number) if math.isfinite(number) else None
+
+
+def _held_position_quantity(snapshot: object, symbol: str) -> float | None:
+    """Signed quantity the snapshot says we hold for ``symbol``, or None.
+
+    ``None`` means "the snapshot carries no per-position quantity" (a weight-only
+    double), so the caller cannot cap against it. A real snapshot exposes
+    ``positions[symbol].quantity``; a reduction must never ask for more shares
+    than that, or a "sell to flat" would silently open a short (SPEC-W2-04 I2).
+    """
+    positions = getattr(snapshot, "positions", None)
+    if not isinstance(positions, dict):
+        return None
+    position = positions.get(symbol)
+    if position is None:
+        return None
+    raw = _position_field(position, "quantity")
+    if raw is None:
+        raw = _position_field(position, "qty")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        quantity = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return quantity if math.isfinite(quantity) else None
+
+
 def _entry_limit_price(
     *,
     side: Literal["buy", "sell"],
-    signal: TacticalSignal,
     edge: EdgeBreakdown | None,
-    latest_price: float,
-) -> float:
-    """Finite limit price for an ENTRY (I2: never a market order).
+) -> float | None:
+    """The quote-shaped limit price for an ENTRY, or ``None`` (I2).
 
-    Preference: an explicit signal limit (e.g. a passive crypto quote) -> the
-    net-edge breakdown's quote-shaped limit -> a passive offset off the last
-    price. The last fallback can only fire when the book is unknown, and the
-    entry gate will already have refused such a decision.
+    The ONLY legal source is the net-edge breakdown's shaped limit
+    (``limit_price_buy`` for a buy, ``limit_price_sell`` for a sell). There is
+    deliberately no fallback: neither a fabricated passive offset off
+    ``latest_price`` (which made an unquoted entry look priceable) nor a
+    caller-provided ``signal.limit_price`` may override the price the hurdle
+    actually approved. ``None`` means the caller must refuse the entry.
     """
-    signal_limit = _finite_price(signal.limit_price)
-    if signal_limit is not None:
-        return signal_limit
-    if edge is not None:
-        shaped = edge.limit_price_buy if side == "buy" else edge.limit_price_sell
-        shaped = _finite_price(shaped)
-        if shaped is not None:
-            return shaped
-    offset = float(config.PASSIVE_OFFSET_BPS) / 10_000.0
-    return float(latest_price) * (1.0 - offset if side == "buy" else 1.0 + offset)
+    if edge is None:
+        return None
+    shaped = edge.limit_price_buy if side == "buy" else edge.limit_price_sell
+    return _finite_price(shaped)
 
 
 def convert_weight_delta_to_order_intent(
@@ -447,12 +716,26 @@ def convert_weight_delta_to_order_intent(
 ) -> OrderIntent | None:
     """Convert a desired weight change into a hard-capped order intent.
 
-    Entries are always LIMIT orders with a finite ``limit_price``
-    (SPEC-W2-04 I2); reductions/exits are ``market`` because a de-risking order
-    must not fail to fill. Quantity is capped twice: by the hard per-order
-    notional guardrail (``MAX_POSITION_SIZE``) and -- when the bar volume is
-    known -- by ``MAX_PARTICIPATION_PCT`` of that volume, so a model can never
-    ask for more size than the market can absorb.
+    Entries are always LIMIT orders priced by a PASSING ``edge`` breakdown for
+    this symbol (SPEC-W2-04 I2): no breakdown, a rejected breakdown, a breakdown
+    for another symbol, or one without a finite shaped limit => ``None`` (no
+    order), never a fabricated limit off ``latest_price``. Reductions/exits are
+    ``market`` because a de-risking order must not fail to fill.
+
+    A REDUCTION can never cross zero (SPEC-W2-04 I2). When the delta is larger
+    than the position (moving toward zero past flat) but no passing breakdown
+    authorizes the reversal, the delta is clamped to ``-current_weight`` so the
+    order closes the position and stops at flat -- it does not open the opposite
+    side on a de-risk. With a passing breakdown the same delta is an
+    exposure-INCREASING FLIP (``reduce_only=False``, ``limit``).
+
+    Quantity is capped by the hard per-order notional guardrail
+    (``MAX_POSITION_SIZE``) and -- for entries only, where bar volume is a real
+    liquidity limit -- by ``MAX_PARTICIPATION_PCT`` of that volume. A reduction
+    is never sized down by a zero/known-small volume: an exit that cannot be
+    ``market`` is not an exit at all (I4). Entry quantity is sized against the
+    WORST price the limit may pay, so ``quantity * limit_price`` can never exceed
+    the cap.
     """
     from src.guardrails import clamp_position_size
 
@@ -463,30 +746,106 @@ def convert_weight_delta_to_order_intent(
     if equity <= 0:
         return None
 
-    desired_notional = abs(delta_weight) * equity
-    # MANDATORY: re-apply the hard per-order notional cap. Strategist weights are
-    # model logic and may never override MAX_POSITION_SIZE.
-    capped_notional = min(desired_notional, config.MAX_POSITION_SIZE)
-    quantity = clamp_position_size(capped_notional, price)
-    # MANDATORY: never demand more than the market's declared participation cap.
-    quantity = cap_quantity_by_participation(quantity, bar_volume)
-    if quantity <= 0:
-        return None
+    current_weight = snapshot.weight(symbol)
+    current_abs = abs(current_weight)
+    delta_weight = float(delta_weight)
+    edge_allowed = edge is not None and edge.allowed is True
+
+    # I2: a reduction never crosses zero. Moving toward zero by more than the
+    # whole position is a SIGN FLIP; without a passing hurdle it is clamped to
+    # exactly flat (and the quantity capped at the held position below).
+    moves_toward_zero = current_weight != 0.0 and delta_weight * current_weight < 0.0
+    clamped_to_flat = (
+        moves_toward_zero and abs(delta_weight) > current_abs and not edge_allowed
+    )
+    if clamped_to_flat:
+        print(
+            f"[executor] {symbol}: reduction crosses zero without a passing edge; "
+            "clamping to flat instead of flipping the position "
+            "(SPEC-W2-04 I2)"
+        )
+        delta_weight = -current_weight
 
     side: Literal["buy", "sell"] = "buy" if delta_weight > 0 else "sell"
-    current_weight = snapshot.weight(symbol)
     sign = 1.0 if delta_weight > 0 else -1.0
-    target_weight_after = current_weight + sign * min(quantity * price, config.MAX_POSITION_SIZE) / equity
-    reduce_only = abs(target_weight_after) < abs(current_weight)
+    # ``reduce_only`` is decided by the DIRECTION of the (possibly clamped)
+    # delta relative to the held position: moving toward zero is a reduction,
+    # moving away from it is an entry -- and a SIGN FLIP authorized by a passing
+    # hurdle is an exposure-INCREASING entry (limit), never a "reduction" that
+    # a risk machine would wave through ungated (SPEC-W2-04 I2).
+    flips_sign = current_weight * (current_weight + delta_weight) < -1e-12
+    if flips_sign and edge_allowed:
+        reduce_only = False
+    else:
+        reduce_only = current_weight != 0.0 and delta_weight * current_weight < 0.0
 
     if reduce_only:
         order_style: OrderStyle = "market"
         limit_price: float | None = None
     else:
+        # SPEC-W2-04 I2: an ENTRY needs a PASSING net-edge breakdown for THIS
+        # symbol, and its limit price comes from that breakdown. Without one
+        # there is no approved price, so the entry is refused outright.
+        if edge is None or edge.allowed is not True:
+            print(
+                f"[executor] skip entry {symbol}: no passing net-edge breakdown "
+                f"for this symbol; a limit entry needs one (SPEC-W2-04 I2)"
+            )
+            return None
+        if edge.symbol and _symbol_key(edge.symbol) != _symbol_key(symbol):
+            print(
+                f"[executor] skip entry {symbol}: edge breakdown belongs to "
+                f"{edge.symbol} (SPEC-W2-04 I2)"
+            )
+            return None
         order_style = "limit"
-        limit_price = _entry_limit_price(
-            side=side, signal=signal, edge=edge, latest_price=price
+        limit_price = _entry_limit_price(side=side, edge=edge)
+        if limit_price is None:
+            print(
+                f"[executor] skip entry {symbol}: edge breakdown carries no "
+                f"finite limit price for side={side} (SPEC-W2-04 I2)"
+            )
+            return None
+
+    desired_notional = abs(delta_weight) * equity
+    # MANDATORY: re-apply the hard per-order notional cap. Strategist weights are
+    # model logic and may never override MAX_POSITION_SIZE.
+    capped_notional = min(desired_notional, config.MAX_POSITION_SIZE)
+    if reduce_only:
+        # I4: a reduction is never zeroed by participation, and never sells more
+        # than is actually held (which would open a short).
+        quantity = clamp_position_size(capped_notional, price)
+        held_qty = _held_position_quantity(snapshot, symbol)
+        if held_qty is not None:
+            quantity = min(quantity, abs(held_qty))
+    else:
+        # I2: size against the worst price the limit may pay so BOTH
+        # ``quantity * limit_price`` and ``quantity * price`` stay inside the
+        # hard notional cap. A marketable BUY limit can sit above the reference
+        # price, and a PASSIVE SHORT (sell) entry limit deliberately sits ABOVE
+        # it; sizing a sell off the reference alone let a short's real order
+        # notional exceed ``MAX_POSITION_SIZE``.
+        sizing_price = (
+            max(price, float(limit_price)) if limit_price is not None else price
         )
+        quantity = clamp_position_size(capped_notional, sizing_price)
+        # MANDATORY: never demand more than the market's declared participation
+        # cap (entries only -- see I4 above).
+        quantity = cap_quantity_by_participation(quantity, bar_volume)
+    if quantity <= 0:
+        return None
+
+    notional_after = min(quantity * price, config.MAX_POSITION_SIZE)
+    target_weight_after = current_weight + sign * notional_after / equity
+    if clamped_to_flat:
+        # The INTENT of a clamped reversal is flat: report the de-risk target,
+        # not a smaller step of it, so no caller mistakes the order for a
+        # partial trim of a position the model asked to close.
+        target_weight_after = 0.0
+    # I2 invariant: a reduction NEVER crosses zero. Rounding/price drift may
+    # leave a sliver of the wrong sign, which is clamped back to flat.
+    elif reduce_only and current_weight * target_weight_after < -1e-12:
+        target_weight_after = 0.0
 
     return OrderIntent(
         symbol=symbol,
@@ -497,12 +856,13 @@ def convert_weight_delta_to_order_intent(
         reduce_only=reduce_only,
         target_weight_after=target_weight_after,
         reason=f"{signal.reason} | delta_w={delta_weight:.4f}",
+        # Post-only exactly when the breakdown posted the entry PASSIVELY -- the
+        # order shape now comes from the breakdown alone (I2), so a signal limit
+        # can neither create nor suppress that flag.
         post_only=(
             order_style == "limit"
-            and signal.limit_price is None
             and edge is not None
-            and bool(edge.reasons)
-            and edge.reasons[0] == "passive_limit"
+            and "passive_limit" in edge.reasons
         ),
     )
 
@@ -754,6 +1114,14 @@ class TacticalExecutor:
         allocation = self.refresh_allocation_if_due(now=now)
         symbols = self.build_processing_universe(allocation)
 
+        # SPEC-W2-05 I1/I4: unfilled BUY commitments from EARLIER passes still
+        # commit cash. Capture them BEFORE this pass submits (this pass's own
+        # entries are measured from ``submitted`` below, so counting the
+        # portfolio manager's map afterwards would double-count them). The
+        # treasury symbol is excluded because the sweep adapter reserves its own
+        # unfilled sweep buys.
+        prior_pending_notional = self._pending_buy_notional_from_earlier_passes()
+
         submitted: list[OrderIntent] = []
         for symbol in sorted(symbols):
             try:
@@ -773,10 +1141,43 @@ class TacticalExecutor:
         # handed the notional of every buy submitted in this pass, so cash an
         # entry still needs is reserved (and the portfolio manager's settled-cash
         # gate is a second line of defence for commitments from earlier passes).
-        sweep_intent = self._sweep_idle_cash(now=now, snapshot=snapshot, entries=submitted)
+        # ``_sweep_idle_cash`` ALSO re-reads the portfolio manager's unfilled-buy
+        # map at this point, so a buy that failed AMBIGUOUSLY during the loop
+        # (``process_symbol`` returned ``None``, so it is in ``submitted``
+        # nowhere) is still reserved (SPEC-W2-05 I1).
+        sweep_intent = self._sweep_idle_cash(
+            now=now,
+            snapshot=snapshot,
+            entries=submitted,
+            prior_pending_notional=prior_pending_notional,
+        )
         if sweep_intent is not None:
             submitted.append(sweep_intent)
         return submitted
+
+    def _pending_buy_notional_from_earlier_passes(self) -> float | None:
+        """Cash committed by UNFILLED strategy buys in the durable buy map.
+
+        Deduplicated by ``PortfolioManager.pending_buy_notional_total`` (the map
+        mirrors every commitment under its client AND broker order id) and with
+        the treasury symbol excluded, because the sweep adapter already reserves
+        its own unfilled ``SGOV`` buys. ``None`` means the commitment map could
+        not be read: the reserve is then unknown and the sweep must hold.
+
+        ``run_once`` reads this BEFORE the symbol loop (earlier passes) and
+        ``_sweep_idle_cash`` reads it AGAIN after the loop, so a buy that failed
+        ambiguously during the loop -- and therefore never reached ``entries`` --
+        is still reserved (SPEC-W2-05 I1).
+        """
+        helper = getattr(self.portfolio_manager, "pending_buy_notional_total", None)
+        if not callable(helper):
+            return 0.0  # a portfolio-manager double with no durable buy map
+        try:
+            total = helper(exclude_symbols=(config.SWEEP_SYMBOL,))
+        except Exception as exc:  # noqa: BLE001 -- unknown reserve fails closed
+            print(f"[executor] pending buy notional unavailable: {exc}")
+            return None
+        return self._finite_float(total)
 
     def _sweep_idle_cash(
         self,
@@ -784,6 +1185,7 @@ class TacticalExecutor:
         now: datetime,
         snapshot: object,
         entries: list[OrderIntent],
+        prior_pending_notional: float | None = 0.0,
     ) -> SweepOrderIntent | None:
         """Plan + submit the ``SGOV`` sweep after the entry pass (SPEC-W2-05).
 
@@ -795,9 +1197,18 @@ class TacticalExecutor:
         a short consumes cash exactly like opening a long.
 
         Commitments from EARLIER passes are not visible in ``entries``; they are
-        enforced by ``PortfolioManager.submit_order_intent`` (the settled-cash
-        gate subtracts its durable ``pending_buy_notional`` map before every
-        BUY), so a duplicate sweep buy is refused even if this plan proposes one.
+        added from ``prior_pending_notional`` (the portfolio manager's durable
+        unfilled-buy map, deduplicated and captured before this pass submitted)
+        so an open buy from a previous pass reserves its cash here too -- the
+        ``PortfolioManager.submit_order_intent`` settled-cash gate remains a
+        second line of defence.
+
+        SPEC-W2-05 I1: the durable buy map is ALSO re-read here, after the
+        symbol loop. A strategy buy whose venue call timed out is recorded as
+        pending but returns ``None`` from ``process_symbol``, so it appears in
+        ``entries`` nowhere; only the part of the map that neither ``entries``
+        nor ``prior_pending_notional`` already accounts for is added ($800, not
+        $0, when a previous $400 buy and an ambiguous $400 buy coexist).
 
         Missing settled cash (``PortfolioManager``/broker doubles without
         ``get_withdrawable_cash``) or a missing ``SGOV`` quote is a no-op: the
@@ -812,8 +1223,12 @@ class TacticalExecutor:
             print("[executor] sweep skipped: risk telemetry degraded")
             return None
 
-        reserve: float | None = 0.0
+        # ``None`` = a reserve that could not be proven; the planner holds.
+        reserve: float | None = prior_pending_notional
+        entries_notional = 0.0
         for intent in entries:
+            if reserve is None:
+                break  # already unquantifiable; the planner will hold
             if str(getattr(intent, "side", "")).strip().lower() != "buy":
                 continue
             quantity = self._finite_float(getattr(intent, "quantity", None))
@@ -827,7 +1242,48 @@ class TacticalExecutor:
                 # An unquantifiable cash commitment must not be swept around.
                 reserve = None
                 break
-            reserve += quantity * limit_price
+            entries_notional += quantity * limit_price
+
+        if reserve is not None:
+            # SPEC-W2-05 I1: re-read the portfolio manager's durable unfilled-buy
+            # map NOW, after the symbol loop. A strategy buy that failed
+            # AMBIGUOUSLY (a venue timeout leaves it possibly LIVE) returns
+            # ``None`` from ``process_symbol``, so it is in ``entries`` nowhere
+            # and was not in the pre-pass figure either -- yet it commits cash.
+            # Only the part of the map that ``entries`` and the pre-pass figure
+            # do not already account for is added, so nothing is counted twice.
+            current_pending = self._pending_buy_notional_from_earlier_passes()
+            if current_pending is None:
+                # Unknown commitment: the planner must hold.
+                reserve = None
+            else:
+                unattributed = max(0.0, current_pending - entries_notional)
+                if unattributed > reserve:
+                    print(
+                        "[executor] reserving "
+                        f"${unattributed - reserve:.2f} of ambiguous pending "
+                        "buys for the sweep (SPEC-W2-05 I1)."
+                    )
+                reserve = max(reserve, unattributed)
+        if reserve is not None:
+            reserve += entries_notional
+
+        # Order ids whose cash the reserve above ALREADY counts: the portfolio
+        # manager's durable pending-buy map plus this pass's submitted entries.
+        # The adapter deduplicates only against these ids, so a DIFFERENT venue
+        # buy's notional is ADDED to the caller's reserve instead of replacing
+        # it (``max`` under-reserved two disjoint $400 buys as $400, not $800).
+        # Read AFTER the symbol loop on purpose: an ambiguous buy's ids are in
+        # the map even though it never reached ``entries`` (SPEC-W2-05 I1).
+        reserved_buy_order_ids: set[str] = set()
+        tracked_buys = getattr(self.portfolio_manager, "_pending_buy_notional", None)
+        if isinstance(tracked_buys, dict):
+            reserved_buy_order_ids.update(str(key) for key in tracked_buys)
+        for intent in entries:
+            for attribute in ("client_order_id", "broker_order_id"):
+                value = getattr(intent, attribute, None)
+                if value is not None and str(value).strip():
+                    reserved_buy_order_ids.add(str(value).strip())
 
         execution = execute_sweep_after_entries(
             broker=self.broker,
@@ -836,6 +1292,7 @@ class TacticalExecutor:
             equity=getattr(snapshot, "equity", None),
             positions=getattr(snapshot, "positions", None),
             open_order_notional=reserve,
+            reserved_buy_order_ids=reserved_buy_order_ids,
             # The dual engine does not fetch a broker clock per pass; the planner
             # evaluates the XNYS session from ``now`` and fails closed outside it.
             market_open=None,
@@ -1618,7 +2075,9 @@ class TacticalExecutor:
         exposure -- opening/adding to a long or a short, or flipping sides -- so
         covering a short or trimming a long is treated as the reduction it is).
         They still need a fresh price: an order is never priced off a stale close
-        (I4).
+        (I4) -- except a RISK-MANDATED liquidation, which must reach the broker
+        even when the intraday price is stale (it falls back to the position's
+        mark/entry price).
         """
         target = allocation.get(symbol) if allocation is not None else None
         if target is None:
@@ -1630,8 +2089,25 @@ class TacticalExecutor:
             min_weight = target.min_weight
             max_weight = target.max_weight
 
+        # SPEC-W2-04 I4: a FORCED LIQUIDATION is a full reduction to zero. It is
+        # decided BEFORE the exposure-direction test, so it can never be
+        # classified as an entry (which would run it through the entry gates and
+        # could refuse to de-risk into a risk_decision that ordered the exit).
+        force_liquidation = bool(getattr(risk_decision, "force_liquidation", False))
+        if force_liquidation:
+            print(
+                f"[executor] {symbol}: force_liquidation -> target weight 0.0 "
+                "(reduction, entry gates skipped, SPEC-W2-04 I4)"
+            )
+            target_weight = 0.0
+            min_weight = 0.0
+            max_weight = 0.0
+
         snapshot = self.portfolio_manager.snapshot()
         current_weight = snapshot.weight(symbol)
+        # A risk-ordered exit must be able to leave the position even when the
+        # intraday price is stale: de-risking is ALWAYS worth the trip (I4).
+        flush_to_flat = force_liquidation and abs(current_weight) > _EPS
 
         desired_delta_weight = target_weight - current_weight
         # An ENTRY is any order that raises ABSOLUTE exposure: opening/adding to
@@ -1649,9 +2125,61 @@ class TacticalExecutor:
             lookback_minutes=config.INTRADAY_LOOKBACK_MINUTES,
         )
         if symbol not in intraday.frame.index:
-            print(f"[executor] skip {symbol}: no intraday snapshot row")
-            return None
-        features = intraday.frame.loc[symbol]
+            # SPEC-W2-04 I5: an entry refused BEFORE the hurdle is still an entry
+            # decision, so it must publish the same ``EdgeBreakdown`` (built from
+            # the evidence that exists: no book, no price) instead of a bare skip
+            # line that cannot be recomputed later.
+            if increases_exposure:
+                empty_features = pd.Series(dtype=float)
+                breakdown, quote_source = self._entry_edge_breakdown(
+                    symbol=symbol,
+                    target=target,
+                    features=empty_features,
+                    last_price=0.0,
+                    price_age_seconds=None,
+                    desired_delta_weight=desired_delta_weight,
+                    urgency=0.0,
+                    now=now,
+                )
+                self._refuse_entry_with_breakdown(
+                    symbol=symbol,
+                    quote_source=quote_source,
+                    breakdown=breakdown,
+                    reason="missing_intraday_snapshot",
+                )
+                print(
+                    f"[executor] skip entry {symbol}: no intraday snapshot row "
+                    "(missing_intraday_snapshot)"
+                )
+                return None
+            # SPEC-W2-04 I4: a RISK-MANDATED liquidation must still reach the
+            # broker when the store has no row at all. With empty features the
+            # order price resolves to "unknown" and ``_liquidation_reference_price``
+            # supplies the position's own mark/entry price, exactly as it does for
+            # a stale intraday price. Returning None here left a position the risk
+            # machine had just ordered flat.
+            if not (force_liquidation and abs(current_weight) > _EPS):
+                # I5: a reduction refused for a missing row is still an edge
+                # decision -- record its (empty-evidence) breakdown.
+                if not increases_exposure:
+                    self._record_reduction_breakdown(
+                        symbol=symbol,
+                        target=target,
+                        features=pd.Series(dtype=float),
+                        last_price=0.0,
+                        price_age_seconds=None,
+                        desired_delta_weight=desired_delta_weight,
+                        now=now,
+                    )
+                print(f"[executor] skip {symbol}: no intraday snapshot row")
+                return None
+            print(
+                f"[executor] {symbol}: no intraday snapshot row; force_liquidation "
+                "prices from the position mark (SPEC-W2-04 I4)"
+            )
+            features = pd.Series(dtype=float)
+        else:
+            features = intraday.frame.loc[symbol]
 
         latest_price, price_source, price_age = self._resolve_order_price(
             symbol=symbol,
@@ -1660,28 +2188,96 @@ class TacticalExecutor:
             lineage=getattr(intraday, "lineage", None),
         )
         max_price_age = float(getattr(config, "MAX_DATA_STALENESS_SECONDS", 900))
+        price_stale = (
+            latest_price is None or price_age is None or price_age > max_price_age
+        )
+        # SPEC-W2-04 I4: a stale price may not block a RISK-MANDATED exit. When
+        # the intraday price is unusable, fall back to the position's own
+        # positive finite reference price (its mark or its average entry) so the
+        # liquidation still reaches the broker instead of aborting on
+        # ``stale_price``. The staleness is still reported honestly in telemetry
+        # -- it is overridden for a liquidation, not hidden.
+        liquidation_price_source: str | None = None
+        if price_stale and flush_to_flat:
+            fallback_price, fallback_source = _liquidation_reference_price(
+                snapshot=snapshot, symbol=symbol, latest_price=latest_price
+            )
+            if fallback_price is not None:
+                print(
+                    f"[executor] {symbol}: stale_price overridden by "
+                    f"{fallback_source} (= {fallback_price:.6g}) for "
+                    "force_liquidation (SPEC-W2-04 I4)"
+                )
+                latest_price = fallback_price
+                liquidation_price_source = fallback_source
+                price_source = fallback_source
         self._last_price_telemetry[symbol] = {
             "as_of": self._to_utc(now).isoformat(),
             "price": latest_price,
             "price_source": price_source,
             "price_age_seconds": price_age,
             "max_price_age_seconds": max_price_age,
-            "stale": price_age is None or price_age > max_price_age,
+            "stale": price_stale,
+            "liquidation_price_override": liquidation_price_source,
         }
-        if latest_price is None or price_age is None or price_age > max_price_age:
+        if price_stale and liquidation_price_source is None:
             age_text = "unknown" if price_age is None else f"{price_age:.0f}"
+            # SPEC-W2-04 I5: a stale-price entry refusal is still an entry
+            # decision. The breakdown is built from the same evidence the gate
+            # would have used, stamped ``stale_price`` and logged in full.
+            if increases_exposure:
+                breakdown, quote_source = self._entry_edge_breakdown(
+                    symbol=symbol,
+                    target=target,
+                    features=features,
+                    last_price=float(latest_price) if latest_price is not None else 0.0,
+                    price_age_seconds=price_age,
+                    desired_delta_weight=desired_delta_weight,
+                    # The same envelope test ``process_symbol`` applies below,
+                    # minus the timing signal (which needs a valid price): out of
+                    # envelope acts at full urgency regardless of timing edge.
+                    urgency=(
+                        1.0
+                        if current_weight < min_weight or current_weight > max_weight
+                        else 0.0
+                    ),
+                    now=now,
+                )
+                self._refuse_entry_with_breakdown(
+                    symbol=symbol,
+                    quote_source=quote_source,
+                    breakdown=breakdown,
+                    reason="stale_price",
+                )
+            else:
+                # I5: a stale-price REDUCTION is refused early too, so publish
+                # its (reduce_only, never-gated) breakdown for the audit trail.
+                self._record_reduction_breakdown(
+                    symbol=symbol,
+                    target=target,
+                    features=features,
+                    last_price=(
+                        float(latest_price) if latest_price is not None else 0.0
+                    ),
+                    price_age_seconds=price_age,
+                    desired_delta_weight=desired_delta_weight,
+                    now=now,
+                )
             print(
                 f"[executor] skip {symbol}: stale_price "
                 f"(price_age_seconds={age_text}, "
                 f"price_source={price_source}, max={max_price_age:.0f}s)"
             )
             return None
+        price_age_text = "unknown" if price_age is None else f"{price_age:.0f}"
         print(
             f"[executor] price {symbol}: source={price_source} "
-            f"price_age_seconds={price_age:.0f} last_price={latest_price:.6g}"
+            f"price_age_seconds={price_age_text} last_price={latest_price:.6g}"
         )
         signal = compute_tactical_signal(symbol=symbol, intraday_features=features)
 
+        # Computed AFTER the side-flip clamp below, so a clamped-to-zero target
+        # is "out of envelope" and therefore acts at full urgency.
         if current_weight < min_weight or current_weight > max_weight:
             urgency = 1.0  # out of envelope -> act regardless of timing edge
         else:
@@ -1698,7 +2294,44 @@ class TacticalExecutor:
             price_age_seconds=price_age,
             urgency=urgency,
         ):
-            return None
+            # SPEC-W2-04 I4: a side flip (long -> short or short -> long) whose
+            # ENTRY leg was refused must still DE-RISK. Returning ``None`` here
+            # left the old position open -- a gate on a new short silently held
+            # a long it had just refused to keep adding to. The reduction leg
+            # is re-pointed at flat (target 0.0) and executed ungated, exactly
+            # like any other reduction.
+            if current_weight * target_weight < -_EPS:
+                print(
+                    f"[executor] {symbol}: side flip refused by entry gates -> "
+                    "reducing to 0.0 instead of holding the old position "
+                    "(reduce-only market, SPEC-W2-04 I4)"
+                )
+                target_weight = 0.0
+                min_weight = 0.0
+                max_weight = 0.0
+                desired_delta_weight = target_weight - current_weight
+                increases_exposure = False
+                flush_to_flat = abs(current_weight) > _EPS
+                # A de-risk is out of the (now zero) envelope: full urgency.
+                urgency = 1.0
+            else:
+                return None
+
+        # SPEC-W2-04 I5: a reduction/exit is never gated (I4), but it is still
+        # an edge decision and must publish its ``EdgeBreakdown`` -- including a
+        # side flip that the entry gates just re-pointed at flat. Logged BEFORE
+        # the risk rules so every de-risk leaving this method has a record.
+        if not increases_exposure:
+            self._record_reduction_breakdown(
+                symbol=symbol,
+                target=target,
+                features=features,
+                last_price=float(latest_price) if latest_price is not None else 0.0,
+                price_age_seconds=price_age,
+                desired_delta_weight=desired_delta_weight,
+                urgency=urgency,
+                now=now,
+            )
 
         allowed_delta = self.apply_risk_state_rules(
             desired_delta_weight=desired_delta_weight,
@@ -1706,11 +2339,35 @@ class TacticalExecutor:
             target_weight=target_weight,
             risk_decision=risk_decision,
         )
-        allowed_delta *= urgency * signal.confidence
+        if flush_to_flat:
+            # A forced liquidation / refused side flip is not a discretionary
+            # trim: timing confidence may not scale it down, or the position
+            # would survive the very decision that ordered it flat.
+            allowed_delta = target_weight - current_weight
+        else:
+            allowed_delta *= urgency * signal.confidence
+
+        # SPEC-W2-04 I5: the entry gates already said "allowed", so a refusal
+        # from here on must OVERWRITE that verdict -- otherwise the stored/logged
+        # breakdown claims an entry that never became an order. Risk rules (or an
+        # urgency/confidence of zero) zeroing the increase is exactly such a
+        # refusal.
+        if increases_exposure and abs(allowed_delta) <= _EPS:
+            self._refuse_downstream_entry(
+                symbol=symbol, reason="risk_state_blocked"
+            )
+            print(
+                f"[executor] skip entry {symbol}: risk state blocked the "
+                "increase (allowed_delta=0.0)"
+            )
+            return None
 
         # Cash-account turnover dampener: scale and cooldown exposure
-        # INCREASES only. Reductions pass through so de-risking is never slow.
-        if allowed_delta > _EPS:
+        # INCREASES only. The test is the EXPOSURE direction, never the sign of
+        # the delta: covering a short (``current_weight < 0``, ``allowed_delta
+        # > 0``) is a REDUCTION and must never enter the dampener, or a forced
+        # exit could be blocked by a cooldown created by an earlier increase.
+        if increases_exposure:
             damped, blocked = apply_turnover_dampening(
                 allowed_delta,
                 last_increase_at=self._last_increase_ts.get(symbol),
@@ -1718,10 +2375,37 @@ class TacticalExecutor:
                 enabled=bool(getattr(config, "CASH_ACCOUNT_TURNOVER_DAMPING", True)),
             )
             if blocked:
+                # I5: a cooldown is a refusal, not a silent skip.
+                self._refuse_downstream_entry(
+                    symbol=symbol, reason="turnover_cooldown"
+                )
+                print(
+                    f"[executor] skip entry {symbol}: turnover cooldown "
+                    f"(last_increase_at={self._last_increase_ts.get(symbol)})"
+                )
                 return None
             allowed_delta = damped
 
-        if abs(allowed_delta) < config.MINIMUM_TRADE_WEIGHT:
+        # A dust position (<``MINIMUM_TRADE_WEIGHT``) still has to be closable:
+        # the minimum-size floor exists to stop churn on ENTRIES, never to trap
+        # a risk-ordered liquidation or a close-to-flat behind a weight nobody
+        # is allowed to trade.
+        closing_to_flat = not increases_exposure and abs(target_weight) <= _EPS
+        if (
+            abs(allowed_delta) < config.MINIMUM_TRADE_WEIGHT
+            and not force_liquidation
+            and not closing_to_flat
+        ):
+            if increases_exposure:
+                # I5: a dust-sized increase is refused, and says so.
+                self._refuse_downstream_entry(
+                    symbol=symbol, reason="below_minimum_trade_weight"
+                )
+                print(
+                    f"[executor] skip entry {symbol}: below minimum trade "
+                    f"weight (allowed_delta={allowed_delta:.6g} < "
+                    f"{config.MINIMUM_TRADE_WEIGHT:.6g})"
+                )
             return None
 
         intent = convert_weight_delta_to_order_intent(
@@ -1734,9 +2418,15 @@ class TacticalExecutor:
             # The intraday snapshot exposes the latest bar's volume (when the
             # venue reports it) so the participation cap is a real liquidity
             # constraint, not a notional-only guess.
-            bar_volume=_feature_float(features, "bar_volume"),
+            bar_volume=_feature_float_unless_missing(features, "bar_volume"),
         )
         if intent is None:
+            if increases_exposure:
+                # I5: the intent conversion refused (sizing/rules), so the
+                # stored verdict must carry that reason.
+                self._refuse_downstream_entry(
+                    symbol=symbol, reason="intent_conversion_refused"
+                )
             return None
 
         # SPEC-W2-04 I2: EVERY entry is a limit order with a finite price. This
@@ -1745,6 +2435,9 @@ class TacticalExecutor:
         if increases_exposure:
             limit_price = _finite_price(intent.limit_price)
             if intent.order_style != "limit" or limit_price is None:
+                self._refuse_downstream_entry(
+                    symbol=symbol, reason="non_limit_order_shape"
+                )
                 print(
                     f"[executor] skip entry {symbol}: non-limit order shape "
                     f"(order_style={intent.order_style}, "
@@ -1776,14 +2469,206 @@ class TacticalExecutor:
             side=intent.side,
             reduce_only=intent.reduce_only,
         ):
+            if increases_exposure:
+                self._refuse_downstream_entry(
+                    symbol=symbol, reason="risk_machine_rejected"
+                )
             return None
 
-        self.portfolio_manager.submit_order_intent(intent)
-        if allowed_delta > _EPS:
+        order_id = self.portfolio_manager.submit_order_intent(intent)
+        if not order_id:
+            # SPEC-W2-04 I4 (0A-7): the portfolio manager REFUSED the intent
+            # (settled-cash gate, reduce-only guard, broker rejection), so no
+            # order exists at the venue. Stamping the re-trade cooldown here
+            # would penalise the next legitimate attempt -- including the forced
+            # short cover that this refusal must never silently drop.
+            if increases_exposure:
+                # I5: record the refusal on the breakdown too, so the audit
+                # trail does not end on an ``allowed=True`` verdict.
+                self._refuse_downstream_entry(
+                    symbol=symbol, reason="portfolio_manager_rejected"
+                )
+            print(
+                f"[executor] {symbol}: order intent not accepted by the "
+                "portfolio manager; no cooldown stamped."
+            )
+            return None
+        # The re-trade cooldown is stamped by EXPOSURE-INCREASING orders only;
+        # a reduction must not extend it (that would slow the next de-risk).
+        if increases_exposure:
             self._last_increase_ts[symbol] = now
         return intent
 
     # -- entry gates (SPEC-W1-08 horizon/as_of/edge, SPEC-W1-10 telemetry) ---
+
+    def _entry_edge_breakdown(
+        self,
+        *,
+        symbol: str,
+        target: object,
+        features: object,
+        last_price: float,
+        price_age_seconds: float | None,
+        desired_delta_weight: float,
+        urgency: float,
+        reduce_only: bool = False,
+        now: datetime | None = None,
+    ) -> tuple[EdgeBreakdown, str]:
+        """Evaluate the all-in hurdle, store it per symbol, return it (I5).
+
+        The SINGLE place an entry breakdown is computed, so an early refusal
+        cannot bypass the quote/age/cost evaluation just because it stops before
+        the hurdle: every entry decision ends up with a stored, logged
+        ``EdgeBreakdown`` built from exactly the same inputs.
+
+        ``now`` is the decision clock: a quote row that carries its own timestamp
+        is aged against it (SPEC-W2-04 I3, 0A-7), so an ancient stamp cannot be
+        laundered by a ``0.0`` stated age. ``now=None`` leaves such a stamp
+        unprovable (fails closed).
+
+        Returns ``(breakdown, quote_source)``; ``quote_source`` names where the
+        book came from (``quote``/``crossed_quote``/``missing_quote``).
+        """
+        raw_expected = (
+            getattr(target, "expected_return", None) if target is not None else None
+        )
+        horizon = getattr(target, "horizon_days", None) if target is not None else None
+        # A short increase is profitable when the price FALLS, so its edge is
+        # the negated expected return; a long increase uses it as-is.
+        direction = -1.0 if desired_delta_weight < 0 else 1.0
+        bid, ask, quote_source = quote_for_edge(features, last_price)
+        effective_quote_age = _effective_quote_age_seconds(
+            features, price_age_seconds, now=now
+        )
+        telemetry = self._last_price_telemetry.setdefault(symbol, {})
+        telemetry["quote_age_seconds"] = effective_quote_age
+        telemetry["quote_source"] = quote_source
+        breakdown = evaluate_net_edge(
+            expected_return=raw_expected,
+            horizon_days=horizon,
+            reference_price=float(last_price),
+            bid=bid,
+            ask=ask,
+            atr_bps=_feature_float(features, "atr_bps"),
+            urgency=urgency,
+            symbol=symbol,
+            costs=self._cost_model,
+            quote_age_seconds=effective_quote_age,
+            direction=direction,
+            # I5: a REDUCTION is never gated, but it is still an edge decision
+            # and must publish an audit record. ``reduce_only=True`` makes the
+            # verdict an ungated market-order shape instead of a hurdle pass.
+            reduce_only=reduce_only,
+        )
+        self._last_edge_breakdown[symbol] = breakdown
+        return breakdown, quote_source
+
+    def _record_reduction_breakdown(
+        self,
+        *,
+        symbol: str,
+        target: object,
+        features: object,
+        last_price: float,
+        price_age_seconds: float | None,
+        desired_delta_weight: float,
+        urgency: float = 0.0,
+        now: datetime | None = None,
+    ) -> EdgeBreakdown:
+        """Store and log the ``EdgeBreakdown`` of a REDUCTION/exit (I5).
+
+        A de-risk is never gated by the hurdle (I4), but it is still an edge
+        decision: without a record a post-mortem cannot tell whether the exit
+        was priced off a real book, a stale one or an empty frame. The verdict
+        is evaluated with ``reduce_only=True`` (ungated, market order shape) and
+        logged with the same ``breakdown_json=`` payload every entry uses.
+        """
+        breakdown, quote_source = self._entry_edge_breakdown(
+            symbol=symbol,
+            target=target,
+            features=features,
+            last_price=last_price,
+            price_age_seconds=price_age_seconds,
+            desired_delta_weight=desired_delta_weight,
+            urgency=urgency,
+            reduce_only=True,
+            now=now,
+        )
+        self._log_edge_breakdown(symbol, quote_source, breakdown)
+        return breakdown
+
+    def _refuse_downstream_entry(
+        self, *, symbol: str, reason: str
+    ) -> EdgeBreakdown | None:
+        """Stamp a POST-GATE entry refusal onto the stored breakdown (I5).
+
+        ``process_symbol`` can still refuse an entry after ``_entry_gates_pass``
+        returned True: risk rules zeroing the delta, a turnover cooldown, the
+        minimum trade weight, intent conversion, the order-shape check, the risk
+        machine, or the portfolio manager. Leaving those as a bare ``return None``
+        made ``self._last_edge_breakdown[symbol]`` and the last logged
+        ``breakdown_json=`` claim ``allowed=True`` for an order that never existed,
+        so the real refusal reason was unrecoverable from telemetry.
+
+        Returns the stored refused breakdown (``None`` when no entry decision was
+        ever evaluated for ``symbol``).
+        """
+        breakdown = self._last_edge_breakdown.get(symbol)
+        if breakdown is None:
+            return None
+        telemetry = self._last_price_telemetry.get(symbol) or {}
+        return self._refuse_entry_with_breakdown(
+            symbol=symbol,
+            quote_source=str(telemetry.get("quote_source") or "missing_quote"),
+            breakdown=breakdown,
+            reason=reason,
+        )
+
+    def _refuse_entry_with_breakdown(
+        self,
+        *,
+        symbol: str,
+        quote_source: str,
+        breakdown: EdgeBreakdown,
+        reason: str,
+    ) -> EdgeBreakdown:
+        """Stamp an early refusal onto the breakdown, store and log it (I5).
+
+        The refusal reason is appended (never used to replace the market
+        diagnostics -- both are needed to explain the decision) and the verdict
+        is forced to ``allowed=False``. The returned breakdown is the one stored
+        in ``self._last_edge_breakdown[symbol]``.
+        """
+        reasons = tuple(breakdown.reasons)
+        if reason and reason not in reasons:
+            reasons = (*reasons, reason)
+        refused = replace(breakdown, allowed=False, reasons=reasons)
+        self._last_edge_breakdown[symbol] = refused
+        self._log_edge_breakdown(symbol, quote_source, refused)
+        return refused
+
+    def _log_edge_breakdown(
+        self, symbol: str, quote_source: str, breakdown: EdgeBreakdown
+    ) -> None:
+        """Print the auditable edge line plus its full-precision JSON (I5)."""
+        reasons_text = ",".join(breakdown.reasons)
+        # I5: the human line plus the FULL-precision JSON payload, so every input
+        # (venue fee, quote age, bid/ask, ATR) is auditable and the decision can
+        # be recomputed exactly from the log alone.
+        print(
+            f"[executor] edge breakdown {symbol}: quote_source={quote_source} "
+            f"half_spread_bps={breakdown.half_spread_bps:.2f} "
+            f"commission_rt_bps={breakdown.commission_bps_round_trip:.2f} "
+            f"slippage_rt_bps={breakdown.slippage_bps_round_trip:.2f} "
+            f"safety_margin_bps={breakdown.safety_margin_bps:.2f} "
+            f"all_in_cost_bps={breakdown.all_in_cost_bps:.2f} "
+            f"net_edge_bps={breakdown.net_edge_bps:.2f} "
+            f"order_style={breakdown.order_style} "
+            f"limit_price_buy={breakdown.limit_price_buy} "
+            f"limit_price_sell={breakdown.limit_price_sell} "
+            f"reasons={reasons_text} "
+            f"breakdown_json={json.dumps(breakdown.to_dict(), sort_keys=True)}"
+        )
 
     def _entry_gates_pass(
         self,
@@ -1795,7 +2680,7 @@ class TacticalExecutor:
         desired_delta_weight: float = 0.0,
         features: object | None = None,
         last_price: float | None = None,
-        price_age_seconds: float | None = 0.0,
+        price_age_seconds: float | None = None,
         urgency: float = 0.0,
     ) -> bool:
         """Rate-guard + horizon + allocation-freshness + net-edge + telemetry.
@@ -1816,23 +2701,71 @@ class TacticalExecutor:
         * the all-in round-trip cost of ``src/edge.py`` for this symbol and this
           live quote (spread + commission + slippage + venue fee + safety margin).
 
-        The quote comes from :func:`quote_for_edge`: explicit ``bid``/``ask``
-        first, then ``last_price`` + a reported ``spread_bps``. When the venue
-        reports no usable quote the book is UNKNOWN, and the entry is refused
-        (``missing_quote``) rather than priced off a synthesized maximum spread.
+        The quote comes from :func:`quote_for_edge` and ONLY from explicit
+        ``bid``/``ask``. A venue that reports no usable book -- including one
+        that reports a lone ``spread_bps`` -- has an UNKNOWN quote, and the
+        entry is refused (``missing_quote``) rather than priced off a
+        synthesized spread. Its age comes from ``quote_age_seconds`` alone; a
+        fresh bar close can never stand in for a missing quote age.
+
+        ``price_age_seconds`` defaults to ``None`` (UNKNOWN age) on purpose: an
+        omitted age must fail closed with ``stale_quote``, never be assumed to
+        be a fresh 0s (SPEC-W2-04 I3). Callers that know the age pass it.
         """
         if features is None:
             features = {}
         if last_price is None:
             last_price = 0.0
+        # I5: EVERY entry decision -- including one refused before the hurdle is
+        # reached -- must publish a full ``EdgeBreakdown``, because a bare
+        # ``skip`` line leaves the decision unrecomputable. It is therefore built
+        # ONCE here (stored per symbol, not logged yet) and each early refusal
+        # below only stamps its own reason onto that verdict.
+        #
+        # SPEC-W2-04 I3 / Sub-task 0A-9: the PRICE age is validated here as well
+        # as inside ``_effective_quote_age_seconds``. A non-finite or
+        # unparseable age (``NaN``/``+inf``/``-inf``/``"invalid"``) cannot prove
+        # freshness, so it is downgraded to UNKNOWN (``None``) -- which the
+        # hurdle refuses as ``stale_quote`` -- instead of being handed to
+        # ``max()``, where a ``NaN`` lost to a flattering ``quote_age_seconds``
+        # of ``0.0`` and the entry was allowed. A NEGATIVE age is a genuine
+        # future-dated stamp and is passed through so ``stale_quote`` names it.
+        valid_price_age = self._finite_float(price_age_seconds)
+        if valid_price_age is None or valid_price_age < 0.0 or (
+            valid_price_age > float(config.MAX_DATA_STALENESS_SECONDS)
+        ):
+            # ``None`` when the age is unprovable or merely too old; a negative
+            # (future-dated) leg is preserved so the breakdown reports it.
+            price_age_for_edge = (
+                valid_price_age
+                if valid_price_age is not None and valid_price_age < 0.0
+                else None
+            )
+        else:
+            price_age_for_edge = valid_price_age
+        breakdown, quote_source = self._entry_edge_breakdown(
+            symbol=symbol,
+            target=target,
+            features=features,
+            last_price=last_price,
+            price_age_seconds=price_age_for_edge,
+            desired_delta_weight=desired_delta_weight,
+            urgency=urgency,
+            now=now,
+        )
         # SPEC-W2-03 / FBOT-03(c): a row the strategist's rate guard blocked is
-        # refused immediately -- before any horizon/edge/telemetry work -- so a
-        # stale or hostile macro state can never be re-entered from an old
-        # allocation (I1/I2).
+        # still refused FIRST -- a stale or hostile macro state can never be
+        # re-entered from an old allocation (I1/I2).
         guard_reason = (
             getattr(target, "guard_reason", None) if target is not None else None
         )
         if guard_reason:
+            self._refuse_entry_with_breakdown(
+                symbol=symbol,
+                quote_source=quote_source,
+                breakdown=breakdown,
+                reason=str(guard_reason),
+            )
             print(f"[executor] skip entry {symbol}: {guard_reason}")
             return False
 
@@ -1842,11 +2775,23 @@ class TacticalExecutor:
             symbol=symbol, now=now
         )
         if rate_guard_reason is not None:
+            self._refuse_entry_with_breakdown(
+                symbol=symbol,
+                quote_source=quote_source,
+                breakdown=breakdown,
+                reason=str(rate_guard_reason),
+            )
             print(f"[executor] skip entry {symbol}: {rate_guard_reason}")
             return False
 
         horizon = getattr(target, "horizon_days", None) if target is not None else None
         if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+            self._refuse_entry_with_breakdown(
+                symbol=symbol,
+                quote_source=quote_source,
+                breakdown=breakdown,
+                reason="invalid_horizon",
+            )
             print(f"[executor] skip entry {symbol}: missing/invalid horizon_days")
             return False
 
@@ -1855,10 +2800,22 @@ class TacticalExecutor:
             getattr(target, "as_of", None) if target is not None else None
         ) or self._coerce_timestamp(getattr(allocation, "as_of", None))
         if alloc_as_of is None:
+            self._refuse_entry_with_breakdown(
+                symbol=symbol,
+                quote_source=quote_source,
+                breakdown=breakdown,
+                reason="missing_allocation_as_of",
+            )
             print(f"[executor] skip entry {symbol}: missing allocation as_of")
             return False
         alloc_age = (now_utc - alloc_as_of).total_seconds()
         if alloc_age > float(config.ALLOCATION_STALE_SECONDS):
+            self._refuse_entry_with_breakdown(
+                symbol=symbol,
+                quote_source=quote_source,
+                breakdown=breakdown,
+                reason="stale_allocation_as_of",
+            )
             print(
                 f"[executor] skip entry {symbol}: stale allocation as_of "
                 f"(age_seconds={alloc_age:.0f} > "
@@ -1878,43 +2835,50 @@ class TacticalExecutor:
         except (TypeError, ValueError):
             expected_edge_bps = float("nan")
 
-        # SPEC-W2-04: rebuild the hurdle from the live quote and the per-symbol
-        # cost model. The breakdown is stored keyed by symbol so the order
-        # shaping and any later analysis can reuse the exact same numbers (I5).
-        bid, ask, quote_source = quote_for_edge(features, last_price)
-        breakdown = evaluate_net_edge(
-            expected_return=raw_expected,
-            horizon_days=horizon,
-            reference_price=float(last_price),
-            bid=bid,
-            ask=ask,
-            atr_bps=_feature_float(features, "atr_bps"),
-            urgency=urgency,
-            symbol=symbol,
-            costs=self._cost_model,
-            quote_age_seconds=price_age_seconds,
-            direction=direction,
-        )
-        self._last_edge_breakdown[symbol] = breakdown
-        self._last_price_telemetry.setdefault(symbol, {})["quote_source"] = quote_source
+        # Unknown risk telemetry can never look healthy (SPEC-W1-10 I5).
+        # SPEC-W2-04 I5 (0A-7): these three refusals happen BEFORE the verdict is
+        # logged, so they must stamp their own reason onto the breakdown and log
+        # ``allowed=False`` -- otherwise the log would show an ``allowed=True``
+        # entry that never became an order, and ``_last_edge_breakdown[symbol]``
+        # would contradict the decision.
+        if self._last_open_order_count < 0:
+            self._refuse_entry_with_breakdown(
+                symbol=symbol,
+                quote_source=quote_source,
+                breakdown=breakdown,
+                reason="open_order_count_unknown",
+            )
+            print(
+                f"[executor] skip entry {symbol}: open order count unknown "
+                "(limit_reached)"
+            )
+            return False
+        if self._last_rolling_pnl_missing:
+            self._refuse_entry_with_breakdown(
+                symbol=symbol,
+                quote_source=quote_source,
+                breakdown=breakdown,
+                reason="rolling_pnl_missing",
+            )
+            print(f"[executor] skip entry {symbol}: rolling 24h PnL unknown")
+            return False
+        if not self._last_rolling_window_complete:
+            self._refuse_entry_with_breakdown(
+                symbol=symbol,
+                quote_source=quote_source,
+                breakdown=breakdown,
+                reason="rolling_window_incomplete",
+            )
+            print(f"[executor] skip entry {symbol}: rolling 24h window incomplete")
+            return False
+
+        # SPEC-W2-04: the breakdown built above is the hurdle verdict for this
+        # decision; log it in full (I5) before deciding.
+        self._log_edge_breakdown(symbol, quote_source, breakdown)
 
         required_edge_bps = max(
             _edge_hurdle_bps(horizon),
             float(breakdown.all_in_cost_bps),
-        )
-        reasons_text = ",".join(breakdown.reasons)
-        print(
-            f"[executor] edge breakdown {symbol}: quote_source={quote_source} "
-            f"half_spread_bps={breakdown.half_spread_bps:.2f} "
-            f"commission_rt_bps={breakdown.commission_bps_round_trip:.2f} "
-            f"slippage_rt_bps={breakdown.slippage_bps_round_trip:.2f} "
-            f"safety_margin_bps={breakdown.safety_margin_bps:.2f} "
-            f"all_in_cost_bps={breakdown.all_in_cost_bps:.2f} "
-            f"net_edge_bps={breakdown.net_edge_bps:.2f} "
-            f"order_style={breakdown.order_style} "
-            f"limit_price_buy={breakdown.limit_price_buy} "
-            f"limit_price_sell={breakdown.limit_price_sell} "
-            f"reasons={reasons_text}"
         )
         if (
             not breakdown.allowed
@@ -1934,20 +2898,6 @@ class TacticalExecutor:
             f"required_edge_bps={required_edge_bps:.1f} "
             f"horizon_days={horizon} direction={side_text}"
         )
-
-        # Unknown risk telemetry can never look healthy (SPEC-W1-10 I5).
-        if self._last_open_order_count < 0:
-            print(
-                f"[executor] skip entry {symbol}: open order count unknown "
-                "(limit_reached)"
-            )
-            return False
-        if self._last_rolling_pnl_missing:
-            print(f"[executor] skip entry {symbol}: rolling 24h PnL unknown")
-            return False
-        if not self._last_rolling_window_complete:
-            print(f"[executor] skip entry {symbol}: rolling 24h window incomplete")
-            return False
         return True
 
     def _rate_guard_entry_block_reason(

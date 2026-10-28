@@ -392,7 +392,9 @@ def test_tactical_crypto_limit_entry_is_allowed(monkeypatch, tmp_path) -> None:
     broker.set_positions([])
     executor, pm, decision, matrix = _crypto_executor(tmp_path, broker)
 
-    # A passive limit entry at a price the book can afford.
+    # A signal limit price is IGNORED for entries (SPEC-W2-04 I2): the only
+    # approved price is the one the net-edge breakdown shaped from the live
+    # quote, so a signal can never post an entry the hurdle did not price.
     monkeypatch.setattr(
         tactical_executor,
         "compute_tactical_signal",
@@ -412,7 +414,10 @@ def test_tactical_crypto_limit_entry_is_allowed(monkeypatch, tmp_path) -> None:
 
     assert intent is not None
     assert intent.order_style == "limit"
-    assert intent.limit_price == 49_990.0
+    breakdown = executor._last_edge_breakdown["BTC/USD"]
+    assert breakdown.allowed is True
+    assert intent.limit_price == pytest.approx(breakdown.limit_price_buy)
+    assert intent.limit_price != pytest.approx(49_990.0)
     assert len(broker.submitted) == 1
 
 

@@ -30,8 +30,17 @@ class _StopLoop(Exception):
 
 
 class StubModel:
-    def __init__(self, prob_up: float) -> None:
+    """Deterministic model stub carrying the SPEC-W2-04 entry evidence."""
+
+    def __init__(
+        self,
+        prob_up: float,
+        expected_return: float = 0.02,  # 200 bps over one day
+        horizon_days: int = 1,
+    ) -> None:
         self.prob_up = prob_up
+        self.expected_return = expected_return
+        self.horizon_days = horizon_days
 
     def predict_up_proba(self, features_row: pd.DataFrame) -> float:
         return self.prob_up
@@ -46,6 +55,7 @@ class StubBroker:
 
     def __init__(self, equity: float = 100_000.0) -> None:
         self.orders: list[tuple[str, float, str]] = []
+        self.intents: list = []
         self.equity = equity
         self.cancelled = 0
 
@@ -79,6 +89,18 @@ class StubBroker:
     def cancel_all_open_orders(self) -> bool:
         self.cancelled += 1
         return True
+
+    def get_quote(self, symbol: str) -> dict:
+        """Fresh 2 bps book around $100 (SPEC-W2-04 I3)."""
+        return {"bid": 99.99, "ask": 100.01, "timestamp": datetime.now(timezone.utc)}
+
+    def submit_order_intent(self, intent, client_order_id: str) -> str:
+        """SPEC-W2-04 I2: entries are LIMIT orders with a finite price."""
+        assert intent.order_style == "limit"
+        assert intent.limit_price is not None and intent.limit_price > 0
+        self.intents.append(intent)
+        self.orders.append((intent.symbol, intent.quantity, intent.side))
+        return "fake-order-id"
 
     def submit_market_order(self, symbol: str, qty: float, side: str) -> bool:
         self.orders.append((symbol, qty, side))

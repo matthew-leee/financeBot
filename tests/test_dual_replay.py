@@ -30,12 +30,18 @@ class _ReplayBroker(MockBroker):
 
 class _FakeIntradayStore:
     def build_intraday_snapshot(self, *, symbols, as_of, lookback_minutes):
+        half_spread = 4.0 / 2.0 / 10_000.0  # a 4 bps book
         rows = {
             sym: {
                 "last_price": 100.0 if sym == "AAA" else 50.0,
                 # The store reports bar freshness; replay bars are evaluated
                 # as-of the bar itself, so the price is 0s old.
                 "price_age_seconds": 0.0,
+                # A REAL book + its own age: the entry hurdle accepts nothing
+                # less than explicit bid/ask (SPEC-W2-04 I3).
+                "bid": (100.0 if sym == "AAA" else 50.0) * (1.0 - half_spread),
+                "ask": (100.0 if sym == "AAA" else 50.0) * (1.0 + half_spread),
+                "quote_age_seconds": 0.0,
                 "spread_bps": 4.0,
                 "vwap_distance": 0.0,
                 "order_flow_imbalance": 0.0,

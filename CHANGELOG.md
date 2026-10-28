@@ -505,6 +505,80 @@ releases start being cut. Until then each entry maps to a push to `master`.
   Tests: `tests/test_backtest.py`, `tests/test_replay.py`.
 
 ### Fixed
+- **Wave 2 post-acceptance corrections (`SPEC-W2-04`, `SPEC-W2-05` —
+  calibration leads `F1`..`F6`).** Six confirmed post-acceptance defects; each
+  became a bounded fix task with its own reviewer-task closure.
+  * `F1` (`src/execution.py`) — every exposure-INCREASING buy path now clears
+    the live hurdle itself. `_execute_buy`, `_hardened_buy`, `_resize_buy` and
+    `_apply_macro_hedge_overlay` evaluate `evaluate_net_edge` (a caller-supplied
+    `EdgeBreakdown` is advisory only) and log a reconstructible `[edge]`
+    `EdgeBreakdown` on EVERY decision -- early refusals, overlay refusals,
+    submission rejections/ambiguity and reductions included -- and submit LIMIT
+    entries via `submit_order_intent`; `submit_market_order` is never used for
+    an entry (it remains on exits/reductions).
+  * `F2` (`src/replay.py`, `src/edge.py`) — replay and live price the same
+    cost. `CostModel` no longer deletes `atr_bps`: it carries `k_atr` and
+    delegates `slippage_per_side_bps`, `causal_atr_bps`, `causal_atr_series`
+    and the crypto commission lookup (`CRYPTO_COMMISSION_BPS`, under any symbol
+    spelling) to `src/edge.py`, so the replayed fill price and attributed
+    slippage pay the same `max(floor, k_atr * atr_bps)` the live hurdle charges
+    (I6) and a default crypto pair pays the 43 bps round trip in both.
+  * `F3` (`src/edge.py`, `src/tactical_executor.py`, `src/execution.py`,
+    `src/broker.py`) — an omitted or unprovable quote age fails closed.
+    `evaluate_net_edge` defaults `quote_age_seconds=None` and `_entry_gates_pass`
+    defaults `price_age_seconds=None` (both validated finite), so a caller that
+    forgets the age gets `stale_quote` instead of a free fresh book;
+    `quote_for_edge` requires an explicit `bid`/`ask` and never synthesizes a
+    book from `spread_bps`/`last_price`; `Broker.get_quote` and every
+    edge/sweep resolver validate ALL timestamp and stated-age aliases
+    (contradictory or unprovable aliases are refused) and age a quote from
+    `min(event_time, available_at)`.
+  * `F4` (`src/treasury_sweep.py`) — the sweep cannot infer a fresh market or a
+    0-second age. `execute_sweep_after_entries` never substitutes `0.0` when
+    `sgov_quote_age_seconds is None`, validates every timestamp and stated-age
+    alias against both the pass clock and the wall clock, and re-checks
+    `is_equity_market_open` across normal and early-close sessions, so a stale
+    `market_open=True` cannot carry a pass over a 13:00 ET close.
+  * `F5` (`src/broker.py`, `src/treasury_sweep.py`, `src/portfolio_manager.py`)
+    — settled cash is proven, never assumed. `Broker.get_withdrawable_cash`
+    excludes `non_marginable_buying_power` and subtracts unsettled proceeds;
+    `PortfolioManager._withdrawable_cash` never falls back to raw `get_cash`
+    when `get_withdrawable_cash()` returns `None`; `execute_sweep_after_entries`
+    enforces settled-cash proof, excludes the accounting ledger's unsettled
+    proceeds, reserves share-based pending buy/sell and ambiguous submissions,
+    and reserves a conservative `pending_sgov_buy_notional` cap.
+  * `F6` (`src/guardrails.py`) — carry can never be read as alpha. The
+    promotion gate requires a PRESENT, FINITE `carry_pnl`, `trading_pnl` and
+    `total_pnl` and verifies `trading_pnl == realized_pnl` plus
+    `trading_pnl + carry_pnl == total_pnl`, so a folded or inconsistent split
+    fails promotion (SPEC-W2-05 I3).
+  * Also carried from the same wave: `EdgeBreakdown` records the thresholds its
+    verdict was judged against (`min_edge_bps_per_day`, `max_spread_bps`,
+    `max_quote_age_seconds`, `passive_offset_bps`,
+    `urgency_marketable_threshold`) in `as_dict()`/`to_dict()`, so a telemetry
+    row is recomputable and a config change shows in the next decision;
+    `cap_quantity_by_participation` raises `ValueError` for a NEGATIVE volume;
+    `causal_atr_bps` returns `None` on a corrupt latest bar (never an older
+    bar's ATR); a known ZERO bar volume caps quantity at `0.0`
+    (`participation_cap_zero`); the 1-second future-timestamp tolerance is gone
+    (`quoted_at > now` is `stale_quote`); `plan_sweep` shapes both sweep sides
+    with the shared `shape_limit_prices_and_costs` and claims no alpha (no
+    fabricated `SWEEP_EXPECTED_RETURN`/`SWEEP_HORIZON_DAYS`);
+    `submit_order_intent` no longer defaults a missing `order_style` to `market`
+    and refuses a `market` intent unless `reduce_only=True`;
+    `model_io._meta_horizon_days` rejects fractional values (`1.9` is not `1`)
+    instead of truncating them.
+  * Regressions: `tests/test_edge.py` (incl.
+    `test_omitted_quote_age_fails_closed`,
+    `test_entry_gates_default_price_age_fails_closed`,
+    `test_live_and_replay_cost_formulas_agree`,
+    `test_replay_fill_price_and_slippage_reflect_atr_bps`),
+    `tests/test_replay.py` (incl.
+    `test_atr_slippage_is_imported_from_the_live_hurdle`,
+    `test_replay_prices_a_volatile_fill_with_the_causal_atr`),
+    `tests/test_execution_hybrid.py`,
+    `tests/test_treasury_sweep.py`, `tests/test_broker.py`,
+    `tests/test_guardrails.py`, `tests/test_cash_account_guards.py`.
 - **Wave 2 reviewer gap `SPEC-W2-08` — V2 counted `plan_sweep` calls but never
   applied or executed them, and carry was a coarse idle-cash estimate.**
   `build_production_targets` now tracks a simulated SGOV sleeve and applies

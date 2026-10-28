@@ -2451,6 +2451,29 @@ def _format_decimal(value) -> str:
     return format(value, "f")
 
 
+def _finite_decimal(value: object):
+    """Exact ``Decimal`` copy of ``value``, or ``None`` when it is not finite.
+
+    Promotion evidence must be decided in exact arithmetic, so a float is only
+    accepted through its shortest decimal spelling (``Decimal(str(value))``),
+    and NaN/Infinity -- which ``Decimal`` happily represents -- are refused. A
+    missing value (``None``) and a bool are never coerced into a number: an
+    unverified PnL split must fail the gate, not default to zero (F6).
+    """
+    from decimal import Decimal, InvalidOperation
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        candidate = value
+    else:
+        try:
+            candidate = Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+    return candidate if candidate.is_finite() else None
+
+
 def _ledger_build_hint(db_path: str, paper: bool) -> str:
     """The exact operator command that (re)builds the artifact the gate reads."""
     mode_flag = "--paper" if paper else "--no-paper"
@@ -2787,23 +2810,47 @@ def verify_promotion_evidence(
     # the split instead of trusting a field name: if a future refactor folds
     # SGOV dividends/interest/realized PnL back into "trading" PnL, promotion
     # must FAIL rather than silently count rate income as alpha.
-    carry_pnl = getattr(evidence, "carry_pnl", Decimal("0"))
-    trading_pnl = getattr(evidence, "trading_pnl", evidence.realized_pnl)
-    total_pnl = getattr(evidence, "total_pnl", None)
-    if trading_pnl != evidence.realized_pnl:
+    #
+    # F6: ALL THREE of carry_pnl / trading_pnl / total_pnl must be PRESENT and
+    # FINITE. The old defaults (``carry_pnl -> 0``, ``trading_pnl ->
+    # realized_pnl``) and the ``total_pnl is not None`` guard meant an evidence
+    # object that simply omitted the split passed the gate: unverified was
+    # silently treated as "no carry".
+    raw_carry = getattr(evidence, "carry_pnl", None)
+    raw_trading = getattr(evidence, "trading_pnl", None)
+    raw_total = getattr(evidence, "total_pnl", None)
+    carry_pnl = _finite_decimal(raw_carry)
+    trading_pnl = _finite_decimal(raw_trading)
+    total_pnl = _finite_decimal(raw_total)
+    if carry_pnl is None or trading_pnl is None or total_pnl is None:
         problems.append(
-            f"  - promotion PnL is not trading-only: realized_pnl="
-            f"{_format_decimal(evidence.realized_pnl)} but trading_pnl="
-            f"{_format_decimal(trading_pnl)} in {db_path}. SGOV carry must never "
-            f"be counted as trading alpha (SPEC-W2-05 I3)."
+            f"  - carry/trading PnL split is unverified in {db_path}: "
+            f"carry_pnl={raw_carry!r}, trading_pnl={raw_trading!r}, "
+            f"total_pnl={raw_total!r}; all three must be present and finite so "
+            f"SGOV carry is provably excluded from promotion evidence "
+            f"(SPEC-W2-05 I3)."
         )
-    if total_pnl is not None and (trading_pnl + carry_pnl) != total_pnl:
-        problems.append(
-            f"  - carry/trading PnL split is inconsistent in {db_path}: "
-            f"total={_format_decimal(total_pnl)}, trading="
-            f"{_format_decimal(trading_pnl)}, carry={_format_decimal(carry_pnl)}; "
-            f"total must equal trading + carry (SPEC-W2-05 I3)."
-        )
+    else:
+        if trading_pnl != evidence.realized_pnl:
+            problems.append(
+                f"  - promotion PnL is not trading-only: realized_pnl="
+                f"{_format_decimal(evidence.realized_pnl)} but trading_pnl="
+                f"{_format_decimal(trading_pnl)} in {db_path}. SGOV carry must "
+                f"never be counted as trading alpha (SPEC-W2-05 I3)."
+            )
+        if (trading_pnl + carry_pnl) != total_pnl:
+            problems.append(
+                f"  - carry/trading PnL split is inconsistent in {db_path}: "
+                f"total={_format_decimal(total_pnl)}, trading="
+                f"{_format_decimal(trading_pnl)}, carry="
+                f"{_format_decimal(carry_pnl)}; total must equal trading + "
+                f"carry (SPEC-W2-05 I3)."
+            )
+    # Display value for the later operator messages: a verified Decimal is
+    # formatted; an unverified one is shown as its RAW repr (never "0").
+    carry_text = (
+        _format_decimal(carry_pnl) if carry_pnl is not None else repr(raw_carry)
+    )
 
     unreconciled_ids = [
         gap[len(_UNRECONCILED_GAP_PREFIX):]
@@ -2877,7 +2924,7 @@ def verify_promotion_evidence(
             f"{_format_decimal(evidence.realized_pnl)}"
             f" (pnl_source={evidence.pnl_source}, {db_path}); it must be > 0. This "
             f"is TRADING PnL only: SGOV carry "
-            f"{_format_decimal(carry_pnl)} is reported separately and excluded "
+            f"{carry_text} is reported separately and excluded "
             f"(SPEC-W2-05 I3), so sweeping idle cash can never earn a promotion. "
             f"Feed truth is ledger-only -- a positive 'pnl' column in a CSV is not "
             f"evidence. Inspect the ledger by rebuilding it with:\n"
@@ -2924,7 +2971,7 @@ def verify_promotion_evidence(
         f"{evidence.window_end.isoformat() if evidence.window_end else 'n/a'}], "
         f"net realized trading PnL {_format_decimal(evidence.realized_pnl)} "
         f"(pnl_source={evidence.pnl_source}; SGOV carry "
-        f"{_format_decimal(carry_pnl)} excluded, "
+        f"{carry_text} excluded, "
         f"{getattr(evidence, 'carry_fill_count', 0)} sweep fill(s)), "
         f"p95 slippage {p95_text}."
     )

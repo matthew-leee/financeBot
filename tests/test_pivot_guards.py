@@ -22,22 +22,52 @@ from src import execution
 
 
 class Model:
-    def __init__(self, prob_up: float) -> None:
+    """Deterministic model double carrying the SPEC-W2-04 entry evidence."""
+
+    def __init__(
+        self,
+        prob_up: float,
+        expected_return: float = 0.02,  # 200 bps over one day
+        horizon_days: int = 1,
+    ) -> None:
         self.prob_up = prob_up
+        self.expected_return = expected_return
+        self.horizon_days = horizon_days
 
     def predict_up_proba(self, features_row: pd.DataFrame) -> float:
         return self.prob_up
 
 
 class Broker:
-    """Offline double with fractionability control."""
+    """Offline double with fractionability control and a fresh symbol book."""
 
-    def __init__(self, *, fractionable: bool | None = True) -> None:
+    def __init__(
+        self, *, fractionable: bool | None = True, quote_price: float = 100.0
+    ) -> None:
         self.orders: list[tuple[str, float, str]] = []
+        self.intents: list = []
         self._fractionable = fractionable
+        self._quote_price = float(quote_price)
 
     def is_fractionable(self, symbol: str):
         return self._fractionable
+
+    def get_quote(self, symbol: str) -> dict:
+        """Fresh 2 bps book around ``quote_price`` (SPEC-W2-04 I3)."""
+        mid = self._quote_price
+        return {
+            "bid": round(mid * 0.9999, 6),
+            "ask": round(mid * 1.0001, 6),
+            "timestamp": datetime.now(timezone.utc),
+        }
+
+    def submit_order_intent(self, intent, client_order_id: str) -> str:
+        """SPEC-W2-04 I2: entries are LIMIT orders with a finite price."""
+        assert intent.order_style == "limit"
+        assert intent.limit_price is not None and intent.limit_price > 0
+        self.intents.append(intent)
+        self.orders.append((intent.symbol, intent.quantity, intent.side))
+        return "fake-order-id"
 
     def submit_market_order(self, symbol: str, qty: float, side: str) -> bool:
         self.orders.append((symbol, qty, side))
@@ -55,8 +85,10 @@ def _bars(rows: int, start: float, drift: float, *, freq: str = "1D") -> pd.Data
     return pd.DataFrame(
         {
             "open": close - 0.5,
-            "high": close + 1.0,
-            "low": close - 1.0,
+            # Price-PROPORTIONAL wicks: ATR-scaled slippage must stay in a
+            # realistic band instead of paying $1 wicks on a $2.50 asset.
+            "high": close * 1.01,
+            "low": close * 0.99,
             "close": close,
             "volume": [1000.0 + (i % 7) * 25 for i in range(rows)],
         },
@@ -91,8 +123,10 @@ def _bars_from_returns(returns: np.ndarray, *, start: float, freq: str = "1D") -
     return pd.DataFrame(
         {
             "open": close - 0.5,
-            "high": close + 1.0,
-            "low": close - 1.0,
+            # Price-PROPORTIONAL wicks: ATR-scaled slippage must stay in a
+            # realistic band instead of paying $1 wicks on a $2.50 asset.
+            "high": close * 1.01,
+            "low": close * 0.99,
             "close": close,
             "volume": [1000.0 + (i % 7) * 25 for i in range(len(close))],
         },
@@ -148,6 +182,7 @@ def _risk_off(edge_bps: float = 60.0) -> dict:
         "bid": 99.99,
         "ask": 100.01,
         "quote_age_seconds": 0.0,
+        "atr_bps": 0.0,
         "horizon_days": 1,
     }
 
@@ -209,7 +244,7 @@ def test_pivot_proceeds_when_hedge_market_open(monkeypatch) -> None:
     _enable_crypto_spot(monkeypatch)
     universe = _correlation_universe("BTC/USD")
     monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
-    broker = Broker()
+    broker = Broker(quote_price=50.0)  # RWM trades near $50 in this fixture
     ctx = _ctx(
         market_open=True,
         sentiment={"BTC": {"score": 1.0}},
@@ -223,6 +258,10 @@ def test_pivot_proceeds_when_hedge_market_open(monkeypatch) -> None:
     symbol, qty, side = broker.orders[0]
     assert symbol == "RWM" and side == "buy"
     assert qty > 0
+    # I2: the hedge went out as a LIMIT order priced by the breakdown, never as
+    # a market order, and the price is on the hedge's own book (NOT the target's).
+    assert broker.intents[0].order_style == "limit"
+    assert 40.0 < broker.intents[0].limit_price < 60.0
 
 
 def test_hardened_pivot_not_called_without_confirmed_macro(monkeypatch) -> None:
@@ -306,7 +345,13 @@ def test_weak_sentiment_without_overlay_places_no_hedge(monkeypatch, capsys) -> 
 def test_non_fractionable_uses_whole_shares(monkeypatch) -> None:
     universe = {"AAPL": _bars(40, start=2.5, drift=0.0)}
     monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
-    broker = Broker(fractionable=False)
+    # The broker book must agree with the $2.50 bars (within the 2 bps spread),
+    # otherwise sizing against max(reference, limit) uses a $100 quote and the
+    # notional cap leaves no affordable whole share.
+    broker = Broker(fractionable=False, quote_price=2.5)
+    quote = broker.get_quote("AAPL")
+    assert quote["bid"] == pytest.approx(2.4997, abs=1e-4)
+    assert quote["ask"] == pytest.approx(2.5003, abs=1e-4)
     ctx = _ctx(market_open=True, sentiment={"AAPL": {"score": 8.0}}, active=("AAPL",))
 
     execution.process_symbol_hardened("AAPL", Model(0.99), broker, ctx)
@@ -422,7 +467,7 @@ def test_pivot_success_records_pair(tmp_path, monkeypatch, mock_broker=None) -> 
     _enable_crypto_spot(monkeypatch)
     universe = _correlation_universe("BTC/USD")
     monkeypatch.setattr(execution, "fetch_bars", lambda sym, lookback_days: universe.get(sym, pd.DataFrame()))
-    broker = Broker()
+    broker = Broker(quote_price=50.0)  # RWM trades near $50 in this fixture
     ctx = _ctx(
         market_open=True,
         sentiment={"BTC": {"score": 1.0}},
@@ -568,7 +613,7 @@ def test_pivot_skips_non_fractionable_and_picks_runner_up(monkeypatch) -> None:
         def is_fractionable(self, symbol):
             return symbol != "SETH"  # only SETH is non-fractionable
 
-    broker = FracBroker()
+    broker = FracBroker(quote_price=50.0)  # RWM (the runner-up) trades near $50
     ctx = _ctx(
         market_open=True,
         sentiment={"ETH": {"score": 1.0}},

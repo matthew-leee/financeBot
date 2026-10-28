@@ -60,7 +60,7 @@ import tempfile
 import zlib
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -1693,15 +1693,28 @@ def build_production_targets(
                 sweep = plan_sweep(
                     settled_cash=cash_before_targets,
                     open_order_notional=risk_notional,
+                    # Sub-task 0B-13: ``risk_notional`` is EXCLUSIVELY the
+                    # non-SGOV risk targets this event is about to fund, so the
+                    # SGOV share of the reserve is a PROVEN ``0.0`` (the target
+                    # schedule carries no pending unfilled treasury orders
+                    # across close-to-open steps). Passing it explicitly keeps
+                    # the planner's conservative "whole reserve charged to the
+                    # cap" fallback for the unknown-composition case out of the
+                    # replay, which would otherwise starve the sleeve.
+                    pending_sgov_buy_notional=0.0,
                     sgov_position_value=sgov_value,
                     equity=initial_equity,
-                    now=as_of,
                     # The target schedule is a decision made at the session
                     # close and executed by the replay at the NEXT open, so the
                     # plan is evaluated for that open. Leaving the check on the
                     # close timestamp would make every DST-summer decision hold
                     # (20:00 UTC == 16:00 ET) and strand an oversized SGOV
-                    # sleeve while risk targets changed.
+                    # sleeve while risk targets changed. SPEC-W2-05: the
+                    # planner re-checks the XNYS session on EVERY day now, so
+                    # the clock is moved one minute INSIDE the session
+                    # (19:59 UTC == 15:59 ET in summer) instead of trusting the
+                    # caller's ``market_open`` snapshot at the closing bell.
+                    now=as_of - timedelta(minutes=1),
                     market_open=True,
                     sgov_price=sgov_price,
                     sgov_bid=sgov_price * (1.0 - 1e-5),

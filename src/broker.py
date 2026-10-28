@@ -39,9 +39,56 @@ _API_ERROR_WINDOW: int = 20
 # Nothing else can turn a raw ``cash`` balance into a provably settled one.
 _UNSETTLED_PROCEEDS_ATTRS: tuple[str, ...] = (
     "unsettled_proceeds",
+    "unsettled_funds",
     "unsettled_cash",
     "cash_unsettled",
 )
+"""Every spelling of *unsettled sale proceeds* we accept from an account."""
+
+#: Every alias a venue payload may use to TIMESTAMP its top-of-book quote.
+#: ALL present aliases are evidence (SPEC-W2-05): reading only the first one let
+#: a fresh ``timestamp`` launder an ancient ``quote_timestamp`` on the same book.
+_QUOTE_TIMESTAMP_FIELD_NAMES: tuple[str, ...] = (
+    "timestamp",
+    "quote_timestamp",
+    "quote_as_of",
+    "quote_ts",
+    "as_of",
+    "ts",
+)
+
+#: Every alias a venue payload may use to STATE the age of its quote.
+_QUOTE_AGE_FIELD_NAMES: tuple[str, ...] = ("quote_age_seconds", "age_seconds")
+
+
+def _quote_field(payload: object, name: str) -> object:
+    """One quote field from a dict OR attribute payload (dict keys win)."""
+    if isinstance(payload, dict):
+        return payload.get(name)
+    return getattr(payload, name, None)
+
+
+def _parse_aware_iso(value: object) -> "datetime | None":
+    """Aware UTC timestamp, or None (unparseable AND naive are both refused).
+
+    ``_parse_iso`` assumes UTC for a naive value, which would INVENT a timezone
+    for a stamp that never stated one; a quote's age must never be guessed from
+    a guess (SPEC-W2-05 I5), so a naive stamp is unprovable here.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value.astimezone(timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
 
 
 def _finite_float(value: object) -> "float | None":
@@ -122,6 +169,21 @@ class Broker:
         self._last_call_ts = 0.0
         self._last_order_id: str | None = None
         self._last_client_order_id: str | None = None
+        # The fill-truth accounting ledger (SPEC-W2-05 I2). ``None`` until the
+        # treasury sweep asks for it; a caller/test may inject one directly.
+        self.accounting_ledger: object | None = None
+        # Whether the most recent ``list_open_orders()`` read actually
+        # succeeded. An EMPTY list is only evidence of an empty book when this
+        # is True: a failed read is an UNKNOWN commitment, never zero (the
+        # treasury sweep holds instead of spending cash it cannot prove free).
+        self._last_open_orders_ok: bool = True
+        # Whether the most recent ``submit_order_intent()`` is AMBIGUOUS: the
+        # venue call raised (a timeout AFTER the venue may have accepted the
+        # order) so no id came back, yet an order may be LIVE. Returning ``None``
+        # alone is indistinguishable from a clean local refusal, and the treasury
+        # sweep reserves cash on that difference (SPEC-W2-05 I1/I4): it must not
+        # read "timeout" as "nothing was sent".
+        self._last_submit_ambiguous: bool = False
         # Defensive health telemetry (consumed by the risk state machine).
         self._call_log: deque[int] = deque(maxlen=_API_ERROR_WINDOW)  # 1=error 0=ok
         self._available: bool = True
@@ -162,6 +224,16 @@ class Broker:
         """Client id of the most recently accepted order, or None."""
         return self._last_client_order_id
 
+    def last_submit_ambiguous(self) -> bool:
+        """True when the last ``submit_order_intent`` may have left an order live.
+
+        A raised venue call (timeout, connection reset) is NOT a refusal: the
+        order may have been accepted with the acknowledgement lost. Callers that
+        reserve cash against submitted orders must read ``True`` as "an order
+        exists as far as we know" and keep the reservation.
+        """
+        return bool(getattr(self, "_last_submit_ambiguous", False))
+
     # -- account / positions -------------------------------------------------
 
     def get_equity(self) -> "float | None":
@@ -192,15 +264,21 @@ class Broker:
         """
         Provably SETTLED/spendable cash, or None when it cannot be proven.
 
-        Preference ladder, first usable value wins:
-          1. ``cash_withdrawable`` -- explicit withdrawable balance,
-          2. ``non_marginable_buying_power`` -- on cash accounts this reflects
-             SETTLED funds only (T+1 settlement aware),
-          3. ``cash`` MINUS the account's unsettled proceeds -- accepted only
+        Sources, in this order:
+          1. ``cash_withdrawable`` -- explicit withdrawable balance. When the
+             payload ALSO reports ``cash`` and any unsettled-proceeds field, the
+             result is CAPPED at ``max(0, cash - unsettled_total)`` so it can
+             never exceed ``cash - unsettled_total``.
+          2. ``cash`` MINUS the account's unsettled proceeds -- accepted only
              when the payload actually reports them (``unsettled_proceeds`` /
-             ``unsettled_cash`` / ``cash_unsettled``); a raw ``cash`` balance is
-             NOT assumed settled, because on a T+1 cash account it can include
-             sale proceeds that are not spendable yet (SPEC-W2-05 I2).
+             ``unsettled_funds`` / ``unsettled_cash`` / ``cash_unsettled``); a
+             raw ``cash`` balance is NOT assumed settled, because on a T+1 cash
+             account it can include sale proceeds that are not spendable yet
+             (SPEC-W2-05 I2).
+
+        ``non_marginable_buying_power`` is deliberately NOT a settlement source
+        (F5): SPEC-W2-05 allows only settled cash -- *never margin buying
+        power* -- and buying power is not proof that a T+1 sale has settled.
 
         A cash-only payload with no settlement proof returns None so callers
         (the treasury sweep, the settled-funds gate) fail closed instead of
@@ -218,26 +296,9 @@ class Broker:
                 except Exception:  # noqa: BLE001 -- odd payload -> unusable field
                     return None
 
-            for attr in ("cash_withdrawable", "non_marginable_buying_power"):
-                raw = _attribute(attr)
-                if raw is None:
-                    continue
-                value = _finite_float(raw)
-                if value is not None:
-                    return value
-                # A present-but-unusable settled field must never silently
-                # degrade into the unsettled raw balance below.
-                print(
-                    f"[broker] get_withdrawable_cash: {attr}={raw!r} is not a "
-                    "finite number; settlement unproven."
-                )
-                return None
-
-            cash = _finite_float(_attribute("cash"))
-            if cash is None:
-                print("[broker] get_withdrawable_cash: no usable cash attribute.")
-                return None
-
+            # Unsettled sale proceeds are read FIRST: a present-but-unusable
+            # field (non-finite, negative) is unprovable settlement, never
+            # silently zero. Buying power is NOT consulted here at all.
             unsettled_total = 0.0
             settlement_proven = False
             for attr in _UNSETTLED_PROCEEDS_ATTRS:
@@ -253,6 +314,36 @@ class Broker:
                     return None
                 unsettled_total += unsettled
                 settlement_proven = True
+
+            withdrawable_raw = _attribute("cash_withdrawable")
+            if withdrawable_raw is not None:
+                value = _finite_float(withdrawable_raw)
+                if value is None:
+                    # A present-but-unusable settled field must never silently
+                    # degrade into the unsettled raw balance below.
+                    print(
+                        "[broker] get_withdrawable_cash: cash_withdrawable="
+                        f"{withdrawable_raw!r} is not a finite number; "
+                        "settlement unproven."
+                    )
+                    return None
+                # F5: ``cash_withdrawable`` can never exceed ``cash - unsettled``.
+                cash = _finite_float(_attribute("cash"))
+                if settlement_proven and cash is not None:
+                    value = min(value, max(0.0, cash - unsettled_total))
+                elif settlement_proven and unsettled_total > 0.0:
+                    # No ``cash`` leg to cap against, but the payload DID report
+                    # unsettled proceeds: subtracting them here keeps the T+1
+                    # hold effective instead of returning a withdrawable figure
+                    # that still contains proceeds the account cannot spend
+                    # (F5 / SPEC-W2-05 I2). Never negative.
+                    value = max(0.0, value - unsettled_total)
+                return value
+
+            cash = _finite_float(_attribute("cash"))
+            if cash is None:
+                print("[broker] get_withdrawable_cash: no usable cash attribute.")
+                return None
             if not settlement_proven:
                 print(
                     "[broker] get_withdrawable_cash: raw cash only and no "
@@ -264,6 +355,50 @@ class Broker:
             self._note(False, health=True)
             print(f"[broker] get_withdrawable_cash failed: {exc}")
             return None
+
+    def get_accounting_ledger(self) -> "object | None":
+        """The fill-truth ``AccountingLedger``, or RAISE when it is unusable.
+
+        The ledger is the ONLY broker-side source that can prove WHICH sale
+        proceeds are still unsettled (T+1), which is what SPEC-W2-05 I2 needs
+        before idle cash may be swept into ``SGOV``. It is opened lazily and
+        cached per broker instance.
+
+        A ``Broker`` ALWAYS has a ledger accessor, so "I could not open it" is
+        NOT the same fact as "there is nothing to open": returning ``None``
+        here let a caller-supplied balance bypass unsettled-proceeds exclusion
+        entirely (the reviewer's ``BROKEN REAL GETTER`` probe). Any failure --
+        no configured path, a missing/unreadable/corrupt database, an
+        uninitialised schema -- therefore raises ``RuntimeError`` so the
+        treasury sweep resolves it as ``settled_cash_unavailable`` and holds.
+
+        The path comes from ``config.ACCOUNTING_DB_PATH`` (falling back to the
+        project's existing ``config.ACCOUNT_LEDGER_PATH`` knob) and is only
+        opened when the file actually exists: constructing a ledger against a
+        non-existent path would CREATE an empty database nobody asked for.
+        """
+        if self.accounting_ledger is not None:
+            return self.accounting_ledger
+
+        path = getattr(config, "ACCOUNTING_DB_PATH", None) or getattr(
+            config, "ACCOUNT_LEDGER_PATH", None
+        )
+        if not path or not os.path.exists(path):
+            raise RuntimeError("accounting ledger unavailable")
+
+        try:
+            # Imported lazily: ``src.accounting`` imports ``src.treasury_sweep``,
+            # so a module-level import here would add import cost (and a cycle
+            # risk) to every broker user that never touches the ledger.
+            from src.accounting import AccountingLedger
+
+            ledger = AccountingLedger(path)
+        except Exception as exc:  # noqa: BLE001 -- an unreadable ledger fails closed
+            print(f"[broker] get_accounting_ledger unavailable at {path!r}: {exc}")
+            raise RuntimeError("accounting ledger unavailable") from exc
+
+        self.accounting_ledger = ledger
+        return ledger
 
     def is_cash_account(self) -> "bool | None":
         """True/False when knowable, None when the payload does not say."""
@@ -383,6 +518,21 @@ class Broker:
         ``{"bid", "ask", "timestamp"}`` only when both legs are positive,
         uncrossed and carry an aware timestamp; otherwise None so the caller
         holds instead of resting an order at a stale price.
+
+        When the venue payload STATES an age (``quote_age_seconds`` /
+        ``age_seconds``) it is carried through verbatim -- including a value the
+        caller cannot use, such as ``NaN``. Freshness is judged by the caller's
+        policy (``src.treasury_sweep``); silently dropping an unreadable age
+        here would let a fresh timestamp launder a ``NaN`` age into "0s old".
+
+        SPEC-W2-05: EVERY timestamp alias (``timestamp``, ``quote_timestamp``,
+        ``quote_as_of``, ``quote_ts``, ``as_of``, ``ts``) and EVERY stated-age
+        alias is evidence, whichever one the venue happened to fill in. All
+        present aliases are preserved on the returned dict and ``timestamp`` is
+        set to the WORST stamp (the stalest one, or the most future-dated one
+        when any is future-dated), so a fresh alias can never launder an ancient
+        one. An alias that is present but unparseable/naive fails the whole
+        payload closed: dropping it would be inventing freshness.
         """
         self._throttle()
         is_crypto = "/" in symbol
@@ -406,25 +556,80 @@ class Broker:
                     StockLatestQuoteRequest(symbol_or_symbols=symbol)
                 )
             quote = resp[symbol] if isinstance(resp, dict) else resp
-            bid = _finite_float(getattr(quote, "bid_price", None))
-            ask = _finite_float(getattr(quote, "ask_price", None))
-            timestamp = _parse_iso(getattr(quote, "timestamp", None))
+            bid = _finite_float(_quote_field(quote, "bid_price"))
+            ask = _finite_float(_quote_field(quote, "ask_price"))
+
+            # SPEC-W2-05: EVERY timestamp alias is evidence. Dropping all but
+            # ``timestamp`` let a fresh stamp launder an ancient ``quote_timestamp``
+            # (or ``as_of``) on the very same book, and an UNPARSEABLE alias was
+            # silently ignored instead of failing the payload closed.
+            stamps: dict[str, datetime] = {}
+            for name in _QUOTE_TIMESTAMP_FIELD_NAMES:
+                raw_stamp = _quote_field(quote, name)
+                if raw_stamp is None:
+                    continue
+                parsed = _parse_aware_iso(raw_stamp)
+                if parsed is None:
+                    self._note(False, health=False)
+                    print(
+                        f"[broker] get_quote unusable for {symbol} "
+                        f"({name}={raw_stamp!r} is not an aware timestamp)."
+                    )
+                    return None
+                stamps[name] = parsed
+
             if (
                 bid is None
                 or ask is None
                 or bid <= 0.0
                 or ask <= 0.0
                 or ask < bid
-                or timestamp is None
+                or not stamps
             ):
                 self._note(False, health=False)
                 print(
                     f"[broker] get_quote unusable for {symbol} "
-                    f"(bid={bid!r} ask={ask!r} timestamp={timestamp!r})."
+                    f"(bid={bid!r} ask={ask!r} timestamps={stamps!r})."
                 )
                 return None
+
+            # The WORST stamp governs: the stalest one normally, or -- when any
+            # alias is future-dated -- the most future-dated one, which every
+            # downstream freshness check refuses as ``stale_quote``.
+            wall_now = datetime.now(timezone.utc)
+            future = [stamp for stamp in stamps.values() if stamp > wall_now]
+            timestamp = max(future) if future else min(stamps.values())
+
+            # SPEC-W2-05: EVERY stated-age alias is evidence too. A present but
+            # non-finite age (NaN/inf/text) is carried through as NaN so the
+            # caller's policy refuses the book -- never dropped as "not stated".
+            stated_ages: dict[str, float] = {}
+            unprovable_age = False
+            for name in _QUOTE_AGE_FIELD_NAMES:
+                raw_age = _quote_field(quote, name)
+                if raw_age is None:
+                    continue
+                age = _finite_float(raw_age)
+                if age is None:
+                    unprovable_age = True
+                    break
+                stated_ages[name] = float(age)
+
             self._note(True, health=False)
-            return {"bid": bid, "ask": ask, "timestamp": timestamp}
+            payload: dict = {"bid": bid, "ask": ask}
+            # Every present alias is preserved verbatim for the caller's policy.
+            payload.update(stamps)
+            payload["timestamp"] = timestamp
+            if unprovable_age:
+                payload["quote_age_seconds"] = float("nan")
+            elif stated_ages:
+                payload.update(stated_ages)
+                payload["quote_age_seconds"] = (
+                    min(stated_ages.values())
+                    if any(age < 0.0 for age in stated_ages.values())
+                    else max(stated_ages.values())
+                )
+            return payload
         except Exception as exc:  # noqa: BLE001
             self._note(False, health=False)
             print(f"[broker] get_quote failed for {symbol}: {exc}")
@@ -533,14 +738,26 @@ class Broker:
         Order-shape contract (SPEC-W2-04): an intent that says ``limit`` MUST
         carry a finite positive ``limit_price`` -- it is REFUSED otherwise. The
         old code silently downgraded a price-less limit intent to a market order,
-        which is exactly the unbounded-cost behavior Wave 2 retires. Only an
-        explicit ``order_style='market'`` (reductions/exits) routes as a market
-        order; an unknown style is refused, never guessed.
+        which is exactly the unbounded-cost behavior Wave 2 retires. A MISSING
+        ``order_style`` is NOT defaulted to ``market`` (that default was the
+        downgrade by another name): an unknown/omitted style is refused, never
+        guessed. ``market`` is only routable for a REDUCTION -- an intent that
+        does not state ``reduce_only=True`` is refused, so no direct caller can
+        slip an unbounded-price ENTRY through this method.
+
+        Every local validation refusal happens BEFORE the venue call and leaves
+        :meth:`last_submit_ambiguous` ``False`` (nothing was sent). An exception
+        from the venue call itself sets it ``True``: a timeout neither proves
+        acceptance nor refusal.
         """
+        # Every early return below happens BEFORE ``self._client.submit_order``:
+        # nothing reached the venue, so the outcome is not ambiguous.
+        self._last_submit_ambiguous = False
         symbol = getattr(intent, "symbol", None)
         side = str(getattr(intent, "side", "")).lower()
         qty = float(getattr(intent, "quantity", 0.0) or 0.0)
-        order_style = str(getattr(intent, "order_style", "market") or "market").lower()
+        order_style = str(getattr(intent, "order_style", "") or "").lower()
+        reduce_only = bool(getattr(intent, "reduce_only", False))
         limit_price = getattr(intent, "limit_price", None)
         post_only = bool(getattr(intent, "post_only", False))
 
@@ -549,8 +766,17 @@ class Broker:
             return None
         if order_style not in {"limit", "market"}:
             print(
-                f"[broker] Refusing intent for {symbol}: unknown order_style="
-                f"{order_style!r} (only 'limit'/'market' are routable)."
+                f"[broker] Refusing intent for {symbol}: unknown/omitted order_style="
+                f"{order_style!r} (only an explicit 'limit'/'market' is routable)."
+            )
+            return None
+        if order_style == "market" and reduce_only is not True:
+            # A market order is only ever a REDUCTION (SPEC-W2-04 I2): an entry
+            # must be price-bounded, so an intent that does not declare
+            # ``reduce_only`` cannot route at any price the book shows.
+            print(
+                f"[broker] Refusing MARKET intent for {symbol}: market orders are "
+                "reduce-only; entries must be LIMIT orders (SPEC-W2-04 I2)."
             )
             return None
         limit_value: float | None = None
@@ -610,13 +836,24 @@ class Broker:
             return str(order.id)
         except Exception as exc:  # noqa: BLE001
             self._note(False, health=False)
+            # The intent PASSED local validation and reached the venue call: a
+            # raise (timeout / connection reset) means the order may have been
+            # accepted with its acknowledgement lost. Say so, so the caller
+            # reserves it instead of treating the missing id as a refusal.
+            self._last_submit_ambiguous = True
             print(f"[broker] submit_order_intent failed for {symbol}: {exc}")
             return None
 
     # -- open-order management ----------------------------------------------
 
     def list_open_orders(self) -> list:
-        """List currently open orders; empty list on failure."""
+        """List currently open orders; empty list on failure.
+
+        The empty list on failure is NOT evidence that the book is empty, so
+        :meth:`last_open_orders_ok` reports whether the read succeeded. A
+        caller that reserves cash against open orders (the treasury sweep)
+        must fail closed when it did not: an unknown commitment is not zero.
+        """
         self._throttle()
         try:
             from alpaca.trading.enums import QueryOrderStatus
@@ -624,12 +861,23 @@ class Broker:
 
             req = GetOrdersRequest(status=QueryOrderStatus.OPEN)
             orders = list(self._client.get_orders(filter=req))
+            self._last_open_orders_ok = True
             self._note(True, health=True)
             return orders
         except Exception as exc:  # noqa: BLE001
+            self._last_open_orders_ok = False
             self._note(False, health=True)
             print(f"[broker] list_open_orders failed: {exc}")
             return []
+
+    def last_open_orders_ok(self) -> bool:
+        """True when the most recent ``list_open_orders()`` read succeeded.
+
+        Defaults to True for a broker that never read the book (nothing to be
+        wrong) and for doubles that predate this flag; only an actual failed
+        read returns False.
+        """
+        return bool(getattr(self, "_last_open_orders_ok", True))
 
     def get_open_order_count(self) -> int:
         """Number of currently open orders (0 on failure)."""

@@ -32,7 +32,12 @@ import pytest
 import config
 from src.data import FeatureSnapshot, PointInTimeFeatureStore, PointInTimeRecord
 from src.fifo import FIFOInventory
-from src.guardrails import RiskLimits, RiskState, RiskStateMachine
+from src.guardrails import (
+    RiskLimits,
+    RiskState,
+    RiskStateMachine,
+    clamp_position_size,
+)
 from src.portfolio_manager import PortfolioManager
 from src.strategist import AllocationMatrix, TargetAllocation
 from src.tactical_executor import (
@@ -68,8 +73,13 @@ class _Store:
         price_available_at: datetime | None = None,
         records: list[PointInTimeRecord] | None = None,
         lineage: dict | None = None,
+        quote_price: float | None = None,
     ) -> None:
         self._price = price
+        # The book is a SEPARATE series from the close: it keeps a real 5 bps
+        # quote alive even when the double's ``last_price`` is broken (NaN/inf),
+        # which is exactly the daily-close-fallback scenario.
+        self._quote_price = price if quote_price is None else quote_price
         self._price_age_seconds = price_age_seconds
         self._price_available_at = price_available_at
         self._lineage = lineage or {}
@@ -80,9 +90,15 @@ class _Store:
 
     def build_intraday_snapshot(self, *, symbols, as_of, lookback_minutes):
         rows = {}
+        half_spread = 5.0 / 2.0 / 10_000.0  # a 5 bps book
         for sym in symbols:
             row: dict = {
                 "last_price": self._price,
+                # A REAL book: the net-edge hurdle only accepts explicit
+                # bid/ask plus the quote's own age (SPEC-W2-04 I3).
+                "bid": self._quote_price * (1.0 - half_spread),
+                "ask": self._quote_price * (1.0 + half_spread),
+                "quote_age_seconds": 0.0,
                 "spread_bps": 5.0,
                 "vwap_distance": 0.0,
                 "order_flow_imbalance": 0.0,
@@ -395,8 +411,27 @@ class _SpreadStore(_Store):
         snapshot = super().build_intraday_snapshot(
             symbols=symbols, as_of=as_of, lookback_minutes=lookback_minutes
         )
-        snapshot.frame["spread_bps"] = self.spread_bps
-        snapshot.frame["spread_bps_missing"] = 1.0 if self.spread_missing else 0.0
+        frame = snapshot.frame
+        frame["spread_bps"] = self.spread_bps
+        frame["spread_bps_missing"] = 1.0 if self.spread_missing else 0.0
+        # ``_SpreadStore`` simulates a venue quoting ``spread_bps`` by writing a
+        # REAL bid/ask pair around the price: after SPEC-W2-04 I3 the stored
+        # spread alone is no longer an executable book. A missing/degenerate
+        # spread writes NaN legs plus the ``*_missing`` indicators instead.
+        usable = not self.spread_missing and math.isfinite(self.spread_bps) and self.spread_bps > 0.0
+        if usable:
+            half = self.spread_bps / 2.0 / 10_000.0
+            frame["bid"] = self._price * (1.0 - half)
+            frame["ask"] = self._price * (1.0 + half)
+            frame["bid_missing"] = 0.0
+            frame["ask_missing"] = 0.0
+            frame["quote_age_seconds"] = 0.0
+        else:
+            frame["bid"] = float("nan")
+            frame["ask"] = float("nan")
+            frame["bid_missing"] = 1.0
+            frame["ask_missing"] = 1.0
+            frame["quote_age_seconds"] = 0.0
         return snapshot
 
 
@@ -441,7 +476,7 @@ def test_tight_spread_keeps_the_static_hurdle_and_records_the_breakdown(
     assert breakdown.all_in_cost_bps == pytest.approx(14.0)
     assert breakdown.net_edge_bps == pytest.approx(16.0)
     assert breakdown.order_style == "limit"
-    assert executor._last_price_telemetry["AAA"]["quote_source"] == "spread_bps"
+    assert executor._last_price_telemetry["AAA"]["quote_source"] == "quote"
 
 
 def test_missing_quote_refuses_the_entry_and_never_prices_a_synthetic_book(
@@ -646,8 +681,11 @@ def test_increasing_an_existing_short_is_gated(tmp_path, capsys) -> None:
     assert "direction=short" in capsys.readouterr().out
 
 
-def test_flipping_long_to_short_is_gated(tmp_path, capsys) -> None:
-    # +0.05 -> -0.05 crosses zero: exposure rises again, so it is an entry.
+def test_flipping_long_to_short_is_gated_and_reduces_to_flat(tmp_path, capsys) -> None:
+    # +0.05 -> -0.05 crosses zero: exposure rises again, so it is an entry. The
+    # entry is refused (``expected_return`` absent), and the old LONG must not be
+    # left open: the reduction leg still takes it to 0.0 as an ungated,
+    # reduce-only MARKET order (SPEC-W2-04 I4).
     row = SimpleNamespace(
         symbol="AAA",
         target_weight=-0.05,
@@ -664,14 +702,25 @@ def test_flipping_long_to_short_is_gated(tmp_path, capsys) -> None:
         matrix,
         _Store(),
         positions=[
+            # A $5 long == one MAX_POSITION_SIZE order, so the de-risking leg is
+            # not also truncated by the per-order notional guardrail.
             FakeBrokerPosition(
-                symbol="AAA", qty=0.5, market_value=50.0, avg_entry_price=100.0
+                symbol="AAA", qty=0.05, market_value=5.0, avg_entry_price=100.0
             )
         ],
     )
 
-    assert _buy(executor, matrix) is None
-    assert "skip entry AAA" in capsys.readouterr().out
+    intent = _buy(executor, matrix)
+    out = capsys.readouterr().out
+    # The SHORT entry itself was refused ...
+    assert "skip entry AAA" in out
+    assert "side flip refused by entry gates" in out
+    # ... but the position is taken flat, ungated and as a market order.
+    assert intent is not None
+    assert intent.side == "sell"
+    assert intent.reduce_only is True
+    assert intent.order_style == "market"
+    assert intent.target_weight_after == pytest.approx(0.0, abs=1e-9)
 
 
 def test_partial_short_reduction_stays_exempt(tmp_path) -> None:
@@ -732,10 +781,16 @@ def test_fresh_intraday_price_is_preferred_and_reported(tmp_path) -> None:
     assert telemetry["price_source"] == "intraday_close"
     assert telemetry["price"] == pytest.approx(101.0)
     assert telemetry["price_age_seconds"] == pytest.approx(0.0)
-    # Sized off the intraday close, never yesterday's 42.0.
+    # Sized off the intraday close, never yesterday's 42.0. SPEC-W2-04 I2: the
+    # quantity is clamped against the LIMIT the order may pay (a marketable
+    # limit sits above the reference price), so the notional can never exceed
+    # MAX_POSITION_SIZE at the venue.
+    entry_notional = min(0.10 * 1000.0, config.MAX_POSITION_SIZE)
     assert intent.quantity == pytest.approx(
-        min(0.10 * 1000.0, config.MAX_POSITION_SIZE) / 101.0, abs=1e-6
+        clamp_position_size(entry_notional, intent.limit_price), abs=1e-6
     )
+    assert intent.quantity * intent.limit_price <= config.MAX_POSITION_SIZE + 1e-9
+    assert intent.quantity != clamp_position_size(entry_notional, 42.0)
 
 
 def test_daily_close_fallback_used_when_intraday_price_missing(tmp_path) -> None:
@@ -756,7 +811,9 @@ def test_daily_close_fallback_used_when_intraday_price_missing(tmp_path) -> None
         tmp_path,
         _TelemetryBroker(equity=1000.0),
         matrix,
-        _Store(price=float("nan"), records=records),
+        # The intraday close is broken, but the venue still reports a real
+        # book: the executor must fall back to the DAILY close for the PRICE.
+        _Store(price=float("nan"), quote_price=98.5, records=records),
     )
 
     intent = _buy(executor, matrix)
@@ -767,9 +824,11 @@ def test_daily_close_fallback_used_when_intraday_price_missing(tmp_path) -> None
     assert telemetry["price"] == pytest.approx(98.5)
     assert telemetry["price_age_seconds"] == pytest.approx(300.0)
     assert telemetry["stale"] is False
+    entry_notional = min(0.10 * 1000.0, config.MAX_POSITION_SIZE)
     assert intent.quantity == pytest.approx(
-        min(0.10 * 1000.0, config.MAX_POSITION_SIZE) / 98.5, abs=1e-6
+        clamp_position_size(entry_notional, intent.limit_price), abs=1e-6
     )
+    assert intent.quantity * intent.limit_price <= config.MAX_POSITION_SIZE + 1e-9
 
 
 def test_stale_daily_close_fallback_is_rejected(tmp_path, capsys) -> None:
@@ -953,7 +1012,7 @@ def test_non_finite_intraday_price_falls_back_to_daily(tmp_path) -> None:
         tmp_path,
         _TelemetryBroker(equity=1000.0),
         matrix,
-        _Store(price=math.inf, records=records),
+        _Store(price=math.inf, quote_price=98.5, records=records),
     )
 
     assert _buy(executor, matrix) is not None
@@ -1030,9 +1089,11 @@ def test_real_store_fresh_daily_close_order_reports_daily_close(tmp_path) -> Non
     assert telemetry["price_age_seconds"] == pytest.approx(300.0)
     assert telemetry["stale"] is False
     assert intent is not None and intent.side == "buy"
+    entry_notional = min(0.10 * 1000.0, config.MAX_POSITION_SIZE)
     assert intent.quantity == pytest.approx(
-        min(0.10 * 1000.0, config.MAX_POSITION_SIZE) / 98.5, abs=1e-6
+        clamp_position_size(entry_notional, intent.limit_price), abs=1e-6
     )
+    assert intent.quantity * intent.limit_price <= config.MAX_POSITION_SIZE + 1e-9
 
 
 def test_real_store_stale_daily_close_order_is_rejected(tmp_path, capsys) -> None:

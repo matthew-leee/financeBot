@@ -33,7 +33,14 @@ import pandas as pd
 
 import config
 from src.analytics import sharpe_from_returns
-from src.edge import all_in_round_trip_cost_bps
+from src.edge import (
+    SymbolCostModel,
+    all_in_round_trip_cost_bps,
+    causal_atr_bps as _shared_causal_atr_bps,
+    causal_atr_series,
+    slippage_per_side_bps,
+    true_range_bps_series,
+)
 from src.rate_guard import rate_guard_thresholds_dict
 
 TRADE_COLUMNS: list[str] = [
@@ -152,8 +159,11 @@ class CostModel:
     report ``evidence_valid = False`` (invariant I1 of SPEC-W2-07).
 
     The round-trip formula itself lives in :func:`src.edge.all_in_round_trip_cost_bps`
-    so the live net-edge hurdle and this replay can never disagree (I6 of
-    SPEC-W2-04).
+    and the ATR-scaled per-side slippage lives in
+    :func:`src.edge.slippage_per_side_bps`, so the live net-edge hurdle and this
+    replay can never disagree (I6 of SPEC-W2-04). ``slippage_bps`` is the FLOOR
+    of that shared model; ``k_atr`` is its volatility coefficient, so a replay
+    fill on a volatile bar pays the same slippage the live hurdle would charge.
     """
 
     spread_bps: float = config.DEFAULT_SPREAD_BPS
@@ -165,11 +175,14 @@ class CostModel:
     per_symbol_commission_bps: Mapping[str, float] = field(default_factory=dict)
     allow_zero_costs: bool = False
     safety_margin_bps: float = 0.0
+    #: ATR coefficient of the shared slippage model (SPEC-W2-04 I6).
+    k_atr: float = float(getattr(config, "SLIPPAGE_ATR_COEFF", 0.10))
 
     def __post_init__(self) -> None:
         _validate_nonnegative_finite("spread_bps", self.spread_bps)
         _validate_nonnegative_finite("commission_bps", self.commission_bps)
         _validate_nonnegative_finite("slippage_bps", self.slippage_bps)
+        _validate_nonnegative_finite("k_atr", self.k_atr)
         _validate_nonnegative_finite("venue_fee_bps", self.venue_fee_bps)
         _validate_nonnegative_finite(
             "ai_cost_per_decision_usd", self.ai_cost_per_decision_usd
@@ -212,6 +225,10 @@ class CostModel:
             "spread_bps": 0.0,
             "commission_bps": 0.0,
             "slippage_bps": 0.0,
+            # A zero-cost fixture must be free at ANY volatility: leaving the
+            # ATR coefficient in place would charge slippage on a volatile bar
+            # and make ``is_zero_cost`` a lie.
+            "k_atr": 0.0,
             "venue_fee_bps": 0.0,
             "ai_cost_per_decision_usd": 0.0,
             "borrow_bps_per_day": 0.0,
@@ -261,41 +278,91 @@ class CostModel:
     # -- helpers ------------------------------------------------------------
 
     def commission_bps_for(self, symbol: str) -> float:
-        """Commission in bps for ``symbol``, falling back to the model default."""
-        return float(self.per_symbol_commission_bps.get(symbol, self.commission_bps))
+        """Commission in bps for ``symbol`` -- the LIVE lookup, not a copy.
 
-    def slippage_bps_for(self, symbol: str, notional: float | None = None) -> float:
-        """Per-side slippage in bps for ``symbol`` at ``notional``.
+        SPEC-W2-04 I6: this delegates to the :class:`src.edge.SymbolCostModel`
+        projection, so a research run pays exactly what the live hurdle charges
+        and the two lookups can never drift. Concretely it inherits the two
+        rules the live model has and a bare dict lookup did not:
 
-        The current model is a flat per-side number: no market-impact curve is
-        claimed, and the parameter is kept so a future impact model does not
-        change this contract. The notional is validated so a NaN/negative size
-        cannot silently zero the cost.
+        * ``BTC/USD`` and ``btc-usd`` are the SAME instrument, so a symbol
+          override registered under either spelling applies; and
+        * a crypto pair nobody listed explicitly still pays
+          ``config.CRYPTO_COMMISSION_BPS`` rather than the (zero) equity
+          default -- a crypto round trip must never look commission-free just
+          because the replay's cost model was left at its defaults.
+        """
+        return float(self.to_symbol_cost_model().commission_bps_for(symbol))
+
+    def slippage_bps_for(
+        self,
+        symbol: str,
+        notional: float | None = None,
+        *,
+        atr_bps: float | None = None,
+    ) -> float:
+        """Per-side slippage in bps for ``symbol`` at ``notional``/``atr_bps``.
+
+        Delegates to :func:`src.edge.slippage_per_side_bps` -- the SAME
+        ATR-scaled function the live hurdle uses (SPEC-W2-04 I6):
+        ``max(slippage_bps, k_atr * atr_bps)``. ``slippage_bps`` is the floor, so
+        a missing/negative ATR still pays it rather than claiming a free fill.
+        No market-impact curve is claimed; the notional is validated so a
+        NaN/negative size cannot silently zero the cost.
         """
         if notional is not None:
             _validate_nonnegative_finite("notional", float(notional))
-        return float(self.slippage_bps)
+        return slippage_per_side_bps(
+            atr_bps, min_bps=float(self.slippage_bps), k_atr=float(self.k_atr)
+        )
 
     def round_trip_cost_bps(self, symbol: str = "", *, atr_bps: float | None = None) -> float:
         """All-in round-trip bps for ``symbol`` (the live hurdle's formula)."""
-        del atr_bps  # flat slippage model; accepted for API symmetry with src.edge
         return all_in_round_trip_cost_bps(
             spread_bps=self.spread_bps,
             commission_bps_per_side=self.commission_bps_for(symbol),
-            slippage_bps_per_side=self.slippage_bps_for(symbol),
+            slippage_bps_per_side=self.slippage_bps_for(symbol, atr_bps=atr_bps),
             safety_margin_bps=self.safety_margin_bps,
             venue_fee_bps_per_side=self.venue_fee_bps,
         )
 
-    def execution_price(self, side: str, reference_price: float) -> float:
+    def to_symbol_cost_model(self) -> SymbolCostModel:
+        """Project this model onto the live :class:`src.edge.SymbolCostModel`.
+
+        SPEC-W2-04 I6: a research run that wants to evaluate the LIVE hurdle must
+        reuse these very inputs (including ``k_atr``), never a second,
+        independently configured model.
+        """
+        return SymbolCostModel(
+            commission_bps=float(self.commission_bps),
+            slippage_min_bps=float(self.slippage_bps),
+            k_atr=float(self.k_atr),
+            safety_margin_bps=float(self.safety_margin_bps),
+            venue_fee_bps=float(self.venue_fee_bps),
+            ai_cost_per_decision_usd=float(self.ai_cost_per_decision_usd),
+            per_symbol_commission_bps=dict(self.per_symbol_commission_bps),
+        )
+
+    def execution_price(
+        self,
+        side: str,
+        reference_price: float,
+        *,
+        symbol: str = "",
+        atr_bps: float | None = None,
+    ) -> float:
         """Apply HALF the quoted spread plus slippage to a reference price.
 
         ``reference_price`` is the bar's mid. A buy pays the half-spread and the
-        slippage; a sell receives the half-spread less the slippage.
+        slippage; a sell receives the half-spread less the slippage. ``atr_bps``
+        feeds the shared ATR-scaled slippage function, so a volatile bar is
+        never filled as if it were calm.
         """
         if not np.isfinite(reference_price) or reference_price <= 0.0:
             raise ValueError(f"reference_price must be positive, got {reference_price!r}.")
-        one_way = (self.spread_bps / 2.0 + self.slippage_bps) / 10_000.0
+        one_way = (
+            self.spread_bps / 2.0 + self.slippage_bps_for(symbol, atr_bps=atr_bps)
+        ) / 10_000.0
         if side == "buy":
             return float(reference_price) * (1.0 + one_way)
         if side == "sell":
@@ -329,7 +396,8 @@ class CostModel:
 
             spread_bps * notional/1e4
           + commission_bps(symbol) * notional/1e4
-          + slippage_bps(symbol, notional) * notional/1e4
+          + slippage_bps(symbol, notional) * notional/1e4   (the ATR-scaled
+            slippage is applied at FILL time; this $ contract uses the floor)
           + venue_fee_bps * notional/1e4
           + ai_cost_per_decision_usd            (only when requested)
           + borrow_bps_per_day * notional/1e4 * holding_days
@@ -392,6 +460,7 @@ class CostModel:
             "spread_bps": float(self.spread_bps),
             "commission_bps": float(self.commission_bps),
             "slippage_bps": float(self.slippage_bps),
+            "k_atr": float(self.k_atr),
             "venue_fee_bps": float(self.venue_fee_bps),
             "ai_cost_per_decision_usd": float(self.ai_cost_per_decision_usd),
             "borrow_bps_per_day": float(self.borrow_bps_per_day),
@@ -701,6 +770,99 @@ def _last_valid(frame: pd.DataFrame, ts: pd.Timestamp, column: str) -> float:
     return float(window.iloc[-1])
 
 
+ATR_LOOKBACK_BARS: int = 14
+
+
+def _true_range_series(frame: pd.DataFrame) -> pd.Series | None:
+    """Per-bar TRUE RANGE in bps of the bar's close, or None when undefined.
+
+    SPEC-W2-04 I6: this is ``src.edge.true_range_bps_series`` -- the LIVE
+    hurdle's definition -- so a replay fill and a live fill can never disagree
+    about the volatility they pay for. True range is only defined by real range
+    evidence: an ``atr_bps`` column (already in bps) or all of
+    ``high``/``low``/``close`` (max of ``high-low``, ``|high-prev_close|``,
+    ``|low-prev_close|``, each normalised by THAT bar's close). A close-only
+    frame has NO honest range, so it returns ``None``.
+    """
+    return true_range_bps_series(frame)
+
+
+def _causal_atr_series(
+    frame: pd.DataFrame,
+    lookback: int = ATR_LOOKBACK_BARS,
+) -> pd.Series:
+    """Precomputed rolling CAUSAL ATR(bps), aligned to ``frame.index``.
+
+    The value at bar ``t`` averages the true ranges of the ``lookback`` bars at
+    or BEFORE ``t`` only, so the execution bar's own range can never leak into
+    the cost of filling it. Bars with fewer than two known ranges report ``NaN``
+    (one observation is not a statistic), and a frame without range evidence
+    reports ``NaN`` throughout: both make the caller fall back to the slippage
+    FLOOR, never to a free fill.
+
+    A bar with NO range evidence of its own (a NaN/non-positive close, a missing
+    high OR low, a crossed high < low) also reports ``NaN`` -- never the rolling
+    mean of the older bars in the window. ``rolling.mean`` happily averages
+    around a NaN, which is how a corrupt decision bar inherited yesterday's ATR
+    while :func:`src.edge.causal_atr_bps` reported ``None`` for the same stamp.
+
+    SPEC-W2-04 I6: this is ``src.edge.causal_atr_series`` -- the LIVE hurdle's
+    one implementation -- so a live fill and a replay fill can never disagree
+    about the volatility they pay for. Computed once per symbol by
+    :func:`replay_portfolio` so the per-event lookup is a cheap index lookup
+    instead of a DataFrame slice + conversion per bar.
+    """
+    return causal_atr_series(frame, lookback=lookback)
+
+
+def _asof_value(series: pd.Series, as_of: pd.Timestamp) -> float | None:
+    """``series`` AT the most recent bar at or before ``as_of`` (None if unknown).
+
+    The value is read at that exact bar, never "the last FINITE value":
+    ``Series.asof`` skips NaN, so a bar whose true range is missing/corrupt (a
+    NaN high/low/close) would silently inherit an OLDER bar's rolling ATR while
+    :func:`src.edge.causal_atr_bps` returns ``None`` for the same stamp. The
+    replay and the live hurdle must agree on volatility (SPEC-W2-04 I6), so a
+    non-finite value at the decision bar is reported as unknown.
+    """
+    if not isinstance(series, pd.Series) or series.empty:
+        return None
+    try:
+        label = series.index.asof(as_of)
+    except (TypeError, ValueError, KeyError):
+        return None
+    if label is None or (isinstance(label, float) and not np.isfinite(label)):
+        return None
+    try:
+        value = series.loc[label]
+    except (TypeError, ValueError, KeyError):
+        return None
+    if isinstance(value, pd.Series):  # duplicated index -> take the last row
+        value = value.iloc[-1] if not value.empty else float("nan")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def _causal_atr_bps(
+    frame: pd.DataFrame,
+    as_of: pd.Timestamp,
+    lookback: int = ATR_LOOKBACK_BARS,
+) -> float | None:
+    """Causal ATR in bps known at ``as_of``, or ``None`` when undefined.
+
+    SPEC-W2-04 I6: delegates to :func:`src.edge.causal_atr_bps` -- the SAME
+    function the live path (:mod:`src.execution`) and the feature store call.
+    A single implementation means a live hurdle and a research replay price the
+    same volatility identically. A close-only frame, or a decision stamp with
+    fewer than two known bars, has no honest ATR: ``None`` makes the cost model
+    charge its slippage FLOOR.
+    """
+    return _shared_causal_atr_bps(frame, as_of, lookback=lookback)
+
+
 def _quantize_down(qty: float, rules: SymbolRules) -> float:
     if qty <= 0.0:
         return 0.0
@@ -766,19 +928,28 @@ def _execute_fill(
     reference_price: float,
     costs: CostModel,
     target_weight: float,
+    atr_bps: float | None = None,
 ) -> dict:
     """Price one fill and attribute every cost component separately.
 
     ``fill_price`` already carries half the quoted spread plus slippage, so the
     cash movement is honest on its own. The ``spread`` / ``slippage`` columns
     split that price impact back out (for attribution), and ``venue_fee`` is
-    charged on top of the price like commission is.
+    charged on top of the price like commission is. ``atr_bps`` (the causal ATR
+    known at the decision) feeds the shared ATR-scaled slippage model, so the
+    attributed ``slippage`` column matches the price impact actually paid.
     """
-    fill_price = costs.execution_price(side, reference_price)
+    fill_price = costs.execution_price(
+        side, reference_price, symbol=symbol, atr_bps=atr_bps
+    )
     notional = qty * fill_price
     commission = costs.commission(symbol, notional)
     spread_cost = abs(qty) * reference_price * (costs.spread_bps / 2.0) / 10_000.0
-    slippage = abs(qty) * reference_price * (costs.slippage_bps / 10_000.0)
+    slippage = (
+        abs(qty)
+        * reference_price
+        * (costs.slippage_bps_for(symbol, atr_bps=atr_bps) / 10_000.0)
+    )
     venue_fee = costs.venue_fee(notional)
     total_cost = commission + spread_cost + slippage + venue_fee
     return {
@@ -920,6 +1091,18 @@ def replay_portfolio(
     pending = False
     active_event_ts: pd.Timestamp | None = None
     active_weights = pd.Series(0.0, index=symbols, dtype=float)
+    # Causal ATR per symbol, snapshotted at the ACTIVE decision stamp. Pricing a
+    # fill with the execution bar's own volatility would be look-ahead; pricing
+    # it with none at all under-charges volatile fills (SPEC-W2-04 I6).
+    #
+    # Precomputed ONCE per symbol, before the bar loop: the old per-event slice
+    # + ``to_numeric`` of the whole history made the loop O(bars^2) and only
+    # looked causal. A close-only frame yields an all-NaN series, so its fills
+    # pay the slippage floor instead of a fabricated close-to-close "range".
+    atr_series_by_symbol: dict[str, pd.Series] = {
+        symbol: _causal_atr_series(frames[symbol]) for symbol in symbols
+    }
+    active_atr_bps: dict[str, float | None] = {}
     ai_spend_usd = 0.0
 
     for ts in index:
@@ -930,8 +1113,13 @@ def replay_portfolio(
             active_event_ts = event_ts
             if event_ts is None:
                 active_weights = pd.Series(0.0, index=symbols, dtype=float)
+                active_atr_bps = {}
             else:
                 active_weights = _scaled_event_weights(target_frame.loc[event_ts], max_gross_exposure)
+                active_atr_bps = {
+                    symbol: _asof_value(atr_series_by_symbol[symbol], event_ts)
+                    for symbol in symbols
+                }
                 # SPEC-W2-07 I2: AI spend is charged PER DECISION (one target
                 # event), never per fill, and it leaves the account like any
                 # other cost so the equity curve nets it out.
@@ -1022,6 +1210,7 @@ def replay_portfolio(
                         reference_price=reference_price,
                         costs=costs,
                         target_weight=float(active_weights[symbol]),
+                        atr_bps=active_atr_bps.get(symbol),
                     )
                     cash += (
                         fill_qty * trade["price"]
@@ -1100,6 +1289,7 @@ def replay_portfolio(
                         "requested_qty": raw_delta,
                         "reference_price": reference_price,
                         "target_weight": float(active_weights[symbol]),
+                        "atr_bps": active_atr_bps.get(symbol),
                     }
                 )
 
@@ -1111,7 +1301,9 @@ def replay_portfolio(
                     # Half-spread + slippage move the fill price; commission and
                     # venue fees are both charged on the FILL notional, so the
                     # per-share budget must use the fill price for all three.
-                    fill_price = costs.execution_price("buy", reference_price)
+                    fill_price = costs.execution_price(
+                        "buy", reference_price, symbol=symbol, atr_bps=candidate["atr_bps"]
+                    )
                     per_share = fill_price * (
                         1.0
                         + costs.commission_bps_for(symbol) / 10_000.0
@@ -1147,7 +1339,9 @@ def replay_portfolio(
                         )
                         continue
 
-                    fill_price = costs.execution_price("buy", reference_price)
+                    fill_price = costs.execution_price(
+                        "buy", reference_price, symbol=symbol, atr_bps=candidate["atr_bps"]
+                    )
                     commission = costs.commission(symbol, desired_qty * fill_price)
                     venue_fee = costs.venue_fee(desired_qty * fill_price)
                     cash_out = desired_qty * fill_price + commission + venue_fee
@@ -1167,7 +1361,9 @@ def replay_portfolio(
                             unresolved = True
                             diagnostics["deferred_order_events"] += 1
                             continue
-                        fill_price = costs.execution_price("buy", reference_price)
+                        fill_price = costs.execution_price(
+                            "buy", reference_price, symbol=symbol, atr_bps=candidate["atr_bps"]
+                        )
                         commission = costs.commission(symbol, desired_qty * fill_price)
                         venue_fee = costs.venue_fee(desired_qty * fill_price)
                         cash_out = desired_qty * fill_price + commission + venue_fee
@@ -1182,6 +1378,7 @@ def replay_portfolio(
                         reference_price=reference_price,
                         costs=costs,
                         target_weight=candidate["target_weight"],
+                        atr_bps=candidate["atr_bps"],
                     )
                     cash -= (
                         desired_qty * trade["price"]

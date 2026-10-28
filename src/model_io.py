@@ -90,6 +90,39 @@ def save_model(model: XGBClassifier, report_summary: dict) -> None:
     print(f"[model_io] Saved meta  -> {config.FEATURE_META_PATH}")
 
 
+def _meta_horizon_days(raw: object) -> int | None:
+    """Declared holding horizon from artifact metadata (integral, >= 1) or None.
+
+    A FRACTIONAL value is not a horizon: ``1.9`` days means the model's own
+    metadata is inconsistent, so it is rejected (``None``) rather than silently
+    truncated to ``1`` -- truncation would invent a hurdle (``MIN_TRADE_EDGE_BPS
+    * horizon``) the artifact never declared. Integral floats (``2.0``) and a
+    numeric string (``"3"``) are still accepted.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, float) and not raw.is_integer():
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 1 else None
+
+
+def _meta_expected_return(raw: object) -> float | None:
+    """Declared expected return (fraction) from metadata, or None when unusable."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(value):
+        return None
+    return value
+
+
 class LoadedModel:
     """Thin, deterministic wrapper around a loaded booster + its metadata."""
 
@@ -98,6 +131,14 @@ class LoadedModel:
         self.feature_columns: list[str] = meta["feature_columns"]
         self.buy_threshold: float = meta["buy_threshold"]
         self.sell_threshold: float = meta["sell_threshold"]
+        # SPEC-W2-04 I1: the net-edge hurdle needs the model's DECLARED horizon
+        # and directional expectation. Older artifacts predate that contract, so
+        # both stay ``None`` when the sidecar does not state them -- the hurdle
+        # then fails closed rather than inventing a horizon for a live entry.
+        self.horizon_days: int | None = _meta_horizon_days(meta.get("horizon_days"))
+        self.expected_return: float | None = _meta_expected_return(
+            meta.get("expected_return")
+        )
 
     def predict_up_proba(self, features_row: pd.DataFrame) -> float:
         """

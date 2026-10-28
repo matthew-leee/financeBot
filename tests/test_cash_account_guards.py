@@ -162,6 +162,46 @@ def test_unknown_cash_fails_closed_for_buys(tmp_path) -> None:
     assert pm.submit_order_intent(_intent()) is None
 
 
+def test_an_explicitly_unproven_settled_balance_never_falls_back_to_raw_cash(
+    tmp_path,
+) -> None:
+    """F4 (0A-9): ``get_withdrawable_cash() -> None`` is a REFUSAL, not an empty slot.
+
+    ``_withdrawable_cash`` iterated ``("get_withdrawable_cash", "get_cash")`` and
+    treated a ``None`` answer as "source present but empty -> try the next one",
+    so a broker that DEFINES the settled-cash accessor and reports ``None``
+    ("settled cash is unproven") was silently priced off raw ``get_cash()``. On a
+    T+1 cash account that raw balance still contains unsettled sale proceeds, so
+    the buy spent money the account did not own. Only a broker that does NOT
+    implement the accessor at all may fall back to raw cash.
+    """
+    # The broker DOES implement the settled accessor (it answers ``None``) and
+    # ALSO exposes a fat raw balance: the raw figure the retired fallback spent.
+    class UnprovenSettledBroker(WithdrawableBroker):
+        def get_cash(self):
+            return 1000.0
+
+    broker = UnprovenSettledBroker(withdrawable=None)
+    pm = _pm(tmp_path, broker)
+
+    assert broker.get_withdrawable_cash() is None
+    assert broker.get_cash() == 1000.0
+    assert pm._withdrawable_cash() is None
+
+    log = tmp_path / "orders_log.csv"
+    pm = PortfolioManager(
+        broker=broker,
+        state_path=str(tmp_path / "ps.json"),
+        orders_log_path=str(log),
+        fills_log_path=str(tmp_path / "fills_log.csv"),
+    )
+    # $200 would fit inside the raw $1,000 -- it must still be refused.
+    assert pm.submit_order_intent(_intent(qty=2.0, price=100.0)) is None
+    assert broker.submitted == []
+    rows = _blocked_rows(log)
+    assert len(rows) == 1 and rows[0]["symbol"] == "AAPL"
+
+
 def test_fallback_to_raw_cash_when_no_withdrawable_method(tmp_path) -> None:
     broker = CashOnlyBroker(cash=300.0)
     pm = _pm(tmp_path, broker)
@@ -260,6 +300,54 @@ def test_disabled_dampener_passes_everything_through() -> None:
         cooldown_seconds=900.0,
     )
     assert damped == 0.08 and not blocked
+
+
+def test_reduce_only_short_cover_is_exempt_from_the_settled_cash_gate(
+    tmp_path,
+) -> None:
+    """I4 (0A-7): a ``reduce_only`` BUY that covers a short is a REDUCTION.
+
+    The gate tested ``side == "buy"`` alone, so a risk-ordered short cover was
+    blocked whenever settled cash was 0.00 -- and a 1e-6 share (the finest lot
+    ``clamp_position_size`` produces) was treated as FLAT by the dust threshold,
+    making the cover unsubmittable. Both are the exact orders that must never be
+    gated; the ENTRY is still refused in the same setup.
+    """
+    from types import SimpleNamespace
+
+    from tests.conftest import FakeBrokerPosition
+
+    for idx, held_qty in enumerate((-2.0, -1e-6)):
+        # Each iteration gets a fresh state directory: PortfolioManager persists
+        # ``pending_reduce_qty`` to disk, so reusing ``tmp_path`` would leak the
+        # first case's pending reduction into the second case.
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
+        broker = WithdrawableBroker(withdrawable=0.0)
+        broker.get_all_positions = lambda q=held_qty: [
+            FakeBrokerPosition(symbol="AAPL", qty=q, market_value=q * 100.0)
+        ]
+        pm = _pm(case_dir, broker)
+
+        cover = SimpleNamespace(
+            symbol="AAPL",
+            side="buy",
+            quantity=abs(held_qty),
+            order_style="market",
+            limit_price=None,
+            reduce_only=True,
+            target_weight_after=0.0,
+            reason="short cover",
+        )
+        assert pm.submit_order_intent(cover) is not None, held_qty
+        assert len(broker.submitted) == 1, held_qty
+        assert broker.submitted[0][0].reduce_only is True
+
+        # A real ENTRY is still blocked by the gate in the same setup: only the
+        # reduction was exempted, not buying in general.
+        entry = _intent(side="buy", qty=2.0, price=100.0)  # $200 > $0 settled
+        assert pm.submit_order_intent(entry) is None, held_qty
+        assert len(broker.submitted) == 1, held_qty
 
 
 def test_executor_carries_bookkeeping_state() -> None:

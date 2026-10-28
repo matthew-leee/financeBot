@@ -233,9 +233,18 @@ enter  <=>  net_edge_bps = expected_return_bps - all_in_cost_bps  > 0
 ```
 
 Every component is returned in an `EdgeBreakdown` (`as_dict()` for telemetry),
-so a decision can be recomputed exactly afterwards. The same formula is the ONE
-implementation (`all_in_round_trip_cost_bps`) imported by
-`src/replay.py::CostModel`, so live and research can never drift apart.
+so a decision can be recomputed exactly afterwards. The same formulas are the ONE
+implementation imported by `src/replay.py::CostModel` --
+`all_in_round_trip_cost_bps` for the round trip and
+`slippage_per_side_bps` (`max(slippage_floor, k_atr * atr_bps)`) for the
+volatility term -- so live and research can never drift apart.
+
+Quote age is an **argument, not an assumption**: `evaluate_net_edge` defaults
+`quote_age_seconds=None` and `TacticalExecutor._entry_gates_pass` defaults
+`price_age_seconds=None`. An omitted/unknown age fails closed with
+`stale_quote`; a caller that knows the book is 0s old must say `0.0`
+(`src/treasury_sweep.py::plan_sweep` resolves the age once, passes the same
+freshness check and hands that age to both sides' limit shaping).
 
 **Order pricing** is a limit order shaped from the quote -- never a market
 order -- and never through the far touch:
@@ -325,10 +334,20 @@ clock) and never borrows.
 
 `src/replay.py::CostModel` carries the complete cost stack (`SPEC-W2-07`):
 `spread_bps` (full spread, charged once), `commission_bps` and per-symbol
-overrides, `slippage_bps`, `venue_fee_bps`, `borrow_bps_per_day` (only when a
-holding period is declared) and `ai_cost_per_decision_usd` (charged once per
-**decision**, allocated across its fills). It exposes `total_cost_bps(...)` and
-an additive round-trip total, and records `cost_inputs` in every report.
+overrides, `slippage_bps` (the FLOOR of the shared slippage model) plus
+`k_atr` (`SLIPPAGE_ATR_COEFF`), `venue_fee_bps`, `borrow_bps_per_day` (only
+when a holding period is declared) and `ai_cost_per_decision_usd` (charged once
+per **decision**, allocated across its fills). `slippage_bps_for(...)`,
+`round_trip_cost_bps(..., atr_bps=...)`, `execution_price(..., atr_bps=...)`
+and `_execute_fill(..., atr_bps=...)` all call `src.edge.slippage_per_side_bps`,
+so a volatile fill pays the same slippage the live hurdle charges and the
+attributed `slippage` column matches the price impact actually paid.
+`replay_portfolio` prices each fill with the **causal** ATR known at the
+decision stamp (bars at or before it; true range when `high`/`low` exist, else
+the close-to-close move over `ATR_LOOKBACK_BARS`), falling back to the floor
+when no history exists -- never to a free fill. It exposes `total_cost_bps(...)`
+and an additive round-trip total, and records `cost_inputs` (including `k_atr`)
+in every report.
 
 Costs are never zero by default. An all-zero model must be constructed
 `CostModel.zero_costs(allow_zero_costs=True)` (tests/fixtures only) and the

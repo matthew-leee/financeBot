@@ -136,8 +136,17 @@ def test_flat_mode_passthrough(monkeypatch):
 
 
 class Model:
-    def __init__(self, prob_up: float) -> None:
+    """Deterministic model double carrying the SPEC-W2-04 entry evidence."""
+
+    def __init__(
+        self,
+        prob_up: float,
+        expected_return: float = 0.02,  # 200 bps over one day
+        horizon_days: int = 1,
+    ) -> None:
         self.prob_up = prob_up
+        self.expected_return = expected_return
+        self.horizon_days = horizon_days
 
     def predict_up_proba(self, features_row: pd.DataFrame) -> float:
         return self.prob_up
@@ -146,6 +155,31 @@ class Model:
 class Broker:
     def __init__(self) -> None:
         self.orders: list[tuple[str, float, str]] = []
+        self.intents: list = []
+
+    def get_quote(self, symbol: str) -> dict:
+        """FRESH 2 bps book around $100 (SPEC-W2-04 I3).
+
+        Age is stated EXPLICITLY as 0.0 rather than derived from a wall clock:
+        this suite drives two different decision clocks (the fixture's ``NOW``
+        through the hardened pass and real ``now`` through the legacy pass), and
+        a single hardcoded stamp is necessarily stale or future-dated for one of
+        them. An unprovable age is never a fresh one, so the double states the
+        age it means instead of guessing.
+        """
+        return {
+            "bid": 99.99,
+            "ask": 100.01,
+            "quote_age_seconds": 0.0,
+        }
+
+    def submit_order_intent(self, intent, client_order_id: str) -> str:
+        """SPEC-W2-04 I2: entries are LIMIT orders with a finite price."""
+        assert intent.order_style == "limit"
+        assert intent.limit_price is not None and intent.limit_price > 0
+        self.intents.append(intent)
+        self.orders.append((intent.symbol, intent.quantity, intent.side))
+        return "fake-order-id"
 
     def submit_market_order(self, symbol: str, qty: float, side: str) -> bool:
         self.orders.append((symbol, qty, side))

@@ -17,9 +17,12 @@ import pandas as pd
 import pytest
 
 import backtest
+import config
 from src.replay import (
     CostModel,
     SymbolRules,
+    _causal_atr_bps,
+    _execute_fill,
     assert_causal_fills,
     buy_and_hold_comparator,
     cash_baseline,
@@ -836,3 +839,468 @@ def test_backtest_result_alias_is_the_replay_result() -> None:
 
     assert BacktestResult is ReplayResult
     assert ReplayBacktestResult is ReplayResult
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W2-04 I6 (defect F2): the replay pays the LIVE ATR-scaled slippage
+# ---------------------------------------------------------------------------
+
+
+def _range_bars(
+    *,
+    highs: list[float] | None = None,
+    lows: list[float] | None = None,
+    closes: list[float] | None = None,
+) -> pd.DataFrame:
+    """Four flat-$100 bars whose WICKS (not closes) carry the volatility."""
+    index = pd.date_range(START, periods=4, freq="h")
+    return pd.DataFrame(
+        {
+            "open": [100.0] * 4,
+            "high": highs if highs is not None else [100.0, 110.0, 100.0, 100.0],
+            "low": lows if lows is not None else [100.0, 90.0, 100.0, 100.0],
+            "close": closes if closes is not None else [100.0] * 4,
+            "volume": [1_000.0] * 4,
+        },
+        index=index,
+    )
+
+
+def _atr_cost_model(**overrides: float) -> CostModel:
+    params = dict(
+        spread_bps=4.0,
+        commission_bps=0.0,
+        slippage_bps=config.SLIPPAGE_MIN_BPS,
+        k_atr=config.SLIPPAGE_ATR_COEFF,
+        venue_fee_bps=0.0,
+    )
+    params.update(overrides)
+    return CostModel(**params)
+
+
+def test_atr_slippage_is_imported_from_the_live_hurdle() -> None:
+    """The ATR term is ONE implementation: ``src.edge.slippage_per_side_bps``."""
+    from src.edge import SymbolCostModel, slippage_per_side_bps
+
+    live = SymbolCostModel()
+    replay = _atr_cost_model(
+        commission_bps=live.commission_bps,
+        slippage_bps=live.slippage_min_bps,
+        k_atr=live.k_atr,
+        venue_fee_bps=live.venue_fee_bps,
+        safety_margin_bps=live.safety_margin_bps,
+    )
+
+    for atr_bps in (None, 0.0, 5.0, 500.0):
+        assert replay.slippage_bps_for("AAA", atr_bps=atr_bps) == pytest.approx(
+            slippage_per_side_bps(
+                atr_bps, min_bps=live.slippage_min_bps, k_atr=live.k_atr
+            ),
+            abs=1e-9,
+        )
+        assert replay.round_trip_cost_bps("AAA", atr_bps=atr_bps) == pytest.approx(
+            live.all_in_round_trip_bps(spread_bps=4.0, atr_bps=atr_bps, symbol="AAA"),
+            abs=1e-9,
+        )
+
+    # A zero ATR pays the FLOOR, never zero; a high ATR pays the volatility
+    # term (plus the spread charged once and the safety margin charged once).
+    base = 4.0 + 2.0 * config.SLIPPAGE_MIN_BPS + live.safety_margin_bps
+    assert replay.round_trip_cost_bps("AAA", atr_bps=0.0) == pytest.approx(base)
+    assert replay.round_trip_cost_bps("AAA", atr_bps=500.0) == pytest.approx(
+        base - 2.0 * config.SLIPPAGE_MIN_BPS
+        + 2.0 * config.SLIPPAGE_ATR_COEFF * 500.0
+    )
+    # k_atr=0.0 is the flat-floor model (used by explicit zero-cost fixtures).
+    flat = _atr_cost_model(k_atr=0.0)
+    assert flat.round_trip_cost_bps("AAA", atr_bps=500.0) == pytest.approx(
+        flat.round_trip_cost_bps("AAA")
+    )
+    # A negative/non-finite coefficient is a programming error, not a discount.
+    with pytest.raises(ValueError):
+        CostModel(k_atr=-0.1)
+    with pytest.raises(ValueError):
+        CostModel(k_atr=float("nan"))
+
+
+def test_execution_price_charges_the_supplied_atr() -> None:
+    costs = _atr_cost_model()
+
+    # Floor only (no ATR supplied): half the 4 bps spread + the 2 bps floor.
+    assert costs.execution_price("buy", 100.0) == pytest.approx(100.0 * 1.0004)
+    # 500 bps ATR: half-spread 2 + 0.10 * 500 = 52 bps of one-way impact.
+    assert costs.execution_price("buy", 100.0, atr_bps=500.0) == pytest.approx(
+        100.0 * 1.0052
+    )
+    assert costs.execution_price("sell", 100.0, atr_bps=500.0) == pytest.approx(
+        100.0 * 0.9948
+    )
+
+    trade = _execute_fill(
+        decision_time=pd.date_range(START, periods=4, freq="h")[1],
+        ts=pd.date_range(START, periods=4, freq="h")[2],
+        symbol="AAA",
+        side="buy",
+        qty=10.0,
+        reference_price=100.0,
+        costs=costs,
+        target_weight=1.0,
+        atr_bps=500.0,
+    )
+
+    assert trade["price"] == pytest.approx(100.52)
+    # The attributed slippage column reflects the ATR term actually paid.
+    assert trade["slippage"] == pytest.approx(10.0 * 100.0 * 50.0 / 10_000.0)
+    assert trade["spread"] == pytest.approx(10.0 * 100.0 * 2.0 / 10_000.0)
+    assert trade["total_cost"] == pytest.approx(
+        trade["commission"] + trade["spread"] + trade["slippage"] + trade["venue_fee"]
+    )
+
+
+def test_replay_prices_a_volatile_fill_with_the_causal_atr() -> None:
+    """The fill pays the ATR that was KNOWN at the decision, not the fill bar's."""
+    from src.replay import _causal_atr_bps
+
+    bars = _range_bars()
+    # Decision on the wide-wick bar (index[1]); fill at index[2]'s open.
+    schedule = pd.DataFrame({"AAA": [1.0]}, index=[bars.index[1]])
+
+    result = replay_portfolio(
+        {"AAA": bars},
+        schedule,
+        initial_cash=1_000.0,
+        cost_model=_atr_cost_model(),
+        min_trade_notional=0.0,
+    )
+
+    trade = result.trades.iloc[0]
+    assert trade["timestamp"] == bars.index[2]
+    # Known at index[1]: TR of the wick bar is 20 bps of $100 => 2000 bps range,
+    # averaged with the flat first bar => 1000 bps ATR, 100 bps per-side impact.
+    assert _causal_atr_bps(bars, bars.index[1]) == pytest.approx(1_000.0)
+    assert trade["price"] == pytest.approx(100.0 * 1.0102)
+    assert trade["slippage"] == pytest.approx(trade["qty"] * 100.0 * 100.0 / 10_000.0)
+
+    # Look-ahead guard: changing ONLY bars at/after the fill cannot change the
+    # price of that fill, because their volatility was not knowable yet.
+    future_shock = _range_bars(
+        highs=[100.0, 110.0, 400.0, 400.0],
+        lows=[100.0, 90.0, 10.0, 10.0],
+    )
+    same = replay_portfolio(
+        {"AAA": future_shock},
+        schedule,
+        initial_cash=1_000.0,
+        cost_model=_atr_cost_model(),
+        min_trade_notional=0.0,
+    )
+    assert same.trades.iloc[0]["price"] == pytest.approx(trade["price"])
+    assert same.trades.iloc[0]["slippage"] == pytest.approx(trade["slippage"])
+
+    # A wider DECISION bar does raise the price: the ATR is really being used.
+    wider = _range_bars(highs=[100.0, 120.0, 100.0, 100.0], lows=[100.0, 80.0, 100.0, 100.0])
+    repriced = replay_portfolio(
+        {"AAA": wider},
+        schedule,
+        initial_cash=1_000.0,
+        cost_model=_atr_cost_model(),
+        min_trade_notional=0.0,
+    )
+    assert repriced.trades.iloc[0]["price"] > trade["price"]
+
+
+def test_replay_falls_back_to_the_slippage_floor_without_history() -> None:
+    """No causal ATR available => the FLOOR, never a free fill."""
+    from src.replay import _causal_atr_bps
+
+    bars = _range_bars()
+    costs = _atr_cost_model()
+    # The first bar has no prior close, so only that bar is known: no ATR.
+    assert _causal_atr_bps(bars, bars.index[0]) is None
+
+    schedule = pd.DataFrame({"AAA": [1.0]}, index=[bars.index[0]])
+    result = replay_portfolio(
+        {"AAA": bars},
+        schedule,
+        initial_cash=1_000.0,
+        cost_model=costs,
+        min_trade_notional=0.0,
+    )
+
+    trade = result.trades.iloc[0]
+    assert trade["price"] == pytest.approx(costs.execution_price("buy", 100.0))
+    assert trade["slippage"] == pytest.approx(
+        trade["qty"] * 100.0 * config.SLIPPAGE_MIN_BPS / 10_000.0
+    )
+
+
+def test_zero_cost_fixture_stays_free_on_a_volatile_bar() -> None:
+    """``CostModel.zero_costs()`` charges nothing even with a non-zero ATR."""
+    bars = _range_bars()
+    schedule = pd.DataFrame({"AAA": [1.0]}, index=[bars.index[1]])
+
+    result = replay_portfolio(
+        {"AAA": bars},
+        schedule,
+        initial_cash=1_000.0,
+        cost_model=CostModel.zero_costs(),
+        min_trade_notional=0.0,
+    )
+
+    trade = result.trades.iloc[0]
+    assert trade["price"] == pytest.approx(100.0)
+    assert trade["total_cost"] == pytest.approx(0.0)
+    assert result.diagnostics["evidence_valid"] is False
+
+
+def _close_only_bars(closes: list[float] | None = None) -> pd.DataFrame:
+    """Bars with NO range evidence: open/close only (the ablation fixture shape)."""
+    index = pd.date_range(START, periods=4, freq="h")
+    series = closes if closes is not None else [100.0, 130.0, 90.0, 95.0]
+    return pd.DataFrame(
+        {
+            "open": series,
+            "close": series,
+            "volume": [1_000.0] * len(series),
+        },
+        index=index,
+    )
+
+
+def test_causal_atr_is_undefined_without_range_evidence() -> None:
+    """Lead F2: a close-only frame has NO honest ATR -- never a fabricated one.
+
+    Deriving a "range" from close-to-close moves double-counts the very move a
+    signal trades on (and silently repriced every fill of a close-only fixture).
+    ``None`` makes the cost model charge its slippage FLOOR instead.
+    """
+    bars = _close_only_bars()
+
+    for as_of in bars.index:
+        assert _causal_atr_bps(bars, as_of) is None
+
+    costs = _atr_cost_model()
+    schedule = pd.DataFrame({"AAA": [1.0]}, index=[bars.index[1]])
+    result = replay_portfolio(
+        {"AAA": bars},
+        schedule,
+        initial_cash=1_000.0,
+        cost_model=costs,
+        min_trade_notional=0.0,
+    )
+
+    trade = result.trades.iloc[0]
+    # The fill pays ONLY the half-spread + slippage FLOOR (no ATR term at all).
+    assert trade["price"] == pytest.approx(
+        costs.execution_price("buy", float(bars["open"].iloc[2]))
+    )
+    assert trade["slippage"] == pytest.approx(
+        trade["qty"] * float(bars["open"].iloc[2]) * config.SLIPPAGE_MIN_BPS / 10_000.0
+    )
+
+
+def test_causal_atr_prefers_a_published_atr_bps_column() -> None:
+    """A frame that PUBLISHES ``atr_bps`` is used verbatim (no re-derivation)."""
+    index = pd.date_range(START, periods=4, freq="h")
+    bars = pd.DataFrame(
+        {
+            "open": [100.0] * 4,
+            "close": [100.0] * 4,
+            "atr_bps": [100.0, 200.0, 200.0, 9_999.0],
+            "volume": [1_000.0] * 4,
+        },
+        index=index,
+    )
+
+    # Causal mean of the bars at or before the stamp; the 9999 bps bar at the
+    # END can never affect an earlier decision.
+    assert _causal_atr_bps(bars, index[1]) == pytest.approx(150.0)
+    assert _causal_atr_bps(bars, index[2]) == pytest.approx(500.0 / 3.0)
+    assert _causal_atr_bps(bars, index[0]) is None  # one bar is not a statistic
+
+
+def test_replay_precomputes_the_causal_atr_once_per_symbol(monkeypatch) -> None:
+    """Performance contract: the ATR series is built BEFORE the bar loop.
+
+    The retired implementation sliced + converted the whole history on every
+    bar (O(bars^2) and only apparently causal).
+    """
+    from src import replay as replay_module
+
+    calls: list[str] = []
+    original = replay_module._causal_atr_series
+
+    def _counting(frame, lookback=replay_module.ATR_LOOKBACK_BARS):
+        calls.append(frame.index[0].isoformat())
+        return original(frame, lookback=lookback)
+
+    monkeypatch.setattr(replay_module, "_causal_atr_series", _counting)
+
+    bars_by_symbol = {
+        "AAA": _range_bars(),
+        "BBB": _range_bars(),
+    }
+    schedule = pd.DataFrame(
+        {"AAA": [0.5], "BBB": [0.5]},
+        index=[bars_by_symbol["AAA"].index[0], bars_by_symbol["AAA"].index[2]],
+    )
+    replay_portfolio(
+        bars_by_symbol,
+        schedule,
+        initial_cash=1_000.0,
+        cost_model=_atr_cost_model(),
+        min_trade_notional=0.0,
+    )
+
+    assert len(calls) == len(bars_by_symbol)  # once per symbol, not per bar/event
+
+
+# ---------------------------------------------------------------------------
+# Sub-task 0A-4a: the replay pays the LIVE crypto commission and never inherits
+# an older bar's ATR for a corrupt decision bar
+# ---------------------------------------------------------------------------
+
+
+def test_replay_commission_uses_the_live_symbol_lookup() -> None:
+    """I6: ``CostModel`` charges exactly what ``SymbolCostModel`` charges.
+
+    A bare ``per_symbol_commission_bps`` dict lookup made a default crypto pair
+    commission-free in replay (0 bps) while the live hurdle charged 15 bps per
+    side -- a 30 bps round-trip advantage invented by the research path.
+    """
+    from src.edge import SymbolCostModel
+
+    replay_model = CostModel(
+        spread_bps=4.0,
+        slippage_bps=config.SLIPPAGE_MIN_BPS,
+        safety_margin_bps=config.TRADE_SAFETY_MARGIN_BPS,
+        venue_fee_bps=0.0,
+    )
+    live_model = replay_model.to_symbol_cost_model()
+
+    for symbol in ("BTC/USD", "btc-usd", "BTC-USD", "eth/usd"):
+        assert replay_model.commission_bps_for(symbol) == pytest.approx(
+            config.CRYPTO_COMMISSION_BPS
+        )
+        assert replay_model.commission_bps_for(symbol) == pytest.approx(
+            SymbolCostModel().commission_bps_for(symbol)
+        )
+    # Equities keep the (zero) equity commission on both sides.
+    for symbol in ("AAA", "SPY"):
+        assert replay_model.commission_bps_for(symbol) == pytest.approx(
+            config.EQUITY_COMMISSION_BPS
+        )
+
+    # The whole round trip agrees: 4 spread + 2*(15 commission + 2 slippage)
+    # + 5 safety = 43 bps on BOTH paths.
+    for symbol in ("BTC/USD", "btc-usd"):
+        assert replay_model.round_trip_cost_bps(symbol) == pytest.approx(43.0)
+        assert replay_model.round_trip_cost_bps(symbol) == pytest.approx(
+            live_model.all_in_round_trip_bps(spread_bps=4.0, symbol=symbol)
+        )
+
+    # An explicit override still wins, under either spelling.
+    overridden = CostModel(per_symbol_commission_bps={"BTC/USD": 7.5})
+    assert overridden.commission_bps_for("BTC-USD") == pytest.approx(7.5)
+
+
+def test_replay_atr_lookup_agrees_with_the_live_hurdle_on_a_corrupt_bar() -> None:
+    """0A-4a: a corrupt decision bar is UNKNOWN on both paths, never inherited.
+
+    ``Series.asof`` skips NaN, so the precomputed rolling-ATR lookup used to
+    return an OLDER bar's ATR for a bar whose high/low/close is missing, while
+    ``src.edge.causal_atr_bps`` returned ``None`` for the same stamp. The replay
+    therefore priced a fill with volatility the live hurdle refused to claim.
+    """
+    from src.edge import causal_atr_bps
+    from src.replay import _asof_value, _causal_atr_series
+
+    index = pd.date_range(START, periods=5, freq="h")
+    # ``replay_portfolio`` refuses a NaN/non-positive CLOSE outright, so the
+    # reachable corruption is a missing RANGE (high/low) on an otherwise valid
+    # bar -- exactly the case ``rolling.mean(min_periods=2)`` averaged around.
+    bars = pd.DataFrame(
+        {
+            "open": [100.0] * 5,
+            "high": [100.5, 101.5, float("nan"), 102.5, 103.5],
+            "low": [99.5, 100.5, float("nan"), 101.5, 102.5],
+            "close": [100.0, 101.0, 102.0, 102.0, 103.0],
+            "volume": [1_000.0] * 5,
+        },
+        index=index,
+    )
+    series = _causal_atr_series(bars)
+
+    # Bars 0-1 are real: the rolling ATR at bar 1 is known on both paths.
+    assert _asof_value(series, index[1]) == pytest.approx(
+        causal_atr_bps(bars, index[1])
+    )
+    # Bar 2 has no range evidence of its own: every path must say UNKNOWN,
+    # never the average of bars 0-1.
+    assert _causal_atr_bps(bars, index[2]) is None
+    assert causal_atr_bps(bars, index[2]) is None
+    assert _asof_value(series, index[2]) is None
+
+    # The fill still happens, paying the slippage FLOOR -- not an inherited ATR.
+    costs = _atr_cost_model()
+    schedule = pd.DataFrame({"AAA": [1.0]}, index=[index[2]])
+    result = replay_portfolio(
+        {"AAA": bars},
+        schedule,
+        initial_cash=1_000.0,
+        cost_model=costs,
+        min_trade_notional=0.0,
+    )
+    trade = result.trades.iloc[0]
+    assert trade["timestamp"] == index[3]
+    assert trade["slippage"] == pytest.approx(
+        trade["qty"] * float(bars["open"].iloc[3]) * config.SLIPPAGE_MIN_BPS / 10_000.0,
+        rel=1e-6,
+    )
+
+
+def test_replay_and_live_agree_when_only_ONE_range_leg_is_corrupt() -> None:
+    """0A-5 / I6: a PARTIAL bar (NaN high, finite low) has no true range.
+
+    ``max(axis=1, skipna=True)`` used to report ``|low - prev_close|`` as that
+    bar's true range -- a fabricated volatility that both paths then priced into
+    the fill. Both the replay's precomputed series and the live
+    ``causal_atr_bps`` must say UNKNOWN at that bar and use the older window for
+    the bars that are genuinely intact.
+    """
+    from src.edge import causal_atr_bps, causal_atr_series, true_range_bps_series
+    from src.replay import _asof_value, _causal_atr_series
+
+    index = pd.date_range(START, periods=5, freq="h")
+    bars = pd.DataFrame(
+        {
+            "open": [100.0] * 5,
+            "high": [100.5, 101.5, 102.5, float("nan"), 104.5],
+            "low": [99.5, 100.5, 101.5, 90.0, 103.5],
+            "close": [100.0, 101.0, 102.0, 103.0, 104.0],
+            "volume": [1_000.0] * 5,
+        },
+        index=index,
+    )
+
+    # The lone ``low`` (13 points under the previous close) is NOT a range.
+    ranges = true_range_bps_series(bars)
+    assert ranges is not None
+    assert np.isnan(float(ranges.loc[index[3]]))
+
+    # The replay's precomputed series IS the live series (one implementation).
+    replay_series = _causal_atr_series(bars)
+    live_series = causal_atr_series(bars)
+    pd.testing.assert_series_equal(replay_series, live_series)
+
+    # Both paths report UNKNOWN at the corrupt bar and the same real value at
+    # the last (healthy) bar.
+    assert causal_atr_bps(bars, index[3]) is None
+    assert _asof_value(replay_series, index[3]) is None
+    assert _causal_atr_bps(bars, index[3]) is None
+    assert _asof_value(replay_series, index[4]) == pytest.approx(
+        causal_atr_bps(bars, index[4])
+    )
+    assert _causal_atr_bps(bars, index[4]) == pytest.approx(
+        causal_atr_bps(bars, index[4])
+    )

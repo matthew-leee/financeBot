@@ -554,6 +554,14 @@ SWEEP_MAX_ALLOCATION_PCT: float = 0.80
 # this the round trip is pure churn and the plan returns ``hold``.
 SWEEP_MIN_NOTIONAL: float = 100.0
 
+# NOTE (SPEC-W2-05): there is deliberately NO ``SWEEP_EXPECTED_RETURN`` /
+# ``SWEEP_HORIZON_DAYS`` knob. A treasury rotation is not an alpha signal: it
+# claims no 1-day ``expected_return`` and therefore never enters
+# ``evaluate_net_edge``. Its order prices/costs come from the shared SPEC-W2-04
+# cost model (``src/edge.py::shape_limit_prices_and_costs``) and its size comes
+# from the SPEC-W2-05 formulas. Carry is measured from the ledger
+# (``src/accounting.py``), never configured as a policy number.
+
 # US equity settlement lag: sell proceeds become spendable on the next trading
 # day (T+1, SEC amendment effective 2024-05-28). ``src/accounting.py`` uses the
 # XNYS session calendar, never naive weekday arithmetic.

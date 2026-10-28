@@ -29,12 +29,24 @@ Macro hedge overlay (the ONLY remaining route to an inverse ETF):
        ``RATE_GUARD_MAX_SERIES_AGE_HOURS``),
     3. a candidate inverse ETF with correlation <= ``config.HEDGE_MAX_CORR``
        and available price data,
-    4. a passing all-in net-edge hurdle computed by ``src.edge.evaluate_net_edge``
-       from a fresh quote (spread + commission + slippage + safety margin); a
-       caller-supplied expected/net bps without quote evidence fails closed and
-       the static ``ESTIMATED_ROUND_TRIP_COST_BPS`` is never the cost basis).
+    4. a passing all-in net-edge hurdle for the HEDGE symbol, computed by
+       ``src.edge.evaluate_net_edge`` from the hedge's own fresh quote (spread +
+       commission + slippage + safety margin); a caller-supplied net bps without
+       ``expected_edge_bps``/``expected_return`` fails closed with
+       ``net_edge_missing``, a synthesized bid/ask from ``spread_bps`` is never
+       accepted, and the static ``ESTIMATED_ROUND_TRIP_COST_BPS`` is never the
+       cost basis).
   The legacy hedge helper survives only as a thin, overlay-guarded alias for
   the frozen import contract; nothing on the default path calls it.
+
+Entry contract (SPEC-W2-04) for EVERY exposure-increasing buy --
+``_execute_buy``, ``_hardened_buy``, the Gardener top-up ``_resize_buy`` and the
+macro overlay -- is exactly two shared helpers: ``_evaluate_entry_edge`` (the one
+fail-closed net-edge hurdle, which logs an ``[edge]`` ``EdgeBreakdown`` per
+decision) and ``_submit_entry_limit`` (a LIMIT order at
+``breakdown.limit_price_buy``). A market BUY does not exist in this module;
+exits/reductions keep ``submit_market_order(..., "sell")`` because de-risking
+must never fail to fill on a moved book.
 
 Crypto spot execution is disabled by default (SPEC-W2-02 / FBOT-03(b)): the
 retired 1-hour BTC/USD + ETH/USD market-order loop costs ~30-50 bps round trip.
@@ -60,14 +72,21 @@ import math
 import os
 import sys
 import time
+import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 import config
 from src import guardrails
 from src.broker import Broker
-from src.edge import EdgeBreakdown, SymbolCostModel, evaluate_net_edge
+from src.edge import (
+    EdgeBreakdown,
+    SymbolCostModel,
+    cap_quantity_by_participation,
+    causal_atr_bps,
+    evaluate_net_edge,
+)
 from src.data import build_features, fetch_bars
 from src.fifo import FIFOInventory
 from src.guardrails import (
@@ -207,27 +226,1013 @@ def _record_order_ack(broker, ticker: str, side: str, reference_price: float, qt
     )
 
 
-def _execute_buy(broker: Broker, ticker: str, price: float) -> bool:
+def _broker_reports_ambiguous(broker: object) -> bool:
+    """True when the broker says its LAST submission may be LIVE (SPEC-W2-05 I1).
+
+    A venue timeout is not a refusal: the adapter catches the exception, the
+    order may already be working, and no id comes back. ``_submit_entry_limit``
+    then reports ``False`` -- indistinguishable from a clean local refusal -- so
+    the cash reservation must be driven by THIS verdict instead. An unreadable
+    verdict is treated as ambiguous: reserving an order that never reached the
+    venue costs an under-sized sweep, releasing a live one spends the same
+    dollars twice.
+    """
+    if bool(getattr(broker, "_last_submit_ambiguous", False)):
+        return True
+    probe = getattr(broker, "last_submit_ambiguous", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(probe())
+    except Exception:  # noqa: BLE001 -- an unreadable verdict is ambiguous
+        return True
+
+
+def _reserve_ambiguous_buy(
+    broker: object, symbol: str, notional: float, pass_ctx: object, telem: object
+) -> None:
+    """Keep a buy's cash commitment after an AMBIGUOUS submission (W2-05 I1).
+
+    The order may be working at the venue without an acknowledgement, so the
+    risk ledger, the pass telemetry and the treasury-sweep reserve must all keep
+    counting it; only a later fill/expiry may release it.
+    """
+    pass_ctx.ledger.reserve_buy(symbol, notional)
+    telem.submitted_buy_notional += notional
+    _record_submitted_buy_order_ids(broker, telem)
+
+
+def _record_submitted_buy_order_ids(broker, telem) -> None:
+    """Remember the ids of a BUY just accepted in this pass (SPEC-W2-05).
+
+    The treasury sweep reads the venue book itself and may report this very
+    order, so the ids let it deduct the reserve exactly once (empty ids are
+    dropped: they cannot deduplicate anything).
+    """
+    for attr in ("last_order_id", "last_client_order_id"):
+        id_fn = getattr(broker, attr, None)
+        if not callable(id_fn):
+            continue
+        try:
+            order_id = str(id_fn() or "").strip()
+        except Exception:  # noqa: BLE001 -- telemetry must not kill the loop
+            order_id = ""
+        if order_id:
+            telem.submitted_buy_order_ids.add(order_id)
+
+
+# ---------------------------------------------------------------------------
+# Entry hurdle + LIMIT submission (SPEC-W2-04 I1/I2/I3/I4/I5)
+# ---------------------------------------------------------------------------
+# EVERY exposure-increasing buy in this module -- the legacy ``_execute_buy``,
+# the hardened ``_hardened_buy``, the Gardener top-up ``_resize_buy`` and the
+# macro hedge overlay -- goes through exactly two helpers below:
+#
+#   ``_evaluate_entry_edge``  the ONE net-edge hurdle (fails CLOSED, logs the
+#                             ``EdgeBreakdown`` on EVERY decision, I1/I3/I5),
+#   ``_submit_entry_limit``   the ONLY way an entry reaches the broker: a
+#                             price-bounded LIMIT order (I2).
+#
+# Exits/reductions keep using ``broker.submit_market_order(..., "sell")``: a
+# de-risking order must never fail to fill because the book moved (I4).
+
+#: Quote field names accepted on a quote-like mapping or attribute object.
+_BID_FIELD_NAMES: tuple[str, ...] = ("bid", "bid_price")
+_ASK_FIELD_NAMES: tuple[str, ...] = ("ask", "ask_price")
+_QUOTE_AGE_FIELD_NAMES: tuple[str, ...] = ("quote_age_seconds", "age_seconds")
+_QUOTE_TIMESTAMP_FIELD_NAMES: tuple[str, ...] = (
+    "quote_timestamp",
+    "quote_as_of",
+    "quote_ts",
+    "timestamp",
+    "ts",
+    "as_of",
+)
+_SYMBOL_FIELD_NAMES: tuple[str, ...] = ("symbol", "ticker")
+
+#: Attributes that may hold a dedicated quote object on a pass/macro context.
+_QUOTE_OBJECT_ATTRS: tuple[str, ...] = (
+    "quote",
+    "entry_quote",
+    "overlay_quote",
+    "latest_quote",
+)
+
+#: Attributes that may hold a PER-SYMBOL quote map on a pass/macro context.
+_QUOTE_MAP_ATTRS: tuple[str, ...] = (
+    "quotes",
+    "quote_map",
+    "quotes_by_symbol",
+    "symbol_quotes",
+)
+
+#: A symbol-AGNOSTIC quote (a pass/macro state that does not say which symbol its
+#: book belongs to) may only price an entry whose reference price is within this
+#: fraction of its mid. Those quotes are usually the TARGET's book; handing a $100
+#: target quote to a $50 hedge would post a limit 100% away from the market, so a
+#: mismatched scale fails CLOSED instead of becoming a marketable limit.
+ENTRY_QUOTE_MAX_REFERENCE_DRIFT: float = 0.25
+
+#: Lookback (bars) of the live causal ATR used for ATR-scaled slippage.
+ENTRY_ATR_LOOKBACK_BARS: int = 14
+
+#: Blocking reasons in reporting priority: the most actionable first, so
+#: telemetry names the real cause instead of a derived consequence (e.g. a
+#: missing quote also implies a non-positive net edge).
+_EDGE_REASON_PRIORITY: tuple[str, ...] = (
+    "missing_quote",
+    "crossed_quote",
+    "stale_quote",
+    "invalid_reference_price",
+    "invalid_horizon",
+    "invalid_expected_return",
+    "spread_above_max",
+    "below_min_edge",
+    "net_edge_not_positive",
+)
+
+
+@dataclass(frozen=True)
+class EntryOrderIntent:
+    """Broker-ready LIMIT entry intent (the ``submit_order_intent`` contract).
+
+    SPEC-W2-04 I2: an entry is a price-bounded LIMIT order. ``limit_price`` is
+    always the price shaped by :func:`src.edge.evaluate_net_edge`
+    (``breakdown.limit_price_buy``) and is never ``None`` on a submitted entry.
+    ``decision_time``/``reference_price`` preserve the decision audit trail for
+    slippage truth (SPEC-W2-06).
+    """
+
+    symbol: str
+    side: str
+    quantity: float
+    order_style: str
+    limit_price: float | None
+    reduce_only: bool
+    target_weight_after: float
+    reason: str
+    post_only: bool = False
+    decision_time: datetime | None = None
+    reference_price: float | None = None
+
+
+def _timestamp_age_seconds(now: datetime, quoted_at: datetime) -> float:
+    """``now - quoted_at`` in seconds, never clamped to hide a future stamp.
+
+    SPEC-W2-04 I3: a NEGATIVE age (``quoted_at`` in the future) is returned AS
+    IS. A future-dated quote is not provably fresh, so ``evaluate_net_edge``
+    rejects it with ``stale_quote``. The old code forgave a 1-second negative
+    age as "clock granularity", which also forgave a genuinely future-dated
+    quote -- a whole second of fabricated freshness must not be buyable.
+    """
+    return (now - quoted_at).total_seconds()
+
+
+def _stated_quote_ages(source: object) -> list[float] | None:
+    """EVERY stated quote age on ``source``, or ``None`` when unprovable.
+
+    SPEC-W2-05: reading only the FIRST stated-age alias let a source carry
+    ``{"quote_age_seconds": 0, "age_seconds": 7200}`` and be charged 0s -- an
+    uncontradicted hour-old book priced as brand new. Each PRESENT alias is
+    evidence (``[]`` when none is stated), and a present-but-non-finite value
+    (``NaN``/``inf``/text) is an unprovable claim that fails the whole source
+    closed rather than being dropped as "not stated".
+    """
+    ages: list[float] = []
+    for name in _QUOTE_AGE_FIELD_NAMES:
+        raw = _evidence_read(source, (name,))
+        if raw is None:
+            continue
+        age = _num(raw)
+        if age is None:
+            return None
+        ages.append(float(age))
+    return ages
+
+
+def _quote_age_seconds(source: object, now: datetime) -> float | None:
+    """Quote age in seconds from evidence on ``source``, or None when unknown.
+
+    An age that was never stated is UNKNOWN (``None``), never assumed fresh: the
+    hurdle treats an unknown age as stale (SPEC-W2-04 I3, fail closed).
+
+    EVERY stated age is evaluated, not just one: both stated-age aliases
+    (``quote_age_seconds`` / ``age_seconds``, SPEC-W2-05) and every
+    ``quote_timestamp`` alias. The age is the WORST leg, so neither a flattering
+    ``0.0`` age can launder an honest ``age_seconds=7200`` or an old stamp, nor
+    can a fresh stamp rescue a negative (unprovable) stated age. If any leg is
+    negative, the most negative age is returned -- ``evaluate_net_edge`` then
+    refuses it as ``stale_quote``.
+
+    SPEC-W2-04 I3: a STATED but unparseable timestamp (``"invalid"``, a naive
+    datetime, an empty string) is UNPROVABLE evidence, not absent evidence. It
+    fails closed (``None``) even when the caller also states
+    ``quote_age_seconds=0.0`` -- otherwise a malformed stamp was laundered into
+    the freshest possible book.
+    """
+    stated_ages = _stated_quote_ages(source)
+    if stated_ages is None:
+        # A stated but non-finite age is an unprovable claim, never "no age".
+        return None
+    ages: list[float] = list(stated_ages)
+    # SPEC-W2-04 I3: EVERY timestamp alias present on the source is evidence.
+    # Reading only the FIRST matching alias let a source state a fresh
+    # ``quote_timestamp`` next to an ancient ``timestamp`` and have the ancient
+    # one silently ignored -- a stale book priced as fresh. Each present stamp
+    # is parsed (an unparseable/naive one fails the whole age closed) and aged
+    # against the decision clock; the stalest one governs. A bare age field with
+    # no stamp keeps its stated value (it is the only evidence there is).
+    for name in _QUOTE_TIMESTAMP_FIELD_NAMES:
+        raw_timestamp = _evidence_read(source, (name,))
+        if raw_timestamp is None:
+            continue
+        quoted_at = _macro_timestamp(raw_timestamp)
+        if quoted_at is None:
+            # Present but invalid/naive: fail closed, never fall back to a
+            # stated age that would make the bad stamp look fresh.
+            return None
+        ages.append(_timestamp_age_seconds(now, quoted_at))
+    if not ages:
+        return None
+    # A future-dated (negative) leg vetoes the whole source: the most negative
+    # age is returned so ``evaluate_net_edge`` refuses it as ``stale_quote``.
+    if any(leg < 0.0 for leg in ages):
+        return min(ages)
+    return max(ages)
+
+
+def _whole_share_qty(notional: float, price: float) -> float:
+    """Whole shares that fit ``notional`` at ``price`` (0.0 for a bad price)."""
+    try:
+        unit_price = float(price)
+        budget = float(notional)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(unit_price) or unit_price <= 0.0:
+        return 0.0
+    if not math.isfinite(budget) or budget <= 0.0:
+        return 0.0
+    return float(int(budget // unit_price))
+
+
+def _entry_sizing_price(
+    reference_price: float, breakdown: EdgeBreakdown | None
+) -> float:
+    """Worst price a LIMIT buy may pay: ``max(reference, limit_price_buy)``.
+
+    Sizing against the reference price alone let a marketable limit above it
+    push ``qty * limit_price`` past ``MAX_POSITION_SIZE`` / the sized cap -- the
+    order was inside the guardrail on paper and outside it at the venue. The
+    reference price is used when there is no finite buy limit (an exit or an
+    unshaped book), because that is the only price in evidence (SPEC-W2-04 I2).
+    """
+    price = float(reference_price)
+    limit_price = _num(getattr(breakdown, "limit_price_buy", None))
+    if limit_price is None or limit_price <= 0.0:
+        return price
+    return max(price, float(limit_price))
+
+
+def _quote_from_source(
+    source: object,
+    symbol: str,
+    now: datetime,
+    *,
+    reference_price: float | None = None,
+    enforce_reference: bool = True,
+) -> dict | None:
+    """``{"bid", "ask", "quote_age_seconds"}`` from ONE quote-like object.
+
+    Only an EXPLICIT, positive, uncrossed bid/ask is a quote: a ``spread_bps``
+    or ``price`` field is never turned into one (SPEC-W2-04 I3). A source that
+    declares a different symbol, or a symbol-agnostic source whose mid cannot
+    plausibly price ``reference_price``, is not this instrument's book.
+    """
+    if source is None:
+        return None
+    bid = _num(_evidence_read(source, _BID_FIELD_NAMES))
+    ask = _num(_evidence_read(source, _ASK_FIELD_NAMES))
+    if bid is None or ask is None or bid <= 0.0 or ask <= 0.0 or ask < bid:
+        return None
+    declared = _evidence_read(source, _SYMBOL_FIELD_NAMES)
+    if declared is not None and str(declared).strip():
+        if _norm_key(declared) != _norm_key(symbol):
+            return None
+    elif (
+        enforce_reference
+        and reference_price is not None
+        and float(reference_price) > 0.0
+    ):
+        mid = (bid + ask) / 2.0
+        drift = abs(mid - float(reference_price)) / float(reference_price)
+        if drift > ENTRY_QUOTE_MAX_REFERENCE_DRIFT:
+            return None
+    return {
+        "bid": float(bid),
+        "ask": float(ask),
+        "quote_age_seconds": _quote_age_seconds(source, now),
+    }
+
+
+def _per_symbol_quote(source: object, symbol: str):
+    """The quote recorded for ``symbol`` in a per-symbol map on ``source``."""
+    if source is None:
+        return None
+    for name in _QUOTE_MAP_ATTRS:
+        mapping = _evidence_read(source, (name,))
+        if not isinstance(mapping, Mapping):
+            continue
+        for key, value in mapping.items():
+            if _norm_key(key) == _norm_key(symbol):
+                return value
+    return None
+
+
+def _resolve_entry_quote(
+    symbol: str,
+    broker: object = None,
+    *,
+    quote: object = None,
+    pass_ctx: object = None,
+    macro_state: object = None,
+    now: datetime | None = None,
+    reference_price: float | None = None,
+) -> dict | None:
+    """Fresh, symbol-matched bid/ask for an exposure-increasing buy, or None.
+
+    Precedence: the explicit ``quote`` argument, a per-symbol quote map on the
+    pass context / macro state, a dedicated quote object on them, and finally
+    ``broker.get_quote(symbol)``. The broker's own book is trusted without a
+    reference-price sanity check (it IS this symbol's book); third-party
+    evidence must plausibly describe this instrument.
+
+    Returns None when no honest book exists: the caller then fails closed rather
+    than pricing an entry off a last trade or a synthesized spread.
+    """
+
+    def clock() -> datetime:
+        """The decision clock, read AT the point of use (SPEC-W2-04 I3).
+
+        A book handed over during THIS call is stamped by the venue while the
+        read is in flight, so a clock captured before the read could sit a few
+        microseconds BEHIND it. That negative age is genuinely future-dated
+        (``stale_quote``, never forgiven), so the age is measured from the
+        moment the quote was actually examined.
+        """
+        return datetime.now(timezone.utc) if now is None else now
+
+    candidates: list[object] = [quote]
+    for holder in (pass_ctx, macro_state):
+        candidates.append(_per_symbol_quote(holder, symbol))
+    for holder in (pass_ctx, macro_state):
+        if holder is None:
+            continue
+        for attr in _QUOTE_OBJECT_ATTRS:
+            # ``_evidence_read`` handles BOTH attribute objects and mappings, so a
+            # dict macro state may nest its book under the same names.
+            nested = _evidence_read(holder, (attr,))
+            if nested is not None:
+                candidates.append(nested)
+    for candidate in candidates:
+        snapshot = _quote_from_source(
+            candidate, symbol, clock(), reference_price=reference_price
+        )
+        if snapshot is not None:
+            return snapshot
+    getter = getattr(broker, "get_quote", None)
+    if callable(getter):
+        try:
+            raw = getter(symbol)
+        except Exception:  # noqa: BLE001 -- a failed book read is a missing quote
+            raw = None
+        snapshot = _quote_from_source(
+            raw,
+            symbol,
+            clock(),
+            reference_price=reference_price,
+            enforce_reference=False,
+        )
+        if snapshot is not None:
+            return snapshot
+    return None
+
+
+def _causal_atr_bps_from_bars(
+    bars: object,
+    lookback: int = ENTRY_ATR_LOOKBACK_BARS,
+) -> float | None:
+    """Causal ATR in bps from the last ``lookback`` bars' TRUE RANGE, or None.
+
+    SPEC-W2-04 I6: delegates to :func:`src.edge.causal_atr_bps`, the SAME
+    function ``src.replay._causal_atr_bps`` and
+    ``src.data.build_intraday_snapshot`` call. Each bar's true range is
+    ``max(high-low, |high-prev_close|, |low-prev_close|)`` in bps of THAT bar's
+    close; the window mean is the ATR. Normalising the whole window by the LAST
+    close (the retired live formula) made one live number and one replay number
+    out of the same frame -- a fill could be priced two ways. A frame without
+    range evidence (or with fewer than two bars) has no honest ATR, so ``None``
+    is returned and the cost model charges its slippage FLOOR -- never a number
+    fabricated from close-to-close moves.
+    """
+    if bars is None or getattr(bars, "empty", True):
+        return None
+    return causal_atr_bps(bars, None, lookback=lookback)
+
+
+def _horizon_days(raw: object) -> int | None:
+    """A valid entry horizon (integral, >= 1) or None (never a silent 1)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 1 else None
+    number = _num(raw)
+    if number is None or number < 1.0 or number != int(number):
+        return None
+    return int(number)
+
+
+def _entry_evidence(
+    symbol: str,
+    *,
+    pass_ctx: object = None,
+    macro_state: object = None,
+    model: object = None,
+    features: object = None,
+    expected_return: float | None = None,
+    expected_edge_bps: float | None = None,
+    horizon_days: int | None = None,
+    atr_bps: float | None = None,
+    bars: object = None,
+) -> dict:
+    """Resolve an entry's hurdle evidence from every source that legally has it.
+
+    Precedence per field: explicit keyword, pass context, macro state, then the
+    model (attributes, or ``predict_expected_return(features)`` when a feature
+    row is supplied). Nothing is DEFAULTED: a missing return or horizon stays
+    ``None`` so :func:`src.edge.evaluate_net_edge` fails closed (I1).
+    """
+    del symbol  # evidence is symbol-scoped by the caller, not by field names
+    holders = [holder for holder in (pass_ctx, macro_state) if holder is not None]
+    sources = holders + ([model] if model is not None else [])
+
+    def first(names: tuple[str, ...]):
+        for source in sources:
+            raw = _evidence_read(source, names)
+            if raw is not None:
+                return raw
+        return None
+
+    resolved_return = _num(expected_return)
+    if resolved_return is None:
+        edge_bps = _num(expected_edge_bps)
+        if edge_bps is None:
+            edge_bps = _num(first(("expected_edge_bps", "expected_edge")))
+        if edge_bps is not None:
+            resolved_return = edge_bps / 10_000.0
+    if resolved_return is None:
+        resolved_return = _num(first(("expected_return",)))
+    if resolved_return is None and model is not None and features is not None:
+        predictor = getattr(model, "predict_expected_return", None)
+        if callable(predictor):
+            try:
+                resolved_return = _num(predictor(features))
+            except Exception:  # noqa: BLE001 -- a failed prediction is no evidence
+                resolved_return = None
+
+    resolved_horizon = _horizon_days(horizon_days)
+    if resolved_horizon is None:
+        resolved_horizon = _horizon_days(
+            first(("horizon_days", "holding_horizon_days"))
+        )
+
+    resolved_atr = _num(atr_bps)
+    if resolved_atr is None:
+        resolved_atr = _num(first(("atr_bps", "hedge_atr_bps")))
+    if resolved_atr is None:
+        resolved_atr = _causal_atr_bps_from_bars(bars)
+
+    return {
+        "expected_return": resolved_return,
+        "horizon_days": resolved_horizon,
+        "atr_bps": resolved_atr,
+    }
+
+
+def _first_block_reason(breakdown: EdgeBreakdown) -> str:
+    """The most actionable blocking reason recorded on ``breakdown``."""
+    for reason in _EDGE_REASON_PRIORITY:
+        if reason in breakdown.reasons:
+            return reason
+    return "net_edge_blocked"
+
+
+def _broker_fractionable(broker: object, ticker: str) -> bool | None:
+    """Broker's fractionability answer: True/False, or None when it cannot say.
+
+    ``None`` (no callable lookup, or a lookup returning ``None``) means UNKNOWN,
+    which the participation cap treats as "do not keep a capped fractional
+    remainder", while the legacy sizing paths keep their own lot convention.
+    """
+    lookup = getattr(broker, "is_fractionable", None)
+    if not callable(lookup):
+        return None
+    try:
+        answer = lookup(ticker)
+    except Exception:  # noqa: BLE001 -- a failed asset lookup is not "fractional"
+        return False
+    return None if answer is None else bool(answer)
+
+
+def _latest_bar_volume(bars: object) -> float | None:
+    """Latest bar's reported ``volume``, or None when the venue did not say."""
+    if bars is None or getattr(bars, "empty", True):
+        return None
+    columns = list(getattr(bars, "columns", ()))
+    if "volume" not in columns:
+        return None
+    try:
+        raw = bars["volume"].iloc[-1]
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
+    return _num(raw)
+
+
+def _cap_qty_by_participation(
+    qty: float, bars: object, *, fractionable: bool | None = None
+) -> float:
+    """Cap ``qty`` at ``MAX_PARTICIPATION_PCT`` of the latest bar's volume.
+
+    SPEC-W2-04 I6: the capped quantity can never exceed what the market can
+    absorb. An UNREPORTED volume (``None``/NaN) cannot be capped against, so the
+    quantity is returned unchanged; a reported volume caps it, and a reported
+    ZERO volume caps it to ``0.0`` -- a bar with no traded volume cannot absorb
+    an order at all, so it is refused (``participation_cap_zero``) instead of
+    being treated as "volume unknown, no cap".
+
+    When the cap actually binds, the result is floored to whole shares for any
+    venue that is not KNOWN fractionable, because a venue that rejects
+    fractions will not accept ``0.4`` of a share. An UNBINDING cap leaves the
+    caller's own lot decision alone: flooring here would turn a legitimate
+    fractional entry (a broker that exposes no fractionability lookup keeps
+    legacy fractional sizing) into a zero-quantity order.
+    """
+    volume = _latest_bar_volume(bars)
+    if volume is None:
+        # Unknown volume: honest "cannot cap", never a silent zero.
+        return float(qty)
+    if volume <= 0.0:
+        # A KNOWN zero (or corrupt negative) volume absorbs nothing. Fail
+        # closed: no liquidity, no order.
+        return 0.0
+    capped = cap_quantity_by_participation(float(qty), volume)
+    if capped >= float(qty):
+        return float(qty)
+    if fractionable is not True:
+        capped = float(int(capped))
+    return capped
+
+
+def _evaluate_entry_edge(
+    symbol: str,
+    price: float,
+    *,
+    broker: object = None,
+    pass_ctx: object = None,
+    macro_state: object = None,
+    quote: object = None,
+    model: object = None,
+    features: object = None,
+    bars: object = None,
+    expected_return: float | None = None,
+    expected_edge_bps: float | None = None,
+    horizon_days: int | None = None,
+    atr_bps: float | None = None,
+    costs: SymbolCostModel | None = None,
+    now: datetime | None = None,
+) -> tuple[EdgeBreakdown, str | None, dict | None]:
+    """The ONE net-edge hurdle every exposure-increasing buy must pass.
+
+    Resolves the symbol's own fresh quote plus the expected return / horizon /
+    causal ATR, then delegates the verdict to :func:`src.edge.evaluate_net_edge`
+    (the SAME formula the research replay uses, I6). The resulting
+    :class:`EdgeBreakdown` is logged on EVERY decision -- accepted or rejected
+    (I5) -- so a later analyst can recompute the hurdle exactly.
+
+    Returns ``(breakdown, blocking_reason, quote)``; ``blocking_reason`` is None
+    only when the entry is allowed.
+    """
+    # ``now=None`` defers the decision clock to the moment each book is actually
+    # examined (see ``_resolve_entry_quote``): a quote stamped by the venue
+    # during the read must not be a few microseconds "in the future".
+    snapshot = _resolve_entry_quote(
+        symbol,
+        broker,
+        quote=quote,
+        pass_ctx=pass_ctx,
+        macro_state=macro_state,
+        now=now,
+        reference_price=price,
+    )
+    evidence = _entry_evidence(
+        symbol,
+        pass_ctx=pass_ctx,
+        macro_state=macro_state,
+        model=model,
+        features=features,
+        expected_return=expected_return,
+        expected_edge_bps=expected_edge_bps,
+        horizon_days=horizon_days,
+        atr_bps=atr_bps,
+        bars=bars,
+    )
+    breakdown = evaluate_net_edge(
+        expected_return=evidence["expected_return"],
+        horizon_days=evidence["horizon_days"],
+        reference_price=price,
+        bid=None if snapshot is None else snapshot["bid"],
+        ask=None if snapshot is None else snapshot["ask"],
+        atr_bps=evidence["atr_bps"],
+        urgency=0.0,
+        symbol=symbol,
+        costs=costs if costs is not None else SymbolCostModel(),
+        quote_age_seconds=None if snapshot is None else snapshot["quote_age_seconds"],
+    )
+    print(f"[edge] {symbol}: {json.dumps(breakdown.as_dict(), sort_keys=True)}")
+    if breakdown.allowed:
+        return breakdown, None, snapshot
+    return breakdown, _first_block_reason(breakdown), snapshot
+
+
+def _log_refused_entry_breakdown(
+    symbol: str,
+    price: float | None,
+    reason: str,
+    *,
+    broker: object = None,
+    pass_ctx: object = None,
+    macro_state: object = None,
+    quote: object = None,
+    model: object = None,
+    features: object = None,
+    bars: object = None,
+    expected_return: float | None = None,
+    expected_edge_bps: float | None = None,
+    horizon_days: int | None = None,
+    atr_bps: float | None = None,
+    costs: SymbolCostModel | None = None,
+    now: datetime | None = None,
+) -> EdgeBreakdown:
+    """Publish an ``EdgeBreakdown`` for an entry refused BEFORE the hurdle (I5).
+
+    A refusal that stops early (crypto disabled, broker truth unknown, invalid
+    price, already long, whole shares too expensive, risk-gate rejection) is
+    still an entry DECISION. A bare skip line leaves it unrecomputable, so the
+    verdict is evaluated from every piece of evidence that exists, ``reason`` is
+    appended (never used to replace the market diagnostics), ``allowed`` is
+    forced to ``False`` -- an early refusal can never look like an approval --
+    and the full-precision JSON is logged exactly like an ordinary hurdle
+    decision.
+    """
+    snapshot = _resolve_entry_quote(
+        symbol,
+        broker,
+        quote=quote,
+        pass_ctx=pass_ctx,
+        macro_state=macro_state,
+        now=now,
+        reference_price=price,
+    )
+    evidence = _entry_evidence(
+        symbol,
+        pass_ctx=pass_ctx,
+        macro_state=macro_state,
+        model=model,
+        features=features,
+        expected_return=expected_return,
+        expected_edge_bps=expected_edge_bps,
+        horizon_days=horizon_days,
+        atr_bps=atr_bps,
+        bars=bars,
+    )
+    reference = _num(price)
+    breakdown = evaluate_net_edge(
+        expected_return=evidence["expected_return"],
+        horizon_days=evidence["horizon_days"],
+        # An unusable price stays NaN so the verdict names it instead of
+        # pricing the refusal off a fabricated book.
+        reference_price=float("nan") if reference is None else float(reference),
+        bid=None if snapshot is None else snapshot["bid"],
+        ask=None if snapshot is None else snapshot["ask"],
+        atr_bps=evidence["atr_bps"],
+        urgency=0.0,
+        symbol=symbol,
+        costs=costs if costs is not None else SymbolCostModel(),
+        quote_age_seconds=None if snapshot is None else snapshot["quote_age_seconds"],
+    )
+    reasons = tuple(breakdown.reasons)
+    if reason and reason not in reasons:
+        reasons = (*reasons, reason)
+    refused = replace(breakdown, allowed=False, reasons=reasons)
+    print(f"[edge] {symbol}: {json.dumps(refused.to_dict(), sort_keys=True)}")
+    return refused
+
+
+def _build_refused_entry_breakdown(
+    *,
+    symbol: str,
+    price: float | None,
+    reason: str,
+    bid: float | None = None,
+    ask: float | None = None,
+    atr_bps: float | None = None,
+    horizon_days: object = None,
+    expected_return: float | None = None,
+    quote_age_seconds: float | None = None,
+    costs: SymbolCostModel | None = None,
+) -> EdgeBreakdown:
+    """Build (but do NOT log) a refused ``EdgeBreakdown`` (SPEC-W2-04 I5).
+
+    The sibling of :func:`_log_refused_entry_breakdown` for callers that already
+    hold the market evidence and want the verdict in hand before publishing it
+    (the macro overlay attaches it to the ``HedgeOverlayDecision`` and logs it
+    once, at the decision's own logging point). ``reason`` is APPENDED to the
+    market diagnostics the hurdle measured -- never used to replace them -- and
+    ``allowed`` is forced ``False`` so an early refusal can never look like an
+    approval (Sub-task 0A-9 / F1).
+    """
+    reference = _num(price)
+    breakdown = evaluate_net_edge(
+        expected_return=expected_return,
+        horizon_days=horizon_days,
+        # An unusable price stays NaN so the verdict names it instead of
+        # pricing the refusal off a fabricated book.
+        reference_price=float("nan") if reference is None else float(reference),
+        bid=bid,
+        ask=ask,
+        atr_bps=atr_bps,
+        urgency=0.0,
+        symbol=symbol,
+        costs=costs if costs is not None else SymbolCostModel(),
+        quote_age_seconds=quote_age_seconds,
+    )
+    reasons = tuple(breakdown.reasons)
+    if reason and reason not in reasons:
+        reasons = (*reasons, reason)
+    return replace(breakdown, allowed=False, reasons=reasons)
+
+
+def _log_reduction_breakdown(
+    symbol: str,
+    price: float | None,
+    *,
+    reason: str = "exit_reduction",
+    now: datetime | None = None,
+) -> EdgeBreakdown:
+    """Publish the ``EdgeBreakdown`` of a REDUCTION/exit (SPEC-W2-04 I5).
+
+    A de-risk is never gated by the net-edge hurdle (I4) -- this function never
+    rejects a sell and never changes the caller's order. It exists because an
+    exit is still an EDGE DECISION: without a record a post-mortem cannot tell
+    whether the reduction was priced off a real book, a stale one or no quote at
+    all. The verdict is evaluated with ``reduce_only=True`` (ungated, market
+    order shape) and logged in the same machine-readable ``[edge] <symbol>``
+    format every entry uses, so exits and entries share one audit format.
+
+    ``reference_price`` is charged at ``NaN`` when the price is unknown, so the
+    verdict NAMES the missing price (``invalid_reference_price``) instead of
+    pricing the exit off a fabricated book. ``now`` is accepted for symmetry
+    with the entry helpers -- a reduction has no clock-relative hurdle, so it is
+    recorded only for call-site clarity.
+    """
+    del now  # a reduction has no clock-relative verdict to evaluate
+    reference = _num(price)
+    breakdown = evaluate_net_edge(
+        expected_return=None,
+        horizon_days=None,
+        reference_price=(
+            float(reference) if reference is not None and reference > 0.0 else float("nan")
+        ),
+        bid=None,
+        ask=None,
+        atr_bps=None,
+        urgency=1.0,
+        symbol=symbol,
+        reduce_only=True,
+    )
+    reasons = tuple(breakdown.reasons)
+    if reason and reason not in reasons:
+        reasons = (*reasons, reason)
+    # ``allowed`` stays True: a reduction is never vetoed by the hurdle. Only the
+    # diagnostic label is added, so the record says WHY it was produced.
+    logged = replace(breakdown, reasons=reasons)
+    print(f"[edge] {symbol}: {json.dumps(logged.to_dict(), sort_keys=True)}")
+    return logged
+
+
+def _submit_entry_limit(
+    broker: object,
+    symbol: str,
+    qty: float,
+    breakdown: EdgeBreakdown,
+    *,
+    reference_price: float,
+    reason: str,
+    target_weight_after: float = 0.0,
+) -> bool:
+    """Submit an exposure-increasing buy as the LIMIT order the breakdown shaped.
+
+    SPEC-W2-04 I2: an entry is NEVER a market order. ``limit_price`` is
+    ``breakdown.limit_price_buy`` and must be finite and positive; a broker with
+    no limit-capable API refuses the entry instead of silently downgrading it.
+    """
+    if not breakdown.allowed:
+        return False
+    limit_price = _num(breakdown.limit_price_buy)
+    if limit_price is None or limit_price <= 0.0 or qty is None or qty <= 0.0:
+        print(
+            f"[loop] {symbol}: no finite limit price ({breakdown.limit_price_buy!r}) "
+            "for a positive quantity; entry refused."
+        )
+        return False
+    submit = getattr(broker, "submit_order_intent", None)
+    if not callable(submit):
+        print(
+            f"[loop] {symbol}: broker exposes no limit-order API; refusing to "
+            "downgrade the entry to a market order (SPEC-W2-04 I2)."
+        )
+        return False
+    intent = EntryOrderIntent(
+        symbol=symbol,
+        side="buy",
+        quantity=float(qty),
+        order_style="limit",
+        limit_price=float(limit_price),
+        reduce_only=False,
+        target_weight_after=float(target_weight_after),
+        reason=reason,
+        decision_time=datetime.now(timezone.utc),
+        reference_price=float(reference_price),
+    )
+    # SPEC-W2-05 I1: the ambiguity verdict describes the LAST submission, so it
+    # must start clean for a broker that only exposes the raw flag. A broker with
+    # its own ``last_submit_ambiguous()`` accessor (PortfolioManager) resets its
+    # own verdict and must not have it clobbered here.
+    if not hasattr(broker, "last_submit_ambiguous"):
+        setattr(broker, "_last_submit_ambiguous", False)
+    try:
+        result = submit(intent, f"entry-{uuid.uuid4().hex[:24]}")
+    except Exception as exc:  # noqa: BLE001 -- broker errors degrade gracefully
+        # A raise AFTER the request left us may mean the venue ACCEPTED the
+        # order (a timeout on the acknowledgement). Record the ambiguity so the
+        # caller reserves the cash instead of treating it as a clean refusal.
+        setattr(broker, "_last_submit_ambiguous", True)
+        print(f"[loop] {symbol}: limit entry submission failed: {exc}")
+        return False
+    return result is not None and result is not False
+
+
+def _execute_buy(
+    broker: Broker,
+    ticker: str,
+    price: float,
+    *,
+    model: object = None,
+    features: object = None,
+    bars: object = None,
+    quote: object = None,
+    macro_state: object = None,
+    pass_ctx: object = None,
+    expected_return: float | None = None,
+    expected_edge_bps: float | None = None,
+    horizon_days: int | None = None,
+    atr_bps: float | None = None,
+    breakdown: EdgeBreakdown | None = None,
+    now: datetime | None = None,
+) -> bool:
     """Shared guarded-buy path for both direct and hedged buys.
 
-    Returns True only when the broker accepted an order.
+    Returns True only when the broker accepted a LIMIT order. SPEC-W2-04 I1/I2:
+    no entry bypasses the net-edge hurdle, and every accepted entry is priced by
+    ``breakdown.limit_price_buy``. A caller-supplied ``breakdown`` (the macro
+    overlay evaluates the same hedge evidence first) is ADVISORY only: the
+    hurdle is always re-evaluated live against the current quote, clock,
+    expected return and horizon, so a stale or replayed verdict can never
+    authorize an order whose own book was never checked.
     """
-    if price <= 0:
+
+    def refuse(reason: str) -> bool:
+        """Record an early entry refusal AND publish its EdgeBreakdown (I5)."""
+        if pass_ctx is not None:
+            pass_ctx.telemetry.skip(reason)
+        _log_refused_entry_breakdown(
+            ticker,
+            price,
+            reason,
+            broker=broker,
+            pass_ctx=pass_ctx,
+            macro_state=macro_state,
+            quote=quote,
+            model=model,
+            features=features,
+            bars=bars,
+            expected_return=expected_return,
+            expected_edge_bps=expected_edge_bps,
+            horizon_days=horizon_days,
+            atr_bps=atr_bps,
+            now=now,
+        )
+        return False
+
+    if price is None or price <= 0:
+        refuse("invalid_price")
         print(f"[loop] {ticker}: invalid price, skip buy.")
         return False
     if broker.get_position_qty(ticker) > 0:
+        refuse("already_long")
         print(f"[loop] {ticker}: already long, holding.")
         return False
     if not can_open_new_position(len(broker.get_open_positions())):
+        refuse("max_open_positions")
         print(f"[loop] {ticker}: max open positions reached, skip buy.")
         return False
-    # Guardrail clamps notional to MAX_POSITION_SIZE -> qty.
-    qty = clamp_position_size(config.MAX_POSITION_SIZE, price)
-    if broker.submit_market_order(ticker, qty, "buy"):
-        # Logged under the executed ticker (target OR inverse hedge).
-        _record_order_ack(broker, ticker, "buy", price, qty)
-        return True
-    return False
+
+    # SPEC-W2-04 I1: no entry bypasses ``evaluate_net_edge`` (reached through
+    # ``_evaluate_entry_edge``), whatever the caller is: legacy, hedged or direct.
+    # A caller-supplied breakdown is EVIDENCE, never AUTHORITY. It is not a
+    # substitute for the hurdle -- a reused verdict would authorize an order
+    # whose own quote/return/horizon was never evaluated (and a stale or
+    # replayed ``EdgeBreakdown`` would buy at prices the book no longer shows),
+    # so the hurdle runs live here, on every buy, and logs its own verdict.
+    if breakdown is not None:
+        print(
+            f"[loop] {ticker}: supplied edge breakdown ("
+            f"symbol={getattr(breakdown, 'symbol', '')!r} "
+            f"allowed={getattr(breakdown, 'allowed', None)!r}) is advisory "
+            f"only; re-evaluating the live hurdle for {ticker} "
+            "(SPEC-W2-04 I1)."
+        )
+    breakdown, block_reason, _snapshot = _evaluate_entry_edge(
+        ticker,
+        float(price),
+        broker=broker,
+        pass_ctx=pass_ctx,
+        macro_state=macro_state,
+        quote=quote,
+        model=model,
+        features=features,
+        bars=bars,
+        expected_return=expected_return,
+        expected_edge_bps=expected_edge_bps,
+        horizon_days=horizon_days,
+        atr_bps=atr_bps,
+        now=now,
+    )
+    if block_reason is not None:
+        print(
+            f"[loop] {ticker}: entry rejected by the net-edge hurdle "
+            f"({block_reason}); no order."
+        )
+        if pass_ctx is not None:
+            pass_ctx.telemetry.skip(block_reason)
+        return False
+
+    # Guardrail clamps notional to MAX_POSITION_SIZE -> qty, then liquidity
+    # caps it at MAX_PARTICIPATION_PCT of the latest bar's volume (I6).
+    # SPEC-W2-04 I2: size against the WORST price the limit may pay, so
+    # ``qty * limit_price`` can never exceed MAX_POSITION_SIZE.
+    qty = clamp_position_size(
+        config.MAX_POSITION_SIZE, _entry_sizing_price(price, breakdown)
+    )
+    qty = _cap_qty_by_participation(
+        qty, bars, fractionable=_broker_fractionable(broker, ticker)
+    )
+    if qty <= 0.0:
+        print(
+            f"[loop] {ticker}: participation cap leaves no quantity at "
+            f"{price:.2f}; no order."
+        )
+        refuse("participation_cap_zero")
+        return False
+    if not _submit_entry_limit(
+        broker,
+        ticker,
+        qty,
+        breakdown,
+        reference_price=float(price),
+        reason="edge_entry",
+    ):
+        # SPEC-W2-05 I5: a submission that never became an order is still an
+        # entry DECISION -- publish the refused verdict (naming whether the
+        # venue timed out or cleanly refused) instead of returning silently.
+        refuse(
+            "broker_submission_ambiguous"
+            if _broker_reports_ambiguous(broker)
+            else "broker_submission_rejected"
+        )
+        return False
+    # Logged under the executed ticker (target OR inverse hedge).
+    _record_order_ack(broker, ticker, "buy", price, qty)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -252,7 +1257,12 @@ _OVERLAY_STRESS_REGIMES: frozenset[str] = frozenset(
 
 @dataclass
 class HedgeOverlayDecision:
-    """Outcome of the macro-overlay guard (reason is machine-readable)."""
+    """Outcome of the macro-overlay guard (reason is machine-readable).
+
+    ``breakdown``/``limit_price`` carry the net-edge verdict for the HEDGE
+    symbol and the LIMIT price it shaped (SPEC-W2-04 I2/I5), so the submission
+    downstream is the same price-bounded entry every other buy uses.
+    """
 
     allowed: bool
     reason: str
@@ -262,6 +1272,8 @@ class HedgeOverlayDecision:
     all_in_cost_bps: float | None = None
     net_edge_bps: float | None = None
     submitted: bool = False
+    breakdown: EdgeBreakdown | None = None
+    limit_price: float | None = None
 
 
 def _coerce_flag(value: object) -> bool:
@@ -508,7 +1520,7 @@ def _overlay_edge_breakdown(
     expected_edge_bps: float | None,
     symbol: str,
     now: datetime,
-) -> tuple[EdgeBreakdown | None, str | None]:
+) -> tuple[EdgeBreakdown, str | None]:
     """Evaluate the overlay's all-in net edge from real quote evidence.
 
     SPEC-W2-01 I4 / SPEC-W2-04: the overlay hedge must clear the SAME all-in
@@ -519,16 +1531,57 @@ def _overlay_edge_breakdown(
     the overlay fails CLOSED (``missing_quote`` / ``stale_quote``) instead of
     assuming a 20 bps round trip.
 
-    Accepted evidence (first found wins): explicit ``bid``/``ask`` or a reported
-    ``spread_bps`` around a reference/mid price, a ``quote_age_seconds`` or
-    ``quote_timestamp``, a ``horizon_days`` and an expected edge in bps, a
-    fraction, or a net bps claim (converted with the modelled cost).
+    Accepted evidence (first found wins): an EXPLICIT ``bid``/``ask`` pair, a
+    ``quote_age_seconds`` or ``quote_timestamp``, a ``horizon_days`` and an
+    expected edge as ``expected_edge_bps``/``expected_return``.
 
-    Returns ``(breakdown | None, reason | None)``; ``reason`` is None on a pass.
+    Two shortcuts are deliberately GONE (Lead F1): a ``spread_bps`` is never
+    turned into a bid/ask, and a bare ``net_edge_bps`` claim is never converted
+    back into an expected return with the modelled cost. Both fabricated the
+    very evidence the hurdle exists to demand, so they now fail closed with
+    ``missing_quote`` / ``net_edge_missing``.
+
+    Returns ``(breakdown, reason | None)``; ``reason`` is None on a pass. An
+    early refusal returns a REFUSED ``EdgeBreakdown`` (never ``None``), so the
+    overlay's audit record always names the market evidence it was judged on
+    (Sub-task 0A-9 / F1).
     """
+    # Evidence already read, so EVERY refusal below can hand back a fully
+    # populated (refused) ``EdgeBreakdown`` instead of ``None`` -- an overlay
+    # refused for a missing quote is still an entry DECISION and must be
+    # reconstructible from the audit trail (SPEC-W2-04 I5 / Sub-task 0A-9 F1).
+    bid: float | None = None
+    ask: float | None = None
+    reference: float | None = None
+    atr_bps: float | None = None
+    horizon_days: object = None
+    age_seconds: float | None = None
+    expected: float | None = None
+
+    def _refused(reason: str) -> tuple[EdgeBreakdown, str]:
+        """A refused breakdown carrying every piece of evidence read so far."""
+        return (
+            _build_refused_entry_breakdown(
+                symbol=symbol,
+                price=reference if reference is not None else 0.0,
+                reason=reason,
+                bid=bid,
+                ask=ask,
+                atr_bps=atr_bps,
+                horizon_days=horizon_days,
+                expected_return=(
+                    expected / 10_000.0
+                    if expected is not None and math.isfinite(expected)
+                    else None
+                ),
+                quote_age_seconds=age_seconds,
+            ),
+            reason,
+        )
+
     source, explicit = _overlay_quote_source(quote, pass_ctx, macro_state)
     if source is None:
-        return None, "missing_quote"
+        return _refused("missing_quote")
 
     # Quote fields come from the one object that carries the book; edge inputs
     # (horizon/ATR/expected edge) may live on a different one, so they are
@@ -539,9 +1592,8 @@ def _overlay_edge_breakdown(
     if macro_state is not None and macro_state is not source:
         edge_sources.append(macro_state)
 
-    bid = _num(_evidence_read(source, ("bid", "bid_price")))
-    ask = _num(_evidence_read(source, ("ask", "ask_price")))
-    spread_bps = _num(_evidence_read(source, ("spread_bps", "quoted_spread_bps")))
+    bid = _num(_evidence_read(source, _BID_FIELD_NAMES))
+    ask = _num(_evidence_read(source, _ASK_FIELD_NAMES))
     reference = _num(
         _evidence_read(source, ("reference_price", "mid", "price", "last_price", "last"))
     )
@@ -556,36 +1608,50 @@ def _overlay_edge_breakdown(
     if horizon_days is None and pass_ctx is not None:
         horizon_days = getattr(pass_ctx, "overlay_horizon_days", None)
 
-    if bid is not None and ask is not None and bid > 0.0 and ask > 0.0:
-        reference = reference if reference is not None and reference > 0.0 else (
-            (bid + ask) / 2.0
-        )
-    elif (
-        spread_bps is not None
-        and spread_bps >= 0.0
-        and reference is not None
-        and reference > 0.0
-    ):
-        # A genuinely REPORTED spread plus a reference price is real cost
-        # evidence. (Never a `MAX_SPREAD_BPS` penalty substituted for a quote.)
-        half_spread = reference * spread_bps / 2.0 / 10_000.0
-        bid, ask = reference - half_spread, reference + half_spread
-    else:
-        return None, "missing_quote"
-
-    if reference is None or reference <= 0.0:
-        return None, "missing_quote"
-
-    age_seconds = _num(
-        _evidence_read(source, ("quote_age_seconds", "age_seconds"))
+    # I3: an explicit, positive, uncrossed bid/ask is the ONLY quote evidence.
+    if bid is None or ask is None or bid <= 0.0 or ask <= 0.0 or ask < bid:
+        return _refused("missing_quote")
+    reference = reference if reference is not None and reference > 0.0 else (
+        (bid + ask) / 2.0
     )
-    if age_seconds is None:
-        timestamp_names = ("quote_timestamp", "quote_as_of", "quote_ts")
-        if explicit:
-            timestamp_names += _GENERIC_QUOTE_TIMESTAMP_NAMES
-        quoted_at = _macro_timestamp(_evidence_read(source, timestamp_names))
-        if quoted_at is not None:
-            age_seconds = max(0.0, (now - quoted_at).total_seconds())
+    if reference is None or reference <= 0.0:
+        return _refused("missing_quote")
+
+    # SPEC-W2-05: EVERY stated-age alias is evidence. A ``0.0`` age next to a
+    # stated ``age_seconds=7200`` is a contradiction, and the worst leg must
+    # govern -- reading only the first alias laundered an hour-old book.
+    stated_ages = _stated_quote_ages(source)
+    if stated_ages is None:
+        # Stated but non-finite: unprovable age -> fail closed (I3).
+        return _refused("stale_quote")
+    timestamp_names = ("quote_timestamp", "quote_as_of", "quote_ts")
+    if explicit:
+        timestamp_names += _GENERIC_QUOTE_TIMESTAMP_NAMES
+
+    # SPEC-W2-04 I3: ALL timestamp aliases on the quote source are evidence, not
+    # just the first one. A fresh ``quote_timestamp`` next to an ancient
+    # ``timestamp`` is a CONTRADICTION, and the ancient stamp must win -- reading
+    # only the first alias let the older stamp go unchecked.
+    ages: list[float] = list(stated_ages)
+    age_seconds: float | None = None
+    for name in timestamp_names:
+        raw_timestamp = _evidence_read(source, (name,))
+        if raw_timestamp is None:
+            continue
+        quoted_at = _macro_timestamp(raw_timestamp)
+        if quoted_at is None:
+            # A present-but-unparseable/naive stamp is unprovable evidence. It
+            # fails closed even when the caller also states
+            # ``quote_age_seconds=0.0`` -- a malformed stamp must never be
+            # laundered into the freshest possible book.
+            return _refused("stale_quote")
+        # Unclamped: a future-dated quote stamp must fail closed as
+        # ``stale_quote`` (I3), never look 0s old.
+        ages.append(_timestamp_age_seconds(now, quoted_at))
+    if ages:
+        # A future-dated (negative) leg vetoes the whole source; otherwise the
+        # stalest leg governs.
+        age_seconds = min(ages) if any(leg < 0.0 for leg in ages) else max(ages)
 
     expected = _num(expected_edge_bps)
     if expected is None:
@@ -597,24 +1663,13 @@ def _overlay_edge_breakdown(
         if expected_return is not None:
             expected = expected_return * 10_000.0
 
-    claimed_net = _num(_evidence_read_any(edge_sources, ("net_edge_bps",)))
-    if claimed_net is not None and claimed_net <= 0.0:
-        return None, "net_edge_failed"
-    if expected is None and claimed_net is not None:
-        # A net-bps claim still needs the real cost to become an expected edge.
-        if bid is None or ask is None:
-            return None, "missing_quote"
-        mid = (bid + ask) / 2.0
-        modelled_spread = (ask - bid) / mid * 10_000.0 if mid > 0.0 else float("nan")
-        try:
-            modelled_cost = SymbolCostModel().all_in_round_trip_bps(
-                spread_bps=modelled_spread, atr_bps=atr_bps, symbol=symbol
-            )
-        except ValueError:
-            return None, "net_edge_missing"
-        expected = claimed_net + modelled_cost
     if expected is None or not math.isfinite(expected):
-        return None, "net_edge_missing"
+        # A bare ``net_edge_bps`` claim is NOT an expected return: converting it
+        # back with the modelled cost would assume the very cost the hurdle is
+        # supposed to measure. The caller must state the expectation it is
+        # claiming (fail closed, named reason).
+        expected = None
+        return _refused("net_edge_missing")
 
     breakdown = evaluate_net_edge(
         expected_return=expected / 10_000.0,
@@ -646,6 +1701,45 @@ def _overlay_edge_breakdown(
     return breakdown, "net_edge_failed"
 
 
+def _refused_overlay_decision(
+    *,
+    symbol: str,
+    reason: str,
+    hedge: str | None = None,
+    hedge_price: float | None = None,
+    expected_edge_bps: float | None = None,
+    all_in_cost_bps: float | None = None,
+    net_edge_bps: float | None = None,
+    breakdown: EdgeBreakdown | None = None,
+) -> HedgeOverlayDecision:
+    """A REFUSED overlay decision that ALWAYS carries an ``EdgeBreakdown`` (I5).
+
+    Every macro-overlay refusal -- disabled overlay, missing/unconfirmed/stale
+    macro state, no hedge candidate, closed hedge market, no hedge price -- is
+    still an entry DECISION, so it must be reconstructible from the audit trail
+    exactly like a hurdle rejection (SPEC-W2-04 I5 / Sub-task 0A-9 F1). The
+    refused verdict is built from whatever market evidence exists (often none),
+    with ``reason`` appended, and is logged by the caller that owns the
+    decision's logging point (``_apply_macro_hedge_overlay``).
+    """
+    if breakdown is None:
+        breakdown = _build_refused_entry_breakdown(
+            symbol=hedge or symbol,
+            price=hedge_price if hedge_price is not None else 0.0,
+            reason=reason,
+        )
+    return HedgeOverlayDecision(
+        False,
+        reason,
+        hedge=hedge,
+        hedge_price=hedge_price,
+        expected_edge_bps=expected_edge_bps,
+        all_in_cost_bps=all_in_cost_bps,
+        net_edge_bps=net_edge_bps,
+        breakdown=breakdown,
+    )
+
+
 def macro_overlay_preconditions(
     *,
     macro_state: object = None,
@@ -663,24 +1757,25 @@ def macro_overlay_preconditions(
     fetched and no candidate is ranked here.
 
     The net-edge hurdle is the real SPEC-W2-04 one (see
-    :func:`_overlay_edge_breakdown`); a caller-supplied ``expected_edge_bps`` or
-    ``net_edge_bps`` alone is NOT sufficient evidence without a fresh quote.
+    :func:`_overlay_edge_breakdown`); a caller-supplied ``expected_edge_bps`` is
+    NOT sufficient evidence without a fresh quote, and a bare ``net_edge_bps``
+    claim is never converted into one.
     """
     if not bool(getattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", False)):
-        return HedgeOverlayDecision(False, "overlay_disabled")
+        return _refused_overlay_decision(symbol=symbol, reason="overlay_disabled")
 
     state = _resolve_macro_state(macro_state, pass_ctx)
     if state is None:
-        return HedgeOverlayDecision(False, "macro_state_missing")
+        return _refused_overlay_decision(symbol=symbol, reason="macro_state_missing")
     if not macro_state_is_confirmed_risk_off(state):
-        return HedgeOverlayDecision(False, "macro_not_risk_off")
+        return _refused_overlay_decision(symbol=symbol, reason="macro_not_risk_off")
 
     now_utc = datetime.now(timezone.utc) if now is None else _macro_timestamp(now)
     if now_utc is None:
-        return HedgeOverlayDecision(False, "invalid_timestamp")
+        return _refused_overlay_decision(symbol=symbol, reason="invalid_timestamp")
     stale_reason = _macro_freshness_reason(state, now_utc)
     if stale_reason is not None:
-        return HedgeOverlayDecision(False, stale_reason)
+        return _refused_overlay_decision(symbol=symbol, reason=stale_reason)
 
     breakdown, edge_reason = _overlay_edge_breakdown(
         macro_state=state,
@@ -691,14 +1786,18 @@ def macro_overlay_preconditions(
         now=now_utc,
     )
     if edge_reason is not None:
-        return HedgeOverlayDecision(
-            False,
-            edge_reason,
+        # ``breakdown`` is always present now (a refusal builds one), and the
+        # explicit argument keeps the refused verdict attached even if a future
+        # refactor ever returned ``None`` again.
+        return _refused_overlay_decision(
+            symbol=symbol,
+            reason=edge_reason,
             expected_edge_bps=(
                 None if breakdown is None else breakdown.expected_return_bps
             ),
             all_in_cost_bps=(None if breakdown is None else breakdown.all_in_cost_bps),
             net_edge_bps=(None if breakdown is None else breakdown.net_edge_bps),
+            breakdown=breakdown,
         )
     assert breakdown is not None  # narrow for type checkers
     return HedgeOverlayDecision(
@@ -721,6 +1820,7 @@ def evaluate_macro_hedge_overlay(
     bar_fetcher=None,
     exclude: set[str] | None = None,
     hedge_market_open: bool = True,
+    broker: object = None,
 ) -> HedgeOverlayDecision:
     """Pure guard for inverse-ETF exposure (SPEC-W2-01 I3/I4).
 
@@ -729,6 +1829,11 @@ def evaluate_macro_hedge_overlay(
     net edge survives the real all-in round-trip cost, ``select_hedge_asset``
     finds a candidate that clears ``config.HEDGE_MAX_CORR``, and that candidate
     has usable price data (and, for an equity ETF hedge, its market is open).
+
+    The net-edge hurdle is re-evaluated for the HEDGE symbol against the hedge's
+    OWN fresh quote (never the target's book), and the resulting
+    ``EdgeBreakdown`` shapes the LIMIT price the hedge is submitted at
+    (SPEC-W2-04 I1/I2).
     """
     preconditions = macro_overlay_preconditions(
         macro_state=macro_state,
@@ -743,6 +1848,9 @@ def evaluate_macro_hedge_overlay(
     expected = preconditions.expected_edge_bps
     all_in = preconditions.all_in_cost_bps
     net = preconditions.net_edge_bps
+    # The overlay's own state resolution (explicit arg, else ``pass_ctx``) is the
+    # evidence base for the hedge-symbol hurdle below.
+    state = _resolve_macro_state(macro_state, pass_ctx)
 
     if bar_fetcher is None:
         bar_fetcher = pass_ctx.get_bars if pass_ctx is not None else fetch_bars
@@ -750,30 +1858,58 @@ def evaluate_macro_hedge_overlay(
     # correlation bound is enforced by the ONE place that does the math.
     hedge = select_hedge_asset(symbol, bar_fetcher=bar_fetcher, exclude=exclude)
     if hedge is None:
-        return HedgeOverlayDecision(
-            False, "no_hedge", expected_edge_bps=expected,
+        return _refused_overlay_decision(
+            symbol=symbol, reason="no_hedge",
+            expected_edge_bps=expected,
             all_in_cost_bps=all_in, net_edge_bps=net,
         )
 
     # An equity-ETF hedge cannot fill while the equity market is closed (queued
     # fills execute at stale reference prices): defer, never queue blind.
     if not is_crypto_asset(hedge) and hedge_market_open is not True:
-        return HedgeOverlayDecision(
-            False, "hedge_market_closed", hedge=hedge,
+        return _refused_overlay_decision(
+            symbol=symbol, reason="hedge_market_closed", hedge=hedge,
             expected_edge_bps=expected, all_in_cost_bps=all_in, net_edge_bps=net,
         )
 
     hedge_bars = bar_fetcher(hedge, lookback_days=config.HEDGE_CORR_LOOKBACK_DAYS)
     if hedge_bars is None or getattr(hedge_bars, "empty", True):
-        return HedgeOverlayDecision(
-            False, "no_hedge_price", hedge=hedge,
+        return _refused_overlay_decision(
+            symbol=symbol, reason="no_hedge_price", hedge=hedge,
             expected_edge_bps=expected, all_in_cost_bps=all_in, net_edge_bps=net,
         )
     hedge_price = float(hedge_bars["close"].iloc[-1])
     if not math.isfinite(hedge_price) or hedge_price <= 0:
-        return HedgeOverlayDecision(
-            False, "no_hedge_price", hedge=hedge,
+        return _refused_overlay_decision(
+            symbol=symbol, reason="no_hedge_price", hedge=hedge,
             expected_edge_bps=expected, all_in_cost_bps=all_in, net_edge_bps=net,
+        )
+
+    # I1/I2/I5: the hedge is an ENTRY and must clear the same all-in hurdle with
+    # its own fresh quote. A hedge whose book is missing/stale -- or whose scale
+    # cannot be the hedge's ($100 target book vs a $50 ETF) -- fails closed.
+    hedge_breakdown, block_reason, _hedge_quote = _evaluate_entry_edge(
+        hedge,
+        hedge_price,
+        broker=broker,
+        pass_ctx=pass_ctx,
+        macro_state=state,  # the RESOLVED state (may have come from pass_ctx)
+        quote=quote,
+        bars=hedge_bars,
+        expected_edge_bps=expected_edge_bps,
+        now=now,
+    )
+    if block_reason is not None:
+        return HedgeOverlayDecision(
+            False,
+            block_reason,
+            hedge=hedge,
+            hedge_price=hedge_price,
+            expected_edge_bps=hedge_breakdown.expected_return_bps,
+            all_in_cost_bps=hedge_breakdown.all_in_cost_bps,
+            net_edge_bps=hedge_breakdown.net_edge_bps,
+            breakdown=hedge_breakdown,
+            limit_price=hedge_breakdown.limit_price_buy,
         )
 
     return HedgeOverlayDecision(
@@ -781,9 +1917,11 @@ def evaluate_macro_hedge_overlay(
         "ok",
         hedge=hedge,
         hedge_price=hedge_price,
-        expected_edge_bps=expected,
-        all_in_cost_bps=all_in,
-        net_edge_bps=net,
+        expected_edge_bps=hedge_breakdown.expected_return_bps,
+        all_in_cost_bps=hedge_breakdown.all_in_cost_bps,
+        net_edge_bps=hedge_breakdown.net_edge_bps,
+        breakdown=hedge_breakdown,
+        limit_price=hedge_breakdown.limit_price_buy,
     )
 
 
@@ -821,8 +1959,25 @@ def _apply_macro_hedge_overlay(
         hedge_market_open=(
             pass_ctx is None or getattr(pass_ctx, "market_open", None) is True
         ),
+        broker=broker,
     )
     if not decision.allowed:
+        # SPEC-W2-04 I5 / Sub-task 0A-9 F1: a REFUSED overlay is still an entry
+        # DECISION, so it publishes the same ``[edge]`` payload every other
+        # entry refusal does. Without it a missing-quote (or disabled / not
+        # risk-off) refusal left no reconstructible edge verdict at all.
+        if decision.breakdown is None:  # pragma: no cover -- defensive
+            decision.breakdown = _build_refused_entry_breakdown(
+                symbol=decision.hedge or symbol,
+                price=(
+                    decision.hedge_price if decision.hedge_price is not None else 0.0
+                ),
+                reason=decision.reason,
+            )
+        print(
+            f"[edge] {decision.hedge or symbol}: "
+            f"{json.dumps(decision.breakdown.to_dict(), sort_keys=True)}"
+        )
         return decision
 
     print(
@@ -830,19 +1985,45 @@ def _apply_macro_hedge_overlay(
         f"{decision.hedge_price:.2f} "
         f"(expected={_fmt_bps(decision.expected_edge_bps)}bps "
         f"cost={_fmt_bps(decision.all_in_cost_bps)}bps "
-        f"net={_fmt_bps(decision.net_edge_bps)}bps)."
+        f"net={_fmt_bps(decision.net_edge_bps)}bps "
+        f"limit={decision.limit_price})."
     )
+    # The overlay's verdict does NOT authorize the order on its own: the buy
+    # path re-runs the SAME hurdle (SPEC-W2-04 I1), so it is handed the EVIDENCE
+    # the overlay evaluated (the resolved macro state + quote + declared edge),
+    # never the verdict alone. ``decision.breakdown`` travels along as audit
+    # context only.
+    resolved_state = _resolve_macro_state(macro_state, pass_ctx)
     if pass_ctx is not None:
         telem = pass_ctx.telemetry
         submitted_before = telem.submitted
-        _hardened_buy(broker, decision.hedge, decision.hedge_price, pass_ctx)
+        _hardened_buy(
+            broker,
+            decision.hedge,
+            decision.hedge_price,
+            pass_ctx,
+            macro_state=resolved_state,
+            quote=quote,
+            expected_edge_bps=expected_edge_bps,
+            now=now,
+            breakdown=decision.breakdown,
+        )
         decision.submitted = telem.submitted > submitted_before
         if decision.submitted and record_pair:
             # Successful overlay: record provenance so the unwind/rotation
             # lifecycle still applies to this hedge.
             _record_pivot_pair(decision.hedge, symbol)
     else:
-        decision.submitted = _execute_buy(broker, decision.hedge, decision.hedge_price)
+        decision.submitted = _execute_buy(
+            broker,
+            decision.hedge,
+            decision.hedge_price,
+            macro_state=resolved_state,
+            quote=quote,
+            expected_edge_bps=expected_edge_bps,
+            now=now,
+            breakdown=decision.breakdown,
+        )
     return decision
 
 
@@ -897,17 +2078,45 @@ def process_symbol(
         # trapped (de-risking is always free).
         if is_crypto_asset(symbol) and not crypto_spot_execution_enabled():
             _legacy_skip(symbol, "crypto_spot_disabled")
+            # SPEC-W2-04 I5: an entry refused BEFORE the hurdle is still an entry
+            # decision -- publish its reconstructible verdict.
+            _log_refused_entry_breakdown(
+                symbol,
+                price,
+                "crypto_spot_disabled",
+                broker=broker,
+                model=model,
+                features=latest,
+                bars=bars,
+                macro_state=macro_state,
+            )
             return
 
         if is_trade_allowed(sentiment_report, symbol):
-            # Strong sentiment -> buy the target directly.
-            _execute_buy(broker, symbol, price)
+            # Strong sentiment -> buy the target directly (through the SAME
+            # net-edge hurdle + LIMIT submission as every other entry).
+            _execute_buy(
+                broker, symbol, price,
+                model=model, features=latest, bars=bars,
+                macro_state=macro_state,
+            )
         else:
             # SPEC-W2-01: weak/missing sentiment is a VETO, not a pivot.
             # The ONLY escape is the explicitly enabled macro-breakdown overlay,
             # and its preconditions are checked BEFORE any hedge is selected.
             gate = macro_overlay_preconditions(macro_state=macro_state)
             if not gate.allowed:
+                # I5: a veto is a decision -- record it, never a bare skip line.
+                _log_refused_entry_breakdown(
+                    symbol,
+                    price,
+                    "declined_weak_sentiment",
+                    broker=broker,
+                    model=model,
+                    features=latest,
+                    bars=bars,
+                    macro_state=macro_state,
+                )
                 print(
                     f"[loop] {symbol}: declined_weak_sentiment "
                     f"(macro_overlay={gate.reason}); no order."
@@ -928,6 +2137,9 @@ def process_symbol(
         if held_qty <= 0:
             print(f"[loop] {symbol}: flat, nothing to sell.")
             return
+        # SPEC-W2-04 I5: the exit is logged as an edge decision. It is never
+        # gated by the hurdle -- the sell below proceeds unconditionally.
+        _log_reduction_breakdown(symbol, price)
         # Exit the full existing position (never short beyond what we hold).
         if broker.submit_market_order(symbol, held_qty, "sell"):
             _record_order_ack(broker, symbol, "sell", price, held_qty)
@@ -1167,6 +2379,38 @@ def _open_buy_reserve(open_orders) -> float | None:
     return reserve
 
 
+def _order_attr(order: object, name: str):
+    """One open-order field, from a dict payload OR an attribute object."""
+    if isinstance(order, dict):
+        return order.get(name)
+    return getattr(order, name, None)
+
+
+def _open_buy_order_ids(open_orders) -> set[str]:
+    """Ids of the open BUY orders ``_open_buy_reserve`` already counts.
+
+    The treasury sweep reads ``broker.list_open_orders()`` itself, so the SAME
+    clip this pass's snapshot already reserved shows up a second time there.
+    Handing the sweep these ids lets it deduplicate: the clip is reserved once
+    ($400, not $800), whichever source reports it.
+
+    A missing/unreadable id simply contributes nothing, which OVER-reserves
+    (under-buys) rather than spending cash an open buy has already committed.
+    """
+    ids: set[str] = set()
+    for order in open_orders or []:
+        if "buy" not in str(_order_attr(order, "side") or "").lower():
+            continue
+        for name in ("id", "order_id", "client_order_id"):
+            value = _order_attr(order, name)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                ids.add(text)
+    return ids
+
+
 class _ProjectedLedger:
     """
     Deterministic projected-risk ledger built from a single-pass broker snapshot.
@@ -1295,6 +2539,10 @@ class _PassTelemetry:
         # sweep reserves it as ``open_order_notional`` so it can never spend
         # cash an entry still needs (SPEC-W2-05).
         self.submitted_buy_notional = 0.0
+        # Broker/client order ids of the BUYs accepted in THIS pass. The sweep
+        # deduplicates its own venue read against them so an entry that also
+        # shows up as an open order is reserved once, not twice (SPEC-W2-05).
+        self.submitted_buy_order_ids: set[str] = set()
         self.skipped: dict[str, int] = {}
 
     def skip(self, reason: str) -> None:
@@ -1334,6 +2582,17 @@ class _Pass:
         self.telemetry = _PassTelemetry()
         self._bar_cache: dict[str, object] = {}
         self._pending_sell_qty: dict[str, float] = {}
+        # SPEC-W2-04 I1/I2: the model and any pass-scoped entry evidence travel
+        # with the pass, so EVERY exposure-increasing path (hardened buy, Gardener
+        # top-up, macro overlay) resolves the same expected return / horizon and
+        # the same symbol-specific quote evidence instead of guessing.
+        self.model: object = None
+        self.expected_return: float | None = None
+        self.horizon_days: int | None = None
+        self.atr_bps: float | None = None
+        self.quote: object = None
+        #: Per-symbol fresh quotes (``{"AAPL": {"bid": .., "ask": ..}}``).
+        self.quotes: dict[str, object] = {}
 
     def mark_degraded(self, reason: str | None) -> None:
         """Attach a degraded reason mid-pass: deny every increasing order.
@@ -1434,16 +2693,63 @@ def build_processing_universe(active_targets, snapshot, fifo_inv) -> list[str]:
     return processing
 
 
-def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None) -> None:
-    """Guarded buy honoring the trusted snapshot and projected risk gate."""
+def _hardened_buy(
+    broker,
+    ticker,
+    price,
+    pass_ctx,
+    prob_up: float | None = None,
+    *,
+    model: object = None,
+    features: object = None,
+    bars: object = None,
+    quote: object = None,
+    macro_state: object = None,
+    expected_return: float | None = None,
+    expected_edge_bps: float | None = None,
+    horizon_days: int | None = None,
+    atr_bps: float | None = None,
+    breakdown: EdgeBreakdown | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Guarded buy honoring the trusted snapshot, risk gate and net-edge hurdle.
+
+    SPEC-W2-04 I1/I2: the entry is refused unless ``evaluate_net_edge`` allows it
+    against a FRESH quote, and it is submitted as a LIMIT order at
+    ``breakdown.limit_price_buy`` -- never as a market order. A caller-supplied
+    ``breakdown`` is ADVISORY only (see ``_execute_buy``): the hurdle always runs
+    live, so the SAME evidence (``quote``/``macro_state``/expected return...)
+    must be handed in alongside it rather than the verdict alone.
+    """
     snap = pass_ctx.snapshot
     telem = pass_ctx.telemetry
+
+    def refuse(reason: str, bar_evidence: object = None) -> None:
+        """Record an early entry refusal AND publish its EdgeBreakdown (I5)."""
+        telem.skip(reason)
+        _log_refused_entry_breakdown(
+            ticker,
+            price,
+            reason,
+            broker=broker,
+            pass_ctx=pass_ctx,
+            macro_state=macro_state,
+            quote=quote,
+            model=model if model is not None else getattr(pass_ctx, "model", None),
+            features=features,
+            bars=bar_evidence if bar_evidence is not None else bars,
+            expected_return=expected_return,
+            expected_edge_bps=expected_edge_bps,
+            horizon_days=horizon_days,
+            atr_bps=atr_bps,
+            now=now,
+        )
 
     # SPEC-W2-02 / FBOT-03b: single choke point for every hardened ENTRY.
     # Refusing crypto here also covers the macro-overlay hedge and the Gardener
     # top-up (which submits its own order) even if a caller forgot its own gate.
     if is_crypto_asset(ticker) and not crypto_spot_execution_enabled():
-        telem.skip("crypto_spot_disabled")
+        refuse("crypto_spot_disabled")
         print(
             f"[loop] {ticker}: crypto spot execution disabled (FBOT-03b); "
             "entry refused."
@@ -1451,26 +2757,26 @@ def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None)
         return
 
     if not (snap.positions_ok and snap.open_orders_ok):
-        telem.skip("broker_truth_unknown")
+        refuse("broker_truth_unknown")
         print(f"[loop] {ticker}: broker position/order truth unknown, blocking buy.")
         return
     if not snap.equity_ok:
-        telem.skip("unknown_equity_blocks_buy")
+        refuse("unknown_equity_blocks_buy")
         print(f"[loop] {ticker}: equity unknown, blocking exposure increase.")
         return
     if pass_ctx.degraded:
-        telem.skip("degraded_breaker_pass")
+        refuse("degraded_breaker_pass")
         print(
             f"[loop] {ticker}: degraded pass ({pass_ctx.degraded}), blocking "
             f"exposure increase."
         )
         return
     if price is None or price <= 0:
-        telem.skip("invalid_price")
+        refuse("invalid_price")
         print(f"[loop] {ticker}: invalid price, skip buy.")
         return
     if pass_ctx.ledger.is_long(ticker):
-        telem.skip("already_long")
+        refuse("already_long")
         print(f"[loop] {ticker}: already long, holding.")
         return
 
@@ -1492,19 +2798,69 @@ def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None)
 
     # Fractionability pre-check: some inverse ETFs reject fractional quantities
     # outright (Alpaca 40310000). Size in WHOLE shares for those, and skip when
-    # even one share exceeds the sized budget. Unknown -> legacy fractional sizing.
+    # even one share exceeds the sized budget. A broker with NO callable lookup
+    # keeps legacy fractional sizing; a lookup that RAISES or returns None is an
+    # unknown asset, which sizes in whole shares -- a fractional order the venue
+    # may reject is not a smaller entry.
     frac_fn = getattr(broker, "is_fractionable", None)
-    fractionable = None
+    fractionable: bool | None = None
     if callable(frac_fn):
         try:
             fractionable = frac_fn(ticker)
-        except Exception:  # noqa: BLE001 -- unknown stays unknown
-            fractionable = None
+        except Exception:  # noqa: BLE001 -- a failed asset lookup is not "fractional"
+            fractionable = False
+        if fractionable is None:
+            fractionable = False
+        else:
+            fractionable = bool(fractionable)
 
+    # SPEC-W2-04: the ONE net-edge hurdle (``_evaluate_entry_edge`` ->
+    # ``src.edge.evaluate_net_edge``), evaluated LIVE on every buy. A
+    # caller-supplied verdict (the macro overlay evaluated the same hedge
+    # evidence moments earlier) is advisory only -- reusing it could authorize
+    # an order whose current quote/return was never checked (SPEC-W2-04 I1).
+    #
+    # It runs BEFORE sizing because the quantity must be clamped against the
+    # limit price the hurdle approved (SPEC-W2-04 I2), not the reference price.
+    if breakdown is not None:
+        print(
+            f"[loop] {ticker}: supplied edge breakdown ("
+            f"symbol={getattr(breakdown, 'symbol', '')!r} "
+            f"allowed={getattr(breakdown, 'allowed', None)!r}) is advisory "
+            f"only; re-evaluating the live hurdle for {ticker} "
+            "(SPEC-W2-04 I1)."
+        )
+    breakdown, block_reason, _snapshot = _evaluate_entry_edge(
+        ticker,
+        float(price),
+        broker=broker,
+        pass_ctx=pass_ctx,
+        macro_state=macro_state,
+        quote=quote,
+        model=model if model is not None else getattr(pass_ctx, "model", None),
+        features=features,
+        bars=bars_for_size,
+        expected_return=expected_return,
+        expected_edge_bps=expected_edge_bps,
+        horizon_days=horizon_days,
+        atr_bps=atr_bps,
+        now=now,
+    )
+    if block_reason is not None:
+        telem.skip(block_reason)
+        print(
+            f"[loop] {ticker}: entry rejected by the net-edge hurdle "
+            f"({block_reason}); no order."
+        )
+        return
+
+    # SPEC-W2-04 I2: size against the WORST price the approved limit may pay,
+    # so ``qty * limit_price`` never exceeds the sized budget / hard cap.
+    sizing_price = _entry_sizing_price(price, breakdown)
     if fractionable is False:
-        qty = float(int(sized_cap // price)) if price > 0 else 0.0
+        qty = _whole_share_qty(sized_cap, sizing_price)
         if qty < 1:
-            telem.skip("non_fractionable_too_expensive")
+            refuse("non_fractionable_too_expensive", bars_for_size)
             print(
                 f"[loop] {ticker}: non-fractionable and 1 share "
                 f"({price:.2f}) exceeds sized budget ({sized_cap:.2f}); skipping buy."
@@ -1512,36 +2868,104 @@ def _hardened_buy(broker, ticker, price, pass_ctx, prob_up: float | None = None)
             return
         print(f"[loop] {ticker}: non-fractionable -> whole-share sizing ({qty:.0f} sh).")
     else:
-        qty = clamp_position_size(sized_cap, price, max_notional=cap)
+        qty = clamp_position_size(sized_cap, sizing_price, max_notional=cap)
 
-    order_notional = qty * price
+    # SPEC-W2-04 I6: a reported bar volume is a HARD liquidity ceiling -- never
+    # ask for more than MAX_PARTICIPATION_PCT of what actually traded.
+    qty = _cap_qty_by_participation(qty, bars_for_size, fractionable=fractionable)
+    if qty <= 0.0:
+        refuse("participation_cap_zero", bars_for_size)
+        print(
+            f"[loop] {ticker}: participation cap leaves no quantity at "
+            f"{price:.2f}; skipping buy."
+        )
+        return
+
+    # SPEC-W2-04 I2: the cash commitment is the WORST price this limit may pay.
+    # Reserving ``qty * price`` let a marketable limit above the reference price
+    # commit less than the order could actually spend.
+    order_notional = qty * sizing_price
     ok, reason = pass_ctx.ledger.check_buy(ticker, order_notional, price)
     if not ok:
-        telem.skip(reason)
+        refuse(reason, bars_for_size)
         print(f"[loop] {ticker}: pre-trade risk gate rejected buy ({reason}).")
         return
 
-    if broker.submit_market_order(ticker, qty, "buy"):
-        pass_ctx.ledger.reserve_buy(ticker, order_notional)
-        _record_order_ack(broker, ticker, "buy", price, qty)
-        telem.submitted += 1
-        # SPEC-W2-05: remember this pass's cash commitment for the sweep reserve.
-        telem.submitted_buy_notional += order_notional
-        # Sizing notebook: decomposition of this order (stats engine).
-        _log_sizing({
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "symbol": str(ticker).upper(), "mode": "new_buy",
-            "cap": sized["cap"], "prob": prob_up,
-            "conviction_mult": sized["conviction_mult"],
-            "sentiment_mult": sized["sentiment_mult"], "vol": sized["vol"],
-            "invvol_mult": sized["invvol_mult"],
-            "sized_notional": sized["notional"],
-            "current_notional": 0.0,
-            "taken_notional": round(order_notional, 2),
-        })
-        # Ever-target registry: strategist review stays authorized for this
-        # symbol even after weekly pool churn drops it from active targets.
-        _record_target_origin(ticker)
+    equity_now = _num(getattr(pass_ctx.ledger, "equity", None))
+    weight_after = (
+        order_notional / equity_now
+        if equity_now is not None and equity_now > 0.0
+        else 0.0
+    )
+    accepted = _submit_entry_limit(
+        broker,
+        ticker,
+        qty,
+        breakdown,
+        reference_price=float(price),
+        reason="edge_entry",
+        target_weight_after=weight_after,
+    )
+    # SPEC-W2-05 I1: a timed-out submission may still be LIVE at the venue. It
+    # returns ``False`` exactly like a clean refusal, so the ambiguity verdict
+    # is what keeps its cash commitment reserved for the sweep.
+    if not accepted:
+        ambiguous = _broker_reports_ambiguous(broker)
+        # SPEC-W2-05 I5: publish the refused verdict, so the LAST ``[edge]``
+        # record of a failed submission says ``allowed=False`` and names the
+        # refusal (venue timeout vs. clean rejection).
+        _log_refused_entry_breakdown(
+            ticker,
+            price,
+            (
+                "broker_submission_ambiguous"
+                if ambiguous
+                else "broker_submission_rejected"
+            ),
+            broker=broker,
+            pass_ctx=pass_ctx,
+            macro_state=macro_state,
+            quote=quote,
+            model=model if model is not None else getattr(pass_ctx, "model", None),
+            features=features,
+            bars=bars_for_size,
+            expected_return=expected_return,
+            expected_edge_bps=expected_edge_bps,
+            horizon_days=horizon_days,
+            atr_bps=atr_bps,
+            now=now,
+        )
+        if not ambiguous:
+            telem.skip("entry_order_rejected")
+            return
+        print(
+            f"[loop] {ticker}: submission ambiguous (venue timeout); reserving "
+            f"${order_notional:.2f} until the venue proves the order is gone."
+        )
+        _reserve_ambiguous_buy(broker, ticker, order_notional, pass_ctx, telem)
+        return
+
+    pass_ctx.ledger.reserve_buy(ticker, order_notional)
+    _record_order_ack(broker, ticker, "buy", price, qty)
+    telem.submitted += 1
+    # SPEC-W2-05: remember this pass's cash commitment for the sweep reserve.
+    telem.submitted_buy_notional += order_notional
+    _record_submitted_buy_order_ids(broker, telem)
+    # Sizing notebook: decomposition of this order (stats engine).
+    _log_sizing({
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "symbol": str(ticker).upper(), "mode": "new_buy",
+        "cap": sized["cap"], "prob": prob_up,
+        "conviction_mult": sized["conviction_mult"],
+        "sentiment_mult": sized["sentiment_mult"], "vol": sized["vol"],
+        "invvol_mult": sized["invvol_mult"],
+        "sized_notional": sized["notional"],
+        "current_notional": 0.0,
+        "taken_notional": round(order_notional, 2),
+    })
+    # Ever-target registry: strategist review stays authorized for this
+    # symbol even after weekly pool churn drops it from active targets.
+    _record_target_origin(ticker)
 
 
 def _unexpressible_hedges(broker, pass_ctx) -> set[str]:
@@ -1613,6 +3037,8 @@ def _hardened_sell(broker, symbol, price, pass_ctx) -> None:
         telem.skip("reduction_already_reserved")
         print(f"[loop] {symbol}: held quantity already fully reserved for exit.")
         return
+    # SPEC-W2-04 I5: record the exit as an edge decision (never gated).
+    _log_reduction_breakdown(symbol, price)
     if broker.submit_market_order(symbol, sell_qty, "sell"):
         pass_ctx.reserve_sell(symbol, sell_qty)
         _record_order_ack(broker, symbol, "sell", price, sell_qty)
@@ -2263,59 +3689,179 @@ def _resize_mark(key: str, state: dict, now: datetime) -> None:
 def _resize_buy(
     broker, symbol: str, price: float, pass_ctx, notional: float, *, mode: str,
     is_fractionable: bool | None, state: dict, now: datetime,
+    model: object = None, features: object = None, bars: object = None,
+    quote: object = None, macro_state: object = None,
+    expected_return: float | None = None,
+    expected_edge_bps: float | None = None,
+    horizon_days: int | None = None, atr_bps: float | None = None,
 ) -> bool:
-    """Gardener top-up: gate-checked buy of `notional` more of a held symbol."""
+    """Gardener top-up: gate-checked, hurdle-checked LIMIT buy of a held symbol.
+
+    A top-up is an exposure INCREASE, so it pays the same full entry contract as
+    a fresh buy (SPEC-W2-04 I1/I2): the net-edge hurdle against a fresh quote,
+    then a LIMIT order at ``breakdown.limit_price_buy``.
+    """
     telem = pass_ctx.telemetry
+
+    def refuse(reason: str) -> bool:
+        """Record an early top-up refusal AND publish its EdgeBreakdown (I5)."""
+        telem.skip(reason)
+        _log_refused_entry_breakdown(
+            symbol,
+            price,
+            reason,
+            broker=broker,
+            pass_ctx=pass_ctx,
+            macro_state=macro_state,
+            quote=quote,
+            model=model if model is not None else getattr(pass_ctx, "model", None),
+            features=features,
+            bars=bars,
+            expected_return=expected_return,
+            expected_edge_bps=expected_edge_bps,
+            horizon_days=horizon_days,
+            atr_bps=atr_bps,
+            now=now,
+        )
+        return False
+
     # SPEC-W2-02 / FBOT-03b: a top-up is an ENTRY (exposure increase), so the
     # crypto spot posture applies exactly as it does to a fresh buy.
     if is_crypto_asset(symbol) and not crypto_spot_execution_enabled():
-        telem.skip("crypto_spot_disabled")
+        refuse("crypto_spot_disabled")
         print(
             f"[gardener] {symbol}: crypto spot execution disabled (FBOT-03b); "
             "top-up refused."
         )
         return False
     if not (pass_ctx.snapshot.positions_ok and pass_ctx.snapshot.open_orders_ok):
-        telem.skip("broker_truth_unknown")
+        refuse("broker_truth_unknown")
         return False
     if not pass_ctx.snapshot.equity_ok:
-        telem.skip("unknown_equity_blocks_buy")
+        refuse("unknown_equity_blocks_buy")
         return False
     if pass_ctx.degraded:
-        telem.skip("degraded_breaker_pass")
+        refuse("degraded_breaker_pass")
         return False
     if not (price > 0):
-        telem.skip("invalid_price")
+        refuse("invalid_price")
         return False
 
+    # SPEC-W2-04 I1/I2: the top-up clears the SAME ``evaluate_net_edge`` hurdle as
+    # a fresh entry (via ``_evaluate_entry_edge``) before any order exists. It is
+    # evaluated BEFORE sizing because the size must be clamped against the limit
+    # price the hurdle approved, not against the reference price.
+    breakdown, block_reason, _snapshot = _evaluate_entry_edge(
+        symbol,
+        float(price),
+        broker=broker,
+        pass_ctx=pass_ctx,
+        macro_state=macro_state,
+        quote=quote,
+        model=model if model is not None else getattr(pass_ctx, "model", None),
+        features=features,
+        bars=bars,
+        expected_return=expected_return,
+        expected_edge_bps=expected_edge_bps,
+        horizon_days=horizon_days,
+        atr_bps=atr_bps,
+        now=now,
+    )
+    if block_reason is not None:
+        telem.skip(block_reason)
+        print(
+            f"[gardener] {symbol}: top-up rejected by the net-edge hurdle "
+            f"({block_reason}); no order."
+        )
+        return False
+
+    # SPEC-W2-04 I2: size against the WORST price the limit may pay, so
+    # ``qty * limit_price`` never exceeds the sized budget.
+    sizing_price = _entry_sizing_price(price, breakdown)
     if is_fractionable is False:
-        qty = float(int(notional // price))
+        qty = _whole_share_qty(notional, sizing_price)
         if qty < 1:
-            telem.skip("non_fractionable_too_expensive")
+            refuse("non_fractionable_too_expensive")
             return False
     else:
-        qty = math.floor((notional / price) * 1_000_000) / 1_000_000
+        qty = math.floor((notional / sizing_price) * 1_000_000) / 1_000_000
     if qty <= 0:
-        telem.skip("zero_qty")
+        refuse("zero_qty")
         return False
 
-    add_notional = qty * price
+    # SPEC-W2-04 I6: a top-up is an entry, so the participation cap applies to
+    # it too -- a model can never demand more than the bar's traded volume.
+    qty = _cap_qty_by_participation(qty, bars, fractionable=is_fractionable)
+    if qty <= 0:
+        refuse("participation_cap_zero")
+        return False
+
+    # SPEC-W2-04 I2: the commitment is the WORST price this limit may pay.
+    # Reserving ``qty * price`` let a marketable limit above the reference price
+    # commit less cash than the top-up could actually spend.
+    add_notional = qty * sizing_price
     ok, reason = pass_ctx.ledger.check_buy(symbol, add_notional, price)
     if not ok:
-        telem.skip(reason)
+        refuse(reason)
         print(f"[gardener] {symbol}: top-up rejected by risk gate ({reason}).")
         return False
 
-    if broker.submit_market_order(symbol, qty, "buy"):
-        pass_ctx.ledger.reserve_buy(symbol, add_notional)
-        _record_order_ack(broker, symbol, "buy", price, qty)
-        telem.submitted += 1
-        # SPEC-W2-05: a Gardener top-up is a cash commitment too.
-        telem.submitted_buy_notional += add_notional
-        _resize_mark(str(symbol).upper(), state, now)
-        print(f"[gardener] {symbol}: TOP-UP {qty} @ {price:.2f} (~${add_notional:.2f}).")
+    equity_now = _num(getattr(pass_ctx.ledger, "equity", None))
+    weight_after = (
+        add_notional / equity_now if equity_now is not None and equity_now > 0.0 else 0.0
+    )
+    accepted = _submit_entry_limit(
+        broker,
+        symbol,
+        qty,
+        breakdown,
+        reference_price=float(price),
+        reason=f"gardener_{mode}",
+        target_weight_after=weight_after,
+    )
+    if not accepted:
+        ambiguous = _broker_reports_ambiguous(broker)
+        # SPEC-W2-05 I5: a top-up that never became an order is still an entry
+        # DECISION -- publish the refused verdict with its refusal reason.
+        _log_refused_entry_breakdown(
+            symbol,
+            price,
+            (
+                "broker_submission_ambiguous"
+                if ambiguous
+                else "broker_submission_rejected"
+            ),
+            broker=broker,
+            pass_ctx=pass_ctx,
+            macro_state=macro_state,
+            quote=quote,
+            model=model if model is not None else getattr(pass_ctx, "model", None),
+            features=features,
+            bars=bars,
+            expected_return=expected_return,
+            expected_edge_bps=expected_edge_bps,
+            horizon_days=horizon_days,
+            atr_bps=atr_bps,
+            now=now,
+        )
+        if not ambiguous:
+            return False
+        # SPEC-W2-05 I1: the top-up may be working without an acknowledgement.
+        print(
+            f"[gardener] {symbol}: top-up submission ambiguous; reserving "
+            f"${add_notional:.2f}."
+        )
+        _reserve_ambiguous_buy(broker, symbol, add_notional, pass_ctx, telem)
         return True
-    return False
+    pass_ctx.ledger.reserve_buy(symbol, add_notional)
+    _record_order_ack(broker, symbol, "buy", price, qty)
+    telem.submitted += 1
+    # SPEC-W2-05: a Gardener top-up is a cash commitment too.
+    telem.submitted_buy_notional += add_notional
+    _record_submitted_buy_order_ids(broker, telem)
+    _resize_mark(str(symbol).upper(), state, now)
+    print(f"[gardener] {symbol}: TOP-UP {qty} @ {price:.2f} (~${add_notional:.2f}).")
+    return True
 
 
 def _resize_sell(
@@ -2331,6 +3877,8 @@ def _resize_sell(
     sell_qty = _bounded_sell_qty(pass_ctx, symbol, sell_qty)
     if sell_qty <= 1e-4:
         return False
+    # SPEC-W2-04 I5: a trim/crumb sweep is a reduction too -- log its verdict.
+    _log_reduction_breakdown(symbol, price)
     if broker.submit_market_order(symbol, sell_qty, "sell"):
         pass_ctx.reserve_sell(symbol, sell_qty)
         _record_order_ack(broker, symbol, "sell", price, sell_qty)
@@ -2422,10 +3970,15 @@ def _gardener_resize(
         if callable(frac):
             try:
                 frac_state = frac(symbol)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 -- a failed asset lookup is UNKNOWN
                 frac_state = None
+            if frac_state is None:
+                # SPEC-W2-04: unknown asset metadata sizes in WHOLE shares; a
+                # fractional order the venue may reject is not a smaller entry.
+                frac_state = False
         if _resize_buy(broker, symbol, price, pass_ctx, delta, mode="topup",
-                       is_fractionable=frac_state, state=state, now=now):
+                       is_fractionable=frac_state, state=state, now=now,
+                       bars=bars):
             _log_sizing({
                 "ts": now.isoformat(), "symbol": key, "mode": "topup",
                 "cap": sized["cap"], "prob": round(prob_up, 3),
@@ -2534,6 +4087,10 @@ def _stale_exit_check(
 def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
     """Hardened per-symbol decision cycle for the live loop."""
     telem = pass_ctx.telemetry
+    # SPEC-W2-04 I1: the pass now KNOWS the model that produced this pass's
+    # signal, so every entry path (hardened buy, Gardener top-up, macro overlay)
+    # resolves the same expected return / horizon instead of inventing one.
+    pass_ctx.model = model
     # Canonical detector (slash OR alias spellings): a broker-held "BTCUSD"
     # must be treated as crypto for the market-hours gate and the FBOT-03b guard.
     is_crypto = is_crypto_asset(symbol)
@@ -2623,6 +4180,19 @@ def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
         if not is_target:
             # Held-but-not-target: never open/increase; only exits are permitted.
             telem.skip("non_target_no_increase")
+            # SPEC-W2-04 I5: an entry refused before the hurdle is still an
+            # entry DECISION -- publish its reconstructible verdict.
+            _log_refused_entry_breakdown(
+                symbol,
+                price,
+                "non_target_no_increase",
+                broker=broker,
+                pass_ctx=pass_ctx,
+                macro_state=getattr(pass_ctx, "macro_state", None),
+                model=model,
+                features=latest,
+                bars=bars,
+            )
             print(f"[loop] {symbol}: held non-target, buys blocked (exit-only).")
             return
 
@@ -2664,6 +4234,17 @@ def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
         # disabled (sells below stay allowed: de-risking is always free).
         if is_crypto_asset(symbol) and not crypto_spot_execution_enabled():
             telem.skip("crypto_spot_disabled")
+            _log_refused_entry_breakdown(
+                symbol,
+                price,
+                "crypto_spot_disabled",
+                broker=broker,
+                pass_ctx=pass_ctx,
+                macro_state=getattr(pass_ctx, "macro_state", None),
+                model=model,
+                features=latest,
+                bars=bars,
+            )
             print(
                 f"[loop] {symbol}: crypto spot execution disabled (FBOT-03b); "
                 "entry refused (no market-order churn)."
@@ -2676,8 +4257,23 @@ def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
             # strategist to re-examine fresh evidence (once per day).
             if not _reentry_negotiation_ok(symbol, prob_up=prob_up, pass_ctx=pass_ctx, now=pass_ctx.now):
                 telem.skip("strategist_reentry_blocked")
+                _log_refused_entry_breakdown(
+                    symbol,
+                    price,
+                    "strategist_reentry_blocked",
+                    broker=broker,
+                    pass_ctx=pass_ctx,
+                    macro_state=getattr(pass_ctx, "macro_state", None),
+                    model=model,
+                    features=latest,
+                    bars=bars,
+                )
                 return
-            _hardened_buy(broker, symbol, price, pass_ctx, prob_up=prob_up)
+            _hardened_buy(
+                broker, symbol, price, pass_ctx, prob_up=prob_up,
+                model=model, features=latest, bars=bars,
+                macro_state=getattr(pass_ctx, "macro_state", None),
+            )
         else:
             # SPEC-W2-01: weak/missing sentiment is a VETO. An inverse hedge is
             # only reachable through the explicitly enabled macro overlay, and
@@ -2688,6 +4284,17 @@ def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
             if not gate.allowed:
                 telem.skip(gate.reason)
                 telem.skip("declined_weak_sentiment")
+                _log_refused_entry_breakdown(
+                    symbol,
+                    price,
+                    "declined_weak_sentiment",
+                    broker=broker,
+                    pass_ctx=pass_ctx,
+                    macro_state=getattr(pass_ctx, "macro_state", None),
+                    model=model,
+                    features=latest,
+                    bars=bars,
+                )
                 print(
                     f"[loop] {symbol}: declined_weak_sentiment "
                     f"(macro_overlay={gate.reason}); no order."
@@ -2699,6 +4306,17 @@ def process_symbol_hardened(symbol, model, broker, pass_ctx) -> None:
             reason = decision.reason if not decision.allowed else "not_submitted"
             telem.skip(reason)
             telem.skip("declined_weak_sentiment")
+            _log_refused_entry_breakdown(
+                symbol,
+                price,
+                "declined_weak_sentiment",
+                broker=broker,
+                pass_ctx=pass_ctx,
+                macro_state=getattr(pass_ctx, "macro_state", None),
+                model=model,
+                features=latest,
+                bars=bars,
+            )
             print(
                 f"[loop] {symbol}: declined_weak_sentiment "
                 f"(macro_overlay={reason}); no order."
@@ -2717,6 +4335,12 @@ def _sweep_after_entry_pass(broker, pass_ctx) -> SweepExecution | None:
     trusted pass snapshot and every BUY this pass submitted
     (``pass_ctx.telemetry.submitted_buy_notional``). That reserve is what stops
     the treasury sweep from spending cash a risk-increasing entry still needs.
+
+    The snapshot buy order IDs plus the ids of every BUY this pass submitted
+    (``pass_ctx.telemetry.submitted_buy_order_ids``) travel with it as
+    ``reserved_buy_order_ids``: the sweep reads the venue book itself, which may
+    report the very same ``SGOV``/entry order, and an order the caller already
+    counted must not be reserved twice ($400, not $800).
 
     Fail-safe semantics:
 
@@ -2750,7 +4374,8 @@ def _sweep_after_entry_pass(broker, pass_ctx) -> SweepExecution | None:
         print("[loop] sweep skipped: equity unknown; no treasury order.")
         return None
 
-    open_reserve = _open_buy_reserve(getattr(snapshot, "open_orders", None))
+    snapshot_open_orders = getattr(snapshot, "open_orders", None)
+    open_reserve = _open_buy_reserve(snapshot_open_orders)
     if open_reserve is None:
         print(
             "[loop] sweep skipped: an open buy order has no quantifiable "
@@ -2773,6 +4398,12 @@ def _sweep_after_entry_pass(broker, pass_ctx) -> SweepExecution | None:
         equity=snapshot.equity,
         positions=getattr(snapshot, "positions", None),
         open_order_notional=reserve,
+        # ``reserve`` above already counts these orders; the sweep's own venue
+        # read must not add them a second time (I1).
+        reserved_buy_order_ids=(
+            _open_buy_order_ids(snapshot_open_orders)
+            | set(getattr(pass_ctx.telemetry, "submitted_buy_order_ids", ()))
+        ),
         market_open=pass_ctx.market_open,
     )
     pass_ctx.sweep_plan = execution.plan

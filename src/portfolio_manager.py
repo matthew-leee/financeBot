@@ -30,7 +30,31 @@ import config
 from src.fifo import FIFOInventory
 from src.trade_log import TRADE_LOG_COLUMNS
 
+#: Quantity below which a broker position is treated as FLAT for risk decisions.
+#:
+#: Kept separate from ``_DUST_THRESHOLD`` on purpose (SPEC-W2-04 I4): the dust
+#: threshold is a *reconciliation* tolerance, while flatness must not swallow the
+#: finest lot ``clamp_position_size`` can produce. A ``1e-6`` share position is a
+#: real position -- it must stay closable by a ``reduce_only`` order -- so the
+#: flat test only treats genuine floating-point residue as zero.
+_FLAT_EPS = 1e-12
+
 _DUST_THRESHOLD = 1e-6
+
+#: Sentinel for "the broker double models an ABSENT ``get_withdrawable_cash`` by
+#: raising ``AttributeError``" -- distinct from the broker ANSWERING ``None``
+#: (which means settled cash is unproven and must fail closed).
+_MISSING_WITHDRAWABLE = object()
+
+
+def _cash_amount(value: object) -> float | None:
+    """A broker cash figure as ``float``, else ``None`` (unknown, fail closed)."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _canonical_symbol(symbol: object) -> str:
@@ -156,8 +180,18 @@ class ReconciliationDiff:
 
 
 def _to_utc(ts: datetime | None) -> datetime:
+    """Coerce a timestamp to aware UTC (``None`` -> now, ISO string accepted).
+
+    Broker payloads (and the fills/orders CSV mirrors of them) carry timestamps
+    as ISO strings as often as datetimes, so a string is parsed instead of
+    raising ``AttributeError``; an unparseable one falls back to ``now`` exactly
+    like a missing one.
+    """
     if ts is None:
         return datetime.now(timezone.utc)
+    if isinstance(ts, str):
+        parsed = _parse_optional_ts(ts)
+        return parsed if parsed is not None else datetime.now(timezone.utc)
     if ts.tzinfo is None:
         return ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)
@@ -179,6 +213,39 @@ def _num_or_none(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _finite_positive_float(value: object) -> float | None:
+    """Positive finite float (``None``/NaN/inf/<=0/text -> None)."""
+    number = _num_or_none(value)
+    return number if number is not None and number > 0.0 else None
+
+
+def _parse_optional_ts(value: object) -> datetime | None:
+    """Parse an optional ISO string / datetime into aware UTC, or None.
+
+    A fill payload may carry its decision timestamp as an ISO string (the fills
+    log format) or as a datetime (an in-memory ``BrokerFill``). Anything that
+    cannot be proven to be a timestamp is ``None`` -- the decision clock is then
+    unknown, never guessed.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _to_utc(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            return _to_utc(
+                datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            )
+        except ValueError:
+            return None
+    return None
+
+
+def _norm_symbol(symbol: object) -> str:
+    """Key for per-symbol bookkeeping (crypto pairs canonicalized)."""
+    return _canonical_symbol(symbol)
 
 
 class PortfolioManager:
@@ -221,12 +288,40 @@ class PortfolioManager:
         # Settled-cash accounting subtracts these so two buys in one pass can
         # not both claim the same dollars. Keyed by client AND broker ids.
         self._pending_buy_notional: dict[str, dict] = {}
+        # symbol -> quantity already COMMITTED to unfilled ``reduce_only``
+        # orders (SPEC-W2-04 I1/I4). Without this, two full-size reductions
+        # against the same unchanged broker position were both accepted: the
+        # second one would oversell the position (opening a new opposite
+        # exposure) precisely when it claimed to be de-risking.
+        self._pending_reduce_qty: dict[str, float] = {}
+        # order key (broker id, else client id) -> the pending reduction order
+        # that reserved shares. A fill may only spend a reservation when it IS
+        # one of these orders: without per-order evidence an unrelated fill for
+        # the same symbol silently consumed a de-risk reservation (SPEC-W2-04
+        # I1/I4). Persisted beside ``_pending_reduce_qty`` so a restart keeps
+        # both halves of the reservation.
+        self._pending_reduce_orders: dict[str, dict] = {}
+        # symbol -> SIGNED broker qty at the last broker-truth refresh (a short
+        # is negative), so a position that has already SHRUNK releases its
+        # reservations instead of blocking a legitimate remaining reduction
+        # forever -- and so a fill's side can be told apart from the position's
+        # reducing side (SPEC-W2-04 I1/I4).
+        self._broker_position_qty_seen: dict[str, float] = {}
+        # Whether the most recent ``submit_order_intent`` is AMBIGUOUS: the
+        # broker raised (a timeout AFTER the venue may have accepted the order)
+        # or swallowed one and returned no id, so an order may be LIVE. ``None``
+        # alone cannot say that, and the treasury sweep reserves cash on the
+        # difference (SPEC-W2-05 I1/I4). Reset at the top of every submission.
+        self._last_submit_ambiguous: bool = False
         self._load_state()
 
     # -- order submission ----------------------------------------------------
 
     def submit_order_intent(self, intent: object) -> str | None:
         """Submit an order intent to the broker and log it."""
+        # Every refusal below happens before ``self._broker_submit``: nothing
+        # reached the venue, so this submission is not ambiguous.
+        self._last_submit_ambiguous = False
         quantity = float(_get(intent, "quantity", 0.0))
         if quantity <= 0:
             print("[pm] Refusing order intent with non-positive quantity.")
@@ -235,19 +330,61 @@ class PortfolioManager:
         symbol = _get(intent, "symbol")
         side = _get(intent, "side")
         reduce_only = bool(_get(intent, "reduce_only", False))
+        norm_sym = _norm_symbol(symbol)
 
         if reduce_only:
+            # Broker truth first: a position that has already shrunk releases the
+            # reservation its (now filled) reduction was holding.
+            self._sync_pending_reductions()
             broker_qty = self._broker_position_qty(symbol)
-            if abs(broker_qty) <= _DUST_THRESHOLD:
+            if abs(broker_qty) <= _FLAT_EPS:
                 print(f"[pm] reduce_only order for flat {symbol}; skipping.")
                 return None
+            # SPEC-W2-04 I2: a "reduction" must actually CLOSE the held position.
+            # Selling without a long (or buying without a short) would OPEN the
+            # opposite exposure while claiming to be reduce-only -- the exact
+            # order a risk machine waves through ungated. It must also never
+            # exceed the held quantity, or the surplus opens a new short/long.
+            closes_position = (side == "sell" and broker_qty > 0.0) or (
+                side == "buy" and broker_qty < 0.0
+            )
+            if not closes_position:
+                print(
+                    f"[pm] Refusing reduce_only {side} {symbol}: held qty="
+                    f"{broker_qty:g} is not a position this side would reduce."
+                )
+                return None
+            # SPEC-W2-04 I1: the reducible size is the held quantity MINUS what
+            # unfilled reductions already reserve. Two full-size reduce_only
+            # orders against one unchanged position would otherwise both pass --
+            # and the second would open a new opposite position.
+            already_reserved = float(self._pending_reduce_qty.get(norm_sym, 0.0))
+            remaining_reducible = max(0.0, abs(broker_qty) - already_reserved)
+            if quantity > remaining_reducible + 1e-9:
+                print(
+                    f"[pm] Refusing reduce_only {side} {quantity:g} {symbol}: "
+                    f"exceeds remaining reducible quantity "
+                    f"{remaining_reducible:g} (held {abs(broker_qty):g}, "
+                    f"already reserved by pending reductions "
+                    f"{already_reserved:g})."
+                )
+                return None
 
-        client_order_id = str(uuid.uuid4())
+        # Preserve a caller-supplied ``client_order_id`` (a sweep intent mints a
+        # deterministic one): minting a fresh UUID here would silently break the
+        # caller's idempotency/reconciliation key, so the same intent submitted
+        # twice would look like two different orders to the venue.
+        existing_cid = str(_get(intent, "client_order_id", "") or "").strip()
+        client_order_id = existing_cid if existing_cid else str(uuid.uuid4())
 
         # T+1 settled-funds gate (cash accounts): a BUY may never commit more
         # than withdrawable (settled) cash minus unfilled buy commitments.
         # Sells/reductions are always exempt -- de-risking is never blocked.
-        if side == "buy" and config.ENFORCE_SETTLED_CASH_GATE:
+        # SPEC-W2-04 I4: a ``reduce_only`` BUY that covers a short is a REDUCTION
+        # (it shrinks |exposure|), so the entry gate must never see it: with
+        # settled cash at 0.00 a forced short cover would otherwise be blocked by
+        # a gate that only ever applies to entries.
+        if side == "buy" and not reduce_only and config.ENFORCE_SETTLED_CASH_GATE:
             ok, available = self._settled_cash_allows(quantity, intent)
             if not ok:
                 avail_txt = f"{available:.2f}" if available is not None else "UNKNOWN"
@@ -283,8 +420,36 @@ class PortfolioManager:
         broker_order_id = self._broker_submit(intent, client_order_id)
         status = "submitted" if broker_order_id else "rejected"
 
-        if broker_order_id and side == "buy" and not reduce_only:
-            self._record_pending_buy(client_order_id, broker_order_id, quantity, intent)
+        # SPEC-W2-05 I1: an AMBIGUOUS submission (venue timeout, or an adapter
+        # that swallowed one and returned no id) may be LIVE, so its cash must
+        # stay committed exactly like an acknowledged buy. Recording only on a
+        # broker id released the reservation and let the treasury sweep spend
+        # the dollars a working entry still needed. A ``reduce_only`` BUY that
+        # covers a short also commits cash, so it records the same commitment
+        # BEFORE the sweep reads pending notional.
+        pending_buy_live = bool(broker_order_id) or self._last_submit_ambiguous
+        if pending_buy_live and side == "buy":
+            self._record_pending_buy(
+                client_order_id, broker_order_id or client_order_id, quantity, intent
+            )
+        if pending_buy_live and reduce_only:
+            # Reserve the size this order claims so a second reduce_only order
+            # cannot spend the same shares again (SPEC-W2-04 I1). An AMBIGUOUS
+            # reduction reserves too: the shares may already be sold, and an
+            # unacknowledged order is not a refused one.
+            self._pending_reduce_qty[norm_sym] = (
+                float(self._pending_reduce_qty.get(norm_sym, 0.0)) + abs(quantity)
+            )
+            # ... and record WHICH order holds it, so a later unrelated fill of
+            # the same symbol can never spend this reservation.
+            order_key = str(broker_order_id or client_order_id)
+            self._pending_reduce_orders[order_key] = {
+                "symbol": norm_sym,
+                "side": str(side).lower(),
+                "qty": float(quantity),
+                "client_order_id": client_order_id,
+                "broker_order_id": str(broker_order_id or ""),
+            }
 
         # Remember the decision quote for later slippage math. The DECISION
         # reference price (the mid the order was shaped around) wins over the
@@ -326,21 +491,203 @@ class PortfolioManager:
         self._save_state()
         return broker_order_id
 
+    # -- pending reduction reservations (SPEC-W2-04 I1/I4) -------------------
+
+    def _broker_position_quantities(self) -> dict[str, float] | None:
+        """Signed broker quantity per symbol, or ``None`` when unknown.
+
+        Distinct from :meth:`_broker_positions` on purpose: that helper swallows
+        a broker failure and returns an EMPTY mapping, which is indistinguishable
+        from a genuinely flat account. Reservation bookkeeping must not read a
+        failed read as "everything is closed", so it uses this strict variant.
+        """
+        fn = getattr(self.broker, "get_all_positions", None)
+        if not callable(fn):
+            return None
+        try:
+            raw_positions = list(fn())
+        except Exception as exc:  # noqa: BLE001 -- unknown truth, keep reserves
+            print(f"[pm] Failed to fetch broker positions: {exc}")
+            return None
+        quantities: dict[str, float] = {}
+        for raw in raw_positions:
+            if isinstance(raw, BrokerPosition):
+                symbol = _canonical_symbol(raw.symbol)
+                qty = float(raw.quantity)
+            else:
+                symbol = _canonical_symbol(_get(raw, "symbol"))
+                qty = float(_get(raw, "qty") or _get(raw, "quantity") or 0.0)
+            quantities[symbol] = qty
+        return quantities
+
+    def _sync_pending_reductions(self) -> None:
+        """Release reservations that broker truth shows are already consumed.
+
+        A pending ``reduce_only`` order reserves part of the held position so a
+        duplicate full-size reduction is refused (I1). Once the broker reports
+        the position SHRANK past the last snapshot, that size has left the
+        account: the reservation it was holding is released so the remaining
+        position stays closable. Reservations never grow here, and an unknown
+        broker read leaves them untouched (fail closed on the de-risk side is
+        the safe direction: it can only refuse an order, never open exposure).
+        """
+        quantities = self._broker_position_quantities()
+        if quantities is None:
+            return
+        for sym in list(self._pending_reduce_qty):
+            now_abs = abs(quantities.get(sym, 0.0))
+            signed_previous = self._broker_position_qty_seen.get(sym)
+            previous = None if signed_previous is None else abs(signed_previous)
+            if now_abs <= _FLAT_EPS:
+                # Nothing left to reduce: the reservation has done its job.
+                self._forget_pending_reduction(sym)
+                continue
+            reserved = float(self._pending_reduce_qty[sym])
+            if previous is not None and now_abs < previous - 1e-12:
+                consumed = previous - now_abs
+                reserved -= consumed
+            # Never reserve more than the position can still reduce.
+            reserved = min(reserved, now_abs)
+            if reserved <= 1e-9:
+                self._forget_pending_reduction(sym)
+            else:
+                self._pending_reduce_qty[sym] = reserved
+        # SIGNED broker quantity per symbol (a short is negative): the sign is
+        # what tells a reduction's fill apart from an entry's fill.
+        self._broker_position_qty_seen = {
+            sym: float(qty) for sym, qty in quantities.items()
+        }
+
+    def _forget_pending_reduction(self, norm_sym: str) -> None:
+        """Drop the reservation AND its per-order entries for ``norm_sym``."""
+        self._pending_reduce_qty.pop(norm_sym, None)
+        for key in [
+            key
+            for key, entry in self._pending_reduce_orders.items()
+            if _norm_symbol(entry.get("symbol")) == norm_sym
+        ]:
+            self._pending_reduce_orders.pop(key, None)
+
+    def _pending_reduction_key(self, norm_sym: str, order_id: str) -> str | None:
+        """The tracked pending-reduction entry ``order_id`` names, or None."""
+        if not order_id:
+            return None
+        for key, entry in self._pending_reduce_orders.items():
+            if _norm_symbol(entry.get("symbol")) != norm_sym:
+                continue
+            if order_id in {
+                str(key),
+                str(entry.get("client_order_id") or ""),
+                str(entry.get("broker_order_id") or ""),
+            }:
+                return str(key)
+        return None
+
+    def _has_pending_reduction_orders(self, norm_sym: str) -> bool:
+        """Is there per-order evidence for a pending reduction of ``norm_sym``?"""
+        return any(
+            _norm_symbol(entry.get("symbol")) == norm_sym
+            for entry in self._pending_reduce_orders.values()
+        )
+
+    def _consume_pending_reduction(
+        self, symbol: str, quantity: float, *, order_id: str = "", side: str = ""
+    ) -> None:
+        """Consume ``quantity`` of the reservation held for ``symbol`` (I1/I4).
+
+        A fill is the event that spends a reservation -- but only the fill of
+        the ORDER that reserved the shares. An unrelated ``buy`` on a long
+        position used to spend a pending ``sell`` reduction's reservation, which
+        released those shares for a second full-size sell (the exact oversell
+        I1/I4 forbids). A fill therefore consumes only when:
+
+        * its ``order_id`` names a tracked pending reduction for this symbol, or
+        * there is NO per-order evidence for the symbol (a legacy/restored
+          reservation) and its side is this position's REDUCING side
+          (long -> sell, short -> buy).
+
+        The broker-truth baseline is moved by the same amount so the later
+        snapshot comparison in :meth:`_sync_pending_reductions` does not charge
+        this fill twice.
+        """
+        norm_sym = _norm_symbol(symbol)
+        reserved = float(self._pending_reduce_qty.get(norm_sym, 0.0))
+        if reserved <= 0.0:
+            # Nothing reserved for this symbol: no reservation bookkeeping at
+            # all (an entry's baseline is refreshed by the next sync).
+            self._forget_pending_reduction(norm_sym)
+            return
+        order_key = str(order_id or "")
+        matched_key = self._pending_reduction_key(norm_sym, order_key)
+        if matched_key is None:
+            if self._has_pending_reduction_orders(norm_sym):
+                # Per-order evidence exists and this fill is not one of those
+                # orders: never let it spend the reservation.
+                return
+            held_qty = self._broker_position_qty_seen.get(norm_sym)
+            reducing_side = (
+                "sell" if held_qty is not None and held_qty > 0.0
+                else "buy" if held_qty is not None and held_qty < 0.0
+                else ""
+            )
+            if str(side or "").lower() != reducing_side:
+                return
+        else:
+            # This fill IS the order that reserved the shares: retire its entry.
+            self._pending_reduce_orders.pop(matched_key, None)
+        filled = abs(float(quantity))
+        remaining = reserved - filled
+        if remaining <= 1e-9:
+            self._forget_pending_reduction(norm_sym)
+        else:
+            self._pending_reduce_qty[norm_sym] = remaining
+        baseline = self._broker_position_qty_seen.get(norm_sym)
+        if baseline is not None and baseline > 0.0:
+            self._broker_position_qty_seen[norm_sym] = max(0.0, baseline - filled)
+        elif baseline is not None and baseline < 0.0:
+            # Covering a short moves the SIGNED position UP toward zero.
+            self._broker_position_qty_seen[norm_sym] = min(0.0, baseline + filled)
+
     # -- settled-funds accounting (T+1 cash accounts) ------------------------
 
     def _withdrawable_cash(self) -> float | None:
-        """Withdrawable/settled cash from the broker, or None when unknown."""
-        for name in ("get_withdrawable_cash", "get_cash"):
-            fn = getattr(self.broker, name, None)
-            if not callable(fn):
-                continue
+        """Withdrawable/settled cash from the broker, or None when unknown.
+
+        SPEC-W2-05 I2 / Sub-task 0A-9: ``get_withdrawable_cash`` is the ONLY
+        settled-funds source. A broker that DEFINES it and answers ``None`` is
+        stating "settled cash is unproven" -- that is a refusal, not a source
+        that happens to be empty, so raw ``get_cash()`` must NOT be substituted
+        (on a T+1 cash account raw cash includes unsettled sale proceeds, and
+        spending it is exactly the overdraft this gate exists to prevent).
+
+        The legacy ``get_cash()`` fallback survives ONLY for a broker double
+        that does not implement ``get_withdrawable_cash`` at all (``MockBroker``
+        and friends). A double that simulates "method absent" by raising
+        ``AttributeError`` from the method counts as absent for that reason; any
+        OTHER exception from a present accessor is an unproven settlement
+        source and fails closed.
+        """
+        fn = getattr(self.broker, "get_withdrawable_cash", None)
+        if callable(fn):
             try:
-                val = fn()
-                if val is None:
-                    continue  # source present but empty -> try the next one
-                return float(val)
-            except Exception:  # noqa: BLE001 -- fall through to next source
-                continue
+                settled = fn()
+            except AttributeError:
+                # A double that models "no such method" by raising
+                # ``AttributeError`` is treated as ABSENT (legacy fallback).
+                settled = _MISSING_WITHDRAWABLE
+            except Exception:  # noqa: BLE001 -- unproven settlement -> fail closed
+                return None
+            if settled is not _MISSING_WITHDRAWABLE:
+                # ``None`` = "I have the accessor and settled cash is unproven":
+                # fail closed, never fall back to raw cash.
+                return _cash_amount(settled)
+
+        cash_fn = getattr(self.broker, "get_cash", None)
+        if callable(cash_fn):
+            try:
+                return _cash_amount(cash_fn())
+            except Exception:  # noqa: BLE001 -- unknown cash
+                return None
         return None
 
     def _settled_cash_allows(self, quantity: float, intent: object) -> tuple[bool, float | None]:
@@ -422,6 +769,41 @@ class PortfolioManager:
             if (other.get("symbol"), other.get("notional"), other.get("ts")) == sig:
                 del self._pending_buy_notional[key]
 
+    def pending_buy_notional_total(
+        self, *, exclude_symbols: object = ()
+    ) -> float:
+        """Total notional of UNFILLED buy commitments (deduplicated).
+
+        Every commitment is mirrored under BOTH its client and broker order id,
+        so summing ``_pending_buy_notional`` naively double-counts it; this
+        dedupes by the exact commitment signature (symbol, notional, timestamp).
+        Stale commitments are pruned first. ``exclude_symbols`` lets a caller
+        skip symbols whose pending cash another component already reserves (the
+        treasury sweep tracks its own unfilled ``SGOV`` buys).
+        """
+        self._prune_pending_buys()
+        excluded = {
+            str(symbol or "").strip().upper() for symbol in (exclude_symbols or ())
+        }
+        seen: set[tuple] = set()
+        total = 0.0
+        for entry in self._pending_buy_notional.values():
+            if str(entry.get("symbol") or "").strip().upper() in excluded:
+                continue
+            signature = (
+                entry.get("symbol"),
+                entry.get("notional"),
+                entry.get("ts"),
+            )
+            if signature in seen:
+                continue
+            seen.add(signature)
+            try:
+                total += float(entry.get("notional", 0.0))
+            except (TypeError, ValueError):
+                continue
+        return round(total, 6)
+
     def _prune_pending_buys(self) -> int:
         """
         Drop stale commitments (unparseable or older than the max age).
@@ -476,6 +858,18 @@ class PortfolioManager:
 
     def normalize_broker_fill(self, raw: object) -> BrokerFill:
         """Coerce a raw broker fill payload into a BrokerFill."""
+        return self._normalize_fill(raw)
+
+    def _normalize_fill(self, raw: object) -> BrokerFill:
+        """Normalize a fill payload, PRESERVING its decision audit fields.
+
+        ``decision_time`` / ``reference_price`` are part of the fill contract
+        (SPEC-W2-04 / SPEC-W2-06 I1): a fill model (replay) sets them directly so
+        the fills log can attribute slippage to the decision that produced the
+        fill. Dropping them during normalization silently blanked the audit trail
+        whenever the fill did not arrive through ``submit_order_intent`` -- i.e.
+        exactly the fills with no prior order record to fall back on.
+        """
         if isinstance(raw, BrokerFill):
             return BrokerFill(
                 fill_id=raw.fill_id,
@@ -487,6 +881,8 @@ class PortfolioManager:
                 filled_at=raw.filled_at,
                 fees=raw.fees,
                 liquidity_flag=raw.liquidity_flag,
+                decision_time=_parse_optional_ts(raw.decision_time),
+                reference_price=_finite_positive_float(raw.reference_price),
             )
         side = str(_get(raw, "side", "buy")).lower()
         return BrokerFill(
@@ -499,6 +895,12 @@ class PortfolioManager:
             filled_at=_to_utc(_get(raw, "filled_at") or _get(raw, "timestamp")),
             fees=float(_get(raw, "fees") or 0.0),
             liquidity_flag=_get(raw, "liquidity_flag"),
+            decision_time=_parse_optional_ts(_get(raw, "decision_time")),
+            # A fill model may label the decision price ``arrival_price`` (the
+            # fills-log column); both spellings are the same evidence.
+            reference_price=_finite_positive_float(
+                _get(raw, "reference_price") or _get(raw, "arrival_price")
+            ),
         )
 
     def apply_fill(self, fill: BrokerFill) -> float:
@@ -520,15 +922,27 @@ class PortfolioManager:
             gross = self.fifo.add_sell(fill.symbol, fill.filled_qty, fill.filled_price)
             realized_pnl = gross - fill.fees
 
-        # Slippage vs. the order arrival/reference price (never a stale bar).
-        # A fill model (replay) may carry its own reference price; otherwise the
-        # price recorded when the order was submitted is used.
-        fill_reference = _num_or_none(fill.reference_price)
-        arrival_price = (
-            fill_reference
-            if fill_reference and fill_reference > 0
-            else self._order_ref_price.get(fill.order_id)
+        # A fill spends whatever a pending ``reduce_only`` order reserved for
+        # this symbol, so the remaining position stays closable (I1/I4). Only
+        # the ORDER that reserved the shares may spend them: an unrelated fill
+        # (a new ``buy`` on a long) must never release a pending sell's shares.
+        self._consume_pending_reduction(
+            fill.symbol,
+            fill.filled_qty,
+            order_id=str(getattr(fill, "order_id", "") or ""),
+            side=str(getattr(fill, "side", "") or ""),
         )
+
+        # Slippage vs. the order arrival/reference price (never a stale bar).
+        # The price recorded when the order was submitted wins (it is the quote
+        # our own decision actually saw); a fill that carries its own reference
+        # price is the fallback for every fill with NO prior order record -- a
+        # replay fill model, a restart, or an order this manager never submitted
+        # (SPEC-W2-04 I1: the audit trail must survive those too).
+        fill_reference = _finite_positive_float(fill.reference_price)
+        arrival_price = self._order_ref_price.get(fill.order_id)
+        if arrival_price is None or float(arrival_price) <= 0.0:
+            arrival_price = fill_reference
         slippage_bps: float | str = ""
         if arrival_price and arrival_price > 0:
             if fill.side == "buy":
@@ -541,17 +955,11 @@ class PortfolioManager:
         # priced on information the decision could not have had; record it loudly
         # instead of publishing a silently impossible execution.
         fill_time = _to_utc(fill.filled_at)
-        decision_raw = self._order_decision_time.get(fill.order_id)
-        decision_at: datetime | None = None
-        if fill.decision_time is not None:
-            decision_at = _to_utc(fill.decision_time)
-        elif decision_raw:
-            try:
-                decision_at = _to_utc(datetime.fromisoformat(str(decision_raw)))
-            except (TypeError, ValueError):
-                # Corrupt persisted stamp: the decision clock is unknown, so no
-                # causal claim can be made (recorded as blank, not guessed).
-                decision_at = None
+        decision_at = _parse_optional_ts(self._order_decision_time.get(fill.order_id))
+        if decision_at is None:
+            # No (usable) order record: the fill's own decision stamp is the only
+            # evidence, and a corrupt one stays blank rather than guessed.
+            decision_at = _parse_optional_ts(fill.decision_time)
         if decision_at is not None and not fill_time > decision_at:
             self.causality_violations += 1
             print(
@@ -612,6 +1020,9 @@ class PortfolioManager:
     def reconcile_with_broker(self) -> list[ReconciliationDiff]:
         """Compare broker positions to internal FIFO positions."""
         broker_positions = self._broker_positions()
+        # Broker positions are being refreshed: release reduce_only reservations
+        # whose size has already left the account (SPEC-W2-04 I1).
+        self._sync_pending_reductions()
         internal = self.fifo.positions()
 
         all_symbols = set(broker_positions) | set(internal)
@@ -695,11 +1106,16 @@ class PortfolioManager:
         )
 
     def current_position_symbols(self) -> set[str]:
-        """Symbols with a nonzero broker position."""
+        """Symbols with a nonzero broker position.
+
+        Uses ``_FLAT_EPS`` (not the reconciliation dust threshold) so a `1e-6`
+        share position -- the finest lot ``clamp_position_size`` produces -- is
+        still processed and can be closed (SPEC-W2-04 I4).
+        """
         return {
             sym
             for sym, p in self._broker_positions().items()
-            if abs(p.quantity) > _DUST_THRESHOLD
+            if abs(p.quantity) > _FLAT_EPS
         }
 
     def internal_fifo_symbols(self) -> set[str]:
@@ -712,10 +1128,55 @@ class PortfolioManager:
 
     # -- broker adapters (defensive/getattr-based) ---------------------------
 
+    def last_submit_ambiguous(self) -> bool:
+        """True when the last submitted intent may have left an order LIVE.
+
+        A timeout on the venue call is not a refusal: the order may have been
+        accepted and only the acknowledgement lost. Callers that reserve cash
+        against submitted orders (the treasury sweep) must keep the reservation
+        when this is ``True`` even though no broker order id came back, and even
+        when ``list_open_orders()`` is still empty (a delayed venue book proves
+        nothing).
+        """
+        return bool(getattr(self, "_last_submit_ambiguous", False))
+
+    def _mark_submit_ambiguous(self) -> None:
+        """Record that the current submission may be LIVE, locally and on the broker."""
+        self._last_submit_ambiguous = True
+        try:
+            setattr(self.broker, "_last_submit_ambiguous", True)
+        except Exception:  # noqa: BLE001 -- immutable broker: the local flag stands
+            pass
+
+    def _broker_reports_ambiguous_submission(self) -> bool:
+        """True when the broker adapter says its last submission may be LIVE.
+
+        ``Broker.submit_order_intent`` CATCHES the venue exception and returns
+        ``None``, which looks exactly like a clean local refusal. The adapter
+        records the ambiguity itself, and reading that verdict is the only way
+        this layer can tell "nothing was sent" from "a timeout may have left an
+        order working".
+        """
+        if bool(getattr(self.broker, "_last_submit_ambiguous", False)):
+            return True
+        probe = getattr(self.broker, "last_submit_ambiguous", None)
+        if not callable(probe):
+            return False
+        return bool(probe())
+
     def _broker_submit(self, intent: object, client_order_id: str) -> str | None:
         try:
             if hasattr(self.broker, "submit_order_intent"):
-                result = self.broker.submit_order_intent(intent, client_order_id)
+                try:
+                    result = self.broker.submit_order_intent(intent, client_order_id)
+                except Exception:  # noqa: BLE001 -- a raise may mean the venue GOT it
+                    # A timeout is not a refusal: the venue may have accepted the
+                    # order and lost the acknowledgement. Mark it ambiguous here
+                    # (and on the broker) before the generic handler logs it, so
+                    # the caller reserves the clip instead of assuming nothing
+                    # was sent.
+                    self._mark_submit_ambiguous()
+                    raise
             elif hasattr(self.broker, "submit_order"):
                 result = self.broker.submit_order(intent)
             else:
@@ -736,6 +1197,10 @@ class PortfolioManager:
                 )
                 result = client_order_id if ok else None
             if result is None or result is False:
+                if self._broker_reports_ambiguous_submission():
+                    # The broker swallowed a venue error and reported no id: the
+                    # order may be LIVE, so never report this as a refusal.
+                    self._last_submit_ambiguous = True
                 return None
             if result is True:
                 return client_order_id
@@ -850,6 +1315,18 @@ class PortfolioManager:
             self._pending_buy_notional = {
                 str(k): dict(v) for k, v in data.get("pending_buy_notional", {}).items()
             }
+            # SPEC-W2-04 I1/I4: a pending ``reduce_only`` order still holds its
+            # shares across a restart. Restoring only the quantity released
+            # every reservation on the next process start, so a second full-size
+            # reduction could oversell the position.
+            self._pending_reduce_qty = {
+                _norm_symbol(k): float(v)
+                for k, v in data.get("pending_reduce_qty", {}).items()
+            }
+            self._pending_reduce_orders = {
+                str(k): dict(v)
+                for k, v in data.get("pending_reduce_orders", {}).items()
+            }
             if "fifo" in data:
                 self.fifo = FIFOInventory.from_dict(data["fifo"])
         except Exception:  # noqa: BLE001 -- corrupt state -> start conservative
@@ -869,6 +1346,8 @@ class PortfolioManager:
                         "order_decision_time": self._order_decision_time,
                         "causality_violations": self.causality_violations,
                         "pending_buy_notional": self._pending_buy_notional,
+                        "pending_reduce_qty": self._pending_reduce_qty,
+                        "pending_reduce_orders": self._pending_reduce_orders,
                         "fifo": self.fifo.to_dict(),
                     },
                     fh,

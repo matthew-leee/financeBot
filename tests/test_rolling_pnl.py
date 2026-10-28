@@ -324,6 +324,11 @@ def _entry_store():
                 sym: {
                     "last_price": 100.0,
                     "price_age_seconds": 0.0,
+                    # A REAL 5 bps book around 100.0 plus its own age: the
+                    # entry hurdle accepts nothing less (SPEC-W2-04 I3).
+                    "bid": 100.0 * (1.0 - 5.0 / 2.0 / 10_000.0),
+                    "ask": 100.0 * (1.0 + 5.0 / 2.0 / 10_000.0),
+                    "quote_age_seconds": 0.0,
                     "spread_bps": 5.0,
                     "vwap_distance": 0.0,
                     "order_flow_imbalance": 0.0,

@@ -365,8 +365,58 @@ def test_intraday_snapshot_populates_last_price_over_120m(patched_bars) -> None:
     )
     assert features["vwap_distance"] == pytest.approx(204.0 / 203.75 - 1.0)
     assert 0.0 <= features["volume_percentile"] <= 1.0
+    # The LATEST bar's traded volume is a real feature (the executor's
+    # participation cap reads it), never a derived percentile.
+    assert features["bar_volume"] == pytest.approx(1300.0)
+    assert features["bar_volume_missing"] == 0.0
     # No quote provider -> the missing indicator is explicit, not a zero spread.
     assert features["spread_bps_missing"] == 1.0
+
+
+def test_intraday_snapshot_bar_volume_is_the_latest_eligible_bar(patched_bars) -> None:
+    """``bar_volume`` is point-in-time: it never reports an incomplete bar."""
+    patched_bars(_bars(volume=(900.0, 1100.0, 1300.0, 1700.0)))
+    records, _errors = _intraday_bar_records(
+        symbols=["AAPL"], start=DAY_START, end=DAY_START + timedelta(days=1)
+    )
+    store = PointInTimeFeatureStore(":mem:")
+    _ingest(store, records)
+
+    # Last COMPLETED bar is the 20:00 one (volume 1700), so that is the volume.
+    at_close = store.build_intraday_snapshot(
+        symbols=["AAPL"], as_of=DAY_START + timedelta(hours=21), lookback_minutes=240
+    ).frame.loc["AAPL"]
+    assert at_close["bar_volume"] == pytest.approx(1700.0)
+
+    # Mid-bar on the 20:00 bar: its volume is not knowable yet -> 1300.
+    mid_bar = store.build_intraday_snapshot(
+        symbols=["AAPL"],
+        as_of=DAY_START + timedelta(hours=20, minutes=30),
+        lookback_minutes=240,
+    ).frame.loc["AAPL"]
+    assert mid_bar["bar_volume"] == pytest.approx(1300.0)
+
+
+def test_intraday_snapshot_without_volume_bars_flags_bar_volume_missing(
+    patched_bars,
+) -> None:
+    """A store with no volume history reports UNKNOWN volume, not 0 traded."""
+    frame = _bars().drop(columns=["volume"])
+    patched_bars(frame)
+    records, _errors = _intraday_bar_records(
+        symbols=["AAPL"], start=DAY_START, end=DAY_START + timedelta(days=1)
+    )
+    store = PointInTimeFeatureStore(":mem:")
+    _ingest(store, records)
+
+    features = store.build_intraday_snapshot(
+        symbols=["AAPL"], as_of=DAY_START + timedelta(hours=21), lookback_minutes=240
+    ).frame.loc["AAPL"]
+
+    assert features["bar_volume_missing"] == 1.0
+    # The store's NaN fill is 0.0 -- that is why the ``_missing`` indicator is
+    # authoritative: the executor must read the pair, never the fill alone.
+    assert features["bar_volume"] == 0.0
 
 
 def test_intraday_snapshot_never_uses_incomplete_bar(patched_bars) -> None:
@@ -505,19 +555,41 @@ def test_order_priced_off_fresh_bar_not_yesterday_close(patched_bars) -> None:
         unrealized_pnl=0.0,
     )
     signal = compute_tactical_signal(symbol="AAPL", intraday_features=features)
+    # SPEC-W2-04 I2: an entry is limit-priced from a PASSING breakdown, so the
+    # executor's own hurdle verdict is supplied here.
+    from src.edge import evaluate_net_edge
+
+    reference = float(features["last_price"])
+    half = 2.0 / 2.0 / 10_000.0
+    edge = evaluate_net_edge(
+        expected_return=0.05,
+        horizon_days=1,
+        reference_price=reference,
+        bid=reference * (1.0 - half),
+        ask=reference * (1.0 + half),
+        atr_bps=None,
+        urgency=1.0,
+        symbol="AAPL",
+        quote_age_seconds=0.0,
+    )
+    assert edge.allowed is True
     intent = convert_weight_delta_to_order_intent(
         symbol="AAPL",
         delta_weight=0.10,
         snapshot=snapshot,
-        latest_price=float(features["last_price"]),
+        latest_price=reference,
         signal=signal,
+        edge=edge,
     )
 
     assert intent is not None
     notional = min(0.10 * snapshot.equity, config.MAX_POSITION_SIZE)
     from src.guardrails import clamp_position_size
 
-    assert intent.quantity == clamp_position_size(notional, 205.0)
+    # SPEC-W2-04 I2: sized against the LIMIT the entry may pay (a marketable
+    # limit above the reference price), so the notional never exceeds the cap.
+    assert intent.quantity == clamp_position_size(notional, intent.limit_price)
+    assert intent.quantity * intent.limit_price <= notional + 1e-9
     assert intent.quantity != clamp_position_size(notional, yesterday_close)
     assert len(frame) == 4
 

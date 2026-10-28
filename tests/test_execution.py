@@ -13,8 +13,17 @@ from src.guardrails import clamp_position_size
 
 
 class FakeModel:
-    def __init__(self, prob_up: float) -> None:
+    """Deterministic model double carrying the SPEC-W2-04 entry evidence."""
+
+    def __init__(
+        self,
+        prob_up: float,
+        expected_return: float = 0.02,  # 200 bps over one day
+        horizon_days: int = 1,
+    ) -> None:
         self.prob_up = prob_up
+        self.expected_return = expected_return
+        self.horizon_days = horizon_days
 
     def predict_up_proba(self, features_row: pd.DataFrame) -> float:
         assert len(features_row) == 1
@@ -26,12 +35,24 @@ class FakeBroker:
         self.held_qty = held_qty
         self.open_positions = open_positions or []
         self.orders: list[tuple[str, float, str]] = []
+        self.intents: list = []
 
     def get_position_qty(self, symbol: str) -> float:
         return self.held_qty
 
     def get_open_positions(self) -> list:
         return self.open_positions
+
+    def get_quote(self, symbol: str) -> dict:
+        """Fresh 2 bps book (SPEC-W2-04 I3: entries need a real bid/ask)."""
+        return {"bid": 99.99, "ask": 100.01, "timestamp": datetime.now(timezone.utc)}
+
+    def submit_order_intent(self, intent, client_order_id: str) -> str:
+        assert intent.order_style == "limit"  # SPEC-W2-04 I2
+        assert intent.limit_price is not None and intent.limit_price > 0
+        self.intents.append(intent)
+        self.orders.append((intent.symbol, intent.quantity, intent.side))
+        return "fake-order-id"
 
     def submit_market_order(self, symbol: str, qty: float, side: str) -> bool:
         self.orders.append((symbol, qty, side))
@@ -91,9 +112,9 @@ def test_process_symbol_submits_guarded_buy_order(monkeypatch, tmp_path) -> None
 
 def test_process_symbol_handles_broker_order_rejection_without_crashing(monkeypatch, tmp_path) -> None:
     class RejectingBroker(FakeBroker):
-        def submit_market_order(self, symbol: str, qty: float, side: str) -> bool:
-            self.orders.append((symbol, qty, side))
-            return False  # mirrors Broker.submit_market_order on HTTP 429/order rejection
+        def submit_order_intent(self, intent, client_order_id: str):
+            self.orders.append((intent.symbol, intent.quantity, intent.side))
+            return None  # mirrors Broker.submit_order_intent on HTTP 429/rejection
 
     bars = _sample_bars()
     broker = RejectingBroker(held_qty=0.0)

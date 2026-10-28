@@ -418,6 +418,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal, Protocol
 
+from src.edge import causal_atr_bps
+
 AssetClass = Literal["equity", "crypto", "etf", "inverse_etf", "macro_series"]
 FeatureHorizon = Literal["interday", "intraday"]
 
@@ -430,6 +432,47 @@ def _to_utc(ts: datetime) -> datetime:
     if ts.tzinfo is None:
         return ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)
+
+
+def _as_float_or_nan(value: object) -> float:
+    """Best-effort float from a record value (not-a-number when unparsable)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _quote_leg_age_seconds(record: object, as_of_utc: datetime) -> float:
+    """Age of ONE quote leg, measured from BOTH of its own timestamps.
+
+    A quote record carries two knowable moments: when the book was observed
+    (``event_time``) and when it became knowable to us (``available_at``). The
+    age of the leg is the OLDER of the two, so a record whose ``available_at``
+    is ``as_of`` while its ``event_time`` is 30 days old reports a 30-day-old
+    quote instead of a freshly available (but ancient) one.
+
+    If EITHER stamp is in the future the leg cannot be proven fresh at all, so
+    the most negative age is returned (negative -> the caller's staleness gate
+    fails closed as ``stale_quote``). SPEC-W2-04 I3.
+    """
+    event_age = (as_of_utc - _to_utc(record.event_time)).total_seconds()
+    available_age = (as_of_utc - _to_utc(record.available_at)).total_seconds()
+    if event_age < 0.0 or available_age < 0.0:
+        return min(event_age, available_age)
+    return max(event_age, available_age)
+
+
+def _combine_quote_leg_ages(*ages: float) -> float:
+    """Age of a two-sided book: the older leg, but never across a future stamp.
+
+    Taking ``max`` alone let a fresh ask leg launder a bid leg stamped in the
+    future: the unknown side disappeared from the age and the book passed as
+    fresh. When ANY leg is negative the most negative age is reported, so both
+    sides fail closed together (SPEC-W2-04 I3).
+    """
+    if any(age < 0.0 for age in ages):
+        return min(ages)
+    return max(ages)
 
 
 @dataclass(frozen=True)
@@ -1130,6 +1173,9 @@ class PointInTimeFeatureStore:
                                    within the lookback (explicit
                                    ``volume_percentile`` records win when a
                                    provider supplies them).
+          * ``bar_volume``         volume of the latest eligible bar (NaN when
+                                   the store holds no volume bars), read by
+                                   the executor's participation cap.
           * ``price_age_seconds``  as_of - latest eligible bar's available_at,
                                    so the caller can enforce staleness limits.
 
@@ -1197,8 +1243,17 @@ class PointInTimeFeatureStore:
             low, _ = _bar_series(symbol, "low")
             volume, _ = _bar_series(symbol, "volume")
             vwap = self._latest_value(symbol=symbol, field="vwap", as_of=as_of_utc)
-            bid = self._latest_value(symbol=symbol, field="bid", as_of=as_of_utc)
-            ask = self._latest_value(symbol=symbol, field="ask", as_of=as_of_utc)
+            # SPEC-W2-04 I3: the quote is resolved as a RECORD (value + stamp) so
+            # its age is real evidence, not an assumption. A store with no bid/
+            # ask records leaves the columns absent (legacy spread_bps path).
+            bid_rec = self._latest_record(
+                symbol=symbol, field="bid", as_of=as_of_utc
+            )
+            ask_rec = self._latest_record(
+                symbol=symbol, field="ask", as_of=as_of_utc
+            )
+            bid = None if bid_rec is None else _as_float_or_nan(bid_rec.value)
+            ask = None if ask_rec is None else _as_float_or_nan(ask_rec.value)
             order_flow = self._latest_value(
                 symbol=symbol, field="order_flow_imbalance", as_of=as_of_utc
             )
@@ -1257,11 +1312,61 @@ class PointInTimeFeatureStore:
                 feats["volume_percentile"] = volume_pct
             elif not volume.empty:
                 feats["volume_percentile"] = _percentile_rank(volume)
+            # The latest bar's traded volume, exposed as a REAL feature so the
+            # executor's participation cap (MAX_PARTICIPATION_PCT) is a genuine
+            # liquidity constraint instead of a notional-only guess. A store
+            # with no volume bars reports NaN (-> ``bar_volume_missing`` = 1.0)
+            # rather than omitting the field, so "unknown liquidity" can never
+            # be mistaken for "unlimited liquidity".
+            feats["bar_volume"] = (
+                float(volume.iloc[-1]) if not volume.empty else float("nan")
+            )
+            # -- quote block (SPEC-W2-04 I3) --------------------------------
+            # bid/ask are exposed as REAL features (the executor's net-edge
+            # hurdle reads them) together with the age of the OLDER leg. A
+            # one-sided book reports NaN age, i.e. an unprovable quote.
+            if bid_rec is not None or ask_rec is not None:
+                feats["bid"] = float("nan") if bid is None else float(bid)
+                feats["ask"] = float("nan") if ask is None else float(ask)
+                if bid_rec is not None and ask_rec is not None:
+                    bid_age = _quote_leg_age_seconds(bid_rec, as_of_utc)
+                    ask_age = _quote_leg_age_seconds(ask_rec, as_of_utc)
+                    feats["quote_age_seconds"] = _combine_quote_leg_ages(
+                        bid_age, ask_age
+                    )
+                else:
+                    feats["quote_age_seconds"] = float("nan")
             # Explicitly NaN (not omitted) so `<field>_missing` reports 1.0.
+            # A crossed (ask < bid) or stale book has NO honest spread: it must
+            # not look like the cheapest possible execution.
             feats["spread_bps"] = float("nan")
-            if bid is not None and ask is not None and (bid + ask) > 0:
+            quote_age = feats.get("quote_age_seconds", float("nan"))
+            if (
+                bid is not None
+                and ask is not None
+                and bid > 0.0
+                and ask > 0.0
+                and ask >= bid
+                and np.isfinite(quote_age)
+                and quote_age >= 0.0
+                and quote_age <= float(config.MAX_DATA_STALENESS_SECONDS)
+            ):
                 midpoint = (bid + ask) / 2.0
                 feats["spread_bps"] = (ask - bid) / midpoint * 10000.0
+            # SPEC-W2-04 I6: the SAME causal ATR the live hurdle and the replay
+            # charge, computed off this snapshot's own bars.
+            feats["atr_bps"] = float("nan")
+            if not high.empty and not low.empty:
+                atr_frame = pd.DataFrame(
+                    {
+                        "high": pd.to_numeric(high, errors="coerce"),
+                        "low": pd.to_numeric(low, errors="coerce"),
+                        "close": pd.to_numeric(close, errors="coerce"),
+                    }
+                )
+                atr_value = causal_atr_bps(atr_frame, as_of_utc)
+                if atr_value is not None:
+                    feats["atr_bps"] = float(atr_value)
             feats["order_flow_imbalance"] = (
                 float("nan") if order_flow is None else order_flow
             )
@@ -1392,6 +1497,30 @@ class PointInTimeFeatureStore:
                 "is_fresh": is_fresh,
             }
         return report
+
+    def _latest_record(
+        self,
+        *,
+        symbol: str,
+        field: str,
+        as_of: datetime,
+        resolution: BarResolution = "any",
+    ) -> "PointInTimeRecord | None":
+        """Newest eligible RECORD for one symbol/field, or None.
+
+        Used where the record's own ``available_at`` matters (a quote's age is
+        evidence, not a guess): the value alone cannot say how fresh it is.
+        """
+        recs = self._eligible(
+            entity_ids={symbol},
+            fields={field},
+            as_of=as_of,
+            lookback=None,
+            resolution=resolution,
+        )
+        if not recs:
+            return None
+        return max(recs, key=lambda r: (r.event_time, r.available_at))
 
     def _latest_value(
         self, *, symbol: str, field: str, as_of: datetime
