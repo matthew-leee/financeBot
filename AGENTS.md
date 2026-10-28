@@ -94,10 +94,14 @@ itself** — pasted output from the architect is not evidence.
 ### Per-Task Reviewer Gate (`reviewer-task`)
 
 **1. Tiers.** Task closure is gated by `reviewer-task`
-(`openrouter/xiaomi/mimo-v2.6-pro`, thinking `high`, 30 steps, `$0.40`/call):
-cheap and narrow, one task and one small ID set at a time. The wave gate and
+(`openrouter/openai/gpt-6.1-terra`, thinking `high`, 30 steps, `$0.40`/call,
+with `reviewer-task-fallback` = `openrouter/xiaomi/mimo-v2.6-pro`, thinking
+`high`, 30 steps, `$0.40`/call):
+cheap and narrow, one task and one small ID set at a time. Code is written by
+`implementer` (`openrouter/xiaomi/mimo-v2.6-pro`, thinking `high`, 150 steps,
+`$1.00`/call). The wave gate and
 every escalation in rule 4 are gated by `reviewer`
-(`openrouter/moonshotai/kimi-k3.1-pro`, thinking `max`, 40 steps, `$2`/call):
+(`openrouter/moonshotai/kimi-k3.1-pro`, thinking `max`, 40 steps, `$2.00`/call):
 frontier, whole-wave. Both roles run with tools `read`, `grep`, `find`, `ls`,
 `bash` — both **may run shell commands**; neither may edit a file, stage, or
 commit. They verify, they do not fix.
@@ -141,6 +145,21 @@ must, before accepting it:
   re-audited.
 - A task is not "done" and may not be committed while any of its IDs is
   `FAIL`.
+- **Targeted pytest rule.** Inside per-item `implementer` and `reviewer-task`
+  tasks, run ONLY the targeted test file(s) for that item (e.g.
+  `.venv/bin/python -m pytest tests/intel/test_<module>.py -q`), NEVER the full
+  1,500+ test suite (`pytest -q`, which takes ~3 minutes due to
+  `test_ablation.py`). The full `pytest -q` suite runs before the End-of-Wave
+  gate (or when shared core files are modified).
+- **Commit-per-item rule.** Commit each spec item immediately after
+  `reviewer-task` (and any rule 4 escalation) returns `PASS`, so every closed
+  item gets an immutable commit SHA anchor right away and working trees never
+  accumulate multi-hour uncommitted diffs.
+- **Hard 3-round stopping rule.** At most **3** fix<->audit rounds per spec
+  item. If an item is not `PASS` after 3 rounds, stop and ask the owner. A new
+  defect class outside the item's stated invariants discovered during a
+  re-audit is recorded as a backlog item rather than expanding the current
+  task in an unbounded loop.
 
 **3. Evidence ownership.** The reviewer runs the evidence commands itself.
 Output pasted by the architect may supplement a review but may never substitute
@@ -158,8 +177,6 @@ following holds:
 - the task touched `src/guardrails.py`, `src/execution.py`, `src/model_io.py`,
   `ops/watchdog.py`, or anything on the circuit-breaker / quarantine or
   risk-profile path;
-- the spec text for the item states an invariant, a fail-closed condition, a
-  `raise`/`assert` contract, or a "must never" guarantee;
 - `reviewer-task` returns `FAIL` twice on the same ID — a sign the fix is
   misunderstood, not nearly done.
 - the item has already returned `FAIL` anywhere in this wave — its fix must be
@@ -228,6 +245,9 @@ cost a real wave:
   that they are finished.
 - A fix batch may not edit files belonging to spec items that were already
   `PASS`ing, unless that item is re-opened under rule 5.
+- Reviewers must not emit raw curly-brace JSON objects in prose
+  responses (use markdown tables or bullet lists instead) so the tool output
+  wrapper never truncates the markdown.
 
 **8. Recording.** Every closed task records: task name, the IDs it closed, the
 `reviewer-task` verdict per ID, the evidence command per ID, and the commit. The

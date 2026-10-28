@@ -299,6 +299,12 @@ releases start being cut. Until then each entry maps to a push to `master`.
   The same change also raised the `reviewer-task` per-call step budget from 20
   to 30 steps (per-call cap `$0.40` and thinking level `high` unchanged),
   because a two-item audit exhausted the 20-step budget during Wave 2.
+  Follow-up: the role lineup is updated to match `workflow-roles.json` —
+  `implementer` = `mimo-v2.6-pro`, `reviewer-task` = `gpt-6.1-terra` (with a
+  `mimo-v2.6-pro` fallback) — and three closure rules were added: targeted
+  pytest only inside per-item tasks (full `pytest -q` before the End-of-Wave
+  gate), commit-per-item right after `PASS`, and a hard 3-round fix<->audit
+  stopping rule per spec item.
 - **Ops units installed on the live host (2026-10-26)** — no longer repo-only.
   `/etc/systemd/journald.conf.d/50-financebot.conf` is the effective journald
   config (`Storage=persistent`, `SystemMaxUse=2G`, 30-day retention; the host now
