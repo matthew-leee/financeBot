@@ -21,8 +21,8 @@ short version:
   hash are recorded. A URL or a "sec.gov" label alone proves nothing.
 - **Stop after three tries.** Three regular fix↔audit rounds per item, plus
   only an explicit, bounded owner-authorized exception (granted by the owner
-  only — never by the architect). The counters carry across sessions and
-  branches. Stopped work stays `FAIL` until an owner decides.
+  only — never by the primary agent (`build`)). The counters carry across
+  sessions and branches. Stopped work stays `FAIL` until an owner decides.
 
 **Authority.** [Vision.md](../Vision.md) is the destination contract and is
 **unchanged** by this protocol; nothing here narrows any `FBOT-*`/`RD-*`
@@ -87,12 +87,12 @@ thresholds and expected values are **never fabricated** to fill a gap — the ga
 is reported and routed.
 
 **Designation is not fabrication.** Closing an evidence-contract gap is
-routine architect work: the architect **may** designate concrete planned test
-IDs and exact commands, and select reproducible methods and output schemas,
-within the already approved requirements. Such entries carry the label
-`PLANNED` until they have actually been run. "Never fabricated" forbids fake
-execution records, fake results, fake provenance, invented thresholds and
-unapproved quality cuts — it does not forbid designing the plan.
+routine planning work: the primary agent (`build` / `plan`) **may** designate
+concrete planned test IDs and exact commands, and select reproducible methods
+and output schemas, within the already approved requirements. Such entries carry
+the label `PLANNED` until they have actually been run. "Never fabricated"
+forbids fake execution records, fake results, fake provenance, invented
+thresholds and unapproved quality cuts — it does not forbid designing the plan.
 
 ## 4. Evidence standard
 
@@ -141,8 +141,9 @@ unapproved quality cuts — it does not forbid designing the plan.
 - The reviewer **executes the evidence commands itself** and adds its own
   requirement-linked probes on public alternate call paths. The builder may
   author tests but can never self-certify.
-- Frontier escalation before acceptance is mandatory for previously-`FAIL`ed
-  items and risk-path items (`AGENTS.md` rule 4 triggers), unchanged.
+- Escalated dual cross-vendor verification before acceptance is mandatory for
+  previously-`FAIL`ed items and risk-path items (`AGENTS.md` rule 4 triggers),
+  unchanged.
 - A genuinely newly discovered **in-scope** safety, correctness, fail-open or
   regression defect **blocks** the affected item — even when found late in a
   review. Only genuinely **out-of-scope enhancements** go to the backlog.
@@ -151,10 +152,10 @@ unapproved quality cuts — it does not forbid designing the plan.
   cross-item changes, or requirement-linked counterevidence) — never the
   failed IDs in isolation from what the fix touched. Historical verdicts at
   their original recorded SHA stay unchanged.
-- A scope dispute is routed to the architect with an explicit requirement
-  mapping (`Vision.md` ID → spec item → observed behavior). Only the owner
-  changes goals, permissions or budget scopes. A reviewer or builder cannot
-  suppress an existing defect or unilaterally relax acceptance.
+- A scope dispute is routed to the primary agent (`build`) with an explicit
+  requirement mapping (`Vision.md` ID → spec item → observed behavior). Only the
+  owner changes goals, permissions or budget scopes. A reviewer or builder
+  cannot suppress an existing defect or unilaterally relax acceptance.
 - An out-of-scope defect may require a routed, blocking dependency escalation;
   it is never silently deferred.
 
@@ -199,11 +200,12 @@ unapproved quality cuts — it does not forbid designing the plan.
   isolated branch does **not** imply the main tree is clean — that is checked
   separately.
 - **Budgets:** the product intelligence budget (`$0.50/day`, FBOT-05) is
-  separate from agent/role run budgets. Role settings are unchanged (implementer
-  step cap 150, sizing target `<= 80`). Recorded step figures such as "40
-  steps" are **measured consumption**, not cap settings; the source session
-  recorded 0 step-limit stops. No diagnosis beyond the recorded numbers is
-  inferred here.
+  separate from agent/role run budgets. Under OpenCode v2 (`AGENTS.md`),
+  `worker` runs with a 60-step cap and sizing target `<= 45` steps (`reviewer` /
+  `alt-reviewer` 40 steps; `escalate-opus` / `escalate-fable` 60 steps).
+  Recorded historical figures such as "40 steps" from the Pi-era W3-02 source
+  session are **measured consumption**, not cap settings; that session recorded
+  0 step-limit stops. No diagnosis beyond the recorded numbers is inferred here.
 
 ## 9. Where things live
 

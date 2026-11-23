@@ -6,6 +6,43 @@ releases start being cut. Until then each entry maps to a push to `master`.
 
 ## [Unreleased]
 
+### Changed
+- **OpenCode v2 harness migration (`AGENTS.md`, `specs/ACCEPTANCE-PROTOCOL.md`,
+  `specs/ACCEPTANCE-TEMPLATE.md`):**
+  - Replaced Pi coding-harness roles and tools (`reviewer-task` =
+    `openrouter/openai/gpt-6.1-terra`, `implementer` = `xiaomi/mimo-v2.6-pro`,
+    `reviewer` = `moonshotai/kimi-k3.1-pro`, `workflow_agent`, `codemode`,
+    `pi-workflow-tools/pi/agents.mjs`, `/root/.pi/`) with OpenCode v2 routing
+    backed by `/root/.config/opencode/AGENTS.md` and `opencode.jsonc`:
+    primary `build` (`openrouter/google/gemini-4-neon#high`; may perform
+    small/ordinary edits directly but never self-certifies `SPEC-*` items) and
+    read-only `plan` (now allowlisted for `/root/financeBot/PLAN.md`), default
+    `worker` (`openrouter/deepseek/deepseek-v4.1-flash-1017`, 60-step cap,
+    sizing target `<= 45`), escalation implementers `escalate-opus` /
+    `escalate-fable` (60 steps), and read-only shell-capable cross-vendor
+    reviewers `reviewer` (`openrouter/anthropic/claude-sonnet-5.5`, 40 steps)
+    and `alt-reviewer` (`openrouter/openai/gpt-6.2-sol`, 40 steps, mandatory
+    whenever Claude authored code and for rule 4 dual cross-vendor sign-off).
+    Explicitly enforces the global `GPT-6.1 Terra` ban across all coding roles
+    while keeping `xiaomi/mimo-v2.6-flash` / `xiaomi/mimo-v2.6-pro` untouched
+    as the bot's runtime System 2 intelligence models (`FBOT-05`).
+  - Preserved all project-local guardrails verbatim: `OPERATIONS.md` two-tree
+    deploy runbook (`/root/financeBot` → `/opt/financebot`), `Vision.md` 6-wave
+    contract, `No spec, no code`, binary `PASS`/`FAIL`, adversarial
+    fail-closed/silent-fallback hunting, targeted pytest rule, commit-per-item,
+    hard 3-round stopping rule, immutable SHA anchors, and all bot/testing/VCS
+    standards.
+  - Pre-migration WIP preservation: the 10 uncommitted unreviewed W3-02
+    round-5/6 files (`D-026`–`D-028`, 50/50 `tests/intel/test_ontology.py`
+    passing) were parked cleanly on isolated branch `wip/w3-02-round6`
+    (`f1e7540`, NOT accepted; no wave advance or deploy authority) before
+    migrating `master`.
+  - Verification: `/root/financeBot/.venv/bin/python -m pytest tests/intel/test_intel_store.py -q`
+    (**106 passed** on `master`), global OpenCode config updated in
+    `/root/pi-projects/opencode-workflow/config/opencode.jsonc` (`npm run sync`
+    + `npm run verify -- --schema --live` PASS), and `opencode --standalone
+    debug agents` verified inside `/root/financeBot`.
+
 ### Added
 - **Central acceptance protocol + per-item dispatch template (docs-only).**
   `specs/ACCEPTANCE-PROTOCOL.md` — one acceptance rulebook for every current

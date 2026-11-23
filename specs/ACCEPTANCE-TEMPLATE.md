@@ -1,8 +1,9 @@
 # Per-Item Dispatch Contract — TEMPLATE
 
 **Purpose.** One completed copy of this contract per spec item is required
-**before** that item is dispatched. It is the handoff between the architect who
-splits the work, the builder who implements it and the reviewer who scores it.
+**before** that item is dispatched. It is the handoff between the primary agent
+(`build` / `plan`) who splits the work, the builder who implements it and the
+reviewer who scores it.
 Rules of the game live in
 [specs/ACCEPTANCE-PROTOCOL.md](ACCEPTANCE-PROTOCOL.md); the 73-ID state map
 lives in [specs/ACCEPTANCE-COVERAGE.md](ACCEPTANCE-COVERAGE.md).
@@ -10,7 +11,8 @@ lives in [specs/ACCEPTANCE-COVERAGE.md](ACCEPTANCE-COVERAGE.md).
 **How to use.** Copy this file (or its sections) into the dispatch brief and
 fill every field. Mark genuinely unknown values `unknown — not captured`;
 never fabricate a command, threshold, hash or provenance field. **Designating
-is not fabricating:** the architect normally closes a gap by *designating*
+is not fabricating:** the primary agent (`build` / `plan`) normally closes a
+gap by *designating*
 concrete planned test IDs and exact commands, and by selecting reproducible
 methods and output schemas, within the already approved requirements — label
 such entries `PLANNED` until they have actually been run. Fabrication means a
@@ -84,21 +86,28 @@ design and do not declare any current finding out of scope.
 ## 4. Reviewer, escalation and budgets (Required)
 
 - **Reviewer scope:** the IDs of this item only (at most two IDs per
-  `reviewer-task` call), the spec section, the diff from the task's baseline
-  anchor, and the evidence commands above. The reviewer runs the commands and
-  its own requirement-linked probes on public alternate paths; builder-supplied
-  output is not evidence.
-- **Frontier escalation triggers (checked at task closure, not deferred):**
-  risk-path files (`AGENTS.md` rule 4 list), previously-`FAIL`ed items, or two
-  `FAIL`s from `reviewer-task` on the same ID → `reviewer` before acceptance.
-- **Budgets:** role settings unchanged (implementer step cap 150, sizing target
-  `<= 80`; reviewers per `AGENTS.md`). Product intelligence budget `$0.50/day`
+  independent per-task reviewer call: `reviewer` for non-Claude diffs,
+  `alt-reviewer` whenever Claude authored the diff; `GPT-6.1 Terra` banned),
+  the spec section, the diff from the task's baseline anchor, and the evidence
+  commands above. The reviewer runs the commands and its own requirement-linked
+  probes on public alternate paths; author-supplied output is not evidence.
+- **Escalation & dual cross-vendor triggers (checked at task closure, not
+  deferred):** risk-path files (`AGENTS.md` rule 4 list), previously-`FAIL`ed
+  items, or two `FAIL`s on the same ID → dual cross-vendor verification
+  (`reviewer` + `alt-reviewer` for strictly non-Claude diffs; `alt-reviewer`
+  plus `build` verification for Claude-authored or mixed diffs) before
+  acceptance, and implementation escalation to `escalate-opus` /
+  `escalate-fable` on repeated failures.
+- **Budgets:** OpenCode v2 role settings per `AGENTS.md` (`worker` step cap 60,
+  sizing target `<= 45`; `reviewer` / `alt-reviewer` 40 steps; `escalate-opus` /
+  `escalate-fable` 60 steps). Product intelligence budget `$0.50/day`
   (FBOT-05) is separate and untouched. Round cap: three regular fix↔audit
   rounds, plus only an explicit, bounded owner-authorized exception (granted
-  by the owner only — never by the architect).
+  by the owner only — never by the primary agent).
 - **Scope discipline:** newly found in-scope safety/correctness/fail-open/
   regression defects block; only genuine out-of-scope enhancements go to the
-  backlog; scope disputes go to the architect with a requirement mapping.
+  backlog; scope disputes go to the primary agent (`build`) with a requirement
+  mapping.
 
 ## 5. Definition of done (Required)
 
