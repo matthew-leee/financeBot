@@ -348,7 +348,8 @@ alone are dangerous: `PSQ` is a fund that bets against the stock market, but
 just ordinary words, so a story about actual dogs must never move the `DOG`
 fund.
 
-So the robot now gets a **name book** (`src/intel/ontology.py`):
+So the robot now gets a **name book** (`src/intel/ontology.py`, clean-slate
+compact deterministic module, D-029):
 
 - Every fund and company has one canonical identity: full name, ticker, and
   (when a verified SEC record provides it) its SEC CIK number. The book
@@ -357,27 +358,26 @@ So the robot now gets a **name book** (`src/intel/ontology.py`):
   honestly leaves the field empty instead of guessing. One trust can list
   several funds (like `PSQ`, `SH`, `DOG` and `RWM`), and those funds share the
   trust's number on purpose -- the ticker plus the fund's series number is
-  what tells them apart.
+  what tells them apart. The two proven numbers (`0001174610` for `PSQ`,
+  `SH`, `DOG`, `RWM` and `0001847064` for `PSQH`) are fixed copies typed
+  into `src/intel/ontology.py` from the SEC filing-index pages kept on file
+  in `tests/intel/fixtures/sec_fund_metadata_evidence.json` -- the robot does
+  not open that test file when it runs.
 - Those official numbers only count when they arrive through the front door:
-  the SEC documents already on file (with web link and check date), or the
-  official SEC ticker-number list handed over as a whole file at build time --
-  that file is trusted because it comes straight from the SEC download, and it
-  is checked row by row before use. A note typed into code that merely *claims*
-  "this is from sec.gov" is not a document and is refused, and the direct
-  entry point refuses any number that is not in the on-file documents. The
-  documents also name the trust (`PROSHARES TRUST`) separately from each fund
-  series (`ProShares Short QQQ`), so a real ticker + trust number can never be
-  reused with a made-up fund name. Funds whose paperwork was not captured yet
-  honestly keep no number until it is.
+  the SEC documents already on file, or the official SEC ticker-number list
+  handed over as a whole file at build time -- checked row by row
+  (valid number, real issuer name, no duplicate names). External files are
+  checked; code inside the robot is trusted.
 - When a story mentions a name that belongs to a different company than the
   ticker you searched for, the robot **refuses** the story instead of pinning
   it on the wrong target.
 - Ambiguous tickers (`SH`, `DOG`, `AI`, `MO`, `ALL`, `KEY`) are never guessed.
   The robot either gets a clear hint that says which fund class you mean, or
-  it rejects the story. A bare ticker inside a news sentence is only trusted
-  when the whole search is just that ticker, or when the story also contains
-  the fund's real name -- anything else ("PSQ Ventures", "PSQ ventures") is
-  rejected too. Rejecting is always allowed; guessing is not.
+  it rejects the story with a short list of the 1-2 candidates it could mean
+  (which a later decision step may choose between). A bare ticker inside a
+  news sentence needs the fund's real name with it -- "PSQ Ventures" is
+  refused, and "PSQ jumps..." / "DOG rallies..." are refused with candidates.
+  Rejecting is always allowed; guessing is not.
 - The book also records **why** each fund moves: government bonds react to
   interest rates, junk bonds to credit stress, gold to gold, and the inverse
   funds to whatever they are shorting. These links are plain data with a

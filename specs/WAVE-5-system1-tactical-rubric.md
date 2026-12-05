@@ -247,6 +247,16 @@ Invariants:
 `tests/system1/test_rubrics.py`: 3-way schema; argmax + margin rules; abstain boundaries; veto
 mapping per rubric; version persistence; missing evidence ⇒ abstain/reject; no order creation.
 
+### Optional 4th rubric — `entity_disambiguation` (SPEC-W3-02 seam)
+
+An optional 4th event-driven 3-way rubric may consume `gate1_entity_ambiguous`
+rejections carrying 1–2 `candidates` from `AmbiguousEntity.candidates`:
+choices (`entity_a`, `entity_b`, `abstain`) select which candidate entity the
+mention refers to, cached in the PIT store by `(event_id, rubric_version)`.
+It fails closed on low confidence (`p_best < DECISION_MIN_PROB`), budget cap,
+or kill switch engaged (no call, deterministic reject stands). It never creates
+an order or sets a price/size; ambiguity never silently resolves.
+
 ---
 
 ## SPEC-W5-04 — Deterministic microstructure and limit pricing remain in code

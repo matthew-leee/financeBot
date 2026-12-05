@@ -189,7 +189,7 @@ class DriverLink:
     weight: float                 # 0 < w <= 1
     rationale: str
 
-def resolve(text: str, *, ticker_hint: str | None = None) -> tuple[Entity, ...]: ...
+def resolve(text: str, *, ticker_hint: str | None = None, asset_class: str | None = None) -> tuple[Entity, ...]: ...
 def resolve_exact(ticker: str, *, asset_class: str | None = None) -> Entity: ...
 def driver_exposure(entity_id: str) -> tuple[DriverLink, ...]: ...
 ```
@@ -226,6 +226,30 @@ Invariants:
   explicit `ontology_gap` failure at test time (fail CI, not runtime silence).
 - `I4` Driver links are data, not code paths; changing a weight is a version bump.
 - `I5` Unknown symbols are rejected, never auto-created by ticker concatenation.
+
+### Trust Boundary
+
+- External data loaders (`load_company_tickers`, `alpaca_asset_names`) validate
+  inputs strictly at the loader boundary: valid shape, non-zero 10-digit CIK,
+  issuer title matches the entity legal name or a canonical non-ticker alias,
+  normalized-key collisions fail closed, no silent last-write-wins.
+- In-process Python callers are trusted code. In-process anti-tampering DRM
+  (`dataclasses.replace` guards, `ContextVar` capability mints, `weakref`
+  instance registries) is explicitly out of scope: there is no unvalidated
+  construction path to guard, only the external acquisition boundary.
+
+### Wave 5 disambiguation seam
+
+`AmbiguousEntity(message, *, candidates: tuple[Entity, ...] = (), reason: str = "ambiguous_mention")`
+is the deterministic shortlist handoff seam for Wave 5 System 1 disambiguation:
+gate 1 rejects `gate1_entity_ambiguous` events whose `candidates` carry 1–2
+ontology entities (sorted by `entity_id`) for the `entity_disambiguation`
+rubric (see `specs/WAVE-5-system1-tactical-rubric.md`).
+
+`search_query_for(symbol_or_entity_id, *, asset_class=None) -> str` returns the
+exact quoted Alpaca asset name (`alpaca_asset_name`) or legal name (`legal_name`)
+for news queries, closing `OPERATIONS.md` §7 item 8 (query with the exact quoted
+fund name so bare-ticker collisions cannot happen).
 
 ### Required tests
 

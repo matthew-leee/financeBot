@@ -630,3 +630,25 @@ of any actual CIK proof. The two open `SPEC-W3-02` findings (evidence tampering,
 **Unchanged.** D-025 item 1 (no 40-step cap; implementer cap 150, sizing
 `<= 80`; "40"/"13" are measured consumption; **0** step-limit stops) and item 3
 (no model benchmarking assertions) stand as written.
+
+---
+
+## D-029 — Owner-approved clean-slate trust boundary for SPEC-W3-02 (2026-12-05)
+
+**Status:** owner-approved; rewrites `src/intel/ontology.py` clean-slate
+(compact deterministic module) and `tests/intel/test_ontology.py` (offline
+test suite, <0.5s).
+
+**Decision:** External data loaders validate strictly at the boundary
+(valid shape, non-zero 10-digit CIK, issuer title vs legal name/canonical
+non-ticker alias, normalized-key collisions fail closed). In-process Python
+callers are trusted code; `dataclasses.replace` guards, `ContextVar`
+capability mints and `weakref` registries are out of scope and removed.
+
+**Seams:** `AmbiguousEntity(message, *, candidates, reason)` is the deterministic
+shortlist for Wave 5 `entity_disambiguation`; `search_query_for` returns the
+exact quoted Alpaca/legal name (closes OPERATIONS.md §7 item 8).
+
+**Tradeoffs:** forged evidence by in-process code is no longer detectable;
+the SEC mapping payload is trusted at acquisition by assertion and
+structurally validated. Determinism + fail-closed parsing retained.

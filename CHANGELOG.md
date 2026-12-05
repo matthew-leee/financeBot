@@ -50,6 +50,14 @@ releases start being cut. Until then each entry maps to a push to `master`.
     debug agents` verified inside `/root/financeBot`.
 
 ### Added
+- **Owner-approved clean-slate rewrite of Wave 3 entity ontology (`SPEC-W3-02`, D-029).**
+  `src/intel/ontology.py` rewritten clean-slate (compact deterministic module, was 2,219 lines):
+  deterministic, offline, trust at the loader boundary only; in-process
+  callers trusted (no `ContextVar`/`weakref` DRM). `AmbiguousEntity.candidates`
+  is the Wave 5 `entity_disambiguation` shortlist seam;
+  `search_query_for` returns the exact quoted Alpaca/legal name
+  (closes OPERATIONS.md §7 item 8). `tests/intel/test_ontology.py` rewritten
+  (offline test suite, <0.5s); `test_intel_store.py` offline suite passes.
 - **Central acceptance protocol + per-item dispatch template (docs-only).**
   `specs/ACCEPTANCE-PROTOCOL.md` — one acceptance rulebook for every current
   and future `SPEC-*` item across the six waves (73 IDs): binary `PASS`/`FAIL`
