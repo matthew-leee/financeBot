@@ -627,6 +627,22 @@ Live tree (`/opt/financebot`):
 | `models/breaker_clear.json` | **operator only** (hand-written) | breaker quarantine reset: `{"cleared_at": ISO, "operator": str, "reason": str}`. Read at boot by `resolve_risk_policy()`; never written by the bot (§4b) |
 | `models/portfolio_state.json` | portfolio manager | fill ids, FIFO, pending settled-cash commitments (dual engine) |
 
+**Wave 3 Intel v2 operational posture (dev tree; live tree untouched).** The
+Intel v2 stores below live under `src/intel/` in the dev tree and are not
+live state until an owner-authorized deploy. `FINANCEBOT_LEGACY_NEWS_ENABLED`
+defaults to `false` (strict boolean: only `true`/`false`/`1`/`0`/empty are
+accepted; any other value raises at startup) -- with it unset, the retired
+`"{symbol} stock"` Google News RSS path stays off the live decision path and
+missing intel degrades to neutral `*_missing` indicators, logged, never to a
+silent RSS fallback. The PIT store (`src/intel/store.py`) is append-only
+SQLite (`events` / `rejected` / `schema_meta` tables, UPDATE/DELETE/REPLACE
+rejected by triggers) with a JSONL audit export for reconstruction;
+`SnapshotRecorder` (`src/intel/recorder.py`) writes append-only SHA-256
+hash-linked JSONL segments (size-based rotation carrying the previous hash,
+tamper-detectable via `verify_chain()`). `/opt/financebot` remains on its
+verified Wave 2 paper build; do not edit or deploy the Intel v2 tree
+there without an explicit owner-authorized deploy.
+
 **Tests are hermetic:** `tests/conftest.py` redirects every runtime-state path
 to per-test tmp dirs and forces `SIZING_MODE=flat` for legacy-semantics tests.
 Never remove that fixture — without it, tests pollute real state files.
@@ -1371,9 +1387,17 @@ Operational notes:
    position and produced **-$279.40 to -$436.94** of bond drawdown. The flat-$5k
    risk-adjusted comparison remains open; the recommendation is a
    correlation/factor-aware aggregate risk budget (Wave 5 / `FBOT-06`).
-8. **PSQH name-collision fix** — designed and live-verified (use the exact
-   quoted fund name from Alpaca's asset `name` in the news query; bare tickers
-   collide, e.g. PSQ vs PSQ Holdings). Not built yet.
+8. **PSQH name-collision fix** — ✅ **Closed in Wave 3 (`SPEC-W3-02`,
+   `SPEC-W3-10`, `SPEC-W3-12`)**: bare `"{symbol} stock"` Google News
+   scraping is retired behind `FINANCEBOT_LEGACY_NEWS_ENABLED=false`
+   (`d973ac7`), `src/intel/ontology.py` (`4b1dc73`) enforces CIK-backed
+   canonical identity (`etf:US:PSQ` CIK `0001174610` vs `equity:US:PSQH`
+   CIK `0001847064`, `search_query_for` exact quoted names,
+   `AmbiguousEntity` for unpinned `SH`/`DOG`/`AI`), and `src/intel/eval_rd08.py`
+   + `tests/intel/test_rd08_adversarial.py` prove zero PSQ/PSQH collisions
+   and zero unpinned ambiguous leaks. Remaining deploy step is unchanged:
+   `/opt/financebot` still runs the verified Wave 2 paper build until an
+   owner-authorized deploy.
 9. **Dual-engine go-live path** — `build_feature_store.py` +
    `train_dual.py` exist but have **never run on this VPS**; the strategist
    currently uses deterministic fallbacks. This is the highest-upside unfinished

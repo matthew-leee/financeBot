@@ -486,10 +486,89 @@ store append-only, cap the Gardener risk budget.
 Wave 3 replaces naive `"{symbol} stock"` news scraping with an immutable,
 point-in-time (PIT), entity-resolved, primary-source intelligence pipeline in
 `src/intel/`. Spec: `specs/WAVE-3-intel-engine-v2.md` (`SPEC-W3-01`..`SPEC-W3-12`).
-Status: `SPEC-W3-01` (append-only PIT store + immutable event models) and
-`SPEC-W3-02` (entity & ETF macro-driver ontology) are implemented; connectors,
-the 4-Gate filter and feature derivation follow per spec. Wave execution state:
-`artifacts/research/WAVE-3-execution-ledger.md`.
+Status: `SPEC-W3-01`..`SPEC-W3-11` are independently reviewer-accepted `PASS`;
+`SPEC-W3-12` (RD-08 adversarial fixtures, leakage proof, and closure
+artifacts) is implemented and ready for the Wave 3 closure reviewer gate --
+it is not yet accepted. Current Wave 3 `SPEC-W3-01`..`SPEC-W3-12`
+acceptance summary: `artifacts/research/RD-08-adversarial.md`.
+
+```
+connectors (primary sources) ──► 4-gate filter ──► append-only IntelStore
+      sec_8k, sec_form4, fred, gpr, gdelt,         (append-only SQLite:
+      polymarket, kalshi                            events / rejected /
+                                                   schema_meta + JSONL
+                                                   audit export)
+                                                     ──► IntelService
+                                                       ──► PointInTimeFeatureStore
+                                                           intel:* features
+                                                     ──► InterdayStrategist
+```
+
+- **Connectors (5 modules in `src/intel/connectors/` plus FRED via
+  `src/macro.py`, covering 7 primary intel sources):** `sec_edgar.py` covers
+  both `sec_8k` (item-coded 8-K material events) and `sec_form4`
+  (open-market insider purchase clusters), `gpr.py` (`GPRD`/`GPRT`/`GPRA`),
+  `gdelt.py` (geopolitical/supply-chain shocks), `polymarket.py` (CLOB
+  `prices-history`), `kalshi.py` (`candlesticks`), plus FRED via
+  `src/macro.py` (`FredConnector`: `DGS10`, `DGS2`, `DFII10`,
+  `BAMLH0A0HYM2`, `CPIAUCSL`, `FEDFUNDS`, with derived `macro:*` features in
+  `src/intel/features.py`) -- 7 primary intel sources total (`sec_8k`,
+  `sec_form4`, `fred`, `gpr`, `gdelt`, `polymarket`, `kalshi`). Every
+  connector is offline-testable with injected transport/sleeper/clock seams;
+  tests never hit the network.
+- **4-gate filter (`FILTER_VERSION = "4g-v1"`, `src/intel/filter.py`):**
+  (1) entity disambiguation -- unknown/ambiguous entity rejects, never guesses;
+  (2) source tiering -- Tier-1/2 pass, Tier-3 retail clickbait
+  (`fool.com`, `seekingalpha.com`, `zacks.com`, `benzinga.com`,
+  `marketbeat.com`, `yahoo.com`, `nasdaq.com`) is **banned**, unknown domains
+  reject, subdomains inherit the parent rule, backslash/userinfo spoofs
+  fail closed; (3) duplicate & novelty decay (`D-030`: exact/normalized
+  duplicates reject immediately as `gate3_duplicate` with `novelty = 0.0`,
+  age decay `exp(-age_days / 7)` rejects below `0.10`); (4) causal horizon
+  tagging (`INTRADAY | DAYS_1_5 | WEEKS_1_4 | MONTHS_1_12 | STRUCTURAL`).
+  `confidence = tier_weight * entity_precision * novelty * horizon_weight`.
+- **Append-only store + vintage safety:** `IntelStore` (`src/intel/store.py`)
+  enforces immutability with SQLite `BEFORE UPDATE`/`BEFORE DELETE`/`BEFORE
+  INSERT` guards (UPDATE/DELETE/REPLACE abort), `available_at <= as_of`
+  gating on every read, and deterministic `event_id`/`content_hash`.
+  `src/intel/features.py` derives the 7 `macro:*` FRED features vintage-safe
+  (`available_at(derived) = max(input available_ats)`; revisions append new
+  derived records, never rewrite history). SEC filings prefer the true
+  `acceptanceDateTime`; missing timestamps fall back conservatively (8-K
+  `FALLBACK_LAG_DAYS = 1.0`, Form 4 `+3d`) -- never to the filing date.
+  `SnapshotRecorder` (`src/intel/recorder.py`) is the append-only,
+  hash-linked JSONL order-book recorder.
+- **Google News retired:** `"{symbol} stock"` RSS scraping is retired from
+  live decision paths behind `FINANCEBOT_LEGACY_NEWS_ENABLED=false`
+  (strict parse, default `False`; `config.LEGACY_NEWS_ENABLED`). Live
+  callers (`src/execution.py`, `curate_universe.py`) degrade to neutral
+  missing-indicator treatment with a logged line, never to a silent Google
+  News fallback; `fetch_symbol_news(..., legacy_enabled=True)` stays only for
+  forensic/unit-test use. `config.LLM_MODEL` is unchanged in Wave 3.
+- **Research artifacts:** `artifacts/research/RD-01-news-quality.md`
+  (`SPEC-W3-11`, `PASS`: prior-art review, 5-criterion rubric, 120-event
+  scored corpus `tests/intel/fixtures/rd01_sample_corpus.json`) and
+  `artifacts/research/RD-08-adversarial.md` (`SPEC-W3-12`, pending reviewer
+  gate: 8-class adversarial suite, exact entity-disambiguation
+  precision/recall/F1, `psq_psqh_collisions = 0`,
+  `unpinned_ambiguous_leaks = 0`, `leakage_violations = 0`). Reproduce:
+  `/root/financeBot/.venv/bin/python -m src.intel.eval_rd08`.
+- **Repo map:** `src/intel/` -- `models.py` (immutable events), `store.py`
+  (append-only PIT store), `ontology.py` (canonical identity, `SPEC-W3-02`),
+  `filter.py` (4-gate filter), `features.py` (derived macro features),
+  `service.py` (ingest + `intel:*` materialization), `recorder.py`
+  (order-book recorder), `connectors/` (5 connector modules: `sec_edgar.py`
+  for `sec_8k`/`sec_form4`, `gpr.py`, `gdelt.py`, `polymarket.py`, `kalshi.py`,
+  plus FRED via `src/macro.py` -- 7 primary intel sources),
+  `eval_rd08.py` (RD-08 evaluator). `tests/intel/` -- offline suites
+  (`test_intel_store.py`, `test_ontology.py`, `test_sec_edgar.py`,
+  `test_fred_features.py`, `test_gpr.py`, `test_gdelt.py`,
+  `test_prediction_market_connectors.py`, `test_recorder.py`,
+  `test_filter.py`, `test_intel_integration.py`, `test_rd01_rubric.py`,
+  `test_rd08_adversarial.py`) plus fixtures (`rd01_sample_corpus.json`,
+  `rd08_adversarial_corpus.json`, `sec_fund_metadata_evidence.json` with
+  PROVENANCE sidecar, synthetic `company_tickers` example with PROVENANCE
+  sidecar).
 
 ### Canonical entity & ETF macro-driver ontology (`src/intel/ontology.py`, `SPEC-W3-02`)
 
@@ -927,8 +1006,13 @@ WHAT is tradable -- the missing half of the macro loop:
 1. Quant screen over the 47-symbol candidate pool (liquidity $-volume,
    20/60d momentum, vol, drawdown, corr-to-SPY) from 60d bars
 2. FRED macro brief (curve level/slope, CPI YoY, policy rate)
-3. Dated news corpus: per-symbol Google News RSS + Fed/Treasury/BLS policy
-   feeds (`src/news.py`, stdlib XML, per-feed fail-closed)
+3. Dated news corpus: Intel v2 features (`src/intel/`, primary sources +
+   4-gate filter) as the default; per-symbol Google News RSS
+   (`src/news.py`, stdlib XML, per-feed fail-closed) is retired behind
+   `FINANCEBOT_LEGACY_NEWS_ENABLED=false` (`SPEC-W3-10`, `d973ac7`) -- the
+   printed RSS step below survives only for forensic use with
+   `legacy_enabled=True`, and Fed/Treasury/BLS policy feeds remain the
+   primary-source policy leg
 4. ONE Gemini call with an explicit epistemics frame: training data declared
    stale; provided dated headlines win; rationale must cite them
 5. Deterministic post-validation -- candidate-pool membership, liquidity
@@ -1279,8 +1363,8 @@ end-of-wave gate only. The inventory is a map, not proof of completion.
 | `research/rd02_analysis.py` | RD-02 venue-cost comparison (machine-readable table + markdown) |
 | `research/rd03_analysis.py` | RD-03 verdict-quality + Gardener sizing analysis |
 | `src/macro.py`             | FRED/BLS/EDGAR PIT connectors + feature-store population      |
-| `src/intel/`               | Wave 3 intel package: append-only PIT store (`store.py`), immutable models (`models.py`), entity & ETF macro-driver ontology (`ontology.py`, `SPEC-W3-02`) |
-| `tests/intel/`             | Wave 3 offline tests + fixtures (explicitly SYNTHETIC `company_tickers.json` format example + source-provenanced SEC fund-metadata evidence extracts, each with a PROVENANCE sidecar) |
+| `src/intel/`               | Wave 3 intel package: 5 connector modules in `connectors/` (`sec_edgar.py` for `sec_8k`/`sec_form4`, `gpr.py`, `gdelt.py`, `polymarket.py`, `kalshi.py`) plus FRED via `src/macro.py` (7 primary intel sources: `sec_8k`, `sec_form4`, `fred`, `gpr`, `gdelt`, `polymarket`, `kalshi`), 4-gate filter `4g-v1` (`filter.py`), append-only PIT store (`store.py`), immutable models (`models.py`), entity & ETF macro-driver ontology (`ontology.py`, `SPEC-W3-02`), derived macro features (`features.py`), `intel:*` service (`service.py`), order-book recorder (`recorder.py`), RD-08 evaluator (`eval_rd08.py`) |
+| `tests/intel/`             | Wave 3 offline tests + fixtures: 12 suites (`test_intel_store.py`, `test_ontology.py`, `test_sec_edgar.py`, `test_fred_features.py`, `test_gpr.py`, `test_gdelt.py`, `test_prediction_market_connectors.py`, `test_recorder.py`, `test_filter.py`, `test_intel_integration.py`, `test_rd01_rubric.py`, `test_rd08_adversarial.py`) and corpora (`rd01_sample_corpus.json`, `rd08_adversarial_corpus.json`, explicitly SYNTHETIC `company_tickers.json` format example + source-provenanced SEC fund-metadata evidence extracts, each with a PROVENANCE sidecar) |
 | `deploy/financebot.service`| systemd unit: restart policy, `OnFailure=` alert hook, MemoryMax, env-file, hardening |
 | `deploy/financebot-alert@.service` | alert target for `OnFailure=`: always a journal `[ALERT]` line, optional bounded webhook |
 | `deploy/financebot-watchdog.{service,timer}` | independent dead-man's switch every 5 min (silent bot ⇒ exit 2 ⇒ alert) |

@@ -348,45 +348,91 @@ alone are dangerous: `PSQ` is a fund that bets against the stock market, but
 just ordinary words, so a story about actual dogs must never move the `DOG`
 fund.
 
-So the robot now gets a **name book** (`src/intel/ontology.py`, clean-slate
-compact deterministic module, D-029):
+So Wave 3 gives the robot a **trusted-facts pipeline** (`src/intel/`), instead
+of the old habit of searching the bare pattern `"<symbol> stock"` in Google
+News:
 
-- Every fund and company has one canonical identity: full name, ticker, and
-  (when a verified SEC record provides it) its SEC CIK number. The book
-  **never makes up** those official numbers -- if it does not have one backed
-  by a real SEC document (kept on file with its web link and check date), it
-  honestly leaves the field empty instead of guessing. One trust can list
-  several funds (like `PSQ`, `SH`, `DOG` and `RWM`), and those funds share the
-  trust's number on purpose -- the ticker plus the fund's series number is
-  what tells them apart. The two proven numbers (`0001174610` for `PSQ`,
-  `SH`, `DOG`, `RWM` and `0001847064` for `PSQH`) are fixed copies typed
-  into `src/intel/ontology.py` from the SEC filing-index pages kept on file
-  in `tests/intel/fixtures/sec_fund_metadata_evidence.json` -- the robot does
-  not open that test file when it runs.
-- Those official numbers only count when they arrive through the front door:
-  the SEC documents already on file, or the official SEC ticker-number list
-  handed over as a whole file at build time -- checked row by row
-  (valid number, real issuer name, no duplicate names). External files are
-  checked; code inside the robot is trusted.
-- When a story mentions a name that belongs to a different company than the
-  ticker you searched for, the robot **refuses** the story instead of pinning
-  it on the wrong target.
-- Ambiguous tickers (`SH`, `DOG`, `AI`, `MO`, `ALL`, `KEY`) are never guessed.
-  The robot either gets a clear hint that says which fund class you mean, or
-  it rejects the story with a short list of the 1-2 candidates it could mean
-  (which a later decision step may choose between). A bare ticker inside a
-  news sentence needs the fund's real name with it -- "PSQ Ventures" is
-  refused, and "PSQ jumps..." / "DOG rallies..." are refused with candidates.
-  Rejecting is always allowed; guessing is not.
-- The book also records **why** each fund moves: government bonds react to
-  interest rates, junk bonds to credit stress, gold to gold, and the inverse
-  funds to whatever they are shorting. These links are plain data with a
-  written reason next to each one, and changing one bumps the book's version
-  number so every past decision can be reconstructed.
+- **Trusted official feeds, not raw search results.** The robot now learns
+  from primary sources: SEC filings (`sec_8k` material-event notices and
+  `sec_form4` insider purchase clusters, each stamped with the exact moment
+  it became public), government economics numbers (`fred`: interest rates,
+  real yields, credit spreads, inflation, the policy rate), geopolitics
+  gauges (`gpr`, `gdelt`), and prediction-market odds (`polymarket`,
+  `kalshi`). Every fact carries two timestamps -- when it happened and when
+  it became knowable -- and nothing is ever used before it was knowable.
+- **The name book** (`src/intel/ontology.py`, clean-slate compact
+  deterministic module, D-029). Every fund and company has one canonical
+  identity: full name, ticker, and (when a verified SEC record provides it)
+  its SEC CIK number. The book **never makes up** those official numbers --
+  if it does not have one backed by a real SEC document (kept on file with
+  its web link and check date), it honestly leaves the field empty instead
+  of guessing. One trust can list several funds (like `PSQ`, `SH`, `DOG`
+  and `RWM`), and those funds share the trust's number on purpose -- the
+  ticker plus the fund's series number is what tells them apart. The two
+  proven numbers (`0001174610` for `PSQ`, `SH`, `DOG`, `RWM` and
+  `0001847064` for `PSQH`) are fixed copies typed into
+  `src/intel/ontology.py` from the SEC filing-index pages kept on file in
+  `tests/intel/fixtures/sec_fund_metadata_evidence.json` -- the robot does
+  not open that test file when it runs. Those official numbers only count
+  when they arrive through the front door: the SEC documents already on
+  file, or the official SEC ticker-number list handed over as a whole file
+  at build time -- checked row by row (valid number, real issuer name, no
+  duplicate names). External files are checked; code inside the robot is
+  trusted. When a story mentions a name that belongs to a different
+  company than the ticker you searched for, the robot **refuses** the story
+  instead of pinning it on the wrong target. Ambiguous tickers (`SH`,
+  `DOG`, `AI`, `MO`, `ALL`, `KEY`) are never guessed: the robot either
+  gets a clear hint that says which fund class you mean, or it rejects the
+  story with a short list of the 1-2 candidates it could mean (which a
+  later decision step may choose between). A bare ticker inside a news
+  sentence needs the fund's real name with it -- "PSQ Ventures" is refused,
+  and "PSQ jumps..." / "DOG rallies..." are refused with candidates.
+  Rejecting is always allowed; guessing is not. The book also records
+  **why** each fund moves: government bonds react to interest rates, junk
+  bonds to credit stress, gold to gold, and the inverse funds to whatever
+  they are shorting. These links are plain data with a written reason next
+  to each one, and changing one bumps the book's version number so every
+  past decision can be reconstructed.
+- **The four-gate bouncer** (`src/intel/filter.py`, version `4g-v1`) checks
+  every story in order: (1) *whose story is this?* -- the name book must
+  identify exactly one fund or company; (2) *where did it come from?* --
+  official and top news sources pass, junk clickbait sites
+  (`fool.com`, `seekingalpha.com`, noisy clickbait stock-tip websites) are banned
+  outright, not merely doubted; (3) *have we already seen this?* -- the
+  same story republished hours later with a new web address is
+  recognised as a repeat and rejected (freshness fades over 7 days);
+  (4) *how long does it matter?* -- the story is stamped intraday,
+  days, weeks, months, or long-term, so the robot knows how long it may
+  influence a decision. Each verdict keeps its score so past decisions can
+  be re-explained.
+- **The append-only notebook** (`src/intel/store.py`). Facts are written once
+  and never erased or scribbled over -- corrections arrive as new, clearly
+  numbered pages, so a revised number never secretly changes what the robot
+  believed yesterday. The strategist then reads a clean summary
+  (`intel:*` features) from that notebook at each decision moment, and only
+  honest 'missing' markers ("we do not know, so treat this as missing")
+  when nothing trustworthy exists.
+- **Retired search habit.** The old `"<symbol> stock"` Google News
+  searches no longer run in the live path (the switch
+  `FINANCEBOT_LEGACY_NEWS_ENABLED` defaults to **off**). If trusted facts
+  are missing, the robot says so instead of quietly falling back to raw
+  search results.
+- **Offline practice tests.** All of the above is proven without touching
+  the network: a practice story set (`tests/intel/fixtures/`), a
+  scorer (`src/intel/eval_rd08.py`) that replays tricky cases -- same
+  fund name vs company name, the same number revised twice in one day, a
+  filing stamped before it was public, a repeated wire story, clickbait
+  traps, ambiguous tickers, a future-dated event -- and a plain-English
+  report (`artifacts/research/RD-08-adversarial.md`) and study notes
+  (`artifacts/research/RD-01-news-quality.md`, `PASS`). The twelve Wave 3
+  jobs are reviewed one by one: the first eleven have passed independent
+  checks; the last one (the practice-test proof above) is implemented and
+  waiting for its own independent check -- the robot does not mark its
+  own homework.
 
 ---
 
-## The rulebook, the phonebook, and the job that is paused
+## The rulebook, the phonebook, and the checked name book
 
 **The rulebook** ([`specs/ACCEPTANCE-PROTOCOL.md`](specs/ACCEPTANCE-PROTOCOL.md))
 decides when work on the robot may be called "done", in a few plain rules:
@@ -414,14 +460,14 @@ each one it says: where its rules live, what proof exists or is missing, and
 what must be true before it may be picked up. Being listed in the phonebook is
 not the same as being done.
 
-**The job that is paused:** the name-book task above (`W3-02`) is **paused and
-its verdict is `FAIL`**. It used up its fix-and-recheck tries — three regular
-rounds plus one owner-authorized exception round, four checks in all, every one
-`FAIL` — and two problems are still open: evidence on file could be tampered
-with and still accepted, and one perfectly valid name (a `PSQH` alias) was
-wrongly refused. Nothing new may be built on top of it, and no fifth try is
-authorized until the owner decides. This is kept honest in the phonebook and in
-`artifacts/research/W3-02-blocked-preservation.md`.
+**The name-book job is done and checked:** the name-book task above
+(`W3-02`) is now **accepted (`PASS`)** -- the earlier four `FAIL` rounds
+are preserved in the phonebook and in
+`artifacts/research/W3-02-blocked-preservation.md`, and the clean-slate
+rewrite (`4b1dc73`) passed its independent check before any later Wave 3
+work built on it. The full Wave 3 pipeline above is now wired in; the
+first eleven Wave 3 jobs have passed independent checks, and the last one
+is implemented and waiting for its own check.
 
 ---
 

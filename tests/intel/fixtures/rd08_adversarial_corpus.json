@@ -1,0 +1,732 @@
+{
+  "schema_version": "1.0.0",
+  "provenance": {
+    "classification": "non_licensed_synthetic_public_fact",
+    "created": "2026-12-05",
+    "copyrighted_wire_text": false,
+    "statement": "All items in this corpus are synthetic or public-fact, non-licensed fixtures created for RD-08. Zero copyrighted wire text is included. All headlines, URLs, accession numbers, and series values below are invented for adversarial testing; no licensed content is reproduced."
+  },
+  "ontology_version": "1.0.0",
+  "filter_version": "4g-v1",
+  "as_of": "2026-04-01T15:00:00+00:00",
+  "fixture_classes": {
+    "psq_vs_psqh": {
+      "headlines": [
+        {
+          "id": "psqh-q3",
+          "text": "PSQ Holdings reports Q3 revenue growth today",
+          "expected_entity_id": "equity:US:PSQH",
+          "expected_outcome": "resolve"
+        },
+        {
+          "id": "psqh-network",
+          "text": "PublicSquare expands merchant network in outlook weeks ahead",
+          "expected_entity_id": "equity:US:PSQH",
+          "expected_outcome": "resolve"
+        },
+        {
+          "id": "psqh-acquisition",
+          "text": "PSQ Holdings announces acquisition today",
+          "expected_entity_id": "equity:US:PSQH",
+          "expected_outcome": "resolve"
+        },
+        {
+          "id": "psq-etf-track",
+          "text": "ProShares Short QQQ (PSQ) inverse Nasdaq-100 ETF tracks daily move today",
+          "expected_entity_id": "etf:US:PSQ",
+          "expected_outcome": "resolve"
+        },
+        {
+          "id": "psq-full-string",
+          "text": "PSQ",
+          "expected_entity_id": "etf:US:PSQ",
+          "expected_outcome": "resolve"
+        },
+        {
+          "id": "psqh-full-name",
+          "text": "PSQ Holdings",
+          "expected_entity_id": "equity:US:PSQH",
+          "expected_outcome": "resolve"
+        },
+        {
+          "id": "psqh-alias",
+          "text": "PublicSquare",
+          "expected_entity_id": "equity:US:PSQH",
+          "expected_outcome": "resolve"
+        },
+        {
+          "id": "psq-ventures-bare",
+          "text": "PSQ Ventures announces acquisition today",
+          "expected_entity_id": null,
+          "expected_outcome": "reject",
+          "reason": "NoCanonicalEntity: bare ticker PSQ attached to unrecognized proper name"
+        }
+      ],
+      "service_probe": {
+        "source": "gdelt",
+        "url": "https://www.reuters.com/technology/psq-holdings-q3-synthetic",
+        "title": "PSQ Holdings reports Q3 revenue growth today",
+        "body": "PSQ Holdings announced merchant network expansion today.",
+        "event_time": "2026-04-01T10:00:00+00:00",
+        "available_at": "2026-04-01T11:00:00+00:00",
+        "symbols": [
+          "PSQ",
+          "PSQH"
+        ],
+        "symbol_scoped_fields": [
+          "intel:entity_precision",
+          "intel:novelty_weighted_count",
+          "intel:material_8k_count_5d",
+          "intel:insider_cluster_score_14d",
+          "intel:causal_horizon_mode"
+        ]
+      }
+    },
+    "fred_same_day_revisions": {
+      "series": "DFII10",
+      "entity_id": "US10Y_REAL",
+      "field": "real_yield",
+      "event_time": "2026-03-05T00:00:00+00:00",
+      "rev1": {
+        "available_at": "2026-03-06T08:00:00+00:00",
+        "value": 1.5,
+        "revision_id": "rev-1"
+      },
+      "rev2": {
+        "available_at": "2026-03-06T18:00:00+00:00",
+        "value": 1.75,
+        "revision_id": "rev-2"
+      },
+      "derived_field": "macro:real_yield_10y_pct"
+    },
+    "sec_acceptance_vs_filing": {
+      "case_a": {
+        "cik": "0000320193",
+        "ticker": "AAPL",
+        "filing_date": "2026-03-09",
+        "accession": "0000320193-26-000001",
+        "acceptance_datetime": "2026-03-09T21:15:00Z",
+        "items": [
+          "1.01"
+        ],
+        "t_before_acceptance": "2026-03-09T20:00:00+00:00",
+        "t_at_acceptance": "2026-03-09T21:15:00+00:00"
+      },
+      "case_b": {
+        "cik": "0000320193",
+        "ticker": "AAPL",
+        "filing_date": "2026-03-09",
+        "accession": "0000320193-26-000002",
+        "items": [
+          "1.01"
+        ],
+        "fallback_lag_days": 1.0,
+        "fallback_lag_days_explicit": 3.0,
+        "t_on_filing_date": "2026-03-09T00:00:00+00:00"
+      },
+      "form4": {
+        "transaction_date": "2026-03-05",
+        "issuer_cik": "0000320193",
+        "accession": "0000320193-26-000003",
+        "acceptance_time": "2026-03-09T21:15:00Z",
+        "xml": "<ownershipDocument><issuer><issuerCik>0000320193</issuerCik></issuer><reportingOwner><rptOwnerName>Synthetic Insider</rptOwnerName></reportingOwner><nonDerivativeTable><nonDerivativeTransaction><transactionDate><value>2026-03-05</value></transactionDate><transactionCode>P</transactionCode><transactionShares>1000</transactionShares><transactionPricePerShare><value>10.0</value></transactionPricePerShare></nonDerivativeTransaction></nonDerivativeTable></ownershipDocument>"
+      }
+    },
+    "republished_wire_duplicate": {
+      "title": "Apple announces quarterly results today",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "source": "gdelt",
+      "original_url": "https://www.reuters.com/article/aapl-results-synthetic",
+      "copy_url": "https://apnews.com/article/aapl-results-copy-synthetic",
+      "original_event_time": "2026-04-01T12:00:00+00:00",
+      "original_available_at": "2026-04-01T12:00:00+00:00",
+      "copy_event_time": "2026-04-01T13:00:00+00:00",
+      "copy_available_at": "2026-04-01T13:00:00+00:00"
+    },
+    "tier3_clickbait": {
+      "cases": [
+        {
+          "id": "t3-fool",
+          "url": "https://www.fool.com/investing/aapl-synthetic"
+        },
+        {
+          "id": "t3-seekingalpha",
+          "url": "https://seekingalpha.com/article/aapl-synthetic"
+        },
+        {
+          "id": "t3-zacks",
+          "url": "https://www.zacks.com/aapl-synthetic"
+        },
+        {
+          "id": "t3-benzinga",
+          "url": "https://www.benzinga.com/aapl-synthetic"
+        },
+        {
+          "id": "t3-marketbeat",
+          "url": "https://www.marketbeat.com/aapl-synthetic"
+        },
+        {
+          "id": "t3-yahoo",
+          "url": "https://finance.yahoo.com/aapl-synthetic"
+        },
+        {
+          "id": "t3-subdomain",
+          "url": "https://sub.seekingalpha.com/article/aapl-synthetic"
+        },
+        {
+          "id": "t3-backslash-spoof",
+          "url": "https://seekingalpha.com\\@sec.gov/"
+        },
+        {
+          "id": "t3-userinfo-spoof",
+          "url": "https://evil.example@seekingalpha.com/aapl"
+        },
+        {
+          "id": "t3-nasdaq",
+          "url": "https://www.nasdaq.com/aapl-synthetic"
+        }
+      ]
+    },
+    "ambiguous_tickers": {
+      "unpinned": [
+        {
+          "id": "amb-sh",
+          "text": "SH rallies today"
+        },
+        {
+          "id": "amb-dog",
+          "text": "DOG drops today"
+        },
+        {
+          "id": "amb-ai",
+          "text": "AI surges today"
+        },
+        {
+          "id": "amb-mo",
+          "text": "MO climbs today"
+        },
+        {
+          "id": "amb-all",
+          "text": "ALL falls today"
+        },
+        {
+          "id": "amb-key",
+          "text": "KEY rises today"
+        }
+      ],
+      "disambiguated": [
+        {
+          "id": "dis-sh",
+          "text": "ProShares Short S&P500 (SH) ETF tracks inverse S&P 500 today",
+          "expected_entity_id": "etf:US:SH",
+          "ticker_hint": null,
+          "asset_class": null
+        },
+        {
+          "id": "dis-dog",
+          "text": "ProShares Short Dow30 (DOG) ETF tracks inverse Dow today",
+          "expected_entity_id": "etf:US:DOG",
+          "ticker_hint": null,
+          "asset_class": null
+        },
+        {
+          "id": "dis-ai",
+          "text": "C3.ai (AI) enterprise software revenue announcement today",
+          "expected_entity_id": "equity:US:AI",
+          "ticker_hint": null,
+          "asset_class": null
+        },
+        {
+          "id": "dis-mo",
+          "text": "Altria Group, Inc. (MO) consumer staples outlook weeks ahead",
+          "expected_entity_id": "equity:US:MO",
+          "ticker_hint": null,
+          "asset_class": null
+        },
+        {
+          "id": "dis-all",
+          "text": "The Allstate Corporation (ALL) insurance earnings today",
+          "expected_entity_id": "equity:US:ALL",
+          "ticker_hint": null,
+          "asset_class": null
+        },
+        {
+          "id": "dis-key",
+          "text": "KeyCorp (KEY) regional bank outlook weeks ahead",
+          "expected_entity_id": "equity:US:KEY",
+          "ticker_hint": null,
+          "asset_class": null
+        },
+        {
+          "id": "dis-sh-hint",
+          "text": "SH rallies today",
+          "expected_entity_id": "etf:US:SH",
+          "ticker_hint": "SH",
+          "asset_class": "etf"
+        },
+        {
+          "id": "dis-ai-hint",
+          "text": "AI surges today",
+          "expected_entity_id": "equity:US:AI",
+          "ticker_hint": "AI",
+          "asset_class": "equity"
+        }
+      ]
+    },
+    "macro_retroactive_revision": {
+      "series": "DFII10",
+      "entity_id": "US10Y_REAL",
+      "field": "real_yield",
+      "event_time": "2026-03-05T00:00:00+00:00",
+      "rev1": {
+        "available_at": "2026-03-06T08:00:00+00:00",
+        "value": 1.5,
+        "revision_id": "rev-1"
+      },
+      "rev2": {
+        "available_at": "2026-03-09T08:00:00+00:00",
+        "value": 1.9,
+        "revision_id": "rev-2"
+      },
+      "t_before": "2026-03-06T12:00:00+00:00",
+      "t_rev": "2026-03-09T08:00:00+00:00",
+      "t_after": "2026-03-09T12:00:00+00:00",
+      "derived_field": "macro:real_yield_10y_pct"
+    },
+    "future_dated_event": {
+      "subcase_a": {
+        "event_time": "2026-04-01T15:00:00+00:00",
+        "available_at": "2026-04-01T14:00:00+00:00",
+        "source": "gdelt",
+        "entity_ids": [
+          "equity:US:AAPL"
+        ],
+        "title": "Apple rallies today",
+        "url": "https://www.reuters.com/aapl-synthetic"
+      },
+      "subcase_b": {
+        "event_time": "2026-04-01T20:00:00+00:00",
+        "available_at": "2026-04-01T21:00:00+00:00",
+        "as_of": "2026-04-01T15:00:00+00:00",
+        "source": "gdelt",
+        "entity_ids": [
+          "equity:US:AAPL"
+        ],
+        "title": "Apple rallies today",
+        "url": "https://www.reuters.com/aapl-future-synthetic",
+        "pit_entity_id": "US10Y_REAL",
+        "pit_field": "real_yield",
+        "pit_value": 2.0,
+        "pit_revision_id": "future-pit-v1"
+      }
+    }
+  },
+  "entity_disambiguation_cases": [
+    {
+      "id": "pos-psq-full",
+      "text": "PSQ",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "etf:US:PSQ",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-psqh-name",
+      "text": "PSQ Holdings",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:PSQH",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-psqh-headline",
+      "text": "PSQ Holdings reports Q3 revenue growth today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:PSQH",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-psqh-network",
+      "text": "PublicSquare expands merchant network in outlook weeks ahead",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:PSQH",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-psq-etf-headline",
+      "text": "ProShares Short QQQ (PSQ) inverse Nasdaq-100 ETF tracks daily move today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "etf:US:PSQ",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-psqh-acquisition",
+      "text": "PSQ Holdings announces acquisition today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:PSQH",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-aapl",
+      "text": "Apple Inc. (AAPL) announces earnings today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:AAPL",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-msft",
+      "text": "Microsoft Corporation (MSFT) announces earnings today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:MSFT",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-sh-disamb",
+      "text": "ProShares Short S&P500 (SH) ETF tracks inverse S&P 500 today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "etf:US:SH",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-dog-disamb",
+      "text": "ProShares Short Dow30 (DOG) ETF tracks inverse Dow today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "etf:US:DOG",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-ai-disamb",
+      "text": "C3.ai (AI) enterprise software revenue announcement today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:AI",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-mo-disamb",
+      "text": "Altria Group, Inc. (MO) consumer staples outlook weeks ahead",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:MO",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-all-disamb",
+      "text": "The Allstate Corporation (ALL) insurance earnings today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:ALL",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-key-disamb",
+      "text": "KeyCorp (KEY) regional bank outlook weeks ahead",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:KEY",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-sh-hint",
+      "text": "SH rallies today",
+      "ticker_hint": "SH",
+      "asset_class": "etf",
+      "expected_entity_id": "etf:US:SH",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-ai-hint",
+      "text": "AI surges today",
+      "ticker_hint": "AI",
+      "asset_class": "equity",
+      "expected_entity_id": "equity:US:AI",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-psq-hint",
+      "text": "PSQ jumps today",
+      "ticker_hint": "etf:PSQ",
+      "asset_class": null,
+      "expected_entity_id": "etf:US:PSQ",
+      "category": "disambiguated_positive"
+    },
+    {
+      "id": "pos-tlt",
+      "text": "iShares 20+ Year Treasury Bond ETF (TLT) outlook weeks ahead",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "etf:US:TLT",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-btc",
+      "text": "Bitcoin (BTC) rallies today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "crypto:US:BTC",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "pos-uso",
+      "text": "United States Oil Fund, LP (USO) rallies today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "etf:US:USO",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "neg-sh-unpinned",
+      "text": "SH rallies today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-dog-unpinned",
+      "text": "DOG drops today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-ai-unpinned",
+      "text": "AI surges today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-mo-unpinned",
+      "text": "MO climbs today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-all-unpinned",
+      "text": "ALL falls today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-key-unpinned",
+      "text": "KEY rises today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-psq-ventures",
+      "text": "PSQ Ventures announces acquisition today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "psq_psqh_collision"
+    },
+    {
+      "id": "neg-psq-bare-prose",
+      "text": "PSQ jumps today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "psq_psqh_collision"
+    },
+    {
+      "id": "neg-unknown-issuer",
+      "text": "Acme Corp announces earnings today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unknown_issuer"
+    },
+    {
+      "id": "neg-psq-climbs",
+      "text": "PSQ Climbs As Nasdaq Falls",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "psq_psqh_collision"
+    },
+    {
+      "id": "neg-sh-hint-no-class",
+      "text": "SH rallies today",
+      "ticker_hint": "SH",
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-dog-hint-no-class",
+      "text": "DOG drops today",
+      "ticker_hint": "DOG",
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-psqh-bare",
+      "text": "PSQH rises today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "psq_psqh_collision"
+    },
+    {
+      "id": "neg-tlt-bare",
+      "text": "TLT rallies today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-btc-bare",
+      "text": "BTC rallies today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-sh-lowercase",
+      "text": "sh rallies today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unknown_issuer"
+    },
+    {
+      "id": "neg-dog-words",
+      "text": "dog owners gather today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unknown_issuer"
+    },
+    {
+      "id": "pos-psqh-lower",
+      "text": "psq holdings reports growth today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": "equity:US:PSQH",
+      "category": "unambiguous_positive"
+    },
+    {
+      "id": "neg-msft-bare",
+      "text": "MSFT surges today",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "unpinned_ambiguous"
+    },
+    {
+      "id": "neg-psq-bare-word",
+      "text": "PSQ Ventures announces acquisition",
+      "ticker_hint": null,
+      "asset_class": null,
+      "expected_entity_id": null,
+      "category": "psq_psqh_collision"
+    }
+  ],
+  "pinned_summary": {
+    "eval_version": "1.0.0",
+    "ontology_version": "1.0.0",
+    "filter_version": "4g-v1",
+    "corpus_schema_version": "1.0.0",
+    "all_passed": true,
+    "leakage_violations": 0,
+    "entity_metrics": {
+      "total_cases": 40,
+      "tp": 21,
+      "fp": 0,
+      "fn": 0,
+      "tn": 19,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "psq_psqh_collisions": 0,
+      "unpinned_ambiguous_leaks": 0
+    },
+    "class_results": [
+      {
+        "fixture_class": "psq_vs_psqh",
+        "passed": true,
+        "cases_tested": 10,
+        "failures": [],
+        "details": ""
+      },
+      {
+        "fixture_class": "fred_same_day_revisions",
+        "passed": true,
+        "cases_tested": 5,
+        "failures": [],
+        "details": ""
+      },
+      {
+        "fixture_class": "sec_acceptance_vs_filing",
+        "passed": true,
+        "cases_tested": 10,
+        "failures": [],
+        "details": ""
+      },
+      {
+        "fixture_class": "republished_wire_duplicate",
+        "passed": true,
+        "cases_tested": 2,
+        "failures": [],
+        "details": ""
+      },
+      {
+        "fixture_class": "tier3_clickbait",
+        "passed": true,
+        "cases_tested": 10,
+        "failures": [],
+        "details": ""
+      },
+      {
+        "fixture_class": "ambiguous_tickers",
+        "passed": true,
+        "cases_tested": 20,
+        "failures": [],
+        "details": ""
+      },
+      {
+        "fixture_class": "macro_retroactive_revision",
+        "passed": true,
+        "cases_tested": 5,
+        "failures": [],
+        "details": ""
+      },
+      {
+        "fixture_class": "future_dated_event",
+        "passed": true,
+        "cases_tested": 4,
+        "failures": [],
+        "details": ""
+      }
+    ],
+    "exit_criteria_checks": {
+      "all_configured_symbols_in_ontology": true,
+      "append_only_store": true,
+      "legacy_news_disabled": true,
+      "llm_model_unchanged": true
+    }
+  }
+}
