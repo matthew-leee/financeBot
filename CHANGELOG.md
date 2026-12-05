@@ -52,6 +52,11 @@ releases start being cut. Until then each entry maps to a push to `master`.
     debug agents` verified inside `/root/financeBot`.
 
 ### Added
+- **Wave 3 Batch 1A primary intelligence connectors & derived macro features (`SPEC-W3-03`..`W3-06`, all independently reviewer-accepted `PASS`):**
+  - `SPEC-W3-03` (`src/intel/connectors/sec_edgar.py`, `tests/intel/test_sec_edgar.py`): SEC EDGAR item-coded `8-K` parser (15 material items, `9.01` poison-pill exclusion), real SEC Form 4 `<value>` XML + document-level `<aff10b5One>` parser with expat `DOCTYPE`/`ENTITY` guard across all encodings, conservative `+3d` missing-acceptance lag, and PIT rolling 14-day `InsiderCluster` emission.
+  - `SPEC-W3-04` (`src/intel/features.py`, `tests/intel/test_fred_features.py`): 7 PIT-gated `macro:*` derived FRED features (`slope_2s10s_pct` date-aligned on latest common UTC observation date, `real_yield_10y_pct`, `real_yield_change_20d_bps`, `hy_oas_pct`, `hy_oas_change_20d_bps`, `cpi_yoy_pct`, `fed_funds_pct`) with vintage-safe append immutability and `<field>_missing` indicators.
+  - `SPEC-W3-05` (`src/intel/connectors/gpr.py`, `tests/intel/test_gpr.py`): Caldara-Iacoviello `GPRD`/`GPRT`/`GPRA` (plus published `GPRD_THREAT`/`GPRD_ACT` aliases) parser & connector with explicit `source_url`/`retrieved_at`, `UPSTREAM_GPR_XLS_URL`, idempotent `ingest_gpr_events()`, causal `shift(1)` 252-day z-score, 20-day escalation, and divide-by-zero-safe `acts_ratio`.
+  - `SPEC-W3-06` (`src/intel/connectors/gdelt.py`, `tests/intel/test_gdelt.py`): GDELT geopolitical/supply-chain shock feed with inflection-aware `SHOCK_TAXONOMY`, 5s rate-limit floor, 20m ingestion lag, URL-host vs domain validation, strict English filter, and deterministic `(as_of - 24h, as_of]` absolute-count `shock_intensity`.
 - **Owner-approved clean-slate rewrite of Wave 3 entity ontology (`SPEC-W3-02`, D-029).**
   `src/intel/ontology.py` rewritten clean-slate (compact deterministic module, was 2,219 lines):
   deterministic, offline, trust at the loader boundary only; in-process
