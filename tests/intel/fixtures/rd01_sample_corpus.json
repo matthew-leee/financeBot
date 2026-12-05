@@ -1,0 +1,3488 @@
+{
+  "schema_version": "1.0.0",
+  "provenance": {
+    "classification": "non_licensed_synthetic_public_fact",
+    "created": "2026-12-05",
+    "copyrighted_wire_text": false,
+    "statement": "All 120 items are synthetic or public-fact, non-licensed fixtures created for RD-01; the corpus contains zero copyrighted wire text."
+  },
+  "filter_version": "4g-v1",
+  "ontology_version": "1.0.0",
+  "as_of": "2026-11-15T16:00:00+00:00",
+  "pinned_metrics": {
+    "n_events": 120,
+    "raw_agreement_pct": 93.3333,
+    "cohens_kappa": 0.813953,
+    "confusion_matrix": {
+      "tp": 88,
+      "fp": 2,
+      "fn": 6,
+      "tn": 24
+    },
+    "disagreements": [
+      {
+        "event_id": "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0",
+        "human_label": "pass",
+        "filter_label": "reject",
+        "filter_reason": "gate4_unclassified",
+        "explanation": "Pass: a human reads a durable supply-chain relocation as STRUCTURAL, but the deterministic Gate 4 rule finds no cue (UNCLASSIFIED), so the filter rejects."
+      },
+      {
+        "event_id": "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3",
+        "human_label": "pass",
+        "filter_label": "reject",
+        "filter_reason": "gate3_stale",
+        "explanation": "Pass: a 20-day-old bankruptcy filing is still structurally material despite low novelty decay."
+      },
+      {
+        "event_id": "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de",
+        "human_label": "pass",
+        "filter_label": "reject",
+        "filter_reason": "gate2_unknown_domain",
+        "explanation": "Pass: CNBC is a credible major financial newsroom, so the human label passes it, but 4g-v1 maps cnbc.com to unknown (tier 0) and rejects it."
+      },
+      {
+        "event_id": "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82",
+        "human_label": "pass",
+        "filter_label": "reject",
+        "filter_reason": "gate1_no_canonical_entity",
+        "explanation": "Pass: Reuters reports the move and the price feed independently confirms it; title-case bare PSQ is still ambiguous to D-017's resolver."
+      },
+      {
+        "event_id": "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+        "human_label": "pass",
+        "filter_label": "reject",
+        "filter_reason": "gate1_entity_ambiguous",
+        "explanation": "Pass: Reuters reports the move and the price feed independently confirms it; context identifies the ProShares Short QQQ ETF (PSQ), not PSQ Holdings (PSQH)."
+      },
+      {
+        "event_id": "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531",
+        "human_label": "pass",
+        "filter_label": "reject",
+        "filter_reason": "gate3_duplicate",
+        "explanation": "Pass: the second wire copy adds an issuer-confirmed record date and guidance context, so a human sees incremental information and a novelty of 0.15; the two copies share one wire origin, so corroboration stays 0. The deterministic Gate 4 rule tags guidance WEEKS_1_4, but Gate 3 rejects the duplicate first. The reuters.com URL scores tier 2."
+      },
+      {
+        "event_id": "b239fa73176ea51adecb9ab650fe4075ee1749cbd23fc1170eead473f4427809",
+        "human_label": "reject",
+        "filter_label": "pass",
+        "filter_reason": "passed_all_gates",
+        "explanation": "Reject: single unnamed-source report with zero independent corroboration; the filter passes it and the GDELT business taxonomy maps to WEEKS_1_4."
+      },
+      {
+        "event_id": "f9f079bdf195c48eff7571d109775907d782af0610f41d80adfb8781ccd9be75",
+        "human_label": "reject",
+        "filter_label": "pass",
+        "filter_reason": "passed_all_gates",
+        "explanation": "Reject: a bare pre-market price move is derivative, not new information; the human novelty score is 0.05 versus the filter's age-based 0.85."
+      }
+    ],
+    "criterion_agreement": {
+      "source_tier": {
+        "matched": 120,
+        "diverged": 0
+      },
+      "entity_precision": {
+        "matched": 120,
+        "diverged": 0
+      },
+      "causal_horizon": {
+        "matched": 120,
+        "diverged": 0
+      },
+      "novelty": {
+        "scored_rows": 102,
+        "matched_within_0_01": 100,
+        "diverged_materially": 2,
+        "diverged_event_ids": [
+          "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531",
+          "f9f079bdf195c48eff7571d109775907d782af0610f41d80adfb8781ccd9be75"
+        ]
+      }
+    },
+    "corroboration_distribution": {
+      "0": 109,
+      "1": 3,
+      "2": 8
+    }
+  },
+  "events": [
+    {
+      "event_id": "7a1a873339dc9e56c8c5290c43bb8477ce899f97ae5b152cae384a9304293848",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:05:00+00:00",
+      "available_at": "2026-11-14T08:15:00+00:00",
+      "retrieved_at": "2026-11-14T08:16:00+00:00",
+      "entity_ids": [
+        "equity:US:ZZZZ"
+      ],
+      "title": "ZZZZ Corp announces quarterly results",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/999999/000099999926000001/zzzz-8k.htm",
+      "revision_id": "rev-r01-g1-unknown-8k",
+      "raw": {
+        "natural_key": "r01-g1-unknown-8k"
+      },
+      "content_hash": "d7a77be2af0aa541a46932f0859cb6f45e4f47d1a377ebc43a82ae196833819c",
+      "human_label": "reject",
+      "human_rationale": "Reject: claimed entity id is not in the canonical ontology.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 0.0,
+        "novelty": 0.83,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "c7815acb44207412d95336964ca6b32f5ff179627db487ddae0f071cf402072f",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:10:00+00:00",
+      "available_at": "2026-11-14T08:20:00+00:00",
+      "retrieved_at": "2026-11-14T08:21:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces quarterly results without issuer id",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000001/aapl-8k.htm",
+      "revision_id": "rev-r02-g1-missing-8k",
+      "raw": {
+        "natural_key": "r02-g1-missing-8k"
+      },
+      "content_hash": "4474e43be6841ba90dc1faf8f0dd11523832fc5d39c0b189b38f8543048bc886",
+      "human_label": "reject",
+      "human_rationale": "Reject: the filing carries no issuer entity id, so the headline cannot be attributed to a canonical company.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 0.0,
+        "novelty": 0.83,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      },
+      "defensive_override": {
+        "entity_ids": []
+      }
+    },
+    {
+      "event_id": "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:15:00+00:00",
+      "available_at": "2026-11-14T08:25:00+00:00",
+      "retrieved_at": "2026-11-14T08:26:00+00:00",
+      "entity_ids": [
+        "etf:US:PSQ"
+      ],
+      "title": "PSQ jumps 3% as Nasdaq tumbles",
+      "body": "",
+      "url": "https://www.reuters.com/markets/us/psq-jumps-2026-11-14/",
+      "revision_id": "rev-r03-g1-ambiguous-psq",
+      "raw": {
+        "natural_key": "r03-g1-ambiguous-psq",
+        "mention_text": "PSQ jumps 3% as Nasdaq tumbles"
+      },
+      "content_hash": "f17b29544ead066cf8a24f6feb31b5ee4d626ec107360008e74cd05717bbe23a",
+      "human_label": "pass",
+      "human_rationale": "Pass: Reuters reports the move and the price feed independently confirms it; context identifies the ProShares Short QQQ ETF (PSQ), not PSQ Holdings (PSQH).",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 0.0,
+        "novelty": 0.83,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 1
+      }
+    },
+    {
+      "event_id": "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:20:00+00:00",
+      "available_at": "2026-11-14T08:30:00+00:00",
+      "retrieved_at": "2026-11-14T08:31:00+00:00",
+      "entity_ids": [
+        "etf:US:PSQ"
+      ],
+      "title": "PSQ Climbs As Nasdaq Falls",
+      "body": "",
+      "url": "https://www.reuters.com/markets/us/psq-climbs-2026-11-14/",
+      "revision_id": "rev-r04-g1-psq-titlecase",
+      "raw": {
+        "natural_key": "r04-g1-psq-titlecase",
+        "mention_text": "PSQ Climbs As Nasdaq Falls"
+      },
+      "content_hash": "b52e73a6939d1756924637d31038db492954c395f526550b89ce50d6b225d6b5",
+      "human_label": "pass",
+      "human_rationale": "Pass: Reuters reports the move and the price feed independently confirms it; title-case bare PSQ is still ambiguous to D-017's resolver.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 0.0,
+        "novelty": 0.83,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 1
+      }
+    },
+    {
+      "event_id": "d435c138e755addaa1d814d908cd23f26d8669d639bdaba8beee64cf8e1ca4d5",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:25:00+00:00",
+      "available_at": "2026-11-14T08:35:00+00:00",
+      "retrieved_at": "2026-11-14T08:36:00+00:00",
+      "entity_ids": [
+        "etf:US:PSQ"
+      ],
+      "title": "PSQ Holdings, Inc. announces buyback",
+      "body": "",
+      "url": "https://www.reuters.com/markets/us/psq-holdings-buyback-2026-11-14/",
+      "revision_id": "rev-r05-g1-psqh-claimed-psq",
+      "raw": {
+        "natural_key": "r05-g1-psqh-claimed-psq",
+        "mention_text": "PSQ Holdings, Inc. announces buyback"
+      },
+      "content_hash": "d7e2fb42df97614f7e03aa57e91f2245c0a9a922ac6c2e0d65a9edf53180cb57",
+      "human_label": "reject",
+      "human_rationale": "Reject: the headline names PSQ Holdings (PSQH); the claimed PSQ ETF entity is a collision.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 0.0,
+        "novelty": 0.83,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "f6a7dcc5e06290c4a36b57d51db65e72bd7002e4adacda3b0b1a9fff033bf33a",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:30:00+00:00",
+      "available_at": "2026-11-14T08:40:00+00:00",
+      "retrieved_at": "2026-11-14T08:41:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Northwind Traders posts record quarter",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000002/northwind-8k.htm",
+      "revision_id": "rev-r06-g1-northwind",
+      "raw": {
+        "natural_key": "r06-g1-northwind",
+        "mention_text": "Northwind Traders posts record quarter"
+      },
+      "content_hash": "7f60befbf35c1079e1c0670b387d18fbea78b98e41e43c2b167b0b4e12f4b8cc",
+      "human_label": "reject",
+      "human_rationale": "Reject: the headline names no canonical entity and was filed against the wrong issuer; Gate 4 would also find no tag (UNCLASSIFIED).",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 0.0,
+        "novelty": 0.83,
+        "causal_horizon": "UNCLASSIFIED",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "571e5ec1d8445aa73f50d4bc2959620e6ee2fffd56a249638737dbf1d8ba2ffb",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:35:00+00:00",
+      "available_at": "2026-11-14T08:45:00+00:00",
+      "retrieved_at": "2026-11-14T08:46:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Microsoft Corporation reports results",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000003/msft-8k.htm",
+      "revision_id": "rev-r07-g1-mismatch-aapl-msft",
+      "raw": {
+        "natural_key": "r07-g1-mismatch-aapl-msft",
+        "mention_text": "Microsoft Corporation reports results"
+      },
+      "content_hash": "b0ddcaf163f6561696ae7a37de80d5ce6394bb064fa1d2729d5b29c1560ad299",
+      "human_label": "reject",
+      "human_rationale": "Reject: the resolved issuer (Microsoft) differs from the claimed entity (Apple); the text has no Gate 4 tag, so the rubric horizon is UNCLASSIFIED.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 0.0,
+        "novelty": 0.83,
+        "causal_horizon": "UNCLASSIFIED",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "74152a16a0000078b62aee5f313533f1bfb25d13b58b3d88a73d43c85802c266",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:40:00+00:00",
+      "available_at": "2026-11-14T08:50:00+00:00",
+      "retrieved_at": "2026-11-14T08:51:00+00:00",
+      "entity_ids": [
+        "equity:US:QQQQ"
+      ],
+      "title": "QQQQ insiders report purchases today",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/999998/000099999826000001/qqqq-form4.xml",
+      "revision_id": "rev-r08-g1-unknown-form4",
+      "raw": {
+        "natural_key": "r08-g1-unknown-form4"
+      },
+      "content_hash": "2e202a074212bf76042d5221a617169454268aa9476db4a0ba9361eacffd81fa",
+      "human_label": "reject",
+      "human_rationale": "Reject: claimed Form 4 issuer id does not resolve in the ontology.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 0.0,
+        "novelty": 0.83,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "344d87355ddffe8c25deced53261abac0b075bae995d8707e327b82231bc3fd3",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:45:00+00:00",
+      "available_at": "2026-11-14T08:55:00+00:00",
+      "retrieved_at": "2026-11-14T08:56:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces quarterly results preview",
+      "body": "",
+      "url": "https://www.fool.com/investing/2026/11/14/apple-quarterly-results/",
+      "revision_id": "rev-r09-g2-fool",
+      "raw": {
+        "natural_key": "r09-g2-fool"
+      },
+      "content_hash": "a1d6a282e49e81d2c4660a2fca9c5226ea4d4d6cf6a6bef26e97cf649a9f0187",
+      "human_label": "reject",
+      "human_rationale": "Reject: Motley Fool is a banned tier-3 domain.",
+      "rubric_scores": {
+        "source_tier": 3,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "d23dd45b9fb7b420c6c7ed78136f09f32b269822031dd62cbddafdf7e68dcd8c",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:50:00+00:00",
+      "available_at": "2026-11-14T09:00:00+00:00",
+      "retrieved_at": "2026-11-14T09:01:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. outlines annual capital plan amid margin pressure",
+      "body": "",
+      "url": "https://seekingalpha.com/article/123456-apple-outlines-annual-capital-plan",
+      "revision_id": "rev-r10-g2-seekingalpha",
+      "raw": {
+        "natural_key": "r10-g2-seekingalpha"
+      },
+      "content_hash": "245de0913e8478545782f76cb5e15f860424c0de3675930bc099e42f23310dfe",
+      "human_label": "reject",
+      "human_rationale": "Reject: Seeking Alpha is a banned tier-3 domain.",
+      "rubric_scores": {
+        "source_tier": 3,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "01f256051908e0367e6bd22a3d7eac51e86c18ec4243969f6978fedd7c8ba33e",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T08:55:00+00:00",
+      "available_at": "2026-11-14T09:05:00+00:00",
+      "retrieved_at": "2026-11-14T09:06:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation issues guidance",
+      "body": "",
+      "url": "https://www.zacks.com/stock/news/98765/microsoft-issues-guidance",
+      "revision_id": "rev-r11-g2-zacks",
+      "raw": {
+        "natural_key": "r11-g2-zacks"
+      },
+      "content_hash": "ec89171e32aec1e61e87b8cfb68ca38d380a5b7c779ff1801b5bb96c80f65883",
+      "human_label": "reject",
+      "human_rationale": "Reject: Zacks is a banned tier-3 domain.",
+      "rubric_scores": {
+        "source_tier": 3,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "94b89f7b35d9b0f112bf9a0b6025d20bb14d5a4917726a23d8bd272e608915e8",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:00:00+00:00",
+      "available_at": "2026-11-14T09:10:00+00:00",
+      "retrieved_at": "2026-11-14T09:11:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation shares jump today on cloud demand",
+      "body": "",
+      "url": "https://www.benzinga.com/news/26/11/microsoft-shares-jump-today",
+      "revision_id": "rev-r12-g2-benzinga",
+      "raw": {
+        "natural_key": "r12-g2-benzinga"
+      },
+      "content_hash": "4aedf0daee33d6ce310b7e396a3331a9b4ac1f41ce58612c2d7a912e6aeaafa0",
+      "human_label": "reject",
+      "human_rationale": "Reject: Benzinga is a banned tier-3 domain.",
+      "rubric_scores": {
+        "source_tier": 3,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "ca8c3695077704d2ccf8509ec7d3341ef9f72e3efd0bb2a4779f2a9aeab89189",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:05:00+00:00",
+      "available_at": "2026-11-14T09:15:00+00:00",
+      "retrieved_at": "2026-11-14T09:16:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. warns of bankruptcy risk in supplier case",
+      "body": "",
+      "url": "https://www.marketbeat.com/stocks/NASDAQ/AAPL/bankruptcy-risk/",
+      "revision_id": "rev-r13-g2-marketbeat",
+      "raw": {
+        "natural_key": "r13-g2-marketbeat"
+      },
+      "content_hash": "27d9269be87e0c6dd7500491774eafd527fa57df3c646bd6dd2f4185ccc2c375",
+      "human_label": "reject",
+      "human_rationale": "Reject: MarketBeat is a banned tier-3 domain.",
+      "rubric_scores": {
+        "source_tier": 3,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "99fa5fd0c1cebd61bee3d859fa4e44a43819b370c0dcbce649000f3e6f79e6bf",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:10:00+00:00",
+      "available_at": "2026-11-14T09:20:00+00:00",
+      "retrieved_at": "2026-11-14T09:21:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. reports breaking supply disruption at plant",
+      "body": "",
+      "url": "https://www.insidermonkey.com/blog/apple-supply-disruption-123/",
+      "revision_id": "rev-r14-g2-insidermonkey",
+      "raw": {
+        "natural_key": "r14-g2-insidermonkey"
+      },
+      "content_hash": "74dba46ceb5bba9275db7611bf7d594c221942a60543b214977698fc3b9a364e",
+      "human_label": "reject",
+      "human_rationale": "Reject: Insider Monkey is a banned tier-3 domain.",
+      "rubric_scores": {
+        "source_tier": 3,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "28bf2c52726675afcf47e1445ad5a6b37cc911cbe1ee762ba82851731f759aa3",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:15:00+00:00",
+      "available_at": "2026-11-14T09:25:00+00:00",
+      "retrieved_at": "2026-11-14T09:26:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces earnings results for the quarter",
+      "body": "",
+      "url": "https://example.com/news/apple-earnings-results",
+      "revision_id": "rev-r15-g2-example",
+      "raw": {
+        "natural_key": "r15-g2-example"
+      },
+      "content_hash": "1e732fb535f84ce99d5e22092864667bae131d61574034540b900553ed4a2061",
+      "human_label": "reject",
+      "human_rationale": "Reject: example.com is not an allowlisted source domain.",
+      "rubric_scores": {
+        "source_tier": 0,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:20:00+00:00",
+      "available_at": "2026-11-14T09:30:00+00:00",
+      "retrieved_at": "2026-11-14T09:31:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces quarterly results and expanded buyback",
+      "body": "",
+      "url": "https://www.cnbc.com/2026/11/14/apple-quarterly-results.html",
+      "revision_id": "rev-r16-g2-cnbc",
+      "raw": {
+        "natural_key": "r16-g2-cnbc"
+      },
+      "content_hash": "3115feccceda4809dc0fc226f1c4b676e6d128d280e9cdd8a3197c6b9476370f",
+      "human_label": "pass",
+      "human_rationale": "Pass: CNBC is a credible major financial newsroom, so the human label passes it, but 4g-v1 maps cnbc.com to unknown (tier 0) and rejects it.",
+      "rubric_scores": {
+        "source_tier": 0,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "b1054256b988cddf3f22668e6a92a163e9f3b13b493031b26235e5d7a0872d0a",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:25:00+00:00",
+      "available_at": "2026-11-14T09:35:00+00:00",
+      "retrieved_at": "2026-11-14T09:36:00+00:00",
+      "entity_ids": [],
+      "title": "Consumer price index release due in months ahead",
+      "body": "",
+      "url": "https://www.fool.com/macro/cpi-release/",
+      "revision_id": "rev-r17-g2-fred-tier3",
+      "raw": {
+        "natural_key": "r17-g2-fred-tier3"
+      },
+      "content_hash": "1e4314bcbb17bce21da881b4a2275151868226e03f4e78ebad4d7f08222e2ad9",
+      "human_label": "reject",
+      "human_rationale": "Reject: a tier-3 URL is banned even when the connector is a primary FRED source.",
+      "rubric_scores": {
+        "source_tier": 3,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "4fca7356f1d9277ffa4d6af70e9b7367a2f813728683e156e4c3c02425531fef",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:30:00+00:00",
+      "available_at": "2026-11-14T09:40:00+00:00",
+      "retrieved_at": "2026-11-14T09:41:00+00:00",
+      "entity_ids": [
+        "equity:US:KEY"
+      ],
+      "title": "KeyCorp insiders report purchases",
+      "body": "",
+      "url": "https://ir.acme.example/form4/keycorp-insider",
+      "revision_id": "rev-r18-g2-form4-unknown",
+      "raw": {
+        "natural_key": "r18-g2-form4-unknown"
+      },
+      "content_hash": "18d67db43ed1306a0f352f7dc936ebd688c0731fe3745917572c03c0eaaad3f0",
+      "human_label": "reject",
+      "human_rationale": "Reject: the issuer-relations domain is not allowlisted; the payload also has no Form 4 purchase cue or horizon keyword, so the rubric horizon is UNCLASSIFIED.",
+      "rubric_scores": {
+        "source_tier": 0,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "UNCLASSIFIED",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:35:00+00:00",
+      "available_at": "2026-11-14T09:45:00+00:00",
+      "retrieved_at": "2026-11-14T09:46:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces quarterly results",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000010/aapl-8k.htm",
+      "revision_id": "rev-p06-8k-o1",
+      "raw": {
+        "natural_key": "p06-8k-o1"
+      },
+      "content_hash": "b467d0f340330fbb64c13efa156a7569737ac662a428f39fa1b11a49af683bfe",
+      "human_label": "pass",
+      "human_rationale": "Pass: canonical issuer, tier-1 filing, fresh, DAYS_1_5 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:40:00+00:00",
+      "available_at": "2026-11-14T09:50:00+00:00",
+      "retrieved_at": "2026-11-14T09:51:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation announces quarterly results",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000010/msft-8k.htm",
+      "revision_id": "rev-p07-8k-o2",
+      "raw": {
+        "natural_key": "p07-8k-o2"
+      },
+      "content_hash": "f8709d81a6805796f22730f81321b79868504891f2c94dad6a39185b275cd031",
+      "human_label": "pass",
+      "human_rationale": "Pass: canonical issuer, tier-1 filing, fresh, DAYS_1_5 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.83,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:45:00+00:00",
+      "available_at": "2026-11-14T09:55:00+00:00",
+      "retrieved_at": "2026-11-14T09:56:00+00:00",
+      "entity_ids": [
+        "equity:US:KEY"
+      ],
+      "title": "KeyCorp insider buying announced today",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/91576/000009157626000010/key-form4.xml",
+      "revision_id": "rev-p44-f4-o3",
+      "raw": {
+        "natural_key": "p44-f4-o3"
+      },
+      "content_hash": "4080a4cc2ff76d163d556d2f72fb7c6c52d7a409d2f120d20acd6073a0569ba9",
+      "human_label": "pass",
+      "human_rationale": "Pass: canonical issuer, tier-1 Form 4, fresh; transaction_code=P maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:50:00+00:00",
+      "available_at": "2026-11-14T10:00:00+00:00",
+      "retrieved_at": "2026-11-14T10:01:00+00:00",
+      "entity_ids": [],
+      "title": "FRED series CPIAUCSL revised",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p54-fred-o4",
+      "raw": {
+        "natural_key": "p54-fred-o4",
+        "series": "CPIAUCSL"
+      },
+      "content_hash": "a1aff29cef5cf33e0bb1a481cf2c3d2e9d903f7cb9470c89e87895371d02da95",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 macro series, fresh, MONTHS_1_12 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T09:55:00+00:00",
+      "available_at": "2026-11-14T10:05:00+00:00",
+      "retrieved_at": "2026-11-14T10:06:00+00:00",
+      "entity_ids": [],
+      "title": "Global trade conflict escalates today",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p66-gdelt-o5",
+      "raw": {
+        "natural_key": "p66-gdelt-o5",
+        "taxonomy": "conflict"
+      },
+      "content_hash": "8319c2e6774398be4de41e252b5f27a2aae45df827d0fd78305e5b1419dc0cfe",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 GDELT taxonomy conflict is multi-outlet and fresh; maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 2
+      }
+    },
+    {
+      "event_id": "76dfcf330cd1c481abcd9941087323e922e21cf9313c6baba48d53fff46db8b3",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:00:00+00:00",
+      "available_at": "2026-11-14T10:10:00+00:00",
+      "retrieved_at": "2026-11-14T10:11:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces quarterly results",
+      "body": "",
+      "url": "https://www.reuters.com/business/apple-quarterly-results-2026-11-15/",
+      "revision_id": "rev-r19-g3-exact-dup-aapl",
+      "raw": {
+        "natural_key": "p06-8k-o1"
+      },
+      "content_hash": "b467d0f340330fbb64c13efa156a7569737ac662a428f39fa1b11a49af683bfe",
+      "human_label": "reject",
+      "human_rationale": "Reject: identical canonical payload to an earlier wire copy (same content hash); the reuters.com URL is a synthetic Gate 2 probe and scores tier 2.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.0,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      },
+      "known_event_ids": [
+        "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798"
+      ]
+    },
+    {
+      "event_id": "2a257623cd2aa6745125a4a49e38423f89f44511d3371403f270e77dd31cf00b",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:05:00+00:00",
+      "available_at": "2026-11-14T10:15:00+00:00",
+      "retrieved_at": "2026-11-14T10:16:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation Announces Quarterly Results!",
+      "body": "",
+      "url": "https://www.reuters.com/business/microsoft-quarterly-results-2026-11-15/",
+      "revision_id": "rev-r20-g3-norm-dup-msft",
+      "raw": {
+        "natural_key": "r20-g3-norm-dup-msft"
+      },
+      "content_hash": "0885f9aa636913e8816a098441315842e57735fe1ae49c53988c1fd730eb1a86",
+      "human_label": "reject",
+      "human_rationale": "Reject: punctuation/case-normalized title matches an earlier event for the same entity; the reuters.com URL is a synthetic Gate 2 probe and scores tier 2.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.0,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      },
+      "known_event_ids": [
+        "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f"
+      ]
+    },
+    {
+      "event_id": "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:10:00+00:00",
+      "available_at": "2026-11-14T10:20:00+00:00",
+      "retrieved_at": "2026-11-14T10:21:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces quarterly results",
+      "body": "Apple Inc. announces quarterly results. Additional context: management reiterated prior guidance and confirmed the record date.",
+      "url": "https://www.reuters.com/business/apple-quarterly-results-context-2026-11-15/",
+      "revision_id": "rev-r21-g3-dup-context",
+      "raw": {
+        "natural_key": "r21-g3-dup-context"
+      },
+      "content_hash": "63bc197fd1e403534924edd06fb94b047a42506f5d9ee4fc06f7528ef81128f4",
+      "human_label": "pass",
+      "human_rationale": "Pass: the second wire copy adds an issuer-confirmed record date and guidance context, so a human sees incremental information and a novelty of 0.15; the two copies share one wire origin, so corroboration stays 0. The deterministic Gate 4 rule tags guidance WEEKS_1_4, but Gate 3 rejects the duplicate first. The reuters.com URL scores tier 2.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.15,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      },
+      "known_event_ids": [
+        "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798"
+      ]
+    },
+    {
+      "event_id": "a43a845ad5fe18babef7c6205e0b5f4a2cad0e4821ab9c4dba49f924b0450e20",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-10-19T16:00:00+00:00",
+      "available_at": "2026-10-19T16:10:00+00:00",
+      "retrieved_at": "2026-10-19T16:11:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. reviews quarterly results",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000011/aapl-8k.htm",
+      "revision_id": "rev-r22-g3-stale",
+      "raw": {
+        "natural_key": "r22-g3-stale"
+      },
+      "content_hash": "69c0ad8f4d41210eae41e3ad20a5168bb71748d0a37aaea1a0064a5a62553576",
+      "human_label": "reject",
+      "human_rationale": "Reject: 27-day-old item is below the 0.10 novelty floor.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.02,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-10-26T16:00:00+00:00",
+      "available_at": "2026-10-26T16:10:00+00:00",
+      "retrieved_at": "2026-10-26T16:11:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. files for bankruptcy protection",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000012/aapl-8k.htm",
+      "revision_id": "rev-r23-g3-stale-structural",
+      "raw": {
+        "natural_key": "r23-g3-stale-structural"
+      },
+      "content_hash": "b54f35d2f7aedb99dbf1a4c9d564812876799e957b6d504181bcba9acf8cde2b",
+      "human_label": "pass",
+      "human_rationale": "Pass: a 20-day-old bankruptcy filing is still structurally material despite low novelty decay.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.06,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "6c3ddb9c8c727a95f06ca6a787f3f52b6bf4d3501b30eee4a3b88d143baf5dbc",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:25:00+00:00",
+      "available_at": "2026-11-14T10:35:00+00:00",
+      "retrieved_at": "2026-11-14T10:36:00+00:00",
+      "entity_ids": [
+        "equity:US:KEY"
+      ],
+      "title": "KeyCorp insider buying announced today",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/91576/000009157626000011/key-form4.xml",
+      "revision_id": "rev-r24-g3-dup-form4",
+      "raw": {
+        "natural_key": "r24-g3-dup-form4",
+        "transaction_code": "P"
+      },
+      "content_hash": "2e1d892e2e81a2a24f67eb1be5210ee1c06d6f7c77e14e9c7442b2ded45354ff",
+      "human_label": "reject",
+      "human_rationale": "Reject: duplicate Form 4 headline for the same issuer; the P transaction cue would map to DAYS_1_5 if Gate 3 did not reject first.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.0,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      },
+      "known_event_ids": [
+        "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6"
+      ]
+    },
+    {
+      "event_id": "3fb0f4f2bf20567881ee94271448927890ed6eb9d82a2691b8ba632f84766ef6",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:30:00+00:00",
+      "available_at": "2026-11-14T10:40:00+00:00",
+      "retrieved_at": "2026-11-14T10:41:00+00:00",
+      "entity_ids": [],
+      "title": "FRED series CPIAUCSL revised",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-r25-g3-exact-dup-fred",
+      "raw": {
+        "natural_key": "p54-fred-o4",
+        "series": "CPIAUCSL"
+      },
+      "content_hash": "a1aff29cef5cf33e0bb1a481cf2c3d2e9d903f7cb9470c89e87895371d02da95",
+      "human_label": "reject",
+      "human_rationale": "Reject: identical FRED payload republished with a new retrieval timestamp.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.0,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      },
+      "known_event_ids": [
+        "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa"
+      ]
+    },
+    {
+      "event_id": "712ea5396ab240310257c01b12b20952613655f596251a89e1aa1dd80c52f0ed",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:35:00+00:00",
+      "available_at": "2026-11-14T10:45:00+00:00",
+      "retrieved_at": "2026-11-14T10:46:00+00:00",
+      "entity_ids": [],
+      "title": "Global Trade Conflict Escalates Today!",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-r26-g3-norm-dup-gdelt",
+      "raw": {
+        "natural_key": "r26-g3-norm-dup-gdelt",
+        "taxonomy": "conflict"
+      },
+      "content_hash": "c9112fa9a3a002ff2cbf9fe6fb0a066df052446fc57bd1dcfb1a9a5b0e33aa32",
+      "human_label": "reject",
+      "human_rationale": "Reject: normalized headline duplicate of an earlier multi-outlet GDELT conflict event.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.0,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 2
+      },
+      "known_event_ids": [
+        "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100"
+      ]
+    },
+    {
+      "event_id": "30ec0d6c1efd9d01636ef2ce03d02caca7ac5ad0d5f00052ee70f417bc4dd9fa",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-10-21T16:00:00+00:00",
+      "available_at": "2026-10-21T16:10:00+00:00",
+      "retrieved_at": "2026-10-21T16:11:00+00:00",
+      "entity_ids": [],
+      "title": "FRED series DGS10 revised",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-r27-g3-stale-fred",
+      "raw": {
+        "natural_key": "r27-g3-stale-fred",
+        "series": "DGS10"
+      },
+      "content_hash": "2bd64023f0622aeeb540d274b4b3f6224288d3ce1ebdfbf6050688461dd6ac99",
+      "human_label": "reject",
+      "human_rationale": "Reject: 25-day-old macro revision is below the 0.10 novelty floor.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.03,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "d5bb5bd62d53639ea3a6c7e34dd04beafdba14964ba19c754d11685204632d23",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:45:00+00:00",
+      "available_at": "2026-11-14T10:55:00+00:00",
+      "retrieved_at": "2026-11-14T10:56:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. submits correspondence",
+      "body": "Routine administrative filing.",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000013/aapl-8k.htm",
+      "revision_id": "rev-r28-g4-unclassified",
+      "raw": {
+        "natural_key": "r28-g4-unclassified"
+      },
+      "content_hash": "e6e1516ecf794b4c485ad14e8019690d686ee86e743ed4b0b2ba868aced29a23",
+      "human_label": "reject",
+      "human_rationale": "Reject: no causal-horizon cue; the item is administrative correspondence.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "UNCLASSIFIED",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "b9da0f36cc0ae209b37a18fd74e12f98b64eea82e3921775ef82bfa13295b03c",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:50:00+00:00",
+      "available_at": "2026-11-14T11:00:00+00:00",
+      "retrieved_at": "2026-11-14T11:01:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation provides administrative update",
+      "body": "No material change.",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000014/msft-8k.htm",
+      "revision_id": "rev-r29-g4-unclassified-2",
+      "raw": {
+        "natural_key": "r29-g4-unclassified-2"
+      },
+      "content_hash": "6a834321db9dfb9f2db7f42756525eb24dee8286969c074e1342ccc53bc7b03d",
+      "human_label": "reject",
+      "human_rationale": "Reject: no causal-horizon cue and no material change.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "UNCLASSIFIED",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T10:55:00+00:00",
+      "available_at": "2026-11-14T11:05:00+00:00",
+      "retrieved_at": "2026-11-14T11:06:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. reworks supplier network as China footprint shrinks",
+      "body": "The company describes a relocation of production capacity.",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000015/aapl-8k.htm",
+      "revision_id": "rev-r30-g4-nuanced-structural",
+      "raw": {
+        "natural_key": "r30-g4-nuanced-structural"
+      },
+      "content_hash": "5c34dd1f6570ae9f7fee7d79fc2fa951887530531453ca812ecff163638d6326",
+      "human_label": "pass",
+      "human_rationale": "Pass: a human reads a durable supply-chain relocation as STRUCTURAL, but the deterministic Gate 4 rule finds no cue (UNCLASSIFIED), so the filter rejects.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "UNCLASSIFIED",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:00:00+00:00",
+      "available_at": "2026-11-14T11:10:00+00:00",
+      "retrieved_at": "2026-11-14T11:11:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. discloses material definitive agreement",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000020/aapl-8k.htm",
+      "revision_id": "rev-p01-8k-item103",
+      "raw": {
+        "natural_key": "p01-8k-item103",
+        "items": [
+          "1.03"
+        ]
+      },
+      "content_hash": "e79ae811d508d9432918ad47b2cae3f9ba00be32635b9e294efaf056128f8f11",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 8-K item 1.03 maps to STRUCTURAL.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:05:00+00:00",
+      "available_at": "2026-11-14T11:15:00+00:00",
+      "retrieved_at": "2026-11-14T11:16:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation furnishes regulation FD disclosure",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000020/msft-8k.htm",
+      "revision_id": "rev-p02-8k-item701",
+      "raw": {
+        "natural_key": "p02-8k-item701",
+        "items": [
+          "7.01"
+        ]
+      },
+      "content_hash": "9b0a90688371fb8776f91d168a006163b289d9bbf700d008fab5b96cf0b973e3",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 8-K item 7.01 maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:10:00+00:00",
+      "available_at": "2026-11-14T11:20:00+00:00",
+      "retrieved_at": "2026-11-14T11:21:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. reports operating results",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000021/aapl-8k.htm",
+      "revision_id": "rev-p03-8k-item202",
+      "raw": {
+        "natural_key": "p03-8k-item202",
+        "items": [
+          "2.02"
+        ]
+      },
+      "content_hash": "fb586466c308fd55698a0ab2a1602f35113756f3062d75ee82e132f6cb86557c",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 8-K item 2.02 maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:15:00+00:00",
+      "available_at": "2026-11-14T11:25:00+00:00",
+      "retrieved_at": "2026-11-14T11:26:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation enters material agreement",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000021/msft-8k.htm",
+      "revision_id": "rev-p04-8k-item101",
+      "raw": {
+        "natural_key": "p04-8k-item101",
+        "items": [
+          "1.01"
+        ]
+      },
+      "content_hash": "86b8c5732720c825ed9184c88296504d7b623ea964ff09d237e05abce866a1a2",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 8-K item 1.01 maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:20:00+00:00",
+      "available_at": "2026-11-14T11:30:00+00:00",
+      "retrieved_at": "2026-11-14T11:31:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. certifies annual accounts",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000022/aapl-8k.htm",
+      "revision_id": "rev-p05-8k-item401",
+      "raw": {
+        "natural_key": "p05-8k-item401",
+        "items": [
+          "4.01"
+        ]
+      },
+      "content_hash": "3a07915bb2b4ca32dd65a20177eb43ad8b6a7fcc4f30a6bf5b00b4c745df48c5",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 8-K item 4.01 maps to MONTHS_1_12.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:25:00+00:00",
+      "available_at": "2026-11-14T11:35:00+00:00",
+      "retrieved_at": "2026-11-14T11:36:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation issues guidance for the next weeks",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000022/msft-8k.htm",
+      "revision_id": "rev-p08-8k-guidance",
+      "raw": {
+        "natural_key": "p08-8k-guidance"
+      },
+      "content_hash": "a0530a47d0dbae842a58692f2414da616f976102e41fac7fb06776df0a30f40f",
+      "human_label": "pass",
+      "human_rationale": "Pass: explicit weeks guidance maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:30:00+00:00",
+      "available_at": "2026-11-14T11:40:00+00:00",
+      "retrieved_at": "2026-11-14T11:41:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. outlines annual capital plan",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000023/aapl-8k.htm",
+      "revision_id": "rev-p09-8k-annual",
+      "raw": {
+        "natural_key": "p09-8k-annual"
+      },
+      "content_hash": "0f2ea9f70770f25f5f78ab80e824758ba59c5f9fa7c02683893b72a6bea4d9c0",
+      "human_label": "pass",
+      "human_rationale": "Pass: annual capital plan maps to MONTHS_1_12.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:35:00+00:00",
+      "available_at": "2026-11-14T11:45:00+00:00",
+      "retrieved_at": "2026-11-14T11:46:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. warns of bankruptcy risk",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000024/aapl-8k.htm",
+      "revision_id": "rev-p10-8k-bankruptcy",
+      "raw": {
+        "natural_key": "p10-8k-bankruptcy"
+      },
+      "content_hash": "7be8344fb621f7fa8b06a6bf408f11335114817f0ac53434dd2de8973bea3709",
+      "human_label": "pass",
+      "human_rationale": "Pass: bankruptcy language is STRUCTURAL.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:40:00+00:00",
+      "available_at": "2026-11-14T11:50:00+00:00",
+      "retrieved_at": "2026-11-14T11:51:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation shares jump today",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000023/msft-8k.htm",
+      "revision_id": "rev-p11-8k-jump",
+      "raw": {
+        "natural_key": "p11-8k-jump"
+      },
+      "content_hash": "2eb46482a41a484a69bd5a6e05f74a0008a3c79ed26eb4c003e55d083fe03023",
+      "human_label": "pass",
+      "human_rationale": "Pass: same-day price action maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.84,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:45:00+00:00",
+      "available_at": "2026-11-14T11:55:00+00:00",
+      "retrieved_at": "2026-11-14T11:56:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces earnings results",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000025/aapl-8k.htm",
+      "revision_id": "rev-p12-8k-earnings",
+      "raw": {
+        "natural_key": "p12-8k-earnings"
+      },
+      "content_hash": "016796ee8040a6e05fb7bfb722b617549c07e0ae393bdcff300988da6ffcdb52",
+      "human_label": "pass",
+      "human_rationale": "Pass: earnings announcement maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:50:00+00:00",
+      "available_at": "2026-11-14T12:00:00+00:00",
+      "retrieved_at": "2026-11-14T12:01:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation upgrades outlook",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000024/msft-8k.htm",
+      "revision_id": "rev-p13-8k-upgrade",
+      "raw": {
+        "natural_key": "p13-8k-upgrade"
+      },
+      "content_hash": "e83f88271fdd3842c775c3e91ebc459bc5af88598e465dfffbe8be355fa4ad68",
+      "human_label": "pass",
+      "human_rationale": "Pass: upgraded outlook maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T11:55:00+00:00",
+      "available_at": "2026-11-14T12:05:00+00:00",
+      "retrieved_at": "2026-11-14T12:06:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. sets annual meeting date",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000026/aapl-8k.htm",
+      "revision_id": "rev-p14-8k-meeting",
+      "raw": {
+        "natural_key": "p14-8k-meeting"
+      },
+      "content_hash": "93d331518703007062b5e9a79dd2fdbfb1bf4768c96619f9548029a77560cebc",
+      "human_label": "pass",
+      "human_rationale": "Pass: annual meeting schedule maps to MONTHS_1_12.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:00:00+00:00",
+      "available_at": "2026-11-14T12:10:00+00:00",
+      "retrieved_at": "2026-11-14T12:11:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. files 8-K on leadership overhaul",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000027/aapl-8k.htm",
+      "revision_id": "rev-p15-8k-overhaul",
+      "raw": {
+        "natural_key": "p15-8k-overhaul"
+      },
+      "content_hash": "01b00c2d9a08e62bcfa85a4063bc03ae37ce2803cf8785ecf50c838f14f946ff",
+      "human_label": "pass",
+      "human_rationale": "Pass: leadership overhaul is STRUCTURAL.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:05:00+00:00",
+      "available_at": "2026-11-14T12:15:00+00:00",
+      "retrieved_at": "2026-11-14T12:16:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. reports breaking supply disruption",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000028/aapl-8k.htm",
+      "revision_id": "rev-p16-8k-breaking",
+      "raw": {
+        "natural_key": "p16-8k-breaking"
+      },
+      "content_hash": "058998fd5b54d622fdc0fa257fc3ab01d81942a77620e982a233020ab11cd098",
+      "human_label": "pass",
+      "human_rationale": "Pass: breaking supply disruption is INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:10:00+00:00",
+      "available_at": "2026-11-14T12:20:00+00:00",
+      "retrieved_at": "2026-11-14T12:21:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation announces conference call",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000025/msft-8k.htm",
+      "revision_id": "rev-p17-8k-call",
+      "raw": {
+        "natural_key": "p17-8k-call"
+      },
+      "content_hash": "ea31c4444b9f07c4d6736e6e7f66e6411adc29eac87ec5cd653960af40712474",
+      "human_label": "pass",
+      "human_rationale": "Pass: conference call announcement maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:15:00+00:00",
+      "available_at": "2026-11-14T12:25:00+00:00",
+      "retrieved_at": "2026-11-14T12:26:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. raises price target outlook",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000029/aapl-8k.htm",
+      "revision_id": "rev-p18-8k-price-target",
+      "raw": {
+        "natural_key": "p18-8k-price-target"
+      },
+      "content_hash": "628c4fbef8dfdaf733d9443c256543b0d4ba34223bde802358f266bc38592f94",
+      "human_label": "pass",
+      "human_rationale": "Pass: price-target outlook maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:20:00+00:00",
+      "available_at": "2026-11-14T12:30:00+00:00",
+      "retrieved_at": "2026-11-14T12:31:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation forecasts annual revenue growth",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000026/msft-8k.htm",
+      "revision_id": "rev-p19-8k-annual-growth",
+      "raw": {
+        "natural_key": "p19-8k-annual-growth"
+      },
+      "content_hash": "1055831d0c7412fa897a2b3cba09aac21101bc7830ad743e726568f9fb0b365c",
+      "human_label": "pass",
+      "human_rationale": "Pass: annual revenue forecast maps to MONTHS_1_12.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:25:00+00:00",
+      "available_at": "2026-11-14T12:35:00+00:00",
+      "retrieved_at": "2026-11-14T12:36:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. plans long-term buyback",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000030/aapl-8k.htm",
+      "revision_id": "rev-p20-8k-longterm",
+      "raw": {
+        "natural_key": "p20-8k-longterm"
+      },
+      "content_hash": "0c5b674cdbc72d6c77db8f69273534dfe6a36ba56d7026faecc1660f93bc085d",
+      "human_label": "pass",
+      "human_rationale": "Pass: long-term buyback is STRUCTURAL.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:30:00+00:00",
+      "available_at": "2026-11-14T12:40:00+00:00",
+      "retrieved_at": "2026-11-14T12:41:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. immediate leadership change announced",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000031/aapl-8k.htm",
+      "revision_id": "rev-p21-8k-immediate",
+      "raw": {
+        "natural_key": "p21-8k-immediate"
+      },
+      "content_hash": "b8a33114b91fc74d17b8e5caffeb190b3d9918059d48fc0ed68be1bd9e2cdc1d",
+      "human_label": "pass",
+      "human_rationale": "Pass: with no 8-K item code, the keyword announced maps to DAYS_1_5; immediate is not consulted after that match.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:35:00+00:00",
+      "available_at": "2026-11-14T12:45:00+00:00",
+      "retrieved_at": "2026-11-14T12:46:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation quarterly results due tomorrow",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000027/msft-8k.htm",
+      "revision_id": "rev-p22-8k-tomorrow",
+      "raw": {
+        "natural_key": "p22-8k-tomorrow"
+      },
+      "content_hash": "ac7ad13a38e98b2b8dcb93498019987c2afc9b3e5833179b26a6aedb817e5df2",
+      "human_label": "pass",
+      "human_rationale": "Pass: results due tomorrow map to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:40:00+00:00",
+      "available_at": "2026-11-14T12:50:00+00:00",
+      "retrieved_at": "2026-11-14T12:51:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation provides guidance",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000028/msft-8k.htm",
+      "revision_id": "rev-p23-8k-guidance2",
+      "raw": {
+        "natural_key": "p23-8k-guidance2"
+      },
+      "content_hash": "b89a90270b39939164c099bac7cf090453eea93463ee4f083c9f26c96ecdb8f2",
+      "human_label": "pass",
+      "human_rationale": "Pass: guidance maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:45:00+00:00",
+      "available_at": "2026-11-14T12:55:00+00:00",
+      "retrieved_at": "2026-11-14T12:56:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. publishes annual report",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000032/aapl-8k.htm",
+      "revision_id": "rev-p24-8k-annual-report",
+      "raw": {
+        "natural_key": "p24-8k-annual-report"
+      },
+      "content_hash": "347ee46faba2fde29b2de5789ed30bba1893daf25ecae1a5637bc517de7a0b09",
+      "human_label": "pass",
+      "human_rationale": "Pass: annual report maps to MONTHS_1_12.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:50:00+00:00",
+      "available_at": "2026-11-14T13:00:00+00:00",
+      "retrieved_at": "2026-11-14T13:01:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation files for bankruptcy protection",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000029/msft-8k.htm",
+      "revision_id": "rev-p25-8k-bankruptcy2",
+      "raw": {
+        "natural_key": "p25-8k-bankruptcy2"
+      },
+      "content_hash": "ff2d76720c3ac484101cad084ba07b06c4d0705bed7afaec7d1c96c2d146ecfc",
+      "human_label": "pass",
+      "human_rationale": "Pass: bankruptcy protection is STRUCTURAL.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "f9f079bdf195c48eff7571d109775907d782af0610f41d80adfb8781ccd9be75",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T12:55:00+00:00",
+      "available_at": "2026-11-14T13:05:00+00:00",
+      "retrieved_at": "2026-11-14T13:06:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. shares fall in pre-market trading",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000033/aapl-8k.htm",
+      "revision_id": "rev-p26-8k-premarket",
+      "raw": {
+        "natural_key": "p26-8k-premarket"
+      },
+      "content_hash": "7b94063b88990deed1a0239991ce40d4fa9de973c689a6c12cd4c1229ae8d58f",
+      "human_label": "reject",
+      "human_rationale": "Reject: a bare pre-market price move is derivative, not new information; the human novelty score is 0.05 versus the filter's age-based 0.85.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.05,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:00:00+00:00",
+      "available_at": "2026-11-14T13:10:00+00:00",
+      "retrieved_at": "2026-11-14T13:11:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. files 8-K item 5.02",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000034/aapl-8k.htm",
+      "revision_id": "rev-p27-8k-item502",
+      "raw": {
+        "natural_key": "p27-8k-item502",
+        "items": [
+          "5.02"
+        ]
+      },
+      "content_hash": "8e328bb7a95350fd0073d8ce3b21f80d9e6cc7c491115fa64f4be45ee0d66b9b",
+      "human_label": "pass",
+      "human_rationale": "Pass: item 5.02 maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:05:00+00:00",
+      "available_at": "2026-11-14T13:15:00+00:00",
+      "retrieved_at": "2026-11-14T13:16:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation raises quarterly guidance",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000030/msft-8k.htm",
+      "revision_id": "rev-p28-8k-raises-guidance",
+      "raw": {
+        "natural_key": "p28-8k-raises-guidance"
+      },
+      "content_hash": "6bcce4bc76749179ac5248b0c5f46ccb1cfa4e8590ecbbbed5ff03ed0e3d1ed2",
+      "human_label": "pass",
+      "human_rationale": "Pass: quarterly guidance maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:10:00+00:00",
+      "available_at": "2026-11-14T13:20:00+00:00",
+      "retrieved_at": "2026-11-14T13:21:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. next quarter guidance",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000035/aapl-8k.htm",
+      "revision_id": "rev-p29-8k-next-quarter",
+      "raw": {
+        "natural_key": "p29-8k-next-quarter"
+      },
+      "content_hash": "a35c34eb53ca95a505cc85217943fe4a08a1d3d14f675caa1d67a3231aab4840",
+      "human_label": "pass",
+      "human_rationale": "Pass: next-quarter guidance maps to MONTHS_1_12.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:15:00+00:00",
+      "available_at": "2026-11-14T13:25:00+00:00",
+      "retrieved_at": "2026-11-14T13:26:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. receives analyst upgrade",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000036/aapl-8k.htm",
+      "revision_id": "rev-p30-8k-analyst-upgrade",
+      "raw": {
+        "natural_key": "p30-8k-analyst-upgrade"
+      },
+      "content_hash": "59d98641087e2c94bdcd86f7968ea5979190e1816900fec9021861c4dc6c7cdf",
+      "human_label": "pass",
+      "human_rationale": "Pass: analyst upgrade maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:20:00+00:00",
+      "available_at": "2026-11-14T13:30:00+00:00",
+      "retrieved_at": "2026-11-14T13:31:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation announces structural reorganization",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000031/msft-8k.htm",
+      "revision_id": "rev-p31-8k-structural",
+      "raw": {
+        "natural_key": "p31-8k-structural"
+      },
+      "content_hash": "ccfdea1091e1be26507df4cb970e7480c8e6fc2523204636a7c9a558b5be8532",
+      "human_label": "pass",
+      "human_rationale": "Pass: structural reorganization is STRUCTURAL.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:25:00+00:00",
+      "available_at": "2026-11-14T13:35:00+00:00",
+      "retrieved_at": "2026-11-14T13:36:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. plunges in intraday trading",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000037/aapl-8k.htm",
+      "revision_id": "rev-p32-8k-plunge",
+      "raw": {
+        "natural_key": "p32-8k-plunge"
+      },
+      "content_hash": "c7771dea23d919a2c14c9d9962e0fb778aa6c080eaaa46be000095bb81bc3592",
+      "human_label": "pass",
+      "human_rationale": "Pass: intraday plunge is INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:30:00+00:00",
+      "available_at": "2026-11-14T13:40:00+00:00",
+      "retrieved_at": "2026-11-14T13:41:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation announces quarterly results and dividend",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000032/msft-8k.htm",
+      "revision_id": "rev-p33-8k-results-dividend",
+      "raw": {
+        "natural_key": "p33-8k-results-dividend"
+      },
+      "content_hash": "49e37aa2382bc2ee5e970b4e9c4c83d80f1888c27b85910a9b81fee28528a468",
+      "human_label": "pass",
+      "human_rationale": "Pass: quarterly results and dividend map to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:35:00+00:00",
+      "available_at": "2026-11-14T13:45:00+00:00",
+      "retrieved_at": "2026-11-14T13:46:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. issues guidance on price targets",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000038/aapl-8k.htm",
+      "revision_id": "rev-p34-8k-price-targets",
+      "raw": {
+        "natural_key": "p34-8k-price-targets"
+      },
+      "content_hash": "b641a4c5b215455236d06f17bb6e8355fa8fd9e5b051be1bbb757f3c112e9b9f",
+      "human_label": "pass",
+      "human_rationale": "Pass: guidance and price targets map to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:40:00+00:00",
+      "available_at": "2026-11-14T13:50:00+00:00",
+      "retrieved_at": "2026-11-14T13:51:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation annual investor day planned",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000033/msft-8k.htm",
+      "revision_id": "rev-p35-8k-investor-day",
+      "raw": {
+        "natural_key": "p35-8k-investor-day"
+      },
+      "content_hash": "a3081f147e3679d855a5283037c70482c59650862821f50f12776442771950ae",
+      "human_label": "pass",
+      "human_rationale": "Pass: annual investor day maps to MONTHS_1_12.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.85,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:45:00+00:00",
+      "available_at": "2026-11-14T13:55:00+00:00",
+      "retrieved_at": "2026-11-14T13:56:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces permanent leadership change",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000039/aapl-8k.htm",
+      "revision_id": "rev-p36-8k-permanent",
+      "raw": {
+        "natural_key": "p36-8k-permanent"
+      },
+      "content_hash": "d53c3036d8d60e098699ddc26300cf373be48071e143805eb4cd852296c8c2e5",
+      "human_label": "pass",
+      "human_rationale": "Pass: permanent leadership change is STRUCTURAL.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "STRUCTURAL",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:50:00+00:00",
+      "available_at": "2026-11-14T14:00:00+00:00",
+      "retrieved_at": "2026-11-14T14:01:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation rises in after-hours trading",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/789019/000078901926000034/msft-8k.htm",
+      "revision_id": "rev-p37-8k-afterhours",
+      "raw": {
+        "natural_key": "p37-8k-afterhours"
+      },
+      "content_hash": "178b7f2d3541256687b24621b2d74a73e35b61d6a6eca958aacb21c575ee8b1b",
+      "human_label": "pass",
+      "human_rationale": "Pass: after-hours move is INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f",
+      "source": "sec_8k",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T13:55:00+00:00",
+      "available_at": "2026-11-14T14:05:00+00:00",
+      "retrieved_at": "2026-11-14T14:06:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. schedules earnings conference call",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000040/aapl-8k.htm",
+      "revision_id": "rev-p38-8k-earnings-call",
+      "raw": {
+        "natural_key": "p38-8k-earnings-call"
+      },
+      "content_hash": "319e41d1651a579d93b48ef97975050009afc1d976dafcc686e35c8f1f5686c3",
+      "human_label": "pass",
+      "human_rationale": "Pass: earnings conference call maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:00:00+00:00",
+      "available_at": "2026-11-14T14:10:00+00:00",
+      "retrieved_at": "2026-11-14T14:11:00+00:00",
+      "entity_ids": [
+        "equity:US:KEY"
+      ],
+      "title": "KeyCorp insider reports transaction",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/91576/000009157626000020/key-form4.xml",
+      "revision_id": "rev-p41-f4-txn-p",
+      "raw": {
+        "natural_key": "p41-f4-txn-p",
+        "transaction_code": "P"
+      },
+      "content_hash": "7349c0727964ee6b057ffba6925c5291be147918b0ea54f478c4abe7e5840537",
+      "human_label": "pass",
+      "human_rationale": "Pass: purchase transaction maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:05:00+00:00",
+      "available_at": "2026-11-14T14:15:00+00:00",
+      "retrieved_at": "2026-11-14T14:16:00+00:00",
+      "entity_ids": [
+        "equity:US:MO"
+      ],
+      "title": "Altria Group insider purchase disclosed",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/764180/000076418026000020/mo-form4.xml",
+      "revision_id": "rev-p42-f4-insider",
+      "raw": {
+        "natural_key": "p42-f4-insider",
+        "insider_purchase": true
+      },
+      "content_hash": "b21b71c2e921d0eaa1f57767e0193c153cc0305dd95913f8d6be3202c6438335",
+      "human_label": "pass",
+      "human_rationale": "Pass: insider purchase maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:10:00+00:00",
+      "available_at": "2026-11-14T14:20:00+00:00",
+      "retrieved_at": "2026-11-14T14:21:00+00:00",
+      "entity_ids": [
+        "equity:US:ALL"
+      ],
+      "title": "Allstate insiders aggregate purchases reported",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/899051/000089905126000020/all-form4.xml",
+      "revision_id": "rev-p43-f4-aggregate",
+      "raw": {
+        "natural_key": "p43-f4-aggregate",
+        "aggregate_usd": 250000
+      },
+      "content_hash": "309be88a527c66324d3eeaa56c457259897c898bb7bd1e982e04d4924c49927a",
+      "human_label": "pass",
+      "human_rationale": "Pass: aggregate insider purchases map to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:15:00+00:00",
+      "available_at": "2026-11-14T14:25:00+00:00",
+      "retrieved_at": "2026-11-14T14:26:00+00:00",
+      "entity_ids": [
+        "equity:US:AI"
+      ],
+      "title": "C3.ai insiders announce purchases today",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/1577526/000157752626000020/ai-form4.xml",
+      "revision_id": "rev-p45-f4-announce",
+      "raw": {
+        "natural_key": "p45-f4-announce"
+      },
+      "content_hash": "8ca7b41d63eeff12a0b90660098bf5e065fdcd6c1edefeb11f2123bcb392fa08",
+      "human_label": "pass",
+      "human_rationale": "Pass: the structured Form 4 purchase cue (transaction_code=P) maps to DAYS_1_5 before the headline keyword today.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad",
+      "source": "sec_form4",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:20:00+00:00",
+      "available_at": "2026-11-14T14:30:00+00:00",
+      "retrieved_at": "2026-11-14T14:31:00+00:00",
+      "entity_ids": [
+        "equity:US:MO"
+      ],
+      "title": "Altria Group insider purchase guidance",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/764180/000076418026000021/mo-form4.xml",
+      "revision_id": "rev-p46-f4-guidance",
+      "raw": {
+        "natural_key": "p46-f4-guidance"
+      },
+      "content_hash": "ad054b933ed3f66cca8e7db2c9e8874db3c867043185c4136a98ea1a97053ad9",
+      "human_label": "pass",
+      "human_rationale": "Pass: guidance maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:25:00+00:00",
+      "available_at": "2026-11-14T14:35:00+00:00",
+      "retrieved_at": "2026-11-14T14:36:00+00:00",
+      "entity_ids": [],
+      "title": "Consumer price index release in months ahead",
+      "body": "",
+      "url": "https://fred.stlouisfed.org/series/CPIAUCSL",
+      "revision_id": "rev-p47-fred-cpi",
+      "raw": {
+        "natural_key": "p47-fred-cpi",
+        "series": "CPIAUCSL"
+      },
+      "content_hash": "6f4633735b5be28bbb095d6a4542cc814d116c1a6c4e3f7fff22c822ed19b63c",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 FRED series CPIAUCSL, fresh, MONTHS_1_12 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:30:00+00:00",
+      "available_at": "2026-11-14T14:40:00+00:00",
+      "retrieved_at": "2026-11-14T14:41:00+00:00",
+      "entity_ids": [],
+      "title": "Policy rate path over the next year",
+      "body": "",
+      "url": "https://fred.stlouisfed.org/series/FEDFUNDS",
+      "revision_id": "rev-p48-fred-fedfunds",
+      "raw": {
+        "natural_key": "p48-fred-fedfunds",
+        "series": "FEDFUNDS"
+      },
+      "content_hash": "7aecc831d3da0de61dbfa79f2e99b3827e455f37b5c12f4a691bf6e6e25f7af2",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 FRED series FEDFUNDS, fresh, MONTHS_1_12 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:35:00+00:00",
+      "available_at": "2026-11-14T14:45:00+00:00",
+      "retrieved_at": "2026-11-14T14:46:00+00:00",
+      "entity_ids": [],
+      "title": "Unemployment rate annual revision",
+      "body": "",
+      "url": "https://fred.stlouisfed.org/series/UNRATE",
+      "revision_id": "rev-p49-fred-unrate",
+      "raw": {
+        "natural_key": "p49-fred-unrate",
+        "series": "UNRATE"
+      },
+      "content_hash": "929465194ad45d37b0eadad8c6a91697f32e041759da51a6d38b7d287de1ff2c",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 FRED series UNRATE, fresh, MONTHS_1_12 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:40:00+00:00",
+      "available_at": "2026-11-14T14:50:00+00:00",
+      "retrieved_at": "2026-11-14T14:51:00+00:00",
+      "entity_ids": [],
+      "title": "Treasury yield update",
+      "body": "",
+      "url": "https://fred.stlouisfed.org/series/DGS10",
+      "revision_id": "rev-p50-fred-dgs10",
+      "raw": {
+        "natural_key": "p50-fred-dgs10",
+        "series": "DGS10"
+      },
+      "content_hash": "7ac2ede3f576e7a033543d22c2bda8dc4386082e5fe770f9e1c3817519ebc44a",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 FRED series DGS10, fresh, WEEKS_1_4 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:45:00+00:00",
+      "available_at": "2026-11-14T14:55:00+00:00",
+      "retrieved_at": "2026-11-14T14:56:00+00:00",
+      "entity_ids": [],
+      "title": "Two-year yield update",
+      "body": "",
+      "url": "https://fred.stlouisfed.org/series/DGS2",
+      "revision_id": "rev-p51-fred-dgs2",
+      "raw": {
+        "natural_key": "p51-fred-dgs2",
+        "series": "DGS2"
+      },
+      "content_hash": "3b8c03939837da66266e4f10834b13bcb86a65d3828018996e24c6595b226f2c",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 FRED series DGS2, fresh, WEEKS_1_4 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:50:00+00:00",
+      "available_at": "2026-11-14T15:00:00+00:00",
+      "retrieved_at": "2026-11-14T15:01:00+00:00",
+      "entity_ids": [],
+      "title": "High yield spread update",
+      "body": "",
+      "url": "https://fred.stlouisfed.org/series/BAMLH0A0HYM2",
+      "revision_id": "rev-p52-fred-hy",
+      "raw": {
+        "natural_key": "p52-fred-hy",
+        "series": "BAMLH0A0HYM2"
+      },
+      "content_hash": "ac605f8216ce9a301b344cc1cbdd3182b846da936b7f3e8e7a8ec0e5971139a4",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 FRED series BAMLH0A0HYM2, fresh, WEEKS_1_4 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T14:55:00+00:00",
+      "available_at": "2026-11-14T15:05:00+00:00",
+      "retrieved_at": "2026-11-14T15:06:00+00:00",
+      "entity_ids": [],
+      "title": "Output series revision",
+      "body": "",
+      "url": "https://fred.stlouisfed.org/series/GDP",
+      "revision_id": "rev-p53-fred-gdp",
+      "raw": {
+        "natural_key": "p53-fred-gdp",
+        "series": "GDP"
+      },
+      "content_hash": "8ae9a4c4edc589adaeb8ffab54e100980732ccc7ba151ecf5015583ff96e03b1",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 FRED series GDP, fresh, WEEKS_1_4 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab",
+      "source": "fred",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:00:00+00:00",
+      "available_at": "2026-11-14T15:10:00+00:00",
+      "retrieved_at": "2026-11-14T15:11:00+00:00",
+      "entity_ids": [],
+      "title": "Consumer price index updated",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p55-fred-none",
+      "raw": {
+        "natural_key": "p55-fred-none",
+        "series": "CPIAUCSL"
+      },
+      "content_hash": "48ada9af81c4c7a798454435653265de339d928e918a45c9fc462d50b76d9e4d",
+      "human_label": "pass",
+      "human_rationale": "Pass: tier-1 FRED series CPIAUCSL, fresh, MONTHS_1_12 horizon.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "MONTHS_1_12",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0",
+      "source": "gpr",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:05:00+00:00",
+      "available_at": "2026-11-14T15:15:00+00:00",
+      "retrieved_at": "2026-11-14T15:16:00+00:00",
+      "entity_ids": [],
+      "title": "Geopolitical risk shock",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p57-gpr-shock",
+      "raw": {
+        "natural_key": "p57-gpr-shock",
+        "shock": true
+      },
+      "content_hash": "1a7aaa8a587bf7899d81f6923186ea6b67c3c9ad6d8016ef5e8be19b896cee80",
+      "human_label": "pass",
+      "human_rationale": "Pass: GPR shock flag maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87",
+      "source": "gpr",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:10:00+00:00",
+      "available_at": "2026-11-14T15:20:00+00:00",
+      "retrieved_at": "2026-11-14T15:21:00+00:00",
+      "entity_ids": [],
+      "title": "Geopolitical risk escalation",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p58-gpr-escalation",
+      "raw": {
+        "natural_key": "p58-gpr-escalation",
+        "escalation": true
+      },
+      "content_hash": "8dfbad1d453b30895b65902db44279fe6f50b6d54964a6e74e12cbcc45ec3b18",
+      "human_label": "pass",
+      "human_rationale": "Pass: GPR escalation maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604",
+      "source": "gpr",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:15:00+00:00",
+      "available_at": "2026-11-14T15:25:00+00:00",
+      "retrieved_at": "2026-11-14T15:26:00+00:00",
+      "entity_ids": [],
+      "title": "GPR daily index update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p59-gpr-gprd",
+      "raw": {
+        "natural_key": "p59-gpr-gprd",
+        "series": "GPRD"
+      },
+      "content_hash": "d790406e0d51b324c12f5b0f5a9b26435312844bfdd1abdd8dc63609187cda43",
+      "human_label": "pass",
+      "human_rationale": "Pass: GPR daily series maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431",
+      "source": "gpr",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:20:00+00:00",
+      "available_at": "2026-11-14T15:30:00+00:00",
+      "retrieved_at": "2026-11-14T15:31:00+00:00",
+      "entity_ids": [],
+      "title": "Geopolitical risk index spike",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p60-gpr-z",
+      "raw": {
+        "natural_key": "p60-gpr-z",
+        "z_score": 2.5
+      },
+      "content_hash": "27c58ff3924268d147ed4ee1a114f57899c4d0213568c52608d7c79dac08b97d",
+      "human_label": "pass",
+      "human_rationale": "Pass: GPR z-score above 2 maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba",
+      "source": "gpr",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:25:00+00:00",
+      "available_at": "2026-11-14T15:35:00+00:00",
+      "retrieved_at": "2026-11-14T15:36:00+00:00",
+      "entity_ids": [],
+      "title": "GPR threat index update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p61-gpr-gprt",
+      "raw": {
+        "natural_key": "p61-gpr-gprt",
+        "series": "GPRT"
+      },
+      "content_hash": "6facac79963a0a07649b5a89ed6e8d78dd71ec2545e2fb87ed16f30d64bfeb8f",
+      "human_label": "pass",
+      "human_rationale": "Pass: GPR threat series maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40",
+      "source": "gpr",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:30:00+00:00",
+      "available_at": "2026-11-14T15:40:00+00:00",
+      "retrieved_at": "2026-11-14T15:41:00+00:00",
+      "entity_ids": [],
+      "title": "Geopolitical risk outlook worsens",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p62-gpr-escalation2",
+      "raw": {
+        "natural_key": "p62-gpr-escalation2",
+        "escalation": true
+      },
+      "content_hash": "57d98a7470304ce1955f4f0240b237997576aec4d1582a05a888b0c8d04e0729",
+      "human_label": "pass",
+      "human_rationale": "Pass: escalation flag maps to DAYS_1_5.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "DAYS_1_5",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51",
+      "source": "gpr",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:35:00+00:00",
+      "available_at": "2026-11-14T15:45:00+00:00",
+      "retrieved_at": "2026-11-14T15:46:00+00:00",
+      "entity_ids": [],
+      "title": "Geopolitical risk shock update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p63-gpr-shock-none",
+      "raw": {
+        "natural_key": "p63-gpr-shock-none",
+        "shock": true
+      },
+      "content_hash": "df9b31354616461391b22f40744cca9822928d2172c1b2271b47ce7c9a4c0fab",
+      "human_label": "pass",
+      "human_rationale": "Pass: GPR shock with primary-source URL fallback maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.86,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:40:00+00:00",
+      "available_at": "2026-11-14T15:50:00+00:00",
+      "retrieved_at": "2026-11-14T15:51:00+00:00",
+      "entity_ids": [],
+      "title": "Global conflict intensifies",
+      "body": "",
+      "url": "https://www.gdeltproject.org/events/conflict-2026-11-14/",
+      "revision_id": "rev-p64-gdelt-conflict",
+      "raw": {
+        "natural_key": "p64-gdelt-conflict",
+        "taxonomy": "conflict"
+      },
+      "content_hash": "d09b77c03965981e6fbdf162c517d2dd79a62a6429db8e8479909c4e63c3aab8",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy conflict is multi-outlet; maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 2
+      }
+    },
+    {
+      "event_id": "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:45:00+00:00",
+      "available_at": "2026-11-14T15:55:00+00:00",
+      "retrieved_at": "2026-11-14T15:56:00+00:00",
+      "entity_ids": [],
+      "title": "New sanctions announced",
+      "body": "",
+      "url": "https://www.gdeltproject.org/events/sanctions-2026-11-14/",
+      "revision_id": "rev-p65-gdelt-sanctions",
+      "raw": {
+        "natural_key": "p65-gdelt-sanctions",
+        "taxonomy": "sanctions"
+      },
+      "content_hash": "8428c4f4be8e75e9d24f8a8d48ec5be956af7887727845130f9ef9bb5ac204a9",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy sanctions is multi-outlet; maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 2
+      }
+    },
+    {
+      "event_id": "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:50:00+00:00",
+      "available_at": "2026-11-14T16:00:00+00:00",
+      "retrieved_at": "2026-11-14T16:01:00+00:00",
+      "entity_ids": [],
+      "title": "Energy supply disruption",
+      "body": "",
+      "url": "https://www.gdeltproject.org/events/energy-2026-11-14/",
+      "revision_id": "rev-p66-gdelt-energy",
+      "raw": {
+        "natural_key": "p66-gdelt-energy",
+        "taxonomy": "energy"
+      },
+      "content_hash": "517af2d63517757a65eda411fe7687445204a85246f9afddd6560005fe8e6d46",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy energy is multi-outlet; maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 2
+      }
+    },
+    {
+      "event_id": "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T15:55:00+00:00",
+      "available_at": "2026-11-14T16:05:00+00:00",
+      "retrieved_at": "2026-11-14T16:06:00+00:00",
+      "entity_ids": [],
+      "title": "Military exercises expand",
+      "body": "",
+      "url": "https://www.gdeltproject.org/events/military-2026-11-14/",
+      "revision_id": "rev-p67-gdelt-military",
+      "raw": {
+        "natural_key": "p67-gdelt-military",
+        "taxonomy": "military"
+      },
+      "content_hash": "4e38a73007817cbbc8a1195ec3ee9c7fa5138eca5c2dc15608c0e3385b654576",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy military is multi-outlet; maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 2
+      }
+    },
+    {
+      "event_id": "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:00:00+00:00",
+      "available_at": "2026-11-14T16:10:00+00:00",
+      "retrieved_at": "2026-11-14T16:11:00+00:00",
+      "entity_ids": [],
+      "title": "Shipping route blockade",
+      "body": "",
+      "url": "https://www.gdeltproject.org/events/shipping-2026-11-14/",
+      "revision_id": "rev-p68-gdelt-shipping",
+      "raw": {
+        "natural_key": "p68-gdelt-shipping",
+        "taxonomy": "shipping"
+      },
+      "content_hash": "e8948c7b937d29de41ca7421344f2de9a4aaa9fb8931a4980980087e2e4056fe",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy shipping is multi-outlet; maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 2
+      }
+    },
+    {
+      "event_id": "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:05:00+00:00",
+      "available_at": "2026-11-14T16:15:00+00:00",
+      "retrieved_at": "2026-11-14T16:16:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces quarterly results and buyback",
+      "body": "",
+      "url": "https://www.reuters.com/business/apple-results-buyback-2026-11-14/",
+      "revision_id": "rev-p69-gdelt-reuters",
+      "raw": {
+        "natural_key": "p69-gdelt-reuters",
+        "taxonomy": "economy"
+      },
+      "content_hash": "19ee2a74b6b4f63eee7908cfae04c046d231b86eb949543b7d733b32eed2abee",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy economy is non-conflict, so the taxonomy fallback maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "b239fa73176ea51adecb9ab650fe4075ee1749cbd23fc1170eead473f4427809",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:10:00+00:00",
+      "available_at": "2026-11-14T16:20:00+00:00",
+      "retrieved_at": "2026-11-14T16:21:00+00:00",
+      "entity_ids": [
+        "equity:US:MSFT"
+      ],
+      "title": "Microsoft Corporation said to plan layoffs and announces restructuring",
+      "body": "",
+      "url": "https://apnews.com/article/microsoft-layoffs-2026-11-14",
+      "revision_id": "rev-p70-gdelt-apnews",
+      "raw": {
+        "natural_key": "p70-gdelt-apnews",
+        "taxonomy": "business"
+      },
+      "content_hash": "f39a99a7ffd29e64b9900af01e6ca7fc05428225df306dc14304079c285b3669",
+      "human_label": "reject",
+      "human_rationale": "Reject: single unnamed-source report with zero independent corroboration; the filter passes it and the GDELT business taxonomy maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:15:00+00:00",
+      "available_at": "2026-11-14T16:25:00+00:00",
+      "retrieved_at": "2026-11-14T16:26:00+00:00",
+      "entity_ids": [
+        "equity:US:PSQH"
+      ],
+      "title": "PublicSquare announces buyback",
+      "body": "",
+      "url": "https://www.ft.com/content/psqh-buyback-2026-11-14",
+      "revision_id": "rev-p71-gdelt-ft",
+      "raw": {
+        "natural_key": "p71-gdelt-ft",
+        "taxonomy": "business",
+        "mention_text": "PublicSquare announces buyback",
+        "cik": "0001847064"
+      },
+      "content_hash": "0bca8605f861fbd276dd11d52fc9a04a09b1b61fc77edc6496ff16557a79fc67",
+      "human_label": "pass",
+      "human_rationale": "Pass: alias+CIK evidence resolves PSQH at 0.9 precision; FT is tier-2 and the GDELT business taxonomy maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 0.9,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:20:00+00:00",
+      "available_at": "2026-11-14T16:30:00+00:00",
+      "retrieved_at": "2026-11-14T16:31:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. shares drop in pre-market trading",
+      "body": "",
+      "url": "https://www.wsj.com/markets/apple-premarket-2026-11-14",
+      "revision_id": "rev-p72-gdelt-wsj",
+      "raw": {
+        "natural_key": "p72-gdelt-wsj",
+        "taxonomy": "markets"
+      },
+      "content_hash": "86d31b2f49b2f7dd520f796686baa13eca40b2f37d777c48297927b36e8fe990",
+      "human_label": "pass",
+      "human_rationale": "Pass: the WSJ report and the pre-market price feed are independent observations; GDELT taxonomy markets maps to WEEKS_1_4, and the pre-market keyword is not consulted once taxonomy exists.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 1
+      }
+    },
+    {
+      "event_id": "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:25:00+00:00",
+      "available_at": "2026-11-14T16:35:00+00:00",
+      "retrieved_at": "2026-11-14T16:36:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. warns of structural decline",
+      "body": "",
+      "url": "https://www.bloomberg.com/news/articles/apple-structural-decline",
+      "revision_id": "rev-p73-gdelt-bloomberg",
+      "raw": {
+        "natural_key": "p73-gdelt-bloomberg",
+        "taxonomy": "business"
+      },
+      "content_hash": "011295af8cf85d2b6292f3ac334c70e605a950a8f5151d977eedc5996e567b2a",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy business maps to WEEKS_1_4; the headline structural keyword is not consulted because taxonomy wins first.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:30:00+00:00",
+      "available_at": "2026-11-14T16:40:00+00:00",
+      "retrieved_at": "2026-11-14T16:41:00+00:00",
+      "entity_ids": [],
+      "title": "Global trade outlook for coming weeks",
+      "body": "",
+      "url": "https://www.economist.com/finance/global-trade-outlook",
+      "revision_id": "rev-p74-gdelt-economist",
+      "raw": {
+        "natural_key": "p74-gdelt-economist",
+        "taxonomy": "trade"
+      },
+      "content_hash": "bb9e475b80178f5aeb1818240a878e29d63c549b88e4f787bb4929aab3b14227",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy trade maps to WEEKS_1_4.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:35:00+00:00",
+      "available_at": "2026-11-14T16:45:00+00:00",
+      "retrieved_at": "2026-11-14T16:46:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. sets annual capital budget",
+      "body": "",
+      "url": "https://markets.ft.com/data/equities/apple-capital-budget",
+      "revision_id": "rev-p75-gdelt-ft-sub",
+      "raw": {
+        "natural_key": "p75-gdelt-ft-sub",
+        "taxonomy": "business"
+      },
+      "content_hash": "fec4602e5d710c1340c33c1aa805e22bbd211428153046a66c13c0b584f8ca8a",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy business maps to WEEKS_1_4; the headline annual keyword is not consulted because taxonomy wins first.",
+      "rubric_scores": {
+        "source_tier": 2,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:40:00+00:00",
+      "available_at": "2026-11-14T16:50:00+00:00",
+      "retrieved_at": "2026-11-14T16:51:00+00:00",
+      "entity_ids": [],
+      "title": "Global conflict update today",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p76-gdelt-none",
+      "raw": {
+        "natural_key": "p76-gdelt-none",
+        "taxonomy": "conflict"
+      },
+      "content_hash": "83a149cb7785325922e6477c221f461334cb28f55f0007f04b8a369d57facc80",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy conflict is multi-outlet; maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 2
+      }
+    },
+    {
+      "event_id": "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab",
+      "source": "gdelt",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:45:00+00:00",
+      "available_at": "2026-11-14T16:55:00+00:00",
+      "retrieved_at": "2026-11-14T16:56:00+00:00",
+      "entity_ids": [
+        "equity:US:AAPL"
+      ],
+      "title": "Apple Inc. announces leadership overhaul today",
+      "body": "",
+      "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000041/aapl-8k.htm",
+      "revision_id": "rev-p77-gdelt-sec-url",
+      "raw": {
+        "natural_key": "p77-gdelt-sec-url",
+        "taxonomy": "business"
+      },
+      "content_hash": "1c6d56875574a0d9faa5884ec3feaaddbe7675dfced1a9059f2a2cb4c5a85641",
+      "human_label": "pass",
+      "human_rationale": "Pass: GDELT taxonomy business maps to WEEKS_1_4 even though the headline says overhaul and today; taxonomy wins before keywords.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "WEEKS_1_4",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1",
+      "source": "polymarket",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:50:00+00:00",
+      "available_at": "2026-11-14T17:00:00+00:00",
+      "retrieved_at": "2026-11-14T17:01:00+00:00",
+      "entity_ids": [],
+      "title": "Election probability update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p78-polymarket-prob",
+      "raw": {
+        "natural_key": "p78-polymarket-prob",
+        "probability": 0.55
+      },
+      "content_hash": "e221fbe123e76e97b7f179c47368d6f6fe2592970f727a908364cf2aa4d99950",
+      "human_label": "pass",
+      "human_rationale": "Pass: prediction-market price field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc",
+      "source": "polymarket",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T16:55:00+00:00",
+      "available_at": "2026-11-14T17:05:00+00:00",
+      "retrieved_at": "2026-11-14T17:06:00+00:00",
+      "entity_ids": [],
+      "title": "Contract price update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p79-polymarket-price",
+      "raw": {
+        "natural_key": "p79-polymarket-price",
+        "price": 0.55
+      },
+      "content_hash": "2bbfab34e7c03a9cced1bbdae3c0529b8e3494d3a1a84f155f871cf5da4d4c13",
+      "human_label": "pass",
+      "human_rationale": "Pass: prediction-market price field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d",
+      "source": "polymarket",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:00:00+00:00",
+      "available_at": "2026-11-14T17:10:00+00:00",
+      "retrieved_at": "2026-11-14T17:11:00+00:00",
+      "entity_ids": [],
+      "title": "Contract bid update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p80-polymarket-bid",
+      "raw": {
+        "natural_key": "p80-polymarket-bid",
+        "bid": 0.55
+      },
+      "content_hash": "87084ac40e9714f85e5c94631df6b5bbe80e573b00b22b08adcb945dbc367ad2",
+      "human_label": "pass",
+      "human_rationale": "Pass: prediction-market price field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62",
+      "source": "polymarket",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:05:00+00:00",
+      "available_at": "2026-11-14T17:15:00+00:00",
+      "retrieved_at": "2026-11-14T17:16:00+00:00",
+      "entity_ids": [],
+      "title": "Contract ask update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p81-polymarket-ask",
+      "raw": {
+        "natural_key": "p81-polymarket-ask",
+        "ask": 0.55
+      },
+      "content_hash": "a9b944e151e1395b7971683d88ed6357d324a68a6f42e6e7a47c9e49577fcaf4",
+      "human_label": "pass",
+      "human_rationale": "Pass: prediction-market price field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92",
+      "source": "polymarket",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:10:00+00:00",
+      "available_at": "2026-11-14T17:20:00+00:00",
+      "retrieved_at": "2026-11-14T17:21:00+00:00",
+      "entity_ids": [],
+      "title": "Contract midpoint update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p82-polymarket-mid",
+      "raw": {
+        "natural_key": "p82-polymarket-mid",
+        "mid": 0.55
+      },
+      "content_hash": "f0c314774417915ceccc0efa4eba7b38b09064d1d500cf7b3f298ced7459e74d",
+      "human_label": "pass",
+      "human_rationale": "Pass: prediction-market price field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0",
+      "source": "polymarket",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:15:00+00:00",
+      "available_at": "2026-11-14T17:25:00+00:00",
+      "retrieved_at": "2026-11-14T17:26:00+00:00",
+      "entity_ids": [],
+      "title": "Contract candlestick update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p83-polymarket-candle",
+      "raw": {
+        "natural_key": "p83-polymarket-candle",
+        "candlestick": 0.55
+      },
+      "content_hash": "8a98bad1f722166d7fcdb5d298839a37eb9ce203a2605ce3426f10ddad1107da",
+      "human_label": "pass",
+      "human_rationale": "Pass: prediction-market price field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44",
+      "source": "polymarket",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:20:00+00:00",
+      "available_at": "2026-11-14T17:30:00+00:00",
+      "retrieved_at": "2026-11-14T17:31:00+00:00",
+      "entity_ids": [],
+      "title": "Election odds shift",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p84-polymarket-odds",
+      "raw": {
+        "natural_key": "p84-polymarket-odds",
+        "probability": 0.55
+      },
+      "content_hash": "b27f2f3aba6252ba98264bf83d165a88bd10aa09f9422809baffdcb4483e5d93",
+      "human_label": "pass",
+      "human_rationale": "Pass: prediction-market price field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+      "source": "kalshi",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:25:00+00:00",
+      "available_at": "2026-11-14T17:35:00+00:00",
+      "retrieved_at": "2026-11-14T17:36:00+00:00",
+      "entity_ids": [],
+      "title": "Rate contract price update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p85-kalshi-price",
+      "raw": {
+        "natural_key": "p85-kalshi-price",
+        "price": 0.55
+      },
+      "content_hash": "778683c95d87c2b1dabdff9065c88d6192fe85b3e02374fd997168cdfb85a520",
+      "human_label": "pass",
+      "human_rationale": "Pass: Kalshi market field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218",
+      "source": "kalshi",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:30:00+00:00",
+      "available_at": "2026-11-14T17:40:00+00:00",
+      "retrieved_at": "2026-11-14T17:41:00+00:00",
+      "entity_ids": [],
+      "title": "Rate contract midpoint update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p86-kalshi-mid",
+      "raw": {
+        "natural_key": "p86-kalshi-mid",
+        "mid": 0.55
+      },
+      "content_hash": "5f2025bd96476abbc6db1060dc720026a5a260c3ebf3a8755d7606e7985f525a",
+      "human_label": "pass",
+      "human_rationale": "Pass: Kalshi market field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.87,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f",
+      "source": "kalshi",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:35:00+00:00",
+      "available_at": "2026-11-14T17:45:00+00:00",
+      "retrieved_at": "2026-11-14T17:46:00+00:00",
+      "entity_ids": [],
+      "title": "Rate contract bid update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p87-kalshi-bid",
+      "raw": {
+        "natural_key": "p87-kalshi-bid",
+        "bid": 0.55
+      },
+      "content_hash": "0becddb25b9ece14587e89e6ac329e69ebaa72eee324b3a77c5c50898dd4c9d0",
+      "human_label": "pass",
+      "human_rationale": "Pass: Kalshi market field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.88,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468",
+      "source": "kalshi",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:40:00+00:00",
+      "available_at": "2026-11-14T17:50:00+00:00",
+      "retrieved_at": "2026-11-14T17:51:00+00:00",
+      "entity_ids": [],
+      "title": "Rate contract ask update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p88-kalshi-ask",
+      "raw": {
+        "natural_key": "p88-kalshi-ask",
+        "ask": 0.55
+      },
+      "content_hash": "8e10f543ac0b1db006e0ff34e54ca88ea7922d7b08e1203795acacb62a0bc97e",
+      "human_label": "pass",
+      "human_rationale": "Pass: Kalshi market field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.88,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68",
+      "source": "kalshi",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:45:00+00:00",
+      "available_at": "2026-11-14T17:55:00+00:00",
+      "retrieved_at": "2026-11-14T17:56:00+00:00",
+      "entity_ids": [],
+      "title": "Rate contract token update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p89-kalshi-token",
+      "raw": {
+        "natural_key": "p89-kalshi-token",
+        "token_id": 0.55
+      },
+      "content_hash": "a211c9f628eaf21e8624ba5ed4d59fc416cae5ca81572e104594098089ab35b4",
+      "human_label": "pass",
+      "human_rationale": "Pass: Kalshi market field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.88,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277",
+      "source": "kalshi",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:50:00+00:00",
+      "available_at": "2026-11-14T18:00:00+00:00",
+      "retrieved_at": "2026-11-14T18:01:00+00:00",
+      "entity_ids": [],
+      "title": "Rate contract market update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p90-kalshi-market",
+      "raw": {
+        "natural_key": "p90-kalshi-market",
+        "market_id": 0.55
+      },
+      "content_hash": "3dd963259d372bf89dd6b4b446db58845e755c0e7c402d11797136137d9d75f4",
+      "human_label": "pass",
+      "human_rationale": "Pass: Kalshi market field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.88,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774",
+      "source": "kalshi",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T17:55:00+00:00",
+      "available_at": "2026-11-14T18:05:00+00:00",
+      "retrieved_at": "2026-11-14T18:06:00+00:00",
+      "entity_ids": [],
+      "title": "Rate contract prices history update",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p91-kalshi-history",
+      "raw": {
+        "natural_key": "p91-kalshi-history",
+        "prices_history": [
+          0.4,
+          0.45,
+          0.5
+        ]
+      },
+      "content_hash": "d75f5dbc8e96fb5456a5740b403a14c39ee78707c83b3e1354534173ff25b831",
+      "human_label": "pass",
+      "human_rationale": "Pass: Kalshi market field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.88,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    },
+    {
+      "event_id": "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7",
+      "source": "kalshi",
+      "source_version": "1.0.0",
+      "event_time": "2026-11-14T18:00:00+00:00",
+      "available_at": "2026-11-14T18:10:00+00:00",
+      "retrieved_at": "2026-11-14T18:11:00+00:00",
+      "entity_ids": [],
+      "title": "Rate cut odds rise",
+      "body": "",
+      "url": null,
+      "revision_id": "rev-p92-kalshi-odds",
+      "raw": {
+        "natural_key": "p92-kalshi-odds",
+        "probability": 0.55
+      },
+      "content_hash": "b802e826dcfee09f16ed910a6dadef7275442d7859def4c2d3c7e4fc09ea8da7",
+      "human_label": "pass",
+      "human_rationale": "Pass: Kalshi market field maps to INTRADAY.",
+      "rubric_scores": {
+        "source_tier": 1,
+        "entity_precision": 1.0,
+        "novelty": 0.88,
+        "causal_horizon": "INTRADAY",
+        "corroboration_count": 0
+      }
+    }
+  ]
+}
