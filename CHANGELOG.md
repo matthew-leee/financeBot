@@ -13,6 +13,8 @@ releases start being cut. Until then each entry maps to a push to `master`.
   `build_panel(..., lookback_days=400)` as wall-clock time advances.
 
 ### Changed
+- **Wave 3 pre-flight spec amendments (`D-030`, `specs/WAVE-3-intel-engine-v2.md`, `src/intel/connectors/__init__.py`):**
+  - Resolved 9 spec contradictions ahead of parallel Wave 3 implementation: separated Gate 3 duplicate rejection from age decay, reused `models.GateResult`/`FilterVerdict` with `url=None` Tier-1 fallback, pinned typed connector/recorder result dataclasses (`SecFetchResult`, `InsiderCluster`, `GdeltFetchResult`, `BackfillResult`, `DepthQuote`), pinned FRED 20-obs/12-month lookbacks, added `as_of` + absolute counts to GDELT `shock_intensity`, fixed `SnapshotRecorder` negative-skew flag semantics, defined `LEGACY_NEWS_ENABLED=false` gating without breaking legacy unit tests, pinned `RD-01`/`RD-08` evaluation contracts, extended `D-029` loader-boundary trust model Wave-3-wide, and added `src/intel/connectors/__init__.py`.
 - **OpenCode v2 harness migration (`AGENTS.md`, `specs/ACCEPTANCE-PROTOCOL.md`,
   `specs/ACCEPTANCE-TEMPLATE.md`):**
   - Replaced Pi coding-harness roles and tools (`reviewer-task` =

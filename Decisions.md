@@ -652,3 +652,18 @@ exact quoted Alpaca/legal name (closes OPERATIONS.md §7 item 8).
 **Tradeoffs:** forged evidence by in-process code is no longer detectable;
 the SEC mapping payload is trusted at acquisition by assertion and
 structurally validated. Determinism + fail-closed parsing retained.
+
+---
+
+## D-030 — Pre-flight Wave 3 spec amendments & parallel execution model (2026-12-05)
+
+**Status:** owner-approved; amends `specs/WAVE-3-intel-engine-v2.md` for `SPEC-W3-03`..`W3-12` prior to parallel execution.
+
+**Decision:**
+1. **Wave-3-wide Trust Boundary:** extend `D-029` across `SPEC-W3-02`..`W3-12` (strict validation at external/loader/disk boundaries; in-process Python callers are trusted; no in-process DRM).
+2. **`SPEC-W3-09` Gate 3 duplicate vs staleness separation:** exact/normalized duplicates in `known_events` (`available_at <= as_of`, distinct `event_id`) reject immediately as `gate3_duplicate` (`novelty=0.0`), fixing the rapid-republish bug where `exp(-Δt/7)` passed 5-minute duplicates; age decay `exp(-age_days/7) < 0.10` rejects as `gate3_stale`. Reuse `GateResult`/`FilterVerdict` from `src/intel/models.py`; handle `url=None` for `VALID_INTEL_SOURCES` via Tier-1 source map while still checking all non-null URLs strictly.
+3. **Explicit typed result contracts:** pin `InsiderCluster`, `SecFetchResult`, `GdeltFetchResult`, `BackfillCoverage`, `BackfillResult`, `DepthQuote`, `InsufficientDepth`, and `PENDING_FILTER_VERSION = "4g-pending"`.
+4. **Deterministic lookback & clock semantics:** FRED `20d` deltas use 20th prior stored observation and `cpi_yoy_pct` uses `(year-1, month)` (`SPEC-W3-04`); GDELT `shock_intensity` takes explicit `as_of` and emits absolute counts (`SPEC-W3-06`); `SnapshotRecorder` records `exchange_ts`/`received_at` verbatim with `clock_skew_flagged` on negative skew or `|skew| > 5s` (`SPEC-W3-08`).
+5. **Legacy news retirement (`SPEC-W3-10`):** gate live callers (`src/execution.py`, `curate_universe.py`) behind `LEGACY_NEWS_ENABLED=False` default while preserving `legacy_enabled=True` for unit tests.
+6. **`RD-01`/`RD-08` contract closure:** pin Cohen's kappa + raw agreement + 2×2 confusion matrix on checked-in ≥100-event `rd01_sample_corpus.json` (`W3-11`) and `src/intel/eval_rd08.py` + `tests/intel/test_rd08_adversarial.py` (`W3-12`).
+7. **Parallel Paseo orchestration:** create `src/intel/connectors/__init__.py` once in Phase 0 so parallel worktrees (`W3-03..06` in Batch 1A, `W3-07..09` in Batch 1B, `W3-10..11` in Phase 2) stay 100% file-disjoint.

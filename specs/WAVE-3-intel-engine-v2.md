@@ -68,6 +68,11 @@ Wave 3 does **not** add LLM routing, System 1, Polymarket trading or Hyperliquid
    strings persisted with every derived signal.
 6. **Deterministic and offline-testable**: connectors take injected transport/sleeper/clock seams;
    tests never reach the network.
+7. **Loader-boundary trust model (`D-029` / `D-030`, applies Wave-3-wide):** external payloads,
+   files, and SQLite/JSONL artifacts are validated strictly at the loader/parser/disk boundary and
+   fail closed. In-process Python callers are trusted code — in-process anti-tampering DRM
+   (`dataclasses.replace` guards, `ContextVar` capability mints, `weakref` instance registries) is
+   out of scope across `SPEC-W3-02`..`W3-12`.
 
 ---
 
@@ -318,14 +323,37 @@ class InsiderPurchase:
     accession: str
     acceptance_time: datetime
 
-def fetch_8k_events(...) -> tuple[IntelEvent, ...]: ...
-def fetch_form4_purchases(...) -> tuple[InsiderPurchase, ...]: ...
+PENDING_FILTER_VERSION = "4g-pending" # satisfies models.py FILTER_VERSION_PREFIX before W3-09 runs
+
+@dataclass(frozen=True)
+class InsiderCluster:
+    issuer_cik: str
+    entity_id: str | None
+    insiders: tuple[str, ...]
+    distinct_insiders: int
+    aggregate_usd: float
+    cluster_score: float
+    event_time: datetime             # acceptance_time of the last purchase in the cluster
+    available_at: datetime           # max(acceptance_time of each purchase)
+    accessions: tuple[str, ...]
+    revision_id: str                 # deterministic key over issuer_cik + sorted accessions
+
+@dataclass(frozen=True)
+class SecFetchResult:
+    events: tuple[IntelEvent, ...] = ()
+    purchases: tuple[InsiderPurchase, ...] = ()
+    clusters: tuple[InsiderCluster, ...] = ()
+    errors: tuple[str, ...] = ()
+
+def fetch_8k_events(...) -> SecFetchResult: ...
+def fetch_form4_purchases(...) -> SecFetchResult: ...
 def insider_purchase_clusters(
     purchases: Sequence[InsiderPurchase],
     *,
     window_days: int = 14,
     min_distinct_insiders: int = 2,
     min_aggregate_usd: float = 50_000.0,
+    errors: list[str] | None = None,
 ) -> tuple[InsiderCluster, ...]: ...
 ```
 
@@ -396,6 +424,13 @@ fed_funds_pct            = FEDFUNDS
 
 `available_at(derived) = max(available_at(inputs))`; if any input is missing, the derived field is
 **absent** (not zero, not forward-filled across vintages).
+
+Lookback conventions (`D-030`, matching `src/rate_guard.py` and avoiding weekend/holiday gaps):
+- `DFII10_{t-20d}` and `HY_{t-20d}` = the **20th prior stored observation** (20 business observations
+  back) among observations with `available_at <= as_of`, using the latest vintage known at `as_of`
+  per observation date.
+- `CPIAUCSL_{t-12m}` = the stored observation matching `(year - 1, month)` known at `as_of`; if
+  that calendar month is absent, `cpi_yoy_pct` is omitted (never interpolated or zero-filled).
 
 Invariants:
 
@@ -476,10 +511,20 @@ SHOCK_TAXONOMY = {
     "energy": ("OIL", "GAS", "PIPELINE", "OPEC"),
 }
 
+@dataclass(frozen=True)
+class GdeltFetchResult:
+    events: tuple[IntelEvent, ...] = ()
+    errors: tuple[str, ...] = ()
+
 def fetch_events(*, query: str, start: datetime, end: datetime, max_records: int = 250,
-                 http_get=..., sleeper=...) -> tuple[IntelEvent, ...]: ...
+                 http_get=..., sleeper=...) -> GdeltFetchResult: ...
 def classify_shock(text: str) -> tuple[str, ...]: ...
-def shock_intensity(events: Sequence[IntelEvent], *, window_hours: int = 24) -> dict[str, float]: ...
+def shock_intensity(
+    events: Sequence[IntelEvent],
+    *,
+    as_of: datetime,
+    window_hours: int = 24,
+) -> dict[str, float]: ...
 ```
 
 Rules:
@@ -494,8 +539,9 @@ Rules:
 Invariants:
 
 - `I1` No event available before `seendate + lag`.
-- `I2` Intensity counts are computed over a fixed 24h window with a documented normalization
-  (`events per 1,000 articles` or absolute counts — choose one and test it).
+- `I2` Intensity counts are computed over `(as_of - window_hours, as_of]` (strictly gated by
+  `available_at <= as_of`, zero `datetime.now()` calls) using **absolute counts** (float count per
+  taxonomy key, `0.0` when absent).
 - `I3` A feed error degrades to zero events + `errors` entry, never an exception storm.
 - `I4` Rate limit respected (GDELT asks for ≤1 req/5s).
 
@@ -527,14 +573,29 @@ class MarketPricePoint:
     available_at: datetime
     revision_id: str
 
+@dataclass(frozen=True)
+class BackfillCoverage:
+    market_id: str
+    expected_buckets: int
+    stored_buckets: int
+    missing_timestamps: tuple[datetime, ...]
+
+@dataclass(frozen=True)
+class BackfillResult:
+    points: tuple[MarketPricePoint, ...] = ()
+    events: tuple[IntelEvent, ...] = ()
+    rejected_count: int = 0
+    coverage: BackfillCoverage | None = None
+    errors: tuple[str, ...] = ()
+
 def fetch_prices_history(*, token_id: str, start, end, fidelity_minutes: int = 60,
-                         http_get=..., sleeper=...) -> tuple[MarketPricePoint, ...]: ...
+                         http_get=..., sleeper=...) -> BackfillResult: ...
 
 # src/intel/connectors/kalshi.py
 KALSHI_CONNECTOR_VERSION = "1.0.0"
 
 def fetch_candlesticks(*, series_ticker: str, market_ticker: str, start, end,
-                       period_minutes: int = 60, http_get=..., sleeper=...) -> tuple[IntelEvent, ...]: ...
+                       period_minutes: int = 60, http_get=..., sleeper=...) -> BackfillResult: ...
 ```
 
 Rules:
@@ -583,11 +644,20 @@ class BookSnapshot:
     checksum: str
     raw_hash: str
 
+class InsufficientDepth(ValueError): ...
+
+@dataclass(frozen=True)
+class DepthQuote:
+    vwap: float
+    levels_consumed: int
+    worst_price: float
+    filled: float
+
 class SnapshotRecorder:
     def __init__(self, path: str, *, fsync_interval: int = 100, max_bytes: int = ...) -> None: ...
     def record(self, snap: BookSnapshot) -> None: ...     # append-only JSONL
     def depth_walk(self, market_id: str, side: str, notional: float,
-                   *, as_of: datetime | None = None) -> "DepthQuote": ...
+                   *, as_of: datetime | None = None) -> DepthQuote: ...
 ```
 
 Formulas (depth walk, used again in Wave 6):
@@ -611,8 +681,13 @@ Invariants:
 
 - `I1` Snapshots are append-only and hash-linked (each line carries `prev_hash`) so tampering is
   detectable.
-- `I2` `depth_walk` refuses insufficient depth (never extrapolates the last level).
-- `I3` `received_at` is always ≥ `exchange_ts`; clock skew > 5s is flagged.
+- `I2` `depth_walk` refuses insufficient depth (`InsufficientDepth`, never extrapolates the last
+  level); `side="buy"` walks `asks` ascending, `side="sell"` walks `bids` descending; crossed,
+  unordered, or non-positive book levels fail closed.
+- `I3` `exchange_ts` and `received_at` are stored verbatim as aware UTC datetimes (never silently
+  clamped); `clock_skew_seconds = (received_at - exchange_ts).total_seconds()` and
+  `clock_skew_flagged = (received_at < exchange_ts) or abs(clock_skew_seconds) > 5.0` are recorded
+  on the JSONL entry and counter.
 - `I4` Recorder failure never kills the trading loop (bounded buffer + drop counter + alert).
 - `I5` Files rotate at `max_bytes` without losing the hash chain (segment header carries prev hash).
 
@@ -641,39 +716,42 @@ SOURCE_TIERS = {
 }
 BANNED_TIER_3 = True          # gate 2 bans, not down-weights
 
-@dataclass(frozen=True)
-class GateResult:
-    gate: Literal[1, 2, 3, 4]
-    passed: bool
-    reason: str
-    detail: dict
+# Reuse immutable GateResult and FilterVerdict from src/intel/models.py (never redefine).
+from src.intel.models import FilterVerdict, GateResult
 
-@dataclass(frozen=True)
-class FilterVerdict:
-    event_id: str
-    passed: bool
-    gate_results: tuple[GateResult, ...]
-    filter_version: str
-    ontology_version: str
-    confidence: float
-    causal_horizon: str
-    novelty: float
-    decided_at: datetime
-
-def apply_filter(event: IntelEvent, *, as_of: datetime, known_events=()) -> FilterVerdict: ...
+def apply_filter(
+    event: IntelEvent,
+    *,
+    as_of: datetime,
+    known_events=(),
+    ontology: Ontology | None = None,
+) -> FilterVerdict: ...
 ```
 
 Gate definitions:
 
 1. **Entity disambiguation** — `event.entity_ids` must be non-empty for company events and every id
-   must resolve to exactly one ontology entity; macro events may be empty but must be tagged
-   `macro:true`. Collisions ⇒ reject (`gate1_entity_ambiguous`).
+   must exist in `ontology` (unknown id ⇒ `gate1_unknown_entity`); macro events may have empty
+   `entity_ids` only when `source in MACRO_SOURCES` or `raw["macro"] is True`. When `raw` carries
+   `mention_text` (or headline mention verification is requested), run `ontology.resolve(...)`;
+   `AmbiguousEntity` ⇒ reject (`gate1_entity_ambiguous`, persisting sorted `candidates` in
+   `GateResult.detail` for Wave 5 System 1) and `NoCanonicalEntity` ⇒ reject
+   (`gate1_no_canonical_entity`).
 2. **Source tiering** — domain-tier lookup; tier 1/2 pass, tier 3 is **banned**
    (`gate2_banned_tier3`), unknown domain ⇒ reject (`gate2_unknown_domain`) until added with
-   evidence. Subdomains inherit the parent domain rule.
-3. **Novelty decay** — `novelty = exp(-Δt / τ)` with `τ = config.NEWS_TAU_DAYS = 7.0` and `Δt` =
-   time since the earliest *equivalent* event (`content_hash` / normalized title + entity).
-   `novelty < 0.10` ⇒ reject as duplicate/stale. A republished wire story is a duplicate, not news.
+   evidence. Subdomains inherit the parent domain rule. When `event.url is None`, primary
+   `VALID_INTEL_SOURCES` map to their documented Tier-1 domain (`sec_8k`/`sec_form4` → `sec.gov`,
+   `fred` → `fred.stlouisfed.org`, `gpr` → `matteoiacoviello.com`, `gdelt` → `gdeltproject.org`,
+   `polymarket` → `polymarket.com`, `kalshi` → `kalshi.com`); any non-null `event.url` is ALWAYS
+   domain-checked strictly so a Tier-3 URL is banned regardless of `source`.
+3. **Duplicate & novelty decay (`D-030`)** — two distinct checks so rapid wire republishes never
+   slip past decay:
+   - **Duplicate check first:** if any event in `known_events` (with `available_at <= as_of` and
+     distinct `event_id`) is equivalent (`content_hash` match OR normalized `(title, entity_ids)`
+     match), reject immediately as `gate3_duplicate` (`novelty = 0.0`).
+   - **Age-based novelty decay:** otherwise `age_days = max(0.0, (as_of - event.event_time).total_seconds() / 86400.0)`
+     and `novelty = exp(-age_days / τ)` with `τ = config.NEWS_TAU_DAYS = 7.0`; `novelty < 0.10` ⇒
+     reject as `gate3_stale`.
 4. **Causal horizon tagging** — deterministic keyword/structure rules map to
    `INTRADAY | DAYS_1_5 | WEEKS_1_4 | MONTHS_1_12 | STRUCTURAL`; an event with no tag ⇒ reject
    (`gate4_unclassified`). The tag controls how long the signal may influence a thesis and is
@@ -717,7 +795,7 @@ filter version persisted.
 | File:line | Change |
 |---|---|
 | `src/news.py:6,176-177` | `"{symbol} stock"` Google News RSS query is retired from the live decision path |
-| `src/news.py` (whole module) | Keep only as a legacy, flag-off adapter (`LEGACY_NEWS_ENABLED=false` default) or delete with tests moved; state the choice in `README.md` |
+| `src/news.py` (whole module) | Keep only as a legacy, flag-off adapter (`LEGACY_NEWS_ENABLED=false` default in `config.py`, env `FINANCEBOT_LEGACY_NEWS_ENABLED`); gate live callers (`src/execution.py:3274`, `curate_universe.py:196`) strictly behind it with logged neutral degradation, and support explicit `legacy_enabled=True` in `fetch_symbol_news(...)` so existing unit tests (`tests/test_universe_curator.py`) stay green without silently enabling Google News in production |
 | `src/strategist.py:190-196` | Snapshot builder consumes `Intel v2` features (entity-precise, tiered, horizon-tagged) instead of raw headline counts |
 | `src/data.py` `PointInTimeFeatureStore.query_asof` | New `<field>_missing` indicators for intel features (existing pattern) |
 | `config.py:150` `LLM_MODEL` | **Not** changed in Wave 3 (router is Wave 4) |
@@ -766,9 +844,11 @@ Required content:
 2. **News-quality rubric** with the criteria actually implemented by the 4-gate filter: source tier,
    entity precision, novelty, causal horizon, corroboration count. Each criterion has: definition,
    scoring, evidence for its weight, and known failure mode.
-3. **Scored sample corpus**: ≥100 labeled events (fixture-sized, no licensed data) with per-criterion
-   scores and inter-rater-style agreement between the deterministic filter and a human label set
-   (report agreement %, confusion matrix, and disagreements).
+3. **Scored sample corpus**: ≥100 labeled events checked into
+   `tests/intel/fixtures/rd01_sample_corpus.json` (no licensed data) with per-criterion scores and
+   pinned inter-rater agreement metrics (**raw agreement %, Cohen's kappa, and 2×2 pass/reject
+   confusion matrix**) between the deterministic 4-gate filter and the human label set (also
+   reporting disagreements).
 4. **Decision**: adopt/adjust/reject each criterion, with what would change the conclusion.
 
 Invariants: every claim has a dated source; no fabricated counts; the sample corpus is checked into
@@ -798,7 +878,9 @@ Adversarial fixture set (checked in under `tests/intel/fixtures/`):
 | Macro revision that changes a prior value | derived features do not retroactively change |
 | Future-dated event | rejected/clamped, counted as error |
 
-Deliverables: precision/recall of entity disambiguation on the fixture set; leakage test results;
+Deliverables: checked-in adversarial corpus `tests/intel/fixtures/rd08_adversarial_corpus.json`,
+deterministic evaluator `src/intel/eval_rd08.py` + `tests/intel/test_rd08_adversarial.py` computing
+entity-disambiguation precision/recall and leakage proof, `artifacts/research/RD-08-adversarial.md`,
 docs updates (`README.md`, `README_SIMPLE.md`, `CHANGELOG.md`, `OPERATIONS.md` §4/§7 item 8 closed);
 commit; reviewer table.
 
