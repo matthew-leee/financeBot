@@ -2,11 +2,13 @@
 project: financebot
 wave: 4
 slug: mimo-system2-router
-title: "Wave 4 — Cost-Bounded OpenRouter System 2 Router (MiMo v2.6 flash/pro + benchmarked fallbacks)"
+title: "Lean Wave 4 — Cost-Bounded Hybrid System 2 Router (OpenRouter DeepSeek V4.1 Flash / Muse Ember + AGY Gemini 4 Carbon High)"
 requirements: [FBOT-05, RD-05, RD-07]
-status: detailed-spec
+status: active-lean-spec
 authored: 2026-10-26
-baseline_commit: af8b537705d7b1fd7b0c7df46b09ea4f650ba895
+amended: 2026-12-05
+amendment_decision: D-031
+baseline_commit: 05ec15f
 depends_on: WAVE-1, WAVE-2 (causal replay/cost accounting), WAVE-3 (intel items to digest)
 authority: Vision.md (repository copy)
 ---
@@ -14,573 +16,354 @@ authority: Vision.md (repository copy)
 **Acceptance protocol — applies to every item in this file.** Central protocol:
 [`specs/ACCEPTANCE-PROTOCOL.md`](ACCEPTANCE-PROTOCOL.md) · per-item coverage inventory:
 [`specs/ACCEPTANCE-COVERAGE.md`](ACCEPTANCE-COVERAGE.md) · pre-dispatch template:
-[`specs/ACCEPTANCE-TEMPLATE.md`](ACCEPTANCE-TEMPLATE.md). Every `SPEC-W*-NN` item is inventoried in
-the coverage file with its recorded state, targeted evidence command and pre-dispatch contract. This
-notice is documentation-only: it does **not** rewrite, re-score or lower any historical acceptance
-(closed Wave 1 / Wave 2 / `SPEC-W3-01` history and the recorded `SPEC-W3-02` `FAIL` stand unchanged);
-`Vision.md` remains the authoritative destination contract.
+[`specs/ACCEPTANCE-TEMPLATE.md`](ACCEPTANCE-TEMPLATE.md). Every `SPEC-W4-01..05` item in this
+amended lean spec carries explicit contracts, mathematical invariants, pinned test IDs, and
+targeted PASS evidence commands. **Vision-precedence closure (`ACCEPTANCE-COVERAGE.md` §3):**
+the former `SPEC-W4-11` "explicitly marked unverified with fallback behavior" allowance is
+**permanently voided**. Every runnable model spec (primary and fallback alike) MUST be backed
+by a live-verified catalog capture (`tests/llm/fixtures/openrouter_catalog_verified.json`)
+before wiring; unverified specs are non-runnable planning/test material only.
 <!-- acceptance-protocol-link:end -->
 
-# Wave 4 — Cost-Bounded OpenRouter System 2 Router
+# Lean Wave 4 — Cost-Bounded Hybrid System 2 Router
 
 Final goal: production-ready **risk-adjusted, net-profitable autonomous multi-asset trading and
-prediction-market platform**. Wave 4 replaces the single-model LLM configuration with a
-role-separated, cache-aware router whose spend is hard-capped at **$0.50/day** by a durable ledger.
-The LLM must never be the reason the system loses money, and must never silently switch to a pricier
-model.
-
-Model IDs/prices below are **owner-supplied planning inputs dated 26 Oct 2026**. They are not
-verified facts. Before any model is wired as primary, the implementation must re-check availability,
-exact ID, context window, `logprobs`/`structured_outputs` support and price against the OpenRouter
-catalog and record the check date + response in the artifact/commit. A vendor ranking is a claim, not
-our use-case quality: `SPEC-W4-08`'s own benchmark decides.
+prediction-market platform**. Lean Wave 4 (`Decisions.md` `D-031`, owner-approved 2026-12-05)
+replaces the single-model LLM configuration (`config.py:292`) with a role-separated, cache-aware
+**2-tier hybrid System 2 router (`src/llm/`)** protected by a durable SQLite **$0.50/day** hard
+OpenRouter budget ledger and per-role daily AGY call caps. The LLM must never be the reason the
+system loses money, and must never silently switch to an undeclared or unbudgeted model.
 
 ## 0. Entry gate
 
-| # | Condition |
-|---|---|
-| E1 | Waves 1–3 `PASS` and committed |
-| E2 | Wave 2 cost model already charges AI spend per decision (`SPEC-W2-07`) |
-| E3 | No new paid service beyond the already-approved OpenRouter budget |
-| E4 | Secrets only from env (`OPENROUTER_API_KEY`); never logged |
-
-## 1. Coverage map
-
-| Requirement | Wave 4 sub-scope | Items |
+| # | Condition | Status |
 |---|---|---|
-| **FBOT-05** | Role-separated router, Tier-A/Tier-B primaries, benchmarked fallbacks, cache-aware prompts, SQLite `$0.50/day` ledger with reservation/reconciliation, deterministic degradation | `SPEC-W4-01` .. `SPEC-W4-07`, `SPEC-W4-09` |
-| **RD-07** | Task-specific MiMo vs fallback bake-off | `SPEC-W4-08` |
-| **RD-05** (LLM half) | Best model for intel digestion at acceptable cost; no "cheap but bad" choice | `SPEC-W4-10` |
-| discipline | docs/commit/reviewer | `SPEC-W4-11` |
+| E1 | Waves 1–3 `PASS` and committed | Verified (`05ec15f`, 2,163/2,163 tests green) |
+| E2 | Wave 2 cost model charges AI spend per decision (`SPEC-W2-07`) | Verified (`config.py:645`) |
+| E3 | No new paid service beyond the already-approved OpenRouter `$0.50/day` budget + existing host AGY quota | Verified (`D-031`) |
+| E4 | Secrets from env only (`OPENROUTER_API_KEY` → fallback `config.LLM_API_KEY_ENV` = `OPENAI_API_KEY`); never logged or committed | Enforced by `SPEC-W4-01` & `SPEC-W4-05` |
+| E5 | All runnable primary and fallback models verified against live OpenRouter `/api/v1/models/<id>/endpoints` & `agy models` before wiring (`ACCEPTANCE-COVERAGE.md` §3 closed) | Verified (`tests/llm/fixtures/openrouter_catalog_verified.json`, 2026-12-05) |
 
-## 2. Global invariants
+## 1. Coverage map & traceability (`D-031` 11→5 consolidation)
 
-1. **No un-reserved call.** A request may only be sent after a durable reservation succeeds.
-2. **No silent escalation.** Falling back to a more expensive model requires an explicit, logged
-   reason and must still fit inside the remaining daily budget.
-3. **No silent downgrade of decision quality.** A cheap model may not be substituted for a required
-   role without a benchmark artifact (`SPEC-W4-08`) naming it.
-4. **Cache-aware by construction:** stable prefixes are cacheable; volatile content goes last.
-5. **Deterministic degradation** when the budget is exhausted: deterministic code path + explicit
-   telemetry, never "try a cheaper model and hope".
-6. **Every number is measured.** Cost figures are computed from provider usage, not estimated after
-   the fact.
-
----
-
-## SPEC-W4-01 — Role-separated router configuration and model catalog verification
-
-**Covers:** FBOT-05 (routing).
-
-### Contract — `src/llm/router.py`
-
-```python
-ROUTER_VERSION = "1.0.0"
-
-Role = Literal["digestor", "strategist", "sentiment", "curator", "verifier"]
-
-@dataclass(frozen=True)
-class ModelSpec:
-    model_id: str
-    tier: Literal["A", "B"]
-    price_in_per_m: Decimal
-    price_out_per_m: Decimal
-    price_cache_read_per_m: Decimal
-    context_window: int
-    supports_logprobs: bool
-    supports_structured_outputs: bool
-    verified_at: datetime
-    source: str                      # catalog URL / response hash
-
-@dataclass(frozen=True)
-class RoleRoute:
-    role: Role
-    primary: ModelSpec
-    fallbacks: tuple[ModelSpec, ...]
-    max_output_tokens: int
-    temperature: float
-    require_structured: bool
-    require_logprobs: bool
-
-def route_for(role: Role) -> RoleRoute: ...
-def resolve_route(role: Role, *, reason: str | None = None) -> "ResolvedCall": ...
-```
-
-Seed routes (planning inputs; verify before use):
-
-| Role | Primary | Fallbacks | Notes |
+| Requirement | Lean Wave 4 sub-scope | Spec ID | Replaces former IDs |
 |---|---|---|---|
-| `digestor` (Tier-A, high volume) | `xiaomi/mimo-v2.6-flash` ($0.14 in / $0.28 out / $0.003 cache read) | `qwen/qwen3.8-flash` ($0.15/$0.47), `z-ai/glm-5.3-flash` ($0.15/$0.50) | structured output + logprobs |
-| `strategist` (Tier-B, low volume) | `xiaomi/mimo-v2.6-pro` ($0.435/$0.87/$0.004) | `z-ai/glm-5.3` ($0.07/$1.40), `qwen/qwen3-235b-a22b-2507` ($0.09/$0.55) | structured output, cache-aware |
-| `sentiment` / `curator` | existing `z-ai/glm-5.3-flash` (`config.py:150`) until `SPEC-W4-09` benchmark passes | — | migration is gated |
+| **FBOT-05** | 2-tier hybrid router, live-verified catalog, strict OpenRouter client, headless read-only `agy` CLI client, versioned cache-aware prompts & strict JSON schemas | `SPEC-W4-01` | former W4-01, W4-02, W4-03, W4-07 |
+| **FBOT-05** | Durable SQLite `$0.50/day` budget ledger (reserve → call → reconcile), AGY daily call caps, fallback chain semantics, deterministic degradation & `HALT_INTEL` | `SPEC-W4-02` | former W4-04, W4-05, W4-06 |
+| **RD-07**, **RD-05** (LLM half) | Unified real capped (`≤$0.35`) bake-off snapshot + offline evaluator + quality-floor artifacts (`RD-07-model-bakeoff.md`, `RD-05-intel-llm.md`) | `SPEC-W4-03` | former W4-08, W4-10 |
+| **FBOT-05** | Wave 3 Intel Digestor (`src/llm/digestor.py`) + benchmark-gated migration of `generate_sentiment.py`, `curate_universe.py`, `src/execution.py:3501,3581` (`src/strategist.py` remains pure math) | `SPEC-W4-04` | former W4-09 |
+| Discipline | `README.md`, `README_SIMPLE.md`, `CHANGELOG.md`, `OPERATIONS.md`, secrets scan, independent Wave 4 closure gate | `SPEC-W4-05` | former W4-11 |
 
-Invariants:
+## 2. Approved 2-Tier Hybrid Routing (`D-031`)
 
-- `I1` Every `ModelSpec` carries a `verified_at`; a route with any spec older than
-  `MODEL_VERIFICATION_MAX_AGE_DAYS` (e.g. 30) refuses to start (fail closed, not "assume").
-- `I2` A role's `primary` and `fallbacks` must all satisfy the role's required capabilities
-  (`structured`/`logprobs`); an incapable fallback is rejected at config load.
-- `I3` Prices are `Decimal`, never float, in any calculation.
-- `I4` Unknown role/model ⇒ error; no default route.
-- `I5` The resolved route is logged (model id, tier, reason) on every call.
+| Tier | Roles | Primary (Verified 2026-12-05) | Fallback Chain (Ordered, Logged, Budget-Capped) | Daily Call Cap / Budget |
+|---|---|---|---|---|
+| **Tier-A (`fast`)** | `digestor`, `sentiment` | OpenRouter `deepseek/deepseek-v4.1-flash-1017` | OpenRouter `meta/muse-ember` *(NO `z-ai/glm-5.3-flash` fallback!)* | Hard `$0.50/day` shared OpenRouter SQLite cap |
+| **Tier-B (`deep`)** | `curator`, `strategist` | Antigravity CLI `agy/gemini-4-carbon-high` (`$0.00` OpenRouter spend) | 1. OpenRouter `google/gemini-4-carbon` (`reasoning_effort="high"`)<br>2. OpenRouter `meta/muse-ember`<br>3. OpenRouter `deepseek/deepseek-v4.1-flash-1017` | AGY primary: `MAX_CURATOR_CALLS_PER_DAY=2`, `MAX_STRATEGIST_CALLS_PER_DAY=10`; OpenRouter fallbacks inside `$0.50/day` SQLite cap |
 
-### Required tests
+- `z-ai/glm-5.3-flash` stays ONLY as the historical bake-off baseline (`SPEC-W4-03`) and on `config.LLM_MODEL` for unmigrated/legacy compatibility; it is **never** in the active Tier-A or Tier-B fallback chains.
+- **Trust boundary (`D-029`/`D-030`/`D-031`):** strict fail-closed validation at external HTTP/CLI/SQLite/JSON/config boundaries; in-process Python callers are trusted; no in-process DRM (`ContextVar` mints or `weakref` registries).
 
-`tests/llm/test_router.py`: role resolution; capability mismatch rejected; stale verification
-rejected; unknown role rejected; fallback order preserved; deterministic resolution for the same
-input; prices are Decimal.
+## 3. Global invariants
 
----
-
-## SPEC-W4-02 — OpenRouter client: strict transport, retries, error taxonomy
-
-**Covers:** FBOT-05 (transport).
-
-### Contract — `src/llm/client.py`
-
-```python
-class OpenRouterError(RuntimeError): ...
-class RateLimitedError(OpenRouterError): ...          # HTTP 429 + Retry-After
-class BudgetExceededError(OpenRouterError): ...
-class ProviderError(OpenRouterError): ...             # 5xx / model unavailable
-
-@dataclass(frozen=True)
-class ChatRequest:
-    model_id: str
-    messages: tuple[dict, ...]
-    max_tokens: int
-    temperature: float
-    response_format: dict | None       # JSON schema for structured_outputs
-    logprobs: bool
-    cache_control: tuple[int, ...]     # message indices carrying cache breakpoints
-    idempotency_key: str
-
-@dataclass(frozen=True)
-class ChatResponse:
-    model_id: str
-    content: str
-    usage: Usage                       # prompt/cached/completion/reasoning tokens
-    logprobs: tuple | None
-    latency_ms: int
-    raw: dict
-
-class OpenRouterClient:
-    def __init__(self, *, transport=..., clock=..., sleeper=..., base_url=...) -> None: ...
-    def chat(self, req: ChatRequest) -> ChatResponse: ...
-```
-
-Rules:
-
-- Timeouts: connect/read configured; total deadline per call with `Retry-After` honored for 429.
-- Retries: bounded (max 2) with jitter; **never retry a 400/401/403/402**; 402 ⇒ budget error.
-- Non-2xx raises the typed error; no silent empty string.
-- Response validation: `content` non-empty; usage present; `model` echoed matches requested model
-  (a provider may route to a different model — treat as `ProviderError` unless it is a declared
-  fallback).
-- `idempotency_key` = hash of route + canonical messages + params, so a retry cannot double-charge a
-  reconciled success.
-- Secrets never appear in logs or exception text.
-
-Invariants:
-
-- `I1` Every exception path releases the budget reservation (`SPEC-W4-04`).
-- `I2` No untyped exceptions escape the client.
-- `I3` Tests use an injected transport; no real network in the suite.
-- `I4` Response `usage` is mandatory; a response without usage is a `ProviderError` (cannot reconcile).
-
-### Required tests
-
-`tests/llm/test_client.py`: 429 with Retry-After; retry cap; 402; 401 no retry; schema validation;
-model echo mismatch; missing usage; timeout; idempotency key stability; error taxonomy.
+1. **No un-reserved call.** Every OpenRouter and AGY call through `LLMService` must obtain a durable SQLite reservation before invoking any transport/CLI.
+2. **No silent escalation or substitution.** Every fallback transition logs `role`, `from_model`, `to_model`, `reason`, `tier`, `escalated`, `degraded`, and `price_delta`. Cross-model provider echo substitution (outside declared canonical aliases) raises `ProviderError`.
+3. **Hard `$0.50/day` OpenRouter ceiling.** Under any single-threaded or concurrent execution, OpenRouter spend is strictly bounded by `DAILY_LIMIT_USD = Decimal("0.50")` (and any unexpected provider-billed overrun clamps `remaining_usd` to `Decimal("0")`, logs `[budget] OVERRUN`, and trips `HALT_INTEL` immediately).
+4. **No unverified runnable models (`ACCEPTANCE-COVERAGE.md` §3).** Every runnable `ModelSpec` (primary and fallback) must carry a live-verified `verified_at` and `source` matching `tests/llm/fixtures/openrouter_catalog_verified.json`. Runtime catalog age > `MODEL_VERIFICATION_MAX_AGE_DAYS` (30 days) logs a loud warning and degrades cleanly instead of crashing `financebot.service`; missing/unverified specs are refused at config load.
+5. **Cache-aware by construction.** Stable prefix + rubric/schema precede volatile inputs on every role prompt; `prefix_hash` and `prompt_hash` are deterministic and recorded; `cache_control` breakpoints attach only to stable prefix messages.
+6. **Deterministic degradation & quality floors.** Exhausted budget degrades deterministically (`NORMAL` → `CACHED_ONLY`/`DETERMINISTIC` → `HALT_INTEL` after 3 refusals) — never an empty string, never an unhandled crash into the trading loop, and never migrating a role whose bake-off fails `MIN_JSON_VALIDITY=0.98` or `MIN_ENTITY_PRECISION=0.95`.
+7. **Zero live calls in `pytest`.** All unit/integration tests inject mock transports/runners; `ops/run_w4_bakeoff.py` is manual-only and hard-capped at `≤$0.35`.
 
 ---
 
-## SPEC-W4-03 — Prompt-cache optimization and hit-rate reporting
+## SPEC-W4-01 — Hybrid Router, Verified Catalog, OpenRouter & AGY Clients, Versioned Prompts
 
-**Covers:** FBOT-05 (cache).
+**Covers:** `FBOT-05` (routing, transport, cache-aware prompts, strict JSON schemas).
+
+### Files
+- `src/llm/models.py`
+- `src/llm/router.py`
+- `src/llm/client.py`
+- `src/llm/agy_client.py`
+- `src/llm/prompts.py`
+- `tests/llm/test_router_and_clients.py`
 
 ### Contract
 
-- Every request is split into **stable prefix** (system prompt, rubric, ontology snapshot version,
-  tool/schema definitions) + **volatile suffix** (today's events, candidate list, prices).
-- Cache breakpoints mark the end of the stable prefix (provider-specific `cache_control` shape hidden
-  in the adapter).
-- Stable prefixes are content-addressed (`prefix_hash`) and only change on a version bump
-  (`ONTOLOGY_VERSION`, `FILTER_VERSION`, rubric version).
-- Volatile data goes **after** the last breakpoint and is deterministically ordered.
-
-Formulas:
-
-```
-cache_hit_rate = cached_tokens / prompt_tokens                     (per call and per day)
-effective_input_cost_usd =
-    (prompt_tokens - cached_tokens) * price_in/1e6
-  + cached_tokens * price_cache_read/1e6
-savings_usd = cached_tokens * (price_in - price_cache_read)/1e6
-```
-
-Invariants:
-
-- `I1` The stable prefix is byte-identical across calls with the same versions (hash-compared in a
-  test).
-- `I2` Volatile content never precedes a cache breakpoint.
-- `I3` `cache_hit_rate` and `savings_usd` are persisted per call and reported daily.
-- `I4` A prefix change without a version bump is a test failure (prevents accidental cache-busting).
-- `I5` Caching never changes model output semantics (same inputs/versions ⇒ same prompt content).
-
-### Required tests
-
-`tests/llm/test_prompt_cache.py`: prefix hash stability; volatile-last ordering; version bump changes
-hash; hit-rate math; savings math; breakpoint placement; no cache markers on unstable content.
-
----
-
-## SPEC-W4-04 — Durable SQLite daily budget ledger: reserve → call → reconcile
-
-**Covers:** FBOT-05 (hard budget).
-
-### Contract — `src/llm/ledger.py`
-
-```python
-LEDGER_SCHEMA_VERSION = 1
-DAILY_LIMIT_USD = Decimal("0.50")
-
-class BudgetLedger:
-    def __init__(self, path: str | Path, *, daily_limit_usd: Decimal = DAILY_LIMIT_USD,
-                 clock=...) -> None: ...
-    def reserve(self, *, call_id: str, role: str, model_id: str,
-                max_cost_usd: Decimal, day: date | None = None) -> "Reservation": ...
-    def reconcile(self, reservation: "Reservation", *, usage: Usage,
-                  model: ModelSpec) -> "ReconciledCall": ...
-    def release(self, reservation: "Reservation", *, reason: str) -> None: ...
-    def day_totals(self, day: date) -> DayTotals: ...     # spent, reserved_open, remaining, calls
-    def expire_orphans(self, *, older_than: timedelta) -> int: ...
-```
-
-Schema:
-
-```sql
-CREATE TABLE budget_days (
-  day TEXT PRIMARY KEY,                 -- UTC ISO date
-  limit_usd TEXT NOT NULL,              -- Decimal text
-  spent_usd TEXT NOT NULL,
-  reserved_usd TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE TABLE calls (
-  call_id TEXT PRIMARY KEY,
-  day TEXT NOT NULL,
-  role TEXT NOT NULL,
-  model_id TEXT NOT NULL,
-  reserved_usd TEXT NOT NULL,
-  max_cost_usd TEXT NOT NULL,
-  prompt_tokens INTEGER, cached_tokens INTEGER, completion_tokens INTEGER,
-  reasoning_tokens INTEGER,
-  cost_usd TEXT,
-  status TEXT NOT NULL,                 -- reserved|reconciled|released|failed
-  reason TEXT,
-  created_at TEXT NOT NULL, reconciled_at TEXT
-);
-```
-
-Formulas:
-
-```
-max_cost_usd  = ((estimated_prompt_tokens * price_in)
-               + (max_tokens * price_out)) / 1e6 * RESERVATION_SAFETY (1.10)
-
-reconciled_cost_usd =
-    ((prompt_tokens - cached_tokens) * price_in
-     + cached_tokens * price_cache_read
-     + (completion_tokens + reasoning_tokens) * price_out) / 1e6
-
-admit call iff  spent_usd + reserved_usd + max_cost_usd <= limit_usd
-```
-
-Rules:
-
-- Reservation is a single `BEGIN IMMEDIATE` transaction (no read-modify-write race).
-- `reconcile` replaces the reservation with the actual cost; `reserved_usd` decreases, `spent_usd`
-  increases by actual. The difference is released.
-- `release` (error/timeout) returns the full reservation.
-- `expire_orphans` returns reservations older than the deadline (configurable 10 min) so a crashed
-  process cannot permanently consume the day's budget.
-- Day boundary: UTC midnight; a call at 23:59 reserves on its start day.
-- `reason` is mandatory on release/failure.
-
-Invariants:
-
-- `I1` `day_totals.remaining_usd >= 0` after any sequence of operations (property test).
-- `I2` A simulated day of calls can never exceed `$0.50` (including concurrency).
-- `I3` Crash between reserve and reconcile leaves a reservation that is only recoverable via
-  `expire_orphans`, never a permanent leak beyond the configured timeout.
-- `I4` Actual cost is computed from provider usage, never from the reservation.
-- `I5` `limit_usd` is persisted per day (historical budget changes are auditable).
-- `I6` Ledger is the only source of truth; the client cannot bypass it.
-
-### Required tests
-
-`tests/llm/test_budget_ledger.py`:
-
-| Test | Asserts |
-|---|---|
-| `test_reserve_reduces_remaining` | exact Decimal math |
-| `test_reconcile_releases_difference` | reserved 0.02, actual 0.005 ⇒ spent 0.005 |
-| `test_day_cannot_exceed_limit` | loop of calls ⇒ `remaining >= 0`, last call refused |
-| `test_concurrent_reservations_serialize` | threads/processes ⇒ no overspend |
-| `test_release_on_error` | full refund |
-| `test_orphan_expiry` | stale reservation released after timeout |
-| `test_day_boundary_utc` | 23:59 local vs UTC |
-| `test_usage_missing_is_rejected` | cannot reconcile without usage |
-| `test_historical_limit_is_auditable` | limit persisted |
-
----
-
-## SPEC-W4-05 — Deterministic degradation when the budget is exhausted
-
-**Covers:** FBOT-05 (degradation).
-
-### Contract
-
-```python
-class DegradationMode(str, Enum):
-    NORMAL = "normal"
-    CACHED_ONLY = "cached_only"        # serve last known good deterministic summary
-    DETERMINISTIC = "deterministic"    # no LLM: rule-based path
-    HALT_INTEL = "halt_intel"          # stop intel generation, keep trading on existing signals
-```
-
-Rules:
-
-1. `remaining_usd < reservation` ⇒ try declared **cheaper fallback within budget** (explicit log).
-2. No affordable fallback ⇒ `DETERMINISTIC`: rule-based summarization from stored intel records
-   (gate-filtered, entity-resolved) with `llm_used=false`.
-3. Repeated exhaustion (e.g. 3 calls) ⇒ `HALT_INTEL` for the rest of the day; trading continues only
-   on already-computed signals; a `[budget]` telemetry line and an alert flag are emitted.
-4. Never: silently skip the call and pretend success; never escalate above budget.
-
-Invariants:
-
-- `I1` Budget exhaustion produces a deterministic, tested output — not an empty string and not an
-  exception into the trading loop.
-- `I2` The mode is persisted per day and visible in telemetry/`dashboard`.
-- `I3` Downgrade decisions are logged with `role`, `model`, `remaining_usd`, `reason`.
-- `I4` No call is attempted after `HALT_INTEL` until the next UTC day.
-- `I5` Rule-based output is labelled (`source="deterministic"`) so downstream consumers can weight it.
-
-### Required tests
-
-`tests/llm/test_degradation.py`: affordability check; fallback within budget; deterministic output
-shape; halt after N; no calls after halt; telemetry fields; next-day reset.
-
----
-
-## SPEC-W4-06 — Fallback chain semantics (no silent escalation/downgrade)
-
-**Covers:** FBOT-05 (fallback).
-
-### Contract
-
-Fallback order per role (from `SPEC-W4-01`). A fallback is attempted only for retryable provider
-failures (`429` after Retry-After budget, `5xx`, model-unavailable) — never for `400`/schema errors
-(a bad prompt must not burn four models) and never for budget errors (downgrade path instead).
-
-```
-attempt(primary)
-  -> success: done (model_id recorded)
-  -> provider_error: attempt(fallback[i])  with reason="provider_error:<code>"
-  -> schema_invalid: attempt(primary) once with a repair prompt (same model), then fail
-     (no silent switch: a different model is a benchmarked decision, not a retry)
-```
-
-Invariants:
-
-- `I1` Every fallback attempt logs `role`, `from_model`, `to_model`, `reason`, `tier`,
-  `price_delta`.
-- `I2` Falling back from Tier-B primary to a Tier-A fallback changes the output schema/quality claim:
-  the response records `served_model` and `degraded=true`; consumers that require Tier-B reject it.
-- `I3` Falling back to a **more expensive** model is allowed only within the remaining budget and is
-  logged as `escalated=true`; it can never exceed the daily cap.
-- `I4` Exhausted chain ⇒ typed error + deterministic degradation (`SPEC-W4-05`), never a fabricated
-  response.
-- `I5` Capability requirements are re-checked on the fallback (structured/logprobs/context length).
-
-### Required tests
-
-`tests/llm/test_fallback.py`: retryable vs non-retryable matrix; schema error does not switch model;
-escalation logged; degraded flag; chain exhaustion; capability re-check; budget interaction.
-
----
-
-## SPEC-W4-07 — Versioned prompt templates & structured output contracts
-
-**Covers:** FBOT-05 (quality control).
-
-### Contract
-
-```
-src/llm/prompts/<role>/<template_id>@<version>.md
-src/llm/schemas/<role>/<schema_id>@<version>.json      # JSON Schema (structured_outputs)
-```
-
-- Templates are rendered by a pure function; no hidden global state; the rendered prompt hash is
-  recorded with every call.
-- Outputs validate against the JSON Schema; invalid ⇒ one repair attempt, then failure.
-- Rubrics/criteria live in the template/schema files (versioned), not in code strings.
-- Every stored intel summary records `template_id@version` + `schema_id@version` + `prompt_hash`.
-
-Invariants:
-
-- `I1` A rendered prompt is reproducible from (template version, inputs).
-- `I2` Schema validation is strict (`additionalProperties: false` where safe; required fields).
-- `I3` Version bumps are explicit; no template edit without a version change (hash check in CI).
-- `I4` Model output cannot introduce unbounded free text where a structured field is required.
-
-### Required tests
-
-`tests/llm/test_prompts.py`: render determinism; prompt hash; schema strictness; repair path;
-version-hash CI check; required-field validation.
-
----
-
-## SPEC-W4-08 — RD-07: task-specific MiMo vs fallback bake-off
-
-**Covers:** `RD-07`; artifact `artifacts/research/RD-07-model-bakeoff.md` + JSON.
-
-Benchmark matrix (identical prompts/temperatures, offline fixture intel corpus of ≥100 items):
-
-| Metric | Definition |
-|---|---|
-| JSON validity | schema-valid outputs / attempts |
-| Entity precision/recall | vs the labeled fixture set (`SPEC-W3-12`) |
-| Causal-horizon accuracy | correct tag / total |
-| Grounding | cited `event_id` present and correct |
-| Calibration | logprobs vs correctness (Brier on bucketed confidence) where supported |
-| Latency p50/p95 | measured locally, labelled as local-network measurement |
-| Cache behaviour | cache read tokens / prompt tokens on repeated stable prefix |
-| Cost per successful decision | total cost / valid outputs |
-
-Candidates: Tier-A (`mimo-v2.6-flash`, `qwen3.8-flash`, `glm-5.3-flash`), Tier-B (`mimo-v2.6-pro`,
-`glm-5.3`, `qwen3-235b-a22b-2507`). A model may be primary only if it passes the role's minimum
-quality bar (`MIN_JSON_VALIDITY=0.98`, `MIN_ENTITY_PRECISION=0.95`) and is not dominated on
-cost-per-successful-decision.
-
-Invariants:
-
-- `I1` Benchmark runs against fixtures only (no live API in the test suite); a separately labelled
-  live smoke script may exist but is not part of CI.
-- `I2` No cherry-picked prompts: the exact production templates are used.
-- `I3` Results are recorded with date, model IDs, prices and prompt/template versions.
-- `I4` A failing candidate is documented as failing; the recommendation cannot ignore it.
-
-### Required tests
-
-`tests/llm/test_bakeoff.py`: metric computation on a synthetic fixture with known answers; dominance
-rule; minimum-bar rejection; artifact schema.
-
----
-
-## SPEC-W4-09 — Migrate sentiment/curator/strategist roles only after benchmarks
-
-**Covers:** FBOT-05 (migration discipline).
-
-### Anchors
-
-| File:line | Change |
-|---|---|
-| `config.py:150` (`LLM_MODEL = "z-ai/glm-5.3-flash"`) | Remains the default until `SPEC-W4-08` passes; then routing is by role, not a single global model |
-| `generate_sentiment.py` | Calls the router via `role="sentiment"`; on budget degradation, keeps yesterday's report (existing fail-closed behavior) |
-| `curate_universe.py` | `role="curator"` with structured output |
-| `src/sentiment.py` | No LLM calls added; consumes stored sentiment |
-| `src/strategist.py` | `role="strategist"` for deep verdicts only (event-driven, not per-symbol polling) |
-
-Invariants:
-
-- `I1` Migrating a role requires its bake-off artifact to exist and name the role.
-- `I2` A role without a benchmark keeps the current model (documented in the report).
-- `I3` Budget exhaustion in sentiment/curator cannot crash the timer units (oneshot exits non-zero,
-  previous artifacts preserved).
-- `I4` The strategist's LLM verdict path is invoked on a bounded schedule/trigger, not every loop;
-  a test counts calls for a simulated day (`<= MAX_STRATEGIST_CALLS_PER_DAY`).
-
-### Required tests
-
-`tests/llm/test_role_migration.py`: role without benchmark stays put; migrated role routes correctly;
-sentiment failure preserves prior file; curator structured output; strategist call-count cap.
-
----
-
-## SPEC-W4-10 — RD-05: best LLM for intel digestion at acceptable cost
-
-**Covers:** `RD-05` (LLM half; the Polymarket half is Wave 6); artifact
-`artifacts/research/RD-05-intel-llm.md`.
-
-Content requirements:
-
-- Digest-quality benchmark per candidate on the Wave 3 fixture corpus: entity precision, material
-  event extraction, causal horizon, hallucination/grounding failures (unsupported claims / total).
-- Cost per 1,000 digested items at the **measured** token profile (prompt/completion/cache), not the
-  sticker price alone.
-- Explicit statement: a model that is cheap but degrades decision quality is rejected; the quality
-  floor is `SPEC-W4-08`'s bar.
-- Recommendation for Tier-A/Tier-B with fallbacks, dated and sourced; what would change it.
-
-### Required checks/tests
-
-`tests/llm/test_rd05_artifact.py`: cost-per-1k math recomputed from usage; quality floor enforced;
-artifact cites dated sources; recommendation consistent with `SPEC-W4-08`.
-
----
-
-## SPEC-W4-11 — Docs, changelog, commit, reviewer gate
-
-**Covers:** discipline.
-
-### Steps
-
-1. `README.md`: router architecture, role table, budget ledger schema, degradation modes, env vars
-   (`OPENROUTER_API_KEY`, `LLM_DAILY_BUDGET_USD` bounded to ≤ 0.50), how to inspect spend.
-2. `README_SIMPLE.md`: "$0.50/day hard cap, the bot switches to its own rules when the budget runs
-   out — it never borrows more".
-3. `CHANGELOG.md` `[Unreleased]`: Added router/ledger/bake-off; Changed sentiment/curator/strategist
-   routing (if migrated); Removed single-model global config usage in those paths.
-4. `OPERATIONS.md`: budget inspection command, alert on `HALT_INTEL`, key handling.
-5. `Projects/financebot/Sources.md` (vault): catalog verification dates + benchmark sources.
-6. Commit in reviewable units; no secrets, no `*.db` ledger with real spend (use a fixture DB).
-
-### Reviewer gate
-
-All `SPEC-W4-01..11` `PASS`/`FAIL` with `file:line`/test-id. Reviewer additionally verifies:
-
-- a simulated day cannot exceed `$0.50` (run the test, not the claim);
-- no code path calls a model without a reservation;
-- no silent model substitution;
-- model IDs/prices are dated and were re-verified (or explicitly marked unverified with fallback
-  behavior);
-- no real API key or spend data in the diff.
+1. **`src/llm/models.py`:**
+   - `Role = Literal["digestor", "sentiment", "curator", "strategist"]`
+   - `Provider = Literal["openrouter", "antigravity"]`
+   - `Tier = Literal["A", "B"]`
+   - Typed exception hierarchy: `LLMError(RuntimeError)` → `OpenRouterError`, `AgyClientError`, `RateLimitedError(OpenRouterError)` (carries `retry_after_seconds: float | None`), `BudgetExceededError(LLMError)`, `ProviderError(LLMError)` (carries `status_code: int | None`, `retryable: bool`), `SchemaValidationError(LLMError)`, `RouteConfigError(ValueError)`.
+   - Frozen dataclasses (all monetary rates are `Decimal`, never `float`; all datetimes timezone-aware UTC):
+     - `ModelSpec(model_id: str, provider: Provider, tier: Tier, price_in_per_m: Decimal, price_out_per_m: Decimal, price_cache_read_per_m: Decimal, price_cache_write_per_m: Decimal, context_window: int, supports_structured_outputs: bool, supports_logprobs: bool, supports_reasoning_effort: bool, verified_at: datetime, source: str, canonical_aliases: tuple[str, ...] = (), cli_model_arg: str | None = None)`
+     - `RoleRoute(role: Role, tier: Tier, primary: ModelSpec, fallbacks: tuple[ModelSpec, ...], max_output_tokens: int, temperature: float, require_structured: bool = True, require_logprobs: bool = False, reasoning_effort: str | None = None, daily_call_cap: int | None = None)`
+     - `Usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0, cache_write_tokens: int = 0, reasoning_tokens: int = 0, provider_cost_usd: Decimal | None = None)` — validates non-negative ints and `cached_tokens <= prompt_tokens`; rejects missing/negative values.
+     - `ChatRequest(model_id: str, messages: tuple[dict, ...], max_tokens: int, temperature: float, response_format: dict | None, json_schema: dict | None, logprobs: bool, cache_control: tuple[int, ...], idempotency_key: str, reasoning_effort: str | None = None, timeout_seconds: float = 90.0)`
+     - `ChatResponse(model_id: str, requested_model_id: str, provider: Provider, content: str, usage: Usage, latency_ms: int, raw: dict, logprobs: tuple | None = None)`
+     - `RenderedPrompt(role: Role, template_id: str, template_version: str, schema_id: str, schema_version: str, messages: tuple[dict, ...], json_schema: dict, response_format: dict, cache_control: tuple[int, ...], prefix_hash: str, prompt_hash: str)`
+
+2. **`src/llm/router.py`:**
+   - `ROUTER_VERSION = "2.0.0"`, `MODEL_VERIFICATION_MAX_AGE_DAYS = 30`.
+   - Default verified catalog matches `tests/llm/fixtures/openrouter_catalog_verified.json` (checked by unit test).
+   - `Router(catalog: Mapping[str, ModelSpec] | None = None, routes: Mapping[Role, RoleRoute] | None = None, *, clock=..., max_verification_age_days: int = MODEL_VERIFICATION_MAX_AGE_DAYS)`
+   - Methods: `route_for(role: Role) -> RoleRoute`, `check_catalog_freshness(now: datetime | None = None) -> tuple[bool, list[str]]` (returns `(is_fresh, warnings)` — does NOT crash running service when a verified snapshot ages past 30 days; logs loud warning and exposes stale flag for clean degradation; unverified / missing `verified_at` or empty `source` fails closed at construction with `RouteConfigError`).
+   - Enforces:
+     - `I1` Every `ModelSpec` has timezone-aware `verified_at` and non-empty `source` (no unverified models in any runnable primary or fallback slot).
+     - `I2` Primary and all fallbacks satisfy `route.require_structured` / `route.require_logprobs`; incapable spec raises `RouteConfigError`.
+     - `I3` All prices are `Decimal >= 0`; `float` prices raise `RouteConfigError`.
+     - `I4` Unknown role raises `RouteConfigError`; no silent default route.
+     - `I5` Default routes implement `D-031` verbatim: Tier-A (`digestor`, `sentiment`) = `deepseek/deepseek-v4.1-flash-1017` → `meta/muse-ember` (NO `z-ai/glm-5.3-flash`); Tier-B (`curator` cap 2/day, `strategist` cap 10/day) = `agy/gemini-4-carbon-high` → `google/gemini-4-carbon` (`reasoning_effort="high"`) → `meta/muse-ember` → `deepseek/deepseek-v4.1-flash-1017`.
+
+3. **`src/llm/client.py` (`OpenRouterClient`):**
+   - `resolve_openrouter_api_key(env: Mapping[str, str] | None = None) -> str`: checks `OPENROUTER_API_KEY` first, then `config.LLM_API_KEY_ENV` (`OPENAI_API_KEY`); fails closed (`OpenRouterError`) if neither is non-empty; never includes key value in errors or logs.
+   - `compute_idempotency_key(role: str, req_payload: Mapping[str, Any]) -> str`: deterministic SHA-256 hex digest.
+   - `OpenRouterClient(*, api_key: str | None = None, base_url: str | None = None, transport=..., clock=..., sleeper=..., max_retries: int = 2, timeout_seconds: float = 90.0)`
+   - `chat(req: ChatRequest, *, allowed_model_aliases: tuple[str, ...] = ()) -> ChatResponse`:
+     - Injects `cache_control: {"type": "ephemeral"}` onto multipart content blocks for indices in `req.cache_control` without mutating caller dicts.
+     - Retries up to `max_retries` (2) on HTTP `429` (honoring numeric `Retry-After` bounded by remaining deadline), `5xx`, or transient network/timeout errors with deterministic/bounded jitter.
+     - **Never retries** HTTP `400`, `401`, `402`, `403`. HTTP `402` raises `BudgetExceededError`; `401`/`403`/`400` raise non-retryable `ProviderError`.
+     - Validates non-empty `content`, mandatory `usage` (parses `prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, `prompt_tokens_details.cache_write_tokens`, `completion_tokens_details.reasoning_tokens`, and optional `usage.cost` as `Decimal`; missing `usage` raises `ProviderError`), and alias-safe model echo (`response.model == req.model_id` or in `allowed_model_aliases`; cross-model echo raises `ProviderError`).
+     - No untyped exceptions escape; secrets never appear in logs or exception messages.
+
+4. **`src/llm/agy_client.py` (`AgyClient`):**
+   - Invokes unmodified headless CLI directly (NEVER an HTTP/socket proxy; NEVER reads/extracts credentials):
+     ```
+     <agy_bin> -p <prompt> --model <cli_model_arg> --mode plan --output-format json --json-schema <tmpfile> --disable-slash-commands --print-timeout <sec>s
+     ```
+   - `AgyClient(*, agy_bin: str | None = None, runner=..., clock=..., timeout_seconds: int = 180)`
+   - Writes `req.json_schema` to a temporary file inside `tempfile.TemporaryDirectory()` (cleaned up in `finally`), passes `--mode plan` and `--disable-slash-commands` unconditionally.
+   - Parses `agy --output-format json` wrapper (extracting structured result/content string cleanly; rejects empty/non-JSON output), returns `ChatResponse` with `provider="antigravity"`, `usage=Usage(prompt_tokens=..., completion_tokens=..., provider_cost_usd=Decimal("0"))`.
+   - Missing binary (`FileNotFoundError`), permission denied (`PermissionError`), timeout (`subprocess.TimeoutExpired`), non-zero exit code, or quota error all raise typed retryable `AgyClientError(ProviderError)` so `LLMService` cleanly falls back to OpenRouter!
+
+5. **`src/llm/prompts.py`:**
+   - Pure deterministic builders for all 4 roles (`digestor@1.0.0`, `sentiment@1.0.0`, `curator@1.0.0`, `strategist@1.0.0`) with strict JSON Schemas (`additionalProperties: false`, explicit `required` fields).
+   - Stable system prefix + rubric/schema placed FIRST (`messages[0]`, marked in `cache_control = (0,)` for cacheable roles like `digestor`), volatile payload placed LAST (`messages[1]`, deterministically serialized with `sort_keys=True`).
+   - Computes `prefix_hash` (SHA-256 of stable prefix) and `prompt_hash` (SHA-256 of full canonical messages + template/schema versions).
+   - `validate_json_output(raw_text: str, schema: dict) -> dict`: parses JSON (stripping optional markdown fence only if strict parse fails? No — strict JSON object parse first, fail closed with `SchemaValidationError` on missing required keys, extra keys under `additionalProperties: false`, wrong types, or out-of-range numeric bounds).
+   - `build_repair_messages(rendered: RenderedPrompt, invalid_output: str, error: SchemaValidationError) -> tuple[dict, ...]`: constructs single repair turn on the **same model**.
+   - Cache math helpers: `cache_hit_rate(usage: Usage) -> Decimal`, `cache_savings_usd(usage: Usage, model: ModelSpec) -> Decimal`.
+
+### Pinned Required Tests (`tests/llm/test_router_and_clients.py`)
+- `test_default_routes_match_d031_and_no_glm_fallback`
+- `test_catalog_matches_verified_fixture_verbatim`
+- `test_capability_mismatch_and_unknown_role_rejected`
+- `test_unverified_spec_rejected_and_aged_spec_warns_without_crashing`
+- `test_prices_require_decimal`
+- `test_api_key_resolution_openrouter_then_openai_fail_closed`
+- `test_openrouter_429_retry_after_and_retry_cap`
+- `test_openrouter_no_retry_on_400_401_402_403`
+- `test_openrouter_alias_safe_model_echo_and_cross_model_rejection`
+- `test_openrouter_missing_usage_raises_and_parses_cache_and_provider_cost`
+- `test_openrouter_secret_never_leaks_in_errors`
+- `test_agy_client_invokes_readonly_plan_mode_and_parses_json`
+- `test_agy_client_missing_binary_permission_timeout_raise_retryable_error`
+- `test_prompt_prefix_hash_stable_volatile_last_and_schema_strict`
+- `test_cache_hit_rate_and_savings_math`
 
 ### PASS evidence
-
 ```bash
-.venv/bin/python -m pytest tests/llm -q
-.venv/bin/python -m pytest -q
-grep -rn "OPENROUTER_API_KEY" --include=*.py . | grep -v tests   # env only, no literal
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm/test_router_and_clients.py -q -p no:cacheprovider
 ```
 
 ---
 
-## 3. Exit criteria
+## SPEC-W4-02 — Durable `$0.50/day` SQLite Budget Ledger & Fallback/Degradation Service
 
-1. All 11 items `PASS`; full suite green; earlier waves still green.
-2. Budget ledger proves a simulated day ≤ `$0.50`, including concurrency and orphan recovery.
-3. Cache prefix stable and hit-rate/savings reported.
-4. Degradation deterministic and tested; no un-reserved call path.
-5. `RD-07` (and `RD-05` LLM half) artifacts exist, with the quality floor enforced.
-6. Only benchmarked roles are migrated; unbenchmarked roles keep the previous model.
+**Covers:** `FBOT-05` (hard daily budget, concurrency, orphan recovery, fallback semantics, deterministic degradation).
 
-## 4. Non-goals
+### Files
+- `src/llm/ledger.py`
+- `src/llm/service.py`
+- `tests/llm/test_budget_and_service.py`
 
-- System 1 primary/escalation models (Wave 5).
-- Polymarket/venue paper trading (Wave 6).
+### Contract
+
+1. **`src/llm/ledger.py` (`BudgetLedger`):**
+   - `LEDGER_SCHEMA_VERSION = 1`
+   - `DAILY_LIMIT_USD = Decimal("0.50")` (hard ceiling; constructor rejects `daily_limit_usd <= 0` or `daily_limit_usd > DAILY_LIMIT_USD`).
+   - `RESERVATION_SAFETY_MULTIPLIER = Decimal("1.10")`
+   - `HALT_REFUSAL_THRESHOLD = 3`
+   - SQLite tables (`budget_days`, `calls`, `day_state`) with WAL mode + busy timeout; every reservation executes in a single `BEGIN IMMEDIATE` transaction (serialized across threads and processes).
+   - **Conservative prompt token estimation (`D-031` #3):**
+     ```
+     estimated_prompt_tokens = ceil(len(canonical_messages_utf8_bytes) / 2) + 128
+     max_cost_usd = ((estimated_prompt_tokens * price_in_per_m + max_tokens * price_out_per_m) / 1_000_000) * 1.10
+     ```
+     (For `provider == "antigravity"`, `max_cost_usd = Decimal("0")`; admission checks the role's `daily_call_cap` instead of OpenRouter USD.)
+   - **Accurate OpenRouter billing (`D-031` #2):**
+     ```
+     uncached_in = prompt_tokens - cached_tokens
+     computed_cost_usd = (
+         uncached_in * price_in_per_m
+         + cached_tokens * price_cache_read_per_m
+         + cache_write_tokens * price_cache_write_per_m
+         + completion_tokens * price_out_per_m
+     ) / Decimal("1000000")
+     actual_cost_usd = max(computed_cost_usd, usage.provider_cost_usd) if usage.provider_cost_usd is not None else computed_cost_usd
+     ```
+     Note: `reasoning_tokens` is recorded in `calls.reasoning_tokens` for observability and is NOT added again to `completion_tokens`.
+   - **Overrun protection (`D-031` #3):** if `actual_cost_usd > reservation.reserved_usd` and causes `spent_usd > limit_usd`, book exact `actual_cost_usd`, clamp `DayTotals.remaining_usd` at `Decimal("0")`, log `[budget] OVERRUN`, and immediately persist `DegradationMode.HALT_INTEL` for that UTC day.
+   - **AGY daily call caps:** `reserve(...)` enforces `daily_call_cap` per `(day, role, provider="antigravity")` atomically inside `BEGIN IMMEDIATE`, counting `reserved` + `reconciled` calls; released calls free the slot.
+   - Methods: `reserve(...) -> Reservation`, `reconcile(reservation, *, usage, model) -> ReconciledCall`, `release(reservation, *, reason: str) -> None`, `day_totals(day: date) -> DayTotals`, `expire_orphans(*, older_than: timedelta) -> int`, `get_mode(day: date) -> DegradationMode`, `record_budget_refusal(day: date, *, role: str, reason: str) -> DegradationMode`, `daily_report(day: date) -> dict` (spent, remaining, calls by role/provider, cache_hit_rate, savings_usd, mode).
+   - Day boundary is strictly UTC date (`reservation.day` is stamped at reserve time and reconciled/released against that same UTC day).
+
+2. **`src/llm/service.py` (`LLMService`):**
+   - `class DegradationMode(str, Enum): NORMAL = "normal"; CACHED_ONLY = "cached_only"; DETERMINISTIC = "deterministic"; HALT_INTEL = "halt_intel"`
+   - `ServiceResult` dataclass: `ok: bool`, `role: Role`, `data: dict | None`, `served_model: str | None`, `provider: Provider | None`, `source: Literal["llm", "cached_only", "deterministic", "halt_intel"]`, `mode: DegradationMode`, `degraded: bool`, `escalated: bool`, `cost_usd: Decimal`, `cache_hit_rate: Decimal`, `savings_usd: Decimal`, `template_id: str`, `template_version: str`, `schema_id: str`, `schema_version: str`, `prefix_hash: str`, `prompt_hash: str`, `fallback_events: tuple[dict, ...]`, `reason: str | None`.
+   - Execution flow for `LLMService.call(role, rendered_prompt, *, deterministic_fallback=None, cached_fallback=None, require_tier_b: bool = False) -> ServiceResult`:
+     1. Check UTC day mode; if `HALT_INTEL`, make **zero** provider/CLI calls and return deterministic/halt result (`source="halt_intel"`, `degraded=True`).
+     2. Build ordered candidate chain `[route.primary, *route.fallbacks]`. If `require_tier_b=True`, refuse Tier-A fallback candidates (or mark `degraded=True` and reject per `I2`).
+     3. For each candidate:
+        - Check `ledger.reserve(...)` BEFORE calling any client (invariant 1: no un-reserved call).
+        - If budget refused on OpenRouter (or AGY daily call cap reached): try the next **cheaper/affordable** declared fallback candidate with explicit logged reason; never escalate to a pricier model on budget refusal.
+        - Dispatch to `AgyClient` (`provider == "antigravity"`) or `OpenRouterClient` (`provider == "openrouter"`).
+        - Always `ledger.release(reservation, reason=...)` on ANY transport/CLI exception; `ledger.reconcile(reservation, usage=..., model=...)` immediately on provider response (even if JSON validation later fails, because tokens were billed!).
+        - Validate JSON against `rendered_prompt.json_schema`. On `SchemaValidationError`: perform **at most ONE repair retry on the SAME model** (with its own reservation!). Never switch models on a schema/400 error.
+        - On retryable `ProviderError`/`RateLimitedError`/`AgyClientError`: log structured fallback event (`role`, `from_model`, `to_model`, `reason`, `tier`, `escalated`, `degraded`, `price_delta`) and advance to next fallback candidate.
+     4. If all candidates fail due to budget exhaustion: call `ledger.record_budget_refusal(...)` (3 refusals ⇒ `HALT_INTEL` + `[budget]` telemetry/alert log) and return deterministic fallback output (`source="deterministic"` or `"cached_only"`, `degraded=True`) — never an unhandled exception into the trading loop.
+     5. If all candidates fail due to provider outages: return deterministic fallback if supplied (`degraded=True`) or typed `ProviderError`.
+
+### Pinned Required Tests (`tests/llm/test_budget_and_service.py`)
+- `test_reserve_reduces_remaining_exact_decimal`
+- `test_reconcile_releases_difference_and_respects_provider_cost`
+- `test_reasoning_tokens_not_double_counted_and_cache_write_billed`
+- `test_day_cannot_exceed_fifty_cent_limit_property`
+- `test_concurrent_threads_and_processes_never_overspend`
+- `test_overrun_clamps_remaining_and_trips_halt_intel`
+- `test_release_on_error_and_orphan_expiry`
+- `test_day_boundary_utc_and_historical_limit_auditable`
+- `test_agy_daily_call_caps_enforced_and_zero_openrouter_spend`
+- `test_agy_unavailable_falls_back_to_carbon_then_ember_then_deepseek`
+- `test_schema_error_repairs_once_on_same_model_never_switches_model`
+- `test_budget_exhaustion_degrades_deterministically_and_halts_after_three`
+- `test_no_calls_attempted_after_halt_intel_until_next_utc_day`
+- `test_escalation_and_tier_downgrade_logged_explicitly`
+
+### PASS evidence
+```bash
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm/test_budget_and_service.py -q -p no:cacheprovider
+```
+
+---
+
+## SPEC-W4-03 — Unified Real Capped Bake-Off (`RD-07` & `RD-05` LLM Half)
+
+**Covers:** `RD-07`, `RD-05` (LLM half; Polymarket half is Wave 6).
+
+### Files
+- `src/llm/bakeoff.py`
+- `ops/run_w4_bakeoff.py` (manual-only capture script; NEVER run by `pytest`)
+- `tests/llm/fixtures/w4_bakeoff_snapshot.json` (dated real capture, `≤$0.35` cap, zero secrets)
+- `artifacts/research/RD-07-model-bakeoff.md`
+- `artifacts/research/RD-05-intel-llm.md`
+- `tests/llm/test_bakeoff.py`
+
+### Contract
+- Quality floors (non-negotiable):
+  - `MIN_JSON_VALIDITY = 0.98`
+  - `MIN_ENTITY_PRECISION = 0.95`
+  - Any model below either floor is explicitly marked `FAIL` and **blocked from role migration** (no "cheap but bad" promotion).
+- Evaluated candidates on production templates (`src/llm/prompts.py`) over the checked-in Wave 3 labeled corpus (`tests/intel/fixtures/rd01_sample_corpus.json` + `rd08_adversarial_corpus.json` passed events):
+  - Tier-A candidates: `deepseek/deepseek-v4.1-flash-1017`, `meta/muse-ember`, plus historical baseline `z-ai/glm-5.3-flash`.
+  - Tier-B sample: `agy/gemini-4-carbon-high` (on representative curator/strategist scenarios, `$0.00` OpenRouter spend) + OpenRouter fallback economics table.
+- Metrics computed deterministically from snapshot (`src/llm/bakeoff.py`):
+  - `json_validity`, `entity_precision`, `entity_recall`, `causal_horizon_accuracy`, `grounding_rate` (cited `event_id`s present in input batch), `hallucination_rate` (`1 - grounding_rate`), `latency_p50_ms`, `latency_p95_ms` (labelled as local-network measurement), `cache_hit_rate`, `cost_per_successful_decision_usd`, `cost_per_1k_items_usd` (recomputed from measured token profiles, never sticker price alone).
+- Hard capture cap: `ops/run_w4_bakeoff.py` enforces `MAX_BAKEOFF_BUDGET_USD = Decimal("0.35")` via `BudgetLedger` before every OpenRouter call.
+- Artifacts record capture date, model IDs, verified prices, template/schema versions, exact metrics, failing candidates documented as failing, and clear per-role migration eligibility (`ELIGIBLE` / `BLOCKED`).
+
+### Pinned Required Tests (`tests/llm/test_bakeoff.py`)
+- `test_metric_recomputation_on_synthetic_known_answers`
+- `test_quality_floor_rejects_cheap_bad_model`
+- `test_cost_per_1k_items_recomputed_from_measured_usage`
+- `test_committed_bakeoff_snapshot_schema_and_recomputation`
+- `test_rd07_and_rd05_artifacts_exist_and_match_snapshot`
+- `test_bakeoff_suite_makes_zero_network_calls`
+
+### PASS evidence
+```bash
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm/test_bakeoff.py -q -p no:cacheprovider
+```
+
+---
+
+## SPEC-W4-04 — Wave 3 Intel Digestor & Benchmark-Gated Caller Migration
+
+**Covers:** `FBOT-05` (intel digestion & earned migration).
+
+### Files
+- `src/llm/digestor.py`
+- `config.py` (around L286–325: add `LLM_DAILY_BUDGET_USD` capped `<= 0.50`, `LLM_LEDGER_PATH`, `MAX_STRATEGIST_CALLS_PER_DAY = 10`, `MAX_CURATOR_CALLS_PER_DAY = 2`, `AGY_CLI_BIN`, `AGY_ENABLED`; keep `LLM_MODEL` at L292 backward-compatible)
+- `generate_sentiment.py` (migrate `role="sentiment"` only if `SPEC-W4-03` cleared quality floor)
+- `curate_universe.py` (migrate `role="curator"` with Wave 3 intel digests + structured output only if `SPEC-W4-03` cleared quality floor; preserve hard liquidity/sector validation)
+- `src/execution.py` (L3501 `_strategist_consult`, L3581 `_strategist_negotiate_reentry`: migrate `role="strategist"` with Wave 3 intel context, daily call cap, `KEEP`/`uphold` fail-safe; keep `src/strategist.py` 100% pure portfolio math!)
+- `tests/llm/test_role_migration.py`
+
+### Invariants
+- `I1` Migration gate: `check_migration_eligible(role, bakeoff_snapshot)` verifies the committed `SPEC-W4-03` snapshot passes quality floors for that role; any unbenchmarked or failing role stays on legacy `config.LLM_MODEL` (never silently migrated).
+- `I2` `src/llm/digestor.py` consumes Wave 3 filtered `IntelEvent`s, batches them into the cache-aware `digestor@1.0.0` prompt, verifies every cited `event_id` exists in the input batch (rejects hallucinated citations), and emits deterministic rule-based briefs (`source="deterministic"`, `llm_used=False`) on budget exhaustion.
+- `I3` `generate_sentiment.py` preserves prior `daily_sentiment.json` untouched on budget exhaustion or provider failure (oneshot exits non-zero cleanly, never corrupts on-disk file).
+- `I4` `curate_universe.py` preserves deterministic liquidity floor & max-per-sector caps and keeps prior `active_universe.json` on failure.
+- `I5` `src/execution.py` strategist consults enforce `MAX_STRATEGIST_CALLS_PER_DAY` (10), fail safe to `("keep", ...)` / `("uphold", ...)`, and `src/strategist.py` remains strictly LLM-free (AST import guard test).
+- `I6` **Rule 4 Dual Cross-Vendor Review Trigger:** because `SPEC-W4-04` modifies `src/execution.py`, acceptance requires independent read-only audits by BOTH `Reviewer — Claude Sonnet 5.5` AND a second cross-vendor reviewer (`gpt-6.2-sol`) before merge!
+
+### Pinned Required Tests (`tests/llm/test_role_migration.py`)
+- `test_unbenchmarked_or_failing_role_blocked_from_migration`
+- `test_digestor_batches_wave3_events_and_rejects_hallucinated_event_ids`
+- `test_digestor_budget_exhaustion_produces_deterministic_brief`
+- `test_sentiment_routes_via_llm_service_and_preserves_prior_file_on_budget_halt`
+- `test_curator_routes_via_llm_service_and_enforces_liquidity_and_sector_caps`
+- `test_strategist_consult_uses_llm_service_enforces_daily_cap_and_fails_safe_keep`
+- `test_interday_strategist_module_remains_pure_math_no_llm_imports`
+- `test_config_daily_budget_clamped_or_rejected_above_fifty_cents`
+
+### PASS evidence
+```bash
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm/test_role_migration.py tests/test_execution_hybrid.py -q -p no:cacheprovider
+```
+
+---
+
+## SPEC-W4-05 — Docs, Runbook, Secrets Hygiene & Independent Wave 4 Closure Gate
+
+**Covers:** discipline (`AGENTS.md`, `OPERATIONS.md`, `Vision.md`).
+
+### Files
+- `README.md` (router architecture, 2-tier role table, `$0.50/day` SQLite budget ledger schema, degradation modes, env vars `OPENROUTER_API_KEY`/`OPENAI_API_KEY`, `LLM_DAILY_BUDGET_USD <= 0.50`, spend inspection command)
+- `README_SIMPLE.md` (plain-English "$0.50/day hard cap; switches to deterministic rules when budget runs out — never borrows more")
+- `CHANGELOG.md` (`[Unreleased]` entries for Wave 4 router, ledger, bake-off, digestor, and role migrations)
+- `OPERATIONS.md` (budget inspection command, `HALT_INTEL` alert, `OPENROUTER_API_KEY`/`OPENAI_API_KEY` handling, and `User=financebot` `agy` host-setup note — `/opt/financebot` remains untouched on Wave 2 paper build)
+- `specs/ACCEPTANCE-COVERAGE.md` (record Lean Wave 4 amendment pointer + closure of §3 Vision-precedence conflict)
+
+### Reviewer Gate (Strictly Read-Only, No Unverified Loophole)
+Every `SPEC-W4-01..05` must be `PASS` with `file:line` and reviewer-executed command output. The closure gate verifies:
+1. Simulated day + concurrent tests prove OpenRouter spend never exceeds `$0.50/day` and AGY daily caps hold.
+2. Zero un-reserved LLM call paths in `src/llm/` and migrated callers.
+3. Zero silent model substitution and zero `z-ai/glm-5.3-flash` fallback in active Tier-A/Tier-B chains.
+4. Every runnable primary and fallback model is live-verified in `tests/llm/fixtures/openrouter_catalog_verified.json` (zero unverified runnable models).
+5. Zero API secrets and zero real-spend `*.db` files in repo/diff.
+6. Full test suite (`tests/llm`, `tests/intel`, and repo-wide `pytest -q`) 100% green offline.
+
+### PASS evidence (Wave Gate)
+```bash
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm -q -p no:cacheprovider
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/intel -q -p no:cacheprovider
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest -q -p no:cacheprovider
+grep -rnE "OPENROUTER_API_KEY|OPENAI_API_KEY" --include="*.py" . | grep -v tests
+git status --porcelain
+```
+
+## 4. Exit criteria
+1. All 5 lean items (`SPEC-W4-01`..`SPEC-W4-05`) independently reviewer-`PASS`ed; full repo suite green; Waves 1–3 still green.
+2. Budget ledger proves a simulated day ≤ `$0.50` OpenRouter spend under concurrency + orphan recovery; AGY daily call caps hold.
+3. Cache prefix stability and hit-rate/savings reporting verified.
+4. Deterministic degradation & `HALT_INTEL` verified; zero un-reserved call paths.
+5. `RD-07` and `RD-05` LLM half artifacts backed by real capped (`≤$0.35`) snapshot and offline recomputation tests, with quality floor enforced.
+6. Only benchmark-passing roles migrated; `/opt/financebot` untouched.
+
+## 5. Non-goals
+- System 1 primary/escalation models (`perplexity/pplx-decider-v1.1-27b`, `typesafe/jev-1.14` — Wave 5).
+- Polymarket/Hyperliquid paper trading (Wave 6).
 - Any spend above `$0.50/day`.
-- Claiming model quality from vendor benchmarks.
+- Wrapping `agy` in an HTTP/socket proxy or extracting AGY credentials.
+- Claiming model quality from vendor benchmarks alone.

@@ -1,0 +1,199 @@
+{
+  "captured_at": "2026-12-05T14:50:58+00:00",
+  "models": {
+    "agy/gemini-4-carbon-high": {
+      "agy_cli_version": "1.5.25",
+      "canonical_aliases": [
+        "gemini-4-carbon-high"
+      ],
+      "cli_model_arg": "gemini-4-carbon-high",
+      "context_window": 1048576,
+      "display_name": "Gemini 4 Carbon (High) via agy CLI",
+      "max_completion_tokens": 65536,
+      "model_id": "agy/gemini-4-carbon-high",
+      "price_cache_read_per_m": "0",
+      "price_cache_write_per_m": "0",
+      "price_in_per_m": "0",
+      "price_out_per_m": "0",
+      "provider": "antigravity",
+      "response_sha256": "3ba463adb97d67c2f811eb8e25179ce0b1144983f0165fd0431dd80c4c25dd13",
+      "source": "local://agy-cli/1.5.25/models#sha256=3ba463adb97d67c2",
+      "supports_logprobs": false,
+      "supports_reasoning_effort": false,
+      "supports_structured_outputs": true,
+      "verified_at": "2026-12-05T14:50:58+00:00"
+    },
+    "deepseek/deepseek-v4.1-flash-1017": {
+      "active_endpoint_count": 54,
+      "canonical_aliases": [
+        "deepseek/deepseek-v4.1-flash-20261017"
+      ],
+      "context_window": 1048576,
+      "display_name": "DeepSeek: DeepSeek V4.1 Flash 1017",
+      "max_completion_tokens": 943718,
+      "model_id": "deepseek/deepseek-v4.1-flash-1017",
+      "price_cache_read_per_m": "0.0025",
+      "price_cache_write_per_m": "0",
+      "price_in_per_m": "0.045",
+      "price_out_per_m": "0.25",
+      "provider": "openrouter",
+      "response_sha256": "0ec8c938c71170f422cbdcf269513ca6e1ec23afc24e89b43e9e7d3b3e8f2325",
+      "selected_endpoint": {
+        "provider_name": "Ambient",
+        "status": 0,
+        "tag": "ambient/fp4",
+        "uptime_last_1d": 100
+      },
+      "source": "https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1017/endpoints#sha256=0ec8c938c71170f4",
+      "supports_logprobs": true,
+      "supports_reasoning_effort": true,
+      "supports_structured_outputs": true,
+      "total_endpoint_count": 56,
+      "verified_at": "2026-12-05T14:50:58+00:00"
+    },
+    "google/gemini-4-carbon": {
+      "active_endpoint_count": 5,
+      "canonical_aliases": [
+        "google/gemini-4-carbon-20261110"
+      ],
+      "context_window": 1048576,
+      "display_name": "Google: Gemini 4 Carbon",
+      "max_completion_tokens": 943718,
+      "model_id": "google/gemini-4-carbon",
+      "price_cache_read_per_m": "0.1",
+      "price_cache_write_per_m": "0.1875",
+      "price_in_per_m": "2",
+      "price_out_per_m": "10",
+      "provider": "openrouter",
+      "response_sha256": "3a3e2a62f9eb89901fac1cb71ffe1039c254dae5a2ad962c209381feb5a84612",
+      "selected_endpoint": {
+        "provider_name": "Google AI Studio",
+        "status": 0,
+        "tag": "google-ai-studio/flex",
+        "uptime_last_1d": 100
+      },
+      "source": "https://openrouter.ai/api/v1/models/google/gemini-4-carbon/endpoints#sha256=3a3e2a62f9eb8990",
+      "supports_logprobs": false,
+      "supports_reasoning_effort": true,
+      "supports_structured_outputs": true,
+      "total_endpoint_count": 5,
+      "verified_at": "2026-12-05T14:50:58+00:00"
+    },
+    "meta/muse-ember": {
+      "active_endpoint_count": 2,
+      "canonical_aliases": [
+        "meta/muse-ember-20261109"
+      ],
+      "context_window": 1048576,
+      "display_name": "Meta: Muse Ember",
+      "max_completion_tokens": 943718,
+      "model_id": "meta/muse-ember",
+      "price_cache_read_per_m": "0.004",
+      "price_cache_write_per_m": "0.125",
+      "price_in_per_m": "0.1",
+      "price_out_per_m": "0.5",
+      "provider": "openrouter",
+      "response_sha256": "edb7b17fc46b9f1cf3e70bae3e37acb04269ab8831cb3f36a5e1c82811d0d244",
+      "selected_endpoint": {
+        "provider_name": "Meta",
+        "status": 0,
+        "tag": "meta",
+        "uptime_last_1d": 100
+      },
+      "source": "https://openrouter.ai/api/v1/models/meta/muse-ember/endpoints#sha256=edb7b17fc46b9f1c",
+      "supports_logprobs": false,
+      "supports_reasoning_effort": true,
+      "supports_structured_outputs": true,
+      "total_endpoint_count": 2,
+      "verified_at": "2026-12-05T14:50:58+00:00"
+    },
+    "z-ai/glm-5.3-flash": {
+      "active_endpoint_count": 36,
+      "canonical_aliases": [
+        "z-ai/glm-5.3-flash-20260826"
+      ],
+      "context_window": 1048576,
+      "display_name": "Z.ai: GLM 5.3 Flash",
+      "max_completion_tokens": 131072,
+      "model_id": "z-ai/glm-5.3-flash",
+      "price_cache_read_per_m": "0.03",
+      "price_cache_write_per_m": "0",
+      "price_in_per_m": "0.0356",
+      "price_out_per_m": "0.0815",
+      "provider": "openrouter",
+      "response_sha256": "87e2d4c2b3a2167adc481640fe3820079080a75e8e4ce09eed9e2bf603859a6d",
+      "selected_endpoint": {
+        "provider_name": "Relace",
+        "status": 0,
+        "tag": "relace/fp4",
+        "uptime_last_1d": 100
+      },
+      "source": "https://openrouter.ai/api/v1/models/z-ai/glm-5.3-flash/endpoints#sha256=87e2d4c2b3a2167a",
+      "supports_logprobs": false,
+      "supports_reasoning_effort": true,
+      "supports_structured_outputs": true,
+      "total_endpoint_count": 37,
+      "verified_at": "2026-12-05T14:50:58+00:00"
+    }
+  },
+  "provenance": "Live read-only verification against OpenRouter /api/v1/models/<id>/endpoints and local agy CLI `agy models`.",
+  "schema_version": "1.0.0",
+  "superseded_planning_inputs": {
+    "xiaomi/mimo-v2.6-flash": {
+      "active_endpoint_count": 8,
+      "canonical_aliases": [
+        "xiaomi/mimo-v2.6-flash-20260921"
+      ],
+      "context_window": 1048576,
+      "display_name": "Xiaomi: MiMo-V2.6-Flash",
+      "max_completion_tokens": 131072,
+      "model_id": "xiaomi/mimo-v2.6-flash",
+      "price_cache_read_per_m": "0.0028",
+      "price_cache_write_per_m": "0",
+      "price_in_per_m": "0.14",
+      "price_out_per_m": "0.28",
+      "provider": "openrouter",
+      "response_sha256": "f21e027df720f27ee9105a74af4f6adae41e6d75b90eb617709e448b061b7287",
+      "selected_endpoint": {
+        "provider_name": "Xiaomi",
+        "status": 0,
+        "tag": "xiaomi/fp8",
+        "uptime_last_1d": 100
+      },
+      "source": "https://openrouter.ai/api/v1/models/xiaomi/mimo-v2.6-flash/endpoints#sha256=f21e027df720f27e",
+      "supports_logprobs": false,
+      "supports_reasoning_effort": false,
+      "supports_structured_outputs": true,
+      "total_endpoint_count": 8,
+      "verified_at": "2026-12-05T14:50:58+00:00"
+    },
+    "xiaomi/mimo-v2.6-pro": {
+      "active_endpoint_count": 3,
+      "canonical_aliases": [
+        "xiaomi/mimo-v2.6-pro-20260921"
+      ],
+      "context_window": 1048576,
+      "display_name": "Xiaomi: MiMo-V2.6-Pro",
+      "max_completion_tokens": 131072,
+      "model_id": "xiaomi/mimo-v2.6-pro",
+      "price_cache_read_per_m": "0.0036",
+      "price_cache_write_per_m": "0",
+      "price_in_per_m": "0.435",
+      "price_out_per_m": "0.87",
+      "provider": "openrouter",
+      "response_sha256": "6b18b16bc6df30dc4dacbde0ecbdf21d048c0e2d5107c762ed6c49d3219309b2",
+      "selected_endpoint": {
+        "provider_name": "Xiaomi",
+        "status": 0,
+        "tag": "xiaomi/fp8",
+        "uptime_last_1d": 100
+      },
+      "source": "https://openrouter.ai/api/v1/models/xiaomi/mimo-v2.6-pro/endpoints#sha256=6b18b16bc6df30dc",
+      "supports_logprobs": false,
+      "supports_reasoning_effort": false,
+      "supports_structured_outputs": true,
+      "total_endpoint_count": 3,
+      "verified_at": "2026-12-05T14:50:58+00:00"
+    }
+  }
+}
