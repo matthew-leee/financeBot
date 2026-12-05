@@ -48,6 +48,7 @@ def test_symbol_news_filters_stale_and_caps(tmp_path):
         http_get=lambda url, timeout=20.0: RSS_SAMPLE,
         sleeper=sleeps.append,
         now=NOW,
+        legacy_enabled=True,
     )
     assert len(items) == 1  # the 2024 headline is filtered out
     assert items[0].source == "news:NVDA"
@@ -59,7 +60,7 @@ def test_dead_feed_degrades_to_empty_not_raise():
         raise OSError("down")
 
     assert fetch_symbol_news(
-        "NVDA", http_get=boom, sleeper=lambda s: None, now=NOW
+        "NVDA", http_get=boom, sleeper=lambda s: None, now=NOW, legacy_enabled=True
     ) == []
     assert fetch_policy_news(http_get=boom, sleeper=lambda s: None, now=NOW) == []
 

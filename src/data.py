@@ -11,6 +11,7 @@ Design rules that protect predictive validity:
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,41 @@ import pandas as pd
 
 import config
 
+
+_LOGGER = logging.getLogger(__name__)
+
+# Intel v2 feature contract (SPEC-W3-10). Mirror of
+# ``src.intel.service.INTEL_FEATURE_FIELDS`` / ``INTEL_MACRO_FIELDS``: kept
+# here (not imported) to avoid a circular import, because the intel service
+# materializes :class:`PointInTimeRecord` values defined in this module.
+INTEL_FEATURE_FIELDS: tuple[str, ...] = (
+    "intel:entity_precision",
+    "intel:novelty_weighted_count",
+    "intel:material_8k_count_5d",
+    "intel:insider_cluster_score_14d",
+    "intel:gpr_shock_z",
+    "intel:gdelt_shock_intensity",
+    "intel:causal_horizon_mode",
+)
+INTEL_MACRO_FIELDS: tuple[str, ...] = (
+    "intel:gpr_shock_z",
+    "intel:gdelt_shock_intensity",
+)
+
+# Natural TTL per intel field (SPEC-W3-10 HIGH-1/HIGH-2): intel features are
+# rolling-window as_of-evaluated values, so a derivation older than its own
+# contract window must expire to missing on read even when the service was
+# not re-materialized at the new as_of. Enforced in ``_eligible`` (the single
+# read path for ``_series``/``query_asof``/``_latest_value``).
+INTEL_FIELD_MAX_AGE: dict[str, timedelta] = {
+    "intel:entity_precision": timedelta(days=7),
+    "intel:novelty_weighted_count": timedelta(days=7),
+    "intel:material_8k_count_5d": timedelta(days=5),
+    "intel:insider_cluster_score_14d": timedelta(days=14),
+    "intel:gpr_shock_z": timedelta(days=7),
+    "intel:gdelt_shock_intensity": timedelta(hours=24),
+    "intel:causal_horizon_mode": timedelta(days=7),
+}
 
 # ---------------------------------------------------------------------------
 # Feature engineering
@@ -901,6 +937,14 @@ class PointInTimeFeatureStore:
                 continue
             if floor is not None and rec.event_time < floor:
                 continue
+            # SPEC-W3-10 HIGH-1: intel fields carry a natural window TTL;
+            # a derivation older than its window always expires to missing,
+            # even if ``lookback`` is None or wider than the window.
+            ttl = INTEL_FIELD_MAX_AGE.get(rec.field)
+            if ttl is not None:
+                effective = ttl if lookback is None else min(lookback, ttl)
+                if rec.event_time < as_of_utc - effective:
+                    continue
             intraday = _is_intraday_bar_record(rec)
             if resolution == "intraday":
                 if intraday:
@@ -945,10 +989,16 @@ class PointInTimeFeatureStore:
             resolution=resolution,
         )
         # Per event_time, keep the latest available vintage as of as_of.
+        # Deterministic tie-break on (available_at, revision_id) so equal
+        # timestamps (e.g. as_of-stamped intel derivations) never flap
+        # between runs based on insertion order.
         by_event: dict[datetime, PointInTimeRecord] = {}
         for rec in recs:
             cur = by_event.get(rec.event_time)
-            if cur is None or rec.available_at > cur.available_at:
+            if cur is None or (rec.available_at, rec.revision_id or "") > (
+                cur.available_at,
+                cur.revision_id or "",
+            ):
                 by_event[rec.event_time] = rec
         if not by_event:
             return pd.Series(dtype="float64")
@@ -985,20 +1035,59 @@ class PointInTimeFeatureStore:
         """
         entity_set = set(entity_ids)
         field_set = set(fields) if fields is not None else None
+        # Intel macro features (SPEC-W3-10) are materialized under "MACRO"
+        # (and per symbol). Include "MACRO" in the eligibility scan whenever
+        # an intel macro field is requested so symbol rows can fall back to
+        # it; the frame index stays exactly the requested entity_ids.
+        eligible_entities = set(entity_set)
+        if field_set is not None and field_set.intersection(INTEL_MACRO_FIELDS):
+            eligible_entities.add("MACRO")
         recs = self._eligible(
-            entity_ids=entity_set, fields=field_set, as_of=as_of, lookback=lookback
+            entity_ids=eligible_entities,
+            fields=field_set,
+            as_of=as_of,
+            lookback=lookback,
         )
 
-        # (entity, field) -> latest by (event_time, available_at).
+        # (entity, field) -> latest by (event_time, available_at, revision_id).
+        # The revision component makes ties (two derivations stamped with the
+        # same as_of) deterministic; a ``value=None`` absence tombstone can
+        # win and then reads as NaN -> ``<field>_missing == 1.0``.
         best: dict[tuple[str, str], PointInTimeRecord] = {}
         for rec in recs:
             key = (rec.entity_id, rec.field)
             cur = best.get(key)
-            if cur is None or (rec.event_time, rec.available_at) > (
-                cur.event_time,
-                cur.available_at,
-            ):
+            if cur is None or (
+                rec.event_time,
+                rec.available_at,
+                rec.revision_id or "",
+            ) > (cur.event_time, cur.available_at, cur.revision_id or ""):
                 best[key] = rec
+
+        # MACRO fallback (SPEC-W3-10): compare the symbol's own record with
+        # the "MACRO" record by (event_time, available_at, revision_id) and
+        # take the newer one, so a fresher MACRO observation -- or a fresher
+        # MACRO absence tombstone -- supersedes an older per-symbol record.
+        # No value is fabricated: when the winner is absent or has
+        # ``value is None`` the cell stays NaN.
+        if field_set is not None:
+            for macro_field in sorted(set(INTEL_MACRO_FIELDS) & field_set):
+                macro_rec = best.get(("MACRO", macro_field))
+                if macro_rec is None:
+                    continue
+                macro_key = (
+                    macro_rec.event_time,
+                    macro_rec.available_at,
+                    macro_rec.revision_id or "",
+                )
+                for entity in entity_set:
+                    cur = best.get((entity, macro_field))
+                    if cur is None or macro_key > (
+                        cur.event_time,
+                        cur.available_at,
+                        cur.revision_id or "",
+                    ):
+                        best[(entity, macro_field)] = macro_rec
 
         columns = sorted(field_set) if field_set is not None else sorted(
             {f for _, f in best}
@@ -1027,6 +1116,13 @@ class PointInTimeFeatureStore:
         as_of_utc = _to_utc(as_of)
         universe = list(universe)
         price_lookback = timedelta(days=400)
+        # SPEC-W3-10 I1: the 7 intel:* columns are ALWAYS emitted in the
+        # snapshot (like news_intensity). Absent intel stays NaN before
+        # ``_add_missing_indicators`` so ``intel:<field>_missing == 1.0``
+        # and every surviving consumer treats it as structured missingness,
+        # never as a fabricated 0.0. They are OPTIONAL in
+        # ``src.startup_contract.OPTIONAL_INTERDAY_FEATURE_COLUMNS`` so the
+        # startup feature-coverage contract is unaffected.
         news_events = list(self._news.values())
         embedding_dim = (
             int(np.asarray(news_events[0].embedding).shape[0]) if news_events else 1
@@ -1110,17 +1206,95 @@ class PointInTimeFeatureStore:
             )
             feats["news_intensity"] = intensity
 
+            # SPEC-W3-10: ALWAYS populate the 7 intel:* fields from the PIT
+            # store at ``as_of_utc`` (``available_at <= as_of_utc``, natural
+            # window TTL, and ``_add_missing_indicators`` provide the rest).
+            # Absent fields stay NaN so
+            # ``_add_missing_indicators`` emits
+            # ``intel:<field>_missing == 1.0`` (never a fabricated 0.0).
+            # Macro fields: compare the symbol record with the "MACRO"
+            # record by (event_time, available_at, revision_id) and take the
+            # newer one -- a fresher MACRO observation or absence tombstone
+            # supersedes an older per-symbol record; a ``value=None`` winner
+            # leaves the cell NaN.
+            for intel_field in INTEL_FEATURE_FIELDS:
+                if intel_field in INTEL_MACRO_FIELDS:
+                    symbol_rec = self._latest_intel_record(
+                        entity_id=symbol, field=intel_field, as_of=as_of_utc
+                    )
+                    macro_rec = self._latest_intel_record(
+                        entity_id="MACRO", field=intel_field, as_of=as_of_utc
+                    )
+                    winner = symbol_rec
+                    if macro_rec is not None:
+                        if symbol_rec is None:
+                            winner = macro_rec
+                        elif (
+                            macro_rec.event_time,
+                            macro_rec.available_at,
+                            macro_rec.revision_id or "",
+                        ) > (
+                            symbol_rec.event_time,
+                            symbol_rec.available_at,
+                            symbol_rec.revision_id or "",
+                        ):
+                            winner = macro_rec
+                    intel_value = (
+                        winner.value
+                        if winner is not None and winner.value is not None
+                        else None
+                    )
+                else:
+                    intel_value = self._latest_value(
+                        symbol=symbol, field=intel_field, as_of=as_of_utc
+                    )
+                feats[intel_field] = (
+                    float(intel_value)
+                    if intel_value is not None
+                    else float("nan")
+                )
+
             rows[symbol] = feats
 
         frame = pd.DataFrame.from_dict(rows, orient="index")
         frame = frame.sort_index()
         frame = _add_missing_indicators(frame)
 
+        intel_columns = [
+            c
+            for c in frame.columns
+            if isinstance(c, str)
+            and c.startswith("intel:")
+            and not c.endswith("_missing")
+        ]
+        if intel_columns:
+            indicator_cols = [f"{c}_missing" for c in intel_columns]
+            intel_missing_count = int(frame[indicator_cols].sum().sum())
+            intel_features_present = intel_missing_count < (
+                len(intel_columns) * len(frame)
+            )
+        else:
+            intel_missing_count = len(INTEL_FEATURE_FIELDS) * len(universe)
+            intel_features_present = False
+        if intel_missing_count > 0:
+            _LOGGER.info(
+                "[data] intel features partially/absent: %d/%d intel cells "
+                "missing at %s (neutral treatment: intel:<field>_missing == 1.0; "
+                "existing columns unchanged)",
+                intel_missing_count,
+                len(INTEL_FEATURE_FIELDS) * len(universe),
+                as_of_utc.isoformat(),
+            )
+
         lineage = {
             "as_of": as_of_utc.isoformat(),
             "horizon": "interday",
             "n_symbols": str(len(universe)),
             "store": self.storage_path,
+            "intel_features_present": (
+                "true" if intel_features_present else "false"
+            ),
+            "intel_missing_count": str(intel_missing_count),
         }
         return FeatureSnapshot(
             frame=frame, as_of=as_of_utc, horizon="interday", lineage=lineage
@@ -1521,6 +1695,25 @@ class PointInTimeFeatureStore:
         if not recs:
             return None
         return max(recs, key=lambda r: (r.event_time, r.available_at))
+
+    def _latest_intel_record(
+        self, *, entity_id: str, field: str, as_of: datetime
+    ) -> PointInTimeRecord | None:
+        """Latest TTL-eligible record for one (entity, field), or ``None``.
+
+        Selected by ``(event_time, available_at, revision_id or "")`` so a
+        newer absence tombstone can win and read as structured missingness
+        (SPEC-W3-10 HIGH-1/HIGH-2).
+        """
+        recs = self._eligible(
+            entity_ids={entity_id}, fields={field}, as_of=as_of, lookback=None
+        )
+        if not recs:
+            return None
+        return max(
+            recs,
+            key=lambda r: (r.event_time, r.available_at, r.revision_id or ""),
+        )
 
     def _latest_value(
         self, *, symbol: str, field: str, as_of: datetime

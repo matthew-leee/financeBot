@@ -148,6 +148,13 @@ CRYPTO_SPOT_EXECUTION_ENABLED: bool = _env_flag_strict(
     "FINANCEBOT_CRYPTO_SPOT_ENABLED", False
 )
 
+# SPEC-W3-10: Google News per-symbol RSS scraping ("{symbol} stock") is retired
+# from live decision paths; Intel v2 features replace headline counts. This
+# flag only re-arms the legacy RSS transport for forensic/unit-test use. Strict
+# parse: only true/false/1/0/empty accepted; typos like "yes"/"on"/"enable"
+# raise ValueError at startup (no silent coercion). Default False (off).
+LEGACY_NEWS_ENABLED: bool = _env_flag_strict("FINANCEBOT_LEGACY_NEWS_ENABLED", False)
+
 # States whose posture banner has already been emitted by this process. The
 # banner is a startup fact, not a per-pass log line (SPEC-W2-02 I2: exactly once).
 _CRYPTO_POSTURE_LOGGED: set[str] = set()

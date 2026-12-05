@@ -192,7 +192,21 @@ def _news_corpus(symbols, *, now=None) -> dict:
         {"source": it.source, "title": it.title, "age_days": round(it.age_days(now), 1)}
         for it in policy
     ]
+    if not bool(getattr(config, "LEGACY_NEWS_ENABLED", False)):
+        message = (
+            "[news] legacy Google News disabled (LEGACY_NEWS_ENABLED=false); "
+            "neutral degradation: per-symbol headlines skipped (Intel v2 path only)"
+        )
+        print(message)
+        try:
+            import logging as _logging
+
+            _logging.getLogger("curate_universe").info(message)
+        except Exception:  # noqa: BLE001
+            pass
     for sym in symbols:
+        if not bool(getattr(config, "LEGACY_NEWS_ENABLED", False)):
+            continue
         items = news_mod.fetch_symbol_news(sym, now=now)
         if items:
             corpus["symbols"][sym] = [

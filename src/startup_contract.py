@@ -99,6 +99,18 @@ OPTIONAL_INTERDAY_FEATURE_COLUMNS: frozenset[str] = frozenset(
         "fed_funds_rate",
         "filing_age_days",
         "news_intensity",
+        # SPEC-W3-10 Intel v2 features (like news/macro above): each is an
+        # optional upstream source whose absence is encoded in the
+        # ``intel:<field>_missing`` indicator. Stored cells for absent
+        # intel are NaN pre-indicator, so they must stay OFF the required
+        # set or every no-intel snapshot would fail feature coverage.
+        "intel:entity_precision",
+        "intel:novelty_weighted_count",
+        "intel:material_8k_count_5d",
+        "intel:insider_cluster_score_14d",
+        "intel:gpr_shock_z",
+        "intel:gdelt_shock_intensity",
+        "intel:causal_horizon_mode",
     }
 )
 

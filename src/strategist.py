@@ -71,6 +71,19 @@ _EPS = 1e-12
 
 _LOGGER = logging.getLogger(__name__)
 
+# Intel v2 snapshot columns (SPEC-W3-10) consumed as diagnostics only.
+# Mirror of ``src.intel.service.INTEL_FEATURE_FIELDS`` (kept local to avoid
+# an import edge from the strategist into the intel service).
+_INTEL_FEATURE_FIELDS: tuple[str, ...] = (
+    "intel:entity_precision",
+    "intel:novelty_weighted_count",
+    "intel:material_8k_count_5d",
+    "intel:insider_cluster_score_14d",
+    "intel:gpr_shock_z",
+    "intel:gdelt_shock_intensity",
+    "intel:causal_horizon_mode",
+)
+
 # Auditable declaration of which strategist roles are deterministic (no artifact)
 # and exactly where the deterministic value comes from. Consumed by ops/audit
 # tooling; keep in sync with the implementation.
@@ -535,6 +548,95 @@ class InterdayStrategist:
             news_tau=timedelta(days=cfg.news_tau_days),
         )
 
+        # SPEC-W3-10: deterministic Intel v2 diagnostics (I1 neutral
+        # treatment). Custom test doubles may expose a ``snapshot.frame``
+        # without any ``intel:*`` columns -- degrade to "unknown" (never
+        # fabricate values) and log neutrally.
+        intel_frame = getattr(snapshot, "frame", None)
+        intel_present_fields: list[str] = []
+        intel_missing_fields: list[str] = []
+        intel_numeric: dict[str, float | None] = {
+            "intel_entity_precision_mean": None,
+            "intel_novelty_weighted_count_sum": None,
+            "intel_material_8k_count_5d_sum": None,
+            "intel_insider_cluster_score_14d_sum": None,
+            "intel_gpr_shock_z": None,
+            "intel_gdelt_shock_intensity": None,
+            "intel_causal_horizon_mode": None,
+        }
+        if not isinstance(intel_frame, pd.DataFrame) or intel_frame.empty:
+            _LOGGER.info(
+                "[strategist] intel features unavailable (empty/no frame); "
+                "neutral treatment with intel diagnostics 'unknown'"
+            )
+            intel_missing_fields = list(_INTEL_FEATURE_FIELDS)
+        else:
+            for intel_field in _INTEL_FEATURE_FIELDS:
+                if intel_field not in intel_frame.columns:
+                    intel_missing_fields.append(intel_field)
+                    continue
+                series = intel_frame[intel_field]
+                # The snapshot fills absent cells with 0.0, so "present"
+                # means at least one row is NOT flagged ``<field>_missing``.
+                indicator = f"{intel_field}_missing"
+                if indicator in intel_frame.columns:
+                    column_present = bool(
+                        (intel_frame[indicator] == 0.0).any()
+                        and series.notna().any()
+                    )
+                else:
+                    column_present = bool(series.notna().any())
+                if column_present:
+                    intel_present_fields.append(intel_field)
+                else:
+                    intel_missing_fields.append(intel_field)
+            if not any(
+                f in intel_frame.columns for f in _INTEL_FEATURE_FIELDS
+            ):
+                _LOGGER.info(
+                    "[strategist] intel features absent from snapshot "
+                    "(no intel:* columns); neutral diagnostics 'unknown'"
+                )
+
+            def _present_values(column: str) -> pd.Series | None:
+                if column not in intel_frame.columns:
+                    return None
+                values = pd.to_numeric(intel_frame[column], errors="coerce")
+                # Exclude rows the snapshot itself flagged missing: their
+                # stored cell is a 0.0 fill, not a measurement.
+                indicator = f"{column}_missing"
+                if indicator in intel_frame.columns:
+                    values = values.where(intel_frame[indicator] == 0.0)
+                return values if values.notna().any() else None
+
+            def _mean_of(column: str) -> float | None:
+                values = _present_values(column)
+                return float(values.mean()) if values is not None else None
+
+            def _sum_of(column: str) -> float | None:
+                values = _present_values(column)
+                return float(values.sum()) if values is not None else None
+
+            intel_numeric["intel_entity_precision_mean"] = _mean_of(
+                "intel:entity_precision"
+            )
+            intel_numeric["intel_novelty_weighted_count_sum"] = _sum_of(
+                "intel:novelty_weighted_count"
+            )
+            intel_numeric["intel_material_8k_count_5d_sum"] = _sum_of(
+                "intel:material_8k_count_5d"
+            )
+            intel_numeric["intel_insider_cluster_score_14d_sum"] = _sum_of(
+                "intel:insider_cluster_score_14d"
+            )
+            intel_numeric["intel_gpr_shock_z"] = _mean_of("intel:gpr_shock_z")
+            intel_numeric["intel_gdelt_shock_intensity"] = _mean_of(
+                "intel:gdelt_shock_intensity"
+            )
+            intel_numeric["intel_causal_horizon_mode"] = _mean_of(
+                "intel:causal_horizon_mode"
+            )
+
         mu = self.predict_expected_returns(
             snapshot.frame, strict=raise_on_model_error
         )
@@ -631,6 +733,29 @@ class InterdayStrategist:
             "expected_return_source": self.last_expected_return_source,
             "model_artifact_errors": float(self.model_artifact_errors),
             "allow_model_fallback": "true" if self.allow_model_fallback else "false",
+            "intel_missing_fields": ",".join(intel_missing_fields),
+            "intel_present_fields": ",".join(intel_present_fields),
+            "intel_entity_precision_mean": _diagnostic_number(
+                intel_numeric["intel_entity_precision_mean"]
+            ),
+            "intel_novelty_weighted_count_sum": _diagnostic_number(
+                intel_numeric["intel_novelty_weighted_count_sum"]
+            ),
+            "intel_material_8k_count_5d_sum": _diagnostic_number(
+                intel_numeric["intel_material_8k_count_5d_sum"]
+            ),
+            "intel_insider_cluster_score_14d_sum": _diagnostic_number(
+                intel_numeric["intel_insider_cluster_score_14d_sum"]
+            ),
+            "intel_gpr_shock_z": _diagnostic_number(
+                intel_numeric["intel_gpr_shock_z"]
+            ),
+            "intel_gdelt_shock_intensity": _diagnostic_number(
+                intel_numeric["intel_gdelt_shock_intensity"]
+            ),
+            "intel_causal_horizon_mode": _diagnostic_number(
+                intel_numeric["intel_causal_horizon_mode"]
+            ),
         }
         if rate_guard_state is not None:
             diagnostics.update(
@@ -807,9 +932,12 @@ class InterdayStrategist:
             raw = raw.clip(lo, hi)
 
         # Liquidity / staleness penalties from missing indicators.
+        # SPEC-W3-10 (I1/I5): intel missing indicators are exempt so missing
+        # intel receives strictly neutral treatment and Wave 2's
+        # expected_return semantics do NOT change in this wave.
         stale_penalty = pd.Series(0.0, index=features.index)
         for col in features.columns:
-            if col.endswith("_missing"):
+            if col.endswith("_missing") and not col.startswith("intel:"):
                 stale_penalty = stale_penalty + features[col].fillna(0.0) * 1e-4
         return (raw - stale_penalty).fillna(0.0)
 

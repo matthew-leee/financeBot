@@ -3270,18 +3270,31 @@ def _build_research_file(
         print(f"[strategist] long stats unavailable for {symbol}: {exc}")
 
     news_items: list = []
-    try:
-        from src import news as news_mod
-
-        news_items = news_mod.fetch_symbol_news(
-            symbol,
-            lookback_days=min(30, max(int(held_days) + 5, 10)),
-            max_items=15,
-            now=now,
-            **({"http_get": http_get} if http_get else {}),
+    if not bool(getattr(config, "LEGACY_NEWS_ENABLED", False)):
+        message = (
+            f"[strategist] legacy Google News disabled (LEGACY_NEWS_ENABLED=false); "
+            f"neutral news_trajectory=[] for {symbol}"
         )
-    except Exception as exc:  # noqa: BLE001
-        print(f"[strategist] news trajectory unavailable for {symbol}: {exc}")
+        print(message)
+        try:
+            import logging as _logging
+
+            _logging.getLogger("src.execution").info(message)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            from src import news as news_mod
+
+            news_items = news_mod.fetch_symbol_news(
+                symbol,
+                lookback_days=min(30, max(int(held_days) + 5, 10)),
+                max_items=15,
+                now=now,
+                **({"http_get": http_get} if http_get else {}),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[strategist] news trajectory unavailable for {symbol}: {exc}")
 
     macro: dict = {}
     try:

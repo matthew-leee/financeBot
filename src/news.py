@@ -1,10 +1,13 @@
 """
-News ingestion for the universe curator: keyless RSS feeds.
+News ingestion: keyless RSS feeds (SPEC-W3-10 retirement note).
 
-Two corpus layers feed the weekly political-economical research prompt:
-
-  * PER-SYMBOL market news  -- Google News RSS ("SYMBOL stock"), last N days
-  * POLICY/MACRO news       -- Fed press releases, Treasury, BLS feeds
+  * POLICY/MACRO news       -- Fed press releases, Treasury, BLS feeds (live)
+  * PER-SYMBOL market news  -- LEGACY Google News RSS ("SYMBOL stock").
+    RETIRED from live decision paths: `fetch_symbol_news` is a flag-off
+    adapter gated by `config.LEGACY_NEWS_ENABLED` (default False). When
+    disabled it logs a neutral-degradation line and returns [] without any
+    network call. Explicit `legacy_enabled=True` re-arms it for unit tests
+    only; live callers (src/execution.py, curate_universe.py) stay gated.
 
 Hard rules (AGENTS.md):
   * stdlib-only (urllib + xml.etree) -- no feedparser dependency
@@ -18,6 +21,7 @@ Hard rules (AGENTS.md):
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import time
 import urllib.request
@@ -163,13 +167,38 @@ def fetch_symbol_news(
     http_get: HttpGet | None = None,
     sleeper: Callable[[float], None] | None = None,
     now: datetime | None = None,
+    legacy_enabled: bool | None = None,
 ) -> list[NewsItem]:
-    """Latest market headlines for one symbol via Google News RSS.
+    """Latest market headlines for one symbol via legacy Google News RSS.
+
+    SPEC-W3-10: retired from live decision paths. When the effective flag is
+    False (default; `legacy_enabled` if given, else
+    `config.LEGACY_NEWS_ENABLED`), logs a neutral-degradation line and returns
+    [] without calling `http_get`/`sleeper`. A non-bool `legacy_enabled`
+    raises TypeError (fail closed, no truthy coercion).
 
     ``lookback_days`` scopes the query server-side (``when:Nd``) AND filters
     client-side, so deep-trajectory pulls (e.g. 30d for strategist consults)
     return a dated story arc instead of just today's wire.
     """
+    if legacy_enabled is not None and not isinstance(legacy_enabled, bool):
+        raise TypeError(
+            "legacy_enabled must be a bool or None, got "
+            f"{type(legacy_enabled).__name__}: {legacy_enabled!r}"
+        )
+    enabled = (
+        legacy_enabled
+        if legacy_enabled is not None
+        else bool(getattr(config, "LEGACY_NEWS_ENABLED", False))
+    )
+    if not enabled:
+        message = (
+            f"[news] legacy Google News disabled (LEGACY_NEWS_ENABLED=false); "
+            f"neutral degradation: no headlines for {symbol} (Intel v2 path only)"
+        )
+        print(message)
+        logging.getLogger(__name__).info(message)
+        return []
     lookback = int(lookback_days or config.CURATOR_NEWS_LOOKBACK_DAYS)
     return _fetch_feed(
         (
