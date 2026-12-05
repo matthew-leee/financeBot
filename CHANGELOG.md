@@ -6,6 +6,12 @@ releases start being cut. Until then each entry maps to a push to `master`.
 
 ## [Unreleased]
 
+### Fixed
+- **Clock-drift test fixture (`tests/test_train_dual.py`):** anchored `_seed_store`
+  relative to `datetime.now(UTC)` instead of hardcoded `2025-06-01`, so
+  `test_build_panel_is_leakage_safe_and_complete` remains inside
+  `build_panel(..., lookback_days=400)` as wall-clock time advances.
+
 ### Changed
 - **OpenCode v2 harness migration (`AGENTS.md`, `specs/ACCEPTANCE-PROTOCOL.md`,
   `specs/ACCEPTANCE-TEMPLATE.md`):**

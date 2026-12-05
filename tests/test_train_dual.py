@@ -22,8 +22,18 @@ from train_dual import build_panel
 UTC = timezone.utc
 
 
-def _seed_store(store: PointInTimeFeatureStore, symbols: list[str], days: int = 320):
-    base = datetime(2025, 6, 1, tzinfo=UTC)
+def _seed_store(
+    store: PointInTimeFeatureStore,
+    symbols: list[str],
+    days: int = 320,
+    *,
+    base: datetime | None = None,
+) -> datetime:
+    if base is None:
+        base = (
+            datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+            - timedelta(days=days + 1)
+        )
     for i in range(days):
         et = base + timedelta(days=i)
         for j, sym in enumerate(symbols):
@@ -39,6 +49,7 @@ def _seed_store(store: PointInTimeFeatureStore, symbols: list[str], days: int = 
                     )
                 ]
             )
+    return base + timedelta(days=days - 1)
 
 
 def test_build_panel_is_leakage_safe_and_complete(tmp_path) -> None:
@@ -50,7 +61,7 @@ def test_build_panel_is_leakage_safe_and_complete(tmp_path) -> None:
     config.CORE_UNIVERSE = ("AAA",)
     config.HEDGE_UNIVERSE = ()
     try:
-        _seed_store(store, symbols)
+        last_stored = _seed_store(store, symbols)
         panel, feature_cols = build_panel(
             store, lookback_days=400, date_step_days=20, horizon=5
         )
@@ -68,9 +79,7 @@ def test_build_panel_is_leakage_safe_and_complete(tmp_path) -> None:
     assert (labels["label_end_time_5"] > labels["timestamp"]).all()
     # ...and within stored history (no fabricated future). The bound is
     # DERIVED from the seed so it can never drift from the fixture.
-    base = datetime(2025, 6, 1, tzinfo=UTC)
-    days = 320  # must match _seed_store(days=...)
-    last_stored_close = pd.Timestamp(base + timedelta(days=days - 1))
+    last_stored_close = pd.Timestamp(last_stored)
     assert (labels["label_end_time_5"] <= last_stored_close).all()
     assert all(c not in feature_cols for c in ("timestamp", "symbol"))
 
