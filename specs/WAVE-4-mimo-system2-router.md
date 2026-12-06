@@ -305,7 +305,7 @@ PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm/
 - `I3` `generate_sentiment.py` preserves prior `daily_sentiment.json` untouched on budget exhaustion or provider failure (oneshot exits non-zero cleanly, never corrupts on-disk file).
 - `I4` `curate_universe.py` preserves deterministic liquidity floor & max-per-sector caps and keeps prior `active_universe.json` on failure.
 - `I5` `src/execution.py` strategist consults enforce `MAX_STRATEGIST_CALLS_PER_DAY` (10), fail safe to `("keep", ...)` / `("uphold", ...)`, and `src/strategist.py` remains strictly LLM-free (AST import guard test).
-- `I6` **Rule 4 Dual Cross-Vendor Review Trigger:** because `SPEC-W4-04` modifies `src/execution.py`, acceptance requires independent read-only audits by BOTH `Reviewer — Claude Sonnet 5.5` AND a second cross-vendor reviewer (`gpt-6.2-sol`) before merge!
+- `I6` **High-Risk Path Review (`D-032`):** because `SPEC-W4-04` modifies `src/execution.py`, explicitly call out `src/execution.py` in the `Reviewer — Claude Sonnet 5.5` audit brief and run both `tests/llm/test_role_migration.py` and `tests/test_execution_hybrid.py` before merge (single independent reviewer per `D-032`; no `alt-reviewer`; stop and escalate to owner on 2nd `FAIL`).
 
 ### Pinned Required Tests (`tests/llm/test_role_migration.py`)
 - `test_unbenchmarked_or_failing_role_blocked_from_migration`
