@@ -299,7 +299,7 @@ def _gemini_select(system: str, user: str, *, transport=None) -> dict:
                     "response_format": {"type": "json_object"},
                     "temperature": 0.2,
                     "max_tokens": int(config.LLM_MAX_TOKENS),
-                    # GLM hybrids REQUIRE reasoning (enabled:false -> HTTP 400);
+                    # Some hybrids REQUIRE reasoning (enabled:false -> HTTP 400);
                     # effort=low is the cross-model supported shape.
                     "reasoning_effort": "low",
                 },
@@ -392,7 +392,15 @@ def _validate_selection(
 # Orchestration
 # ---------------------------------------------------------------------------
 
-def curate(*, target_size: int | None = None, transport=None, dry_run: bool = False) -> dict:
+def curate(
+    *,
+    target_size: int | None = None,
+    transport=None,
+    dry_run: bool = False,
+    llm_service=None,
+    bakeoff_snapshot=None,
+    intel_digests=None,
+) -> dict:
     """Full pipeline. Returns the audit dict; writes files unless dry-run."""
     target_size = int(target_size or config.UNIVERSE_CURATOR_TARGET_SIZE)
     candidates = [s for s in FULL_CANDIDATE_UNIVERSE]
@@ -407,13 +415,68 @@ def curate(*, target_size: int | None = None, transport=None, dry_run: bool = Fa
     print("[curate] news corpus (policy + per-symbol) ...")
     corpus = _news_corpus(candidates)
 
-    system, user = _build_prompt(quant, macro, corpus, target_size)
-    print("[curate] research call ...")
-    selection = _gemini_select(system, user, transport=transport)
+    # SPEC-W4-04: migrate only when eligible; legacy transport alone stays.
+    use_llm_service = False
+    if transport is None or llm_service is not None:
+        try:
+            from src.llm.digestor import is_role_migration_eligible
 
-    pool, audit = _validate_selection(
-        selection.get("symbols"), quant, target_size=target_size
-    )
+            use_llm_service = (
+                is_role_migration_eligible("curator", bakeoff_snapshot).status
+                == "ELIGIBLE"
+            )
+        except Exception:  # noqa: BLE001 -- gate failure stays legacy
+            use_llm_service = False
+
+    rationale_map: dict = {}
+    macro_note = ""
+    if use_llm_service:
+        print("[curate] research call (LLMService curator) ...")
+        today = datetime.now(timezone.utc).date().isoformat()
+        try:
+            from src.llm.digestor import build_default_llm_service
+            from src.llm.prompts import build_curator_prompt
+
+            rendered = build_curator_prompt(
+                quant, macro, intel_digests or [],
+                target_size=target_size,
+                max_per_sector=config.CURATOR_MAX_PER_SECTOR,
+                as_of=today,
+            )
+            service = llm_service or build_default_llm_service()
+            res = service.call("curator", rendered)
+        except RuntimeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- preserve prior universe
+            raise RuntimeError(f"curator LLM service failed: {exc}") from exc
+        if not res.ok or res.source != "llm" or not res.data:
+            raise RuntimeError(
+                f"curator LLM service degraded (source={getattr(res, 'source', None)}, "
+                f"reason={getattr(res, 'reason', None)}); keeping previous universe."
+            )
+        selected = res.data.get("selected") or []
+        symbols = [
+            it["symbol"] for it in selected
+            if isinstance(it, dict) and it.get("symbol")
+        ]
+        rationale_map = {
+            str(it["symbol"]).upper(): str(it.get("rationale") or "")[:200]
+            for it in selected if isinstance(it, dict) and it.get("symbol")
+        }
+        pool, audit = _validate_selection(symbols, quant, target_size=target_size)
+    else:
+        system, user = _build_prompt(quant, macro, corpus, target_size)
+        print("[curate] research call ...")
+        selection = _gemini_select(system, user, transport=transport)
+        pool, audit = _validate_selection(
+            selection.get("symbols"), quant, target_size=target_size
+        )
+        rationale_map = {
+            str(k).upper(): str(v)[:200]
+            for k, v in (selection.get("rationale") or {}).items()
+        }
+        macro_note = str(selection.get("macro_note", ""))[:300]
+
     if len(pool) < max(int(target_size * 0.6), 8):
         raise RuntimeError(
             f"Validated pool too small ({len(pool)}/{target_size}); keeping "
@@ -422,10 +485,8 @@ def curate(*, target_size: int | None = None, transport=None, dry_run: bool = Fa
 
     result = {
         "as_of": datetime.now(timezone.utc).date().isoformat(),
-        "macro_note": str(selection.get("macro_note", ""))[:300],
-        "rationale": {
-            str(k).upper(): str(v)[:200] for k, v in (selection.get("rationale") or {}).items()
-        },
+        "macro_note": macro_note,
+        "rationale": rationale_map,
         "audit": audit,
         "pool": pool,
     }

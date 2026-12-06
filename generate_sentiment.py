@@ -190,13 +190,78 @@ def _coerce_report(
     return report
 
 
+def _write_report(report: dict, out_path: str) -> None:
+    tmp_path = f"{out_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2)
+    os.replace(tmp_path, out_path)
+
+
 def generate(
     *,
     universe: list[str],
     out_path: str,
     transport=None,
+    llm_service=None,
+    bakeoff_snapshot=None,
 ) -> dict:
     """Generate + atomically write the report. Returns the written mapping."""
+    # SPEC-W4-04: legacy transport wins; otherwise migrate only when the
+    # bake-off gate clears the sentiment role (never silently migrate).
+    use_llm_service = False
+    if transport is None:
+        try:
+            from src.llm.digestor import is_role_migration_eligible
+
+            use_llm_service = (
+                is_role_migration_eligible("sentiment", bakeoff_snapshot).status
+                == "ELIGIBLE"
+            )
+        except Exception:  # noqa: BLE001 -- gate failure stays legacy
+            use_llm_service = False
+
+    if use_llm_service:
+        contexts: dict[str, dict] = {}
+        for symbol in universe:
+            ctx = _momentum_context(symbol, lookback_days=30)
+            if ctx is None:
+                continue
+            contexts[symbol.split("/")[0].upper()] = ctx
+        if not contexts:
+            raise RuntimeError("No usable market context for any universe symbol.")
+        today = _today()
+        try:
+            from src.llm.digestor import build_default_llm_service
+            from src.llm.prompts import build_sentiment_prompt
+
+            rendered = build_sentiment_prompt(contexts, as_of=today)
+            service = llm_service or build_default_llm_service()
+            res = service.call("sentiment", rendered)
+        except RuntimeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- preserve prior file
+            raise RuntimeError(f"sentiment LLM service failed: {exc}") from exc
+        if not res.ok or res.source != "llm" or not res.data:
+            raise RuntimeError(
+                f"sentiment LLM service degraded (source={getattr(res, 'source', None)}, "
+                f"reason={getattr(res, 'reason', None)}); keeping previous report."
+            )
+        raw_scores: dict = {}
+        for item in res.data.get("scores") or []:
+            if isinstance(item, dict) and item.get("symbol"):
+                raw_scores[str(item["symbol"]).upper()] = {
+                    "score": item.get("score"),
+                    "summary": str(item.get("rationale") or item.get("summary") or ""),
+                }
+        report = _coerce_report(raw_scores, contexts=contexts, today=today)
+        if not report:
+            raise RuntimeError(
+                "sentiment LLM service returned no usable scores; keeping previous report."
+            )
+        _write_report(report, out_path)
+        print(f"[sentgen] wrote {len(report)}/{len(universe)} scores -> {out_path}")
+        return report
+
     api_key = os.environ.get(config.LLM_API_KEY_ENV, "").strip()
     if not api_key:
         raise RuntimeError(
@@ -269,8 +334,8 @@ def generate(
                     "max_tokens": int(config.LLM_MAX_TOKENS),
                     # Minimize invisible reasoning-token burn (the Monday
                     # truncation class). effort=low is the universally
-                    # supported shape (GLM/DeepSeek/Gemini); "enabled:false"
-                    # is rejected by GLM hybrids with HTTP 400.
+                    # supported shape (DeepSeek/Gemini); "enabled:false" is
+                    # rejected by some hybrids with HTTP 400.
                     "reasoning_effort": "low",
                 },
             )

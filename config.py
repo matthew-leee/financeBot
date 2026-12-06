@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import math
+from decimal import Decimal, InvalidOperation
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -293,6 +294,38 @@ LLM_MODEL: str = os.environ.get("FINANCEBOT_LLM_MODEL", "deepseek/deepseek-v4.1-
 if "glm-5.3-flash" in LLM_MODEL.lower():
     raise ValueError("z-ai/glm-5.3-flash is permanently banned (D-033)")
 LLM_API_KEY_ENV: str = os.environ.get("FINANCEBOT_LLM_API_KEY_ENV", "OPENAI_API_KEY")
+
+
+def parse_llm_daily_budget_usd(raw: str | Decimal | float | None) -> Decimal:
+    """Parse the Wave 4 daily LLM budget; fail closed above $0.50."""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"LLM daily budget must be a number (got {raw!r})")
+    try:
+        value = raw if isinstance(raw, Decimal) else Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"LLM daily budget must be a number (got {raw!r})") from exc
+    if not value.is_finite() or value <= 0 or value > Decimal("0.50"):
+        raise ValueError(
+            f"LLM daily budget must be > 0 and <= 0.50 USD (got {raw!r})"
+        )
+    return value
+
+
+# Hard $0.50/day OpenRouter ceiling (SPEC-W4-04); invalid values fail closed.
+LLM_DAILY_BUDGET_USD: Decimal = parse_llm_daily_budget_usd(
+    os.environ.get("FINANCEBOT_LLM_DAILY_BUDGET_USD", "0.50")
+)
+LLM_LEDGER_PATH: str = os.environ.get(
+    "FINANCEBOT_LLM_LEDGER_PATH", "models/llm_budget_ledger.db"
+)
+MAX_STRATEGIST_CALLS_PER_DAY: int = max(
+    1, int(os.environ.get("FINANCEBOT_MAX_STRATEGIST_CALLS_PER_DAY", "10"))
+)
+MAX_CURATOR_CALLS_PER_DAY: int = max(
+    1, int(os.environ.get("FINANCEBOT_MAX_CURATOR_CALLS_PER_DAY", "2"))
+)
+AGY_CLI_BIN: str = os.environ.get("FINANCEBOT_AGY_CLI_BIN", "agy")
+AGY_ENABLED: bool = _env_flag("FINANCEBOT_AGY_ENABLED", True)
 LLM_TIMEOUT_SECONDS: float = 90.0
 # Headroom for full 32-symbol JSON responses; reasoning is disabled in the
 # request body so completion tokens ~= visible output.

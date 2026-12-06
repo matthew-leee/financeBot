@@ -3498,6 +3498,23 @@ def _log_sizing(row: dict, path: str | None = None) -> None:
         print(f"[gardener] sizing log failed: {exc}")
 
 
+# Per-UTC-day strategist LLMService call counter (SPEC-W4-04 I5): caps
+# OpenRouter fallback calls too, not only AGY-primary calls.
+_STRATEGIST_CALL_STATE: dict = {"date": None, "count": 0}
+
+
+def _strategist_daily_count(now: datetime) -> int:
+    today = now.date().isoformat() if hasattr(now, "date") else str(now)[:10]
+    if _STRATEGIST_CALL_STATE.get("date") != today:
+        _STRATEGIST_CALL_STATE["date"] = today
+        _STRATEGIST_CALL_STATE["count"] = 0
+    return int(_STRATEGIST_CALL_STATE.get("count") or 0)
+
+
+def _record_strategist_call(now: datetime) -> None:
+    _STRATEGIST_CALL_STATE["count"] = _strategist_daily_count(now) + 1
+
+
 def _strategist_consult(
     symbol: str,
     *,
@@ -3510,6 +3527,9 @@ def _strategist_consult(
     macro_connector=None,
     now: datetime | None = None,
     verdicts_path: str | None = None,
+    llm_service=None,
+    bakeoff_snapshot=None,
+    intel_digests=None,
 ) -> tuple[str, str]:
     """
     Deep-research verdict for one purge-eligible position: (decision, reason).
@@ -3538,6 +3558,58 @@ def _strategist_consult(
         fetcher=fetcher,
         macro_connector=macro_connector,
     )
+    if intel_digests is not None:
+        research["intel_digests"] = intel_digests
+
+    # SPEC-W4-04: migrate only when eligible; legacy transport stays legacy.
+    if transport is None or llm_service is not None:
+        try:
+            from src.llm.digestor import is_role_migration_eligible
+
+            eligible = (
+                is_role_migration_eligible("strategist", bakeoff_snapshot).status
+                == "ELIGIBLE"
+            )
+        except Exception:  # noqa: BLE001 -- gate failure stays legacy
+            eligible = False
+        if eligible:
+            cap = int(getattr(config, "MAX_STRATEGIST_CALLS_PER_DAY", 10) or 10)
+            if _strategist_daily_count(now) >= cap:
+                decision, reason = "keep", "strategist daily cap reached"
+                _cache_verdict(verdicts, key, today, decision, reason, verdicts_path)
+                return decision, reason
+            _record_strategist_call(now)
+            try:
+                from src.llm.digestor import build_default_llm_service
+                from src.llm.prompts import build_strategist_prompt
+
+                rendered = build_strategist_prompt(
+                    key, research, mode="consult", as_of=now
+                )
+                service = llm_service or build_default_llm_service()
+                res = service.call("strategist", rendered)
+            except Exception as exc:  # noqa: BLE001 -- fail safe to keep
+                print(f"[strategist] consult LLMService failed for {symbol}: {exc}")
+                decision, reason = "keep", "strategist unavailable"
+                _cache_verdict(verdicts, key, today, decision, reason, verdicts_path)
+                return decision, reason
+            if not res.ok or res.source != "llm" or not res.data:
+                decision, reason = "keep", "strategist unavailable"
+                _cache_verdict(verdicts, key, today, decision, reason, verdicts_path)
+                return decision, reason
+            decision = str(res.data.get("verdict", "keep")).strip().lower()
+            if decision not in ("keep", "discard"):
+                decision = "keep"
+            reason = str(res.data.get("rationale", ""))[:200]
+            confidence = None
+            try:
+                confidence = float(res.data.get("confidence"))
+                if not (confidence == confidence and abs(confidence) != float("inf")):
+                    confidence = None
+            except (TypeError, ValueError):
+                confidence = None
+            _cache_verdict(verdicts, key, today, decision, reason, verdicts_path, confidence)
+            return decision, reason
 
     system = (
         "You are the long-horizon strategist for a micro-size systematic "
@@ -3586,6 +3658,9 @@ def _strategist_negotiate_reentry(
     sentiment_report: dict,
     transport=None,
     now: datetime | None = None,
+    llm_service=None,
+    bakeoff_snapshot=None,
+    intel_digests=None,
 ) -> tuple[str, str]:
     """
     Real-time strategist negotiation: the model wants to re-enter a symbol
@@ -3609,6 +3684,42 @@ def _strategist_negotiate_reentry(
         "current_model_signal": {"prob_up": round(float(prob_up), 3)},
  "model_disagreement": "the model fired a BUY against your morning DISCARD; judge on fresh evidence only",
     }
+    if intel_digests is not None:
+        research["intel_digests"] = intel_digests
+
+    if transport is None or llm_service is not None:
+        try:
+            from src.llm.digestor import is_role_migration_eligible
+
+            eligible = (
+                is_role_migration_eligible("strategist", bakeoff_snapshot).status
+                == "ELIGIBLE"
+            )
+        except Exception:  # noqa: BLE001 -- gate failure stays legacy
+            eligible = False
+        if eligible:
+            cap = int(getattr(config, "MAX_STRATEGIST_CALLS_PER_DAY", 10) or 10)
+            if _strategist_daily_count(now) >= cap:
+                return "uphold", "strategist daily cap reached"
+            _record_strategist_call(now)
+            try:
+                from src.llm.digestor import build_default_llm_service
+                from src.llm.prompts import build_strategist_prompt
+
+                rendered = build_strategist_prompt(
+                    str(symbol).upper(), research, mode="reentry", as_of=now
+                )
+                service = llm_service or build_default_llm_service()
+                res = service.call("strategist", rendered)
+            except Exception as exc:  # noqa: BLE001 -- fail safe to uphold
+                print(f"[strategist] re-entry LLMService failed for {symbol}: {exc}")
+                return "uphold", "strategist unavailable"
+            if not res.ok or res.source != "llm" or not res.data:
+                return "uphold", "strategist unavailable"
+            decision = str(res.data.get("verdict", "uphold")).strip().lower()
+            if decision not in ("allow", "uphold"):
+                decision = "uphold"
+            return decision, str(res.data.get("rationale", ""))[:200]
 
     system = (
         "You are the long-horizon strategist for a micro-size systematic "
