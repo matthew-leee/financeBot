@@ -698,6 +698,72 @@ an explicit owner-authorized deploy through the §1 Wave 2 deployment gate.
   `deepseek/deepseek-v4.1-flash-1017`) inside the same `$0.50/day` ledger,
   with no config change and no extra spend.
 
+### Wave 5 System 1 tactical rubric runbook (`SPEC-W5-05`, dev tree; live tree untouched)
+
+Lean Wave 5 (`FBOT-06`, `RD-04`, `RD-06`, `D-034`) adds an event-driven native
+System 1 tactical gate (`src/system1/`) over OpenRouter's live-verified
+`POST https://openrouter.ai/api/alpha/decisions` endpoint using
+`~perplexity/pplx-decider-latest` (echoed `perplexity/pplx-decider-v1.2-20261016`,
+`$0.020/M` input, `$0.00/M` output; `typesafe/jev-1.14` retired per `D-034`;
+`z-ai/glm-5.3-flash` and `gpt-6.1-terra` permanently banned per `D-033`) inside a
+**separate `$0.10/day` SQLite budget ledger** (`models/system1_budget_ledger.db`,
+`config.SYSTEM1_LEDGER_PATH`). Wave 4 (`src/llm/`, `$0.50/day`) is completely
+untouched. This subsection describes the dev tree only: **`/opt/financebot`
+remains untouched on the verified Wave 2 paper build** — do not edit, deploy, or
+copy Wave 5 there without an explicit owner-authorized deploy through the §1
+Wave 2 deployment gate.
+
+- **Shadow-mode default (`FINANCEBOT_SYSTEM1_ENABLED=false`).** System 1 stays
+  disabled by default and entry size modulation remains strictly locked at
+  `1.0×` until post-deploy live out-of-sample calibration (`n >= 200`, all 6
+  criteria in `src/system1/calibration.py::passes_calibration_gate`) passes and
+  the owner explicitly approves enablement (see §7 item 10).
+- **Kill-switch procedure (immediate deterministic-only fallback, 0 calls).**
+  Engage via either channel (both checked before any ledger reservation or HTTP
+  call):
+  1. Environment flag: set `FINANCEBOT_SYSTEM1_KILL_SWITCH=true` in
+     `/etc/financebot.env` (or disable via `FINANCEBOT_SYSTEM1_ENABLED=false`).
+  2. Persistent file latch (no restart needed):
+     ```bash
+     touch models/system1_kill
+     ```
+  The kill switch also auto-engages and persists `models/system1_kill` on
+  protocol drift or 3 consecutive schema errors; a ledger `SYSTEM1_HALT`
+  engages the kill switch via `ledger.is_halted()` without writing
+  `models/system1_kill` and resets automatically on the next UTC day. Every
+  engagement logs `[system1] KILL SWITCH <reason>` and reverts behavior
+  byte-identically to the deterministic tactical path without raising into the
+  trading loop. To clear a persisted latch after root-cause verification,
+  remove `models/system1_kill` (and clear `FINANCEBOT_SYSTEM1_KILL_SWITCH` if
+  set).
+- **Protocol-drift procedure.** Because OpenRouter `/api/alpha/decisions` is an
+  alpha endpoint, any non-JSON response, missing `answers[question_key]`, or
+  `type != "choice"` immediately engages the kill switch with reason
+  `protocol_drift` (persisting `models/system1_kill`) and raises
+  `SystemOneUnavailableError` (other schema violations such as mismatched
+  probability keys raise `SystemOneSchemaError` and persist
+  `models/system1_kill` after 3 consecutive errors), and `SystemOneEntryGate`
+  degrades safely to `abstain`. Do not delete `models/system1_kill` blindly:
+  first compare the live response contract against
+  `tests/system1/fixtures/systemone_protocol_verified.json` and
+  `artifacts/research/systemone-protocol.md`, update the adapter + fixture if
+  OpenRouter changed the schema, re-run `tests/system1`, and only then clear the
+  latch.
+- **Separate `$0.10/day` ledger inspection & read-only calibration `--status`.**
+  Never delete `models/system1_budget_ledger.db` to clear a `SYSTEM1_HALT`
+  (overrun or 3 budget refusals); the halt resets automatically at the next UTC
+  day while preserving the spend audit trail. Note: `--status` is strictly
+  read-only and never creates files; opening `SystemOneBudgetLedger` for the
+  daily report records no spend rows, though it initializes an empty WAL schema
+  if the DB file does not yet exist.
+  ```bash
+  # Check post-deploy calibration progress (read-only; never creates files/DBs)
+  PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m src.system1.calibration --status --store-path models/system1_calibration.jsonl
+
+  # Inspect today's separate $0.10/day System 1 ledger (Wave 4 $0.50/day untouched)
+  PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, timezone; from src.system1.ledger import SystemOneBudgetLedger; import config, json; print(json.dumps(SystemOneBudgetLedger(config.SYSTEM1_LEDGER_PATH, daily_limit_usd=config.SYSTEM1_DAILY_BUDGET_USD).daily_report(datetime.now(timezone.utc).date()), indent=2, default=str))"
+  ```
+
 **Tests are hermetic:** `tests/conftest.py` redirects every runtime-state path
 to per-test tmp dirs and forces `SIZING_MODE=flat` for legacy-semantics tests.
 Never remove that fixture — without it, tests pollute real state files.
@@ -1457,6 +1523,23 @@ Operational notes:
    `train_dual.py` exist but have **never run on this VPS**; the strategist
    currently uses deterministic fallbacks. This is the highest-upside unfinished
    workstream.
+10. **Post-deploy System 1 `n >= 200` calibration review milestone (`SPEC-W5-03`,
+    `SPEC-W5-04`, `SPEC-W5-05`, `D-034`)** — **Pending post-deploy live shadow
+    evidence.** Lean Wave 5's capped synthetic-corpus capture (`48` calls,
+    `$0.00023260 <= $0.08`, `tests/system1/fixtures/w5_system1_snapshot.json`)
+    honestly reports **`inconclusive`** in both
+    `artifacts/research/RD-04-system1-edge.md` and
+    `artifacts/research/RD-06-system1-models.md` (`live_out_of_sample_n = 0`).
+    Keep `FINANCEBOT_SYSTEM1_ENABLED=false` and entry size modulation locked at
+    `1.0×` until after an owner-authorized deploy collects `n >= 200` real live
+    out-of-sample shadow decisions (`python -m src.system1.calibration --status`
+    prints `[system1] CALIBRATION_READY`), passes all 6 calibration criteria
+    (`n >= 200`, `out_of_sample == True` with disjoint train/eval windows,
+    `brier_skill > 0`, 10-bin `ece <= 0.10`, `coverage >= 0.70`, day-blocked 95%
+    bootstrap `ci_low > 0`), and demonstrates positive paired `RD-04`
+    incremental net edge CI on realized fills. `/opt/financebot` remains
+    untouched on the verified Wave 2 paper build until an owner-authorized
+    deploy.
 
 **Pre-registered kill criteria:** if net-of-cost expectancy is ≤ 0 over ≥100
 additional fills at small size (6–8 weeks), declare the *price-model thesis*

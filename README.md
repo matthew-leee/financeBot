@@ -675,6 +675,79 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, ti
 `/opt/financebot` remains untouched on the verified Wave 2 paper build;
 Wave 4 runs in the dev tree until an owner-authorized deploy.
 
+## Wave 5 — Event-Driven Native System 1 Tactical Rubric (`FBOT-06`, `RD-04`, `RD-06`)
+
+Lean Wave 5 (`specs/WAVE-5-system1-tactical-rubric.md`, `SPEC-W5-01`..`SPEC-W5-05`,
+owner-approved `D-034`) adds a fast, **event-driven**, **3-way calibrated** System 1
+tactical gate (`src/system1/`) over OpenRouter's live-verified native Decisions API
+(`POST https://openrouter.ai/api/alpha/decisions`) using a single native decider model:
+
+- **Model & endpoint:** `~perplexity/pplx-decider-latest` (live-verified
+  `2026-12-06T03:50:41Z` resolving to `perplexity/pplx-decider-v1.2-20261016` on
+  provider `Perplexity` at `$0.020/M` input, `$0.00/M` output; fixture in
+  `tests/system1/fixtures/systemone_protocol_verified.json` and probe note in
+  `artifacts/research/systemone-protocol.md`). `typesafe/jev-1.14` is retired per
+  `D-034`; `z-ai/glm-5.3-flash` and `gpt-6.1-terra` are permanently banned
+  everywhere per `D-033`. Any other URL or model fails closed.
+- **Event-driven triggers (`src/system1/triggers.py`):** zero periodic per-symbol
+  polling (a 24h zero-event simulation produces `0` triggers and `0` calls).
+  Triggers fire only on `NEW_MATERIAL_EVENT` (PIT-safe, deduplicated by `event_id`),
+  `CANDIDATE_THRESHOLD` (within ±20% of the required net-edge hurdle),
+  `THESIS_INVALIDATION`, or explicit `MANUAL`, bounded by
+  `SYSTEM1_MAX_CALLS_PER_SYMBOL_PER_HOUR` and `SYSTEM1_MAX_CALLS_PER_DAY`.
+- **3-way calibrated `choice` rubrics & deterministic separation (`src/system1/rubrics.py`):**
+  versioned rubrics `catalyst_authenticity` (`authentic`/`not_authentic`/`abstain`),
+  `macro_regime_alignment` (`aligned`/`misaligned`/`abstain`), `thesis_integrity`
+  (`intact`/`broken`/`abstain`), plus the optional cached `entity_disambiguation`
+  seam consuming Wave 3 `AmbiguousEntity.candidates`. A non-abstain decision
+  requires `p_best >= 0.60` and `p_abstain <= 0.25`; otherwise it emits `abstain`
+  and defers to deterministic code. Actions are strictly veto/abstain only
+  (`block_entry`, `recommend_exit`, `allow`, `abstain`, `resolve_entity`).
+  Microstructure features, net-edge hurdles, limit prices, `order_style`,
+  `MAX_POSITION_SIZE`, and exits stay 100% deterministic in `src/tactical_executor.py`
+  behind a thin opt-in `system1_gate=None` entry hook; `src/system1/` is AST-guarded
+  never to import `src.broker` or reference `OrderIntent`.
+- **Isolated `$0.10/day` SQLite budget ledger (`src/system1/ledger.py`):**
+  `SystemOneBudgetLedger` (`models/system1_budget_ledger.db`, WAL + `BEGIN IMMEDIATE`,
+  conservative pre-call reservation + exact `Decimal` post-call reconciliation,
+  `SYSTEM1_HALT` on overrun or 3 budget refusals) is completely separate from Wave 4's
+  `$0.50/day` ledger (`src/llm/ledger.py` and `src/llm/service.py` remain untouched).
+- **Calibration harness & locked `1.0×` sizing gate (`src/system1/calibration.py`,
+  `src/system1/sizing_gate.py`):** entry size modulation (`compute_entry_size_multiplier`)
+  stays strictly locked at `1.0×` (and exits are never modulated) until an
+  out-of-sample `CalibrationReport` passes all 6 gate criteria (`n >= 200`,
+  `out_of_sample == True` with disjoint `train_window[1] <= eval_window[0]`,
+  `brier_skill > 0`, 10-bin `ece <= 0.10`, `coverage >= 0.70`, day-blocked 95%
+  bootstrap `ci_low > 0`) and is fresh (`<= 30` days, non-future) and matched to
+  `(rubric_id, model_id)`.
+- **Kill switch & shadow-mode default (`src/system1/kill_switch.py`):**
+  `FINANCEBOT_SYSTEM1_ENABLED=false` by default. Setting
+  `FINANCEBOT_SYSTEM1_KILL_SWITCH=true`, creating `models/system1_kill`, a ledger
+  `SYSTEM1_HALT`, protocol drift, or 3 consecutive schema errors immediately
+  reverts behavior byte-identically to the deterministic path with 0 System 1 calls.
+- **Honest `RD-04` / `RD-06` evaluation (`src/system1/eval_rd04_rd06.py`,
+  `ops/run_w5_system1_eval.py`):** a single manual capped capture (`<= $0.08`,
+  throwaway temp ledger leaving zero `*.db` files in the repo) recorded 48 live
+  synthetic-corpus calls (`$0.00023260` total spend, `1.0000` schema validity,
+  275 ms p50 / 301 ms p95 local latency) in `tests/system1/fixtures/w5_system1_snapshot.json`.
+  Both `artifacts/research/RD-04-system1-edge.md` and
+  `artifacts/research/RD-06-system1-models.md` honestly report **`inconclusive`**
+  (`not calibrated; n < 200 live out-of-sample; size multiplier locked at 1.0×;
+  FINANCEBOT_SYSTEM1_ENABLED=false`).
+
+### System 1 inspection commands
+
+```bash
+# Calibration progress (strictly read-only; never creates or mutates a store)
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m src.system1.calibration --status --store-path models/system1_calibration.jsonl
+
+# Separate $0.10/day System 1 ledger report (records no spend; initializes empty DB if absent; Wave 4 $0.50/day untouched)
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, timezone; from src.system1.ledger import SystemOneBudgetLedger; import config, json; print(json.dumps(SystemOneBudgetLedger(config.SYSTEM1_LEDGER_PATH, daily_limit_usd=config.SYSTEM1_DAILY_BUDGET_USD).daily_report(datetime.now(timezone.utc).date()), indent=2, default=str))"
+```
+
+`/opt/financebot` remains untouched on the verified Wave 2 paper build;
+Wave 5 runs in the dev tree until an owner-authorized deploy.
+
 ## Dual-Horizon Engine (additive, opt-in)
 
 A second, additive engine layers a **slow interday Strategist** and a **fast

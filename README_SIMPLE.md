@@ -459,6 +459,34 @@ keeps using the plain rules until the fresh day arrives.
 
 ---
 
+## The quick door bouncer (Wave 5: event-only second look with its own tiny coin jar)
+
+On top of the plain math rules, Wave 5 adds an optional fast checker
+("System 1") that acts like a careful bouncer at the door:
+
+- **The bouncer can only say "no" or "I'm not sure" (`abstain`).** It can
+  block a doubtful new buy or flag a broken thesis, and when it is unsure it
+  steps aside so the normal math rules run unchanged. **Price, order type,
+  exits, and position size stay in fixed math** — the bouncer can never
+  invent a price, enlarge a bet, or block a safety exit.
+- **Only wakes up for real events.** It never knocks on all 32 stock doors
+  every 2.5 minutes. On a quiet day with no new verified events or threshold
+  crossings, it makes **zero calls**.
+- **Separate `$0.10/day` coin jar.** It has its own tiny `$0.10/day` jar
+  (`models/system1_budget_ledger.db`) completely separate from the Wave 4
+  `$0.50/day` helper piggy bank. If the jar runs dry or hits three refusals,
+  it stops for the rest of the UTC day and the plain math rules keep going.
+- **Size adjustment stays off (`1.0×`) until 200 real live decisions prove
+  it helps.** Right now the bouncer is **off by default**
+  (`FINANCEBOT_SYSTEM1_ENABLED=false`), size adjustment is locked at `1.0×`,
+  and an instant kill switch (`FINANCEBOT_SYSTEM1_KILL_SWITCH=true` or
+  `models/system1_kill`) turns it completely off on demand. Until a live
+  shadow-mode run collects at least **200 real out-of-sample decisions** that
+  pass every accuracy and calibration check, our research reports honestly
+  say **`inconclusive`** and nothing changes the trade sizes.
+
+---
+
 ## The rulebook, the phonebook, and the checked name book
 
 **The rulebook** ([`specs/ACCEPTANCE-PROTOCOL.md`](specs/ACCEPTANCE-PROTOCOL.md))
