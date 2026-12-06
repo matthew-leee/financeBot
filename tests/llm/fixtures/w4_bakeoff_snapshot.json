@@ -1,0 +1,2200 @@
+{
+  "budget_cap_usd": "0.35",
+  "captured_at": "2026-12-06T00:56:43.301168+00:00",
+  "corpus_digest": "ba928c3bd25300621dc87c57384e33209bf0851f5ec30ee089bbe8c780cbe848",
+  "runs": [
+    {
+      "calls": [
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-1",
+          "gold_entities_by_event_id": {
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6": [
+              "equity:US:KEY"
+            ],
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100": [],
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f": [
+              "equity:US:MSFT"
+            ],
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3": [
+              "equity:US:AAPL"
+            ],
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798": [
+              "equity:US:AAPL"
+            ],
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de": [
+              "equity:US:AAPL"
+            ],
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82": [
+              "etf:US:PSQ"
+            ],
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57": [
+              "etf:US:PSQ"
+            ],
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531": [
+              "equity:US:AAPL"
+            ],
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa": []
+          },
+          "gold_horizons_by_event_id": {
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6": "DAYS_1_5",
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100": "INTRADAY",
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f": "DAYS_1_5",
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3": "STRUCTURAL",
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798": "DAYS_1_5",
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de": "DAYS_1_5",
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82": "INTRADAY",
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57": "INTRADAY",
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531": "WEEKS_1_4",
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa": "MONTHS_1_12"
+          },
+          "input_event_ids": [
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82",
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de",
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798",
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f",
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6",
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100",
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531",
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3"
+          ],
+          "input_symbols": [],
+          "latency_ms": 6523,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57\",\"summary\":\"PSQ rose 3% amid a Nasdaq decline, indicating inverse Nasdaq exposure moved as expected.\",\"relevance\":0.8,\"entities\":[\"etf:US:PSQ\"]},{\"event_id\":\"89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82\",\"summary\":\"PSQ climbed while the Nasdaq fell, another signal of inverse Nasdaq ETF performance.\",\"relevance\":0.75,\"entities\":[\"etf:US:PSQ\"]},{\"event_id\":\"51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de\",\"summary\":\"Apple announced quarterly results and an expanded buyback.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798\",\"summary\":\"Apple announced quarterly results in an SEC 8-K filing.\",\"relevance\":0.85,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f\",\"summary\":\"Microsoft announced quarterly results in an SEC 8-K filing.\",\"relevance\":0.9,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6\",\"summary\":\"KeyCorp disclosed insider buying in an SEC Form 4 filing.\",\"relevance\":0.7,\"entities\":[\"equity:US:KEY\"]},{\"event_id\":\"b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa\",\"summary\":\"FRED revised the CPIAUCSL consumer price index series.\",\"relevance\":0.8,\"entities\":[]},{\"event_id\":\"07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100\",\"summary\":\"A global trade conflict escalation was reported.\",\"relevance\":0.85,\"entities\":[]},{\"event_id\":\"a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531\",\"summary\":\"Apple announced quarterly results, reiterated prior guidance, and confirmed the record date.\",\"relevance\":0.85,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3\",\"summary\":\"Apple filed for bankruptcy protection in an SEC 8-K filing.\",\"relevance\":0.95,\"entities\":[\"equity:US:AAPL\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1126,
+            "prompt_tokens": 1328,
+            "provider_cost_usd": "0.000461188",
+            "reasoning_tokens": 367
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-2",
+          "gold_entities_by_event_id": {
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0": [
+              "equity:US:AAPL"
+            ],
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c": [
+              "equity:US:MSFT"
+            ],
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec": [
+              "equity:US:AAPL"
+            ],
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027": [
+              "equity:US:MSFT"
+            ],
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103": [
+              "equity:US:AAPL"
+            ],
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf": [
+              "equity:US:AAPL"
+            ],
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065": [
+              "equity:US:AAPL"
+            ],
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998": [
+              "equity:US:AAPL"
+            ],
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f": [
+              "equity:US:MSFT"
+            ],
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf": [
+              "equity:US:MSFT"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0": "UNCLASSIFIED",
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c": "INTRADAY",
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec": "DAYS_1_5",
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027": "WEEKS_1_4",
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103": "STRUCTURAL",
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf": "MONTHS_1_12",
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065": "STRUCTURAL",
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998": "MONTHS_1_12",
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f": "WEEKS_1_4",
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf": "INTRADAY"
+          },
+          "input_event_ids": [
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0",
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065",
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c",
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec",
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f",
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998",
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027",
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf",
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103",
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2296,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0\",\"summary\":\"Apple Inc. reworks supplier network as China footprint shrinks, describing a relocation of production capacity.\",\"relevance\":0.85,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065\",\"summary\":\"Apple Inc. discloses a material definitive agreement.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c\",\"summary\":\"Microsoft Corporation furnishes a Regulation FD disclosure.\",\"relevance\":0.6,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec\",\"summary\":\"Apple Inc. reports operating results.\",\"relevance\":0.95,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f\",\"summary\":\"Microsoft Corporation enters into a material agreement.\",\"relevance\":0.9,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998\",\"summary\":\"Apple Inc. certifies its annual accounts.\",\"relevance\":0.5,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027\",\"summary\":\"Microsoft Corporation issues guidance for the next weeks.\",\"relevance\":0.85,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf\",\"summary\":\"Apple Inc. outlines its annual capital plan.\",\"relevance\":0.7,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103\",\"summary\":\"Apple Inc. warns of bankruptcy risk.\",\"relevance\":1.0,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf\",\"summary\":\"Microsoft Corporation shares jump today.\",\"relevance\":0.6,\"entities\":[\"equity:US:MSFT\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 975,
+            "prompt_tokens": 1322,
+            "provider_cost_usd": "0.0009436",
+            "reasoning_tokens": 261
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-3",
+          "gold_entities_by_event_id": {
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb": [
+              "equity:US:AAPL"
+            ],
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499": [
+              "equity:US:AAPL"
+            ],
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef": [
+              "equity:US:MSFT"
+            ],
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07": [
+              "equity:US:MSFT"
+            ],
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46": [
+              "equity:US:AAPL"
+            ],
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2": [
+              "equity:US:AAPL"
+            ],
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c": [
+              "equity:US:AAPL"
+            ],
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0": [
+              "equity:US:MSFT"
+            ],
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148": [
+              "equity:US:AAPL"
+            ],
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71": [
+              "equity:US:AAPL"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb": "MONTHS_1_12",
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499": "STRUCTURAL",
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef": "WEEKS_1_4",
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07": "MONTHS_1_12",
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46": "WEEKS_1_4",
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2": "INTRADAY",
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c": "STRUCTURAL",
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0": "DAYS_1_5",
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148": "DAYS_1_5",
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71": "DAYS_1_5"
+          },
+          "input_event_ids": [
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71",
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef",
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb",
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c",
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2",
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0",
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46",
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07",
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499",
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148"
+          ],
+          "input_symbols": [],
+          "latency_ms": 3442,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71\",\"summary\":\"Apple Inc. announced earnings results in an SEC 8-K filing.\",\"relevance\":0.95,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef\",\"summary\":\"Microsoft Corporation upgraded its outlook in an SEC 8-K filing.\",\"relevance\":0.9,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb\",\"summary\":\"Apple Inc. set its annual meeting date in an SEC 8-K filing.\",\"relevance\":0.6,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c\",\"summary\":\"Apple Inc. filed an 8-K regarding a leadership overhaul.\",\"relevance\":0.85,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2\",\"summary\":\"Apple Inc. reported a breaking supply disruption in an SEC 8-K filing.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0\",\"summary\":\"Microsoft Corporation announced a conference call in an SEC 8-K filing.\",\"relevance\":0.5,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46\",\"summary\":\"Apple Inc. raised its price target outlook in an SEC 8-K filing.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07\",\"summary\":\"Microsoft Corporation forecast annual revenue growth in an SEC 8-K filing.\",\"relevance\":0.85,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499\",\"summary\":\"Apple Inc. planned a long-term buyback in an SEC 8-K filing.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148\",\"summary\":\"Apple Inc. announced an immediate leadership change in an SEC 8-K filing.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 983,
+            "prompt_tokens": 1517,
+            "provider_cost_usd": "0.00033677",
+            "reasoning_tokens": 270
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-4",
+          "gold_entities_by_event_id": {
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4": [
+              "equity:US:MSFT"
+            ],
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd": [
+              "equity:US:AAPL"
+            ],
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab": [
+              "equity:US:AAPL"
+            ],
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd": [
+              "equity:US:MSFT"
+            ],
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82": [
+              "equity:US:MSFT"
+            ],
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b": [
+              "equity:US:AAPL"
+            ],
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2": [
+              "equity:US:MSFT"
+            ],
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa": [
+              "equity:US:AAPL"
+            ],
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb": [
+              "equity:US:AAPL"
+            ],
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47": [
+              "equity:US:MSFT"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4": "STRUCTURAL",
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd": "MONTHS_1_12",
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab": "WEEKS_1_4",
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd": "WEEKS_1_4",
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82": "WEEKS_1_4",
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b": "MONTHS_1_12",
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2": "DAYS_1_5",
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa": "INTRADAY",
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb": "DAYS_1_5",
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47": "STRUCTURAL"
+          },
+          "input_event_ids": [
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2",
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd",
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd",
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47",
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb",
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82",
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b",
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab",
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4",
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa"
+          ],
+          "input_symbols": [],
+          "latency_ms": 3858,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2\",\"summary\":\"Microsoft quarterly results are due tomorrow, per SEC 8-K notice.\",\"relevance\":0.7,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd\",\"summary\":\"Microsoft provided guidance in an SEC 8-K filing.\",\"relevance\":0.8,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd\",\"summary\":\"Apple published its annual report via SEC 8-K.\",\"relevance\":0.6,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47\",\"summary\":\"Microsoft filed for bankruptcy protection, according to an SEC 8-K.\",\"relevance\":1.0,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb\",\"summary\":\"Apple filed an SEC 8-K under Item 5.02.\",\"relevance\":0.5,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82\",\"summary\":\"Microsoft raised its quarterly guidance in an SEC 8-K filing.\",\"relevance\":0.9,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b\",\"summary\":\"Apple issued next-quarter guidance via SEC 8-K.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab\",\"summary\":\"Apple received an analyst upgrade, per SEC 8-K notice.\",\"relevance\":0.7,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4\",\"summary\":\"Microsoft announced a structural reorganization in an SEC 8-K filing.\",\"relevance\":0.8,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa\",\"summary\":\"Apple plunged in intraday trading, according to SEC 8-K notice.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1052,
+            "prompt_tokens": 1484,
+            "provider_cost_usd": "0.00096388",
+            "reasoning_tokens": 290
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-5",
+          "gold_entities_by_event_id": {
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd": [
+              "equity:US:MSFT"
+            ],
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585": [
+              "equity:US:ALL"
+            ],
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b": [
+              "equity:US:MSFT"
+            ],
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f": [
+              "equity:US:AAPL"
+            ],
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5": [
+              "equity:US:MO"
+            ],
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82": [
+              "equity:US:AI"
+            ],
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e": [
+              "equity:US:KEY"
+            ],
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec": [
+              "equity:US:MSFT"
+            ],
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1": [
+              "equity:US:AAPL"
+            ],
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc": [
+              "equity:US:AAPL"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd": "MONTHS_1_12",
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585": "DAYS_1_5",
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b": "DAYS_1_5",
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f": "DAYS_1_5",
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5": "DAYS_1_5",
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82": "DAYS_1_5",
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e": "DAYS_1_5",
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec": "INTRADAY",
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1": "STRUCTURAL",
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b",
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc",
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd",
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1",
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec",
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f",
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e",
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5",
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585",
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82"
+          ],
+          "input_symbols": [],
+          "latency_ms": 5354,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b\",\"summary\":\"Microsoft announced quarterly results and a dividend, a material SEC 8-K update for the company.\",\"relevance\":0.9,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc\",\"summary\":\"Apple issued guidance on price targets, a notable SEC 8-K disclosure for the stock.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd\",\"summary\":\"Microsoft plans an annual investor day, a moderate corporate calendar event.\",\"relevance\":0.6,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1\",\"summary\":\"Apple announced a permanent leadership change, a significant governance update.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec\",\"summary\":\"Microsoft shares rose in after-hours trading, indicating market reaction.\",\"relevance\":0.5,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f\",\"summary\":\"Apple scheduled an earnings conference call, a routine but relevant investor event.\",\"relevance\":0.6,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e\",\"summary\":\"KeyCorp reported an insider transaction via SEC Form 4.\",\"relevance\":0.4,\"entities\":[\"equity:US:KEY\"]},{\"event_id\":\"13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5\",\"summary\":\"Altria Group disclosed an insider purchase in an SEC Form 4 filing.\",\"relevance\":0.5,\"entities\":[\"equity:US:MO\"]},{\"event_id\":\"0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585\",\"summary\":\"Allstate reported aggregate insider purchases in SEC Form 4 filings.\",\"relevance\":0.5,\"entities\":[\"equity:US:ALL\"]},{\"event_id\":\"4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82\",\"summary\":\"C3.ai insiders announced purchases today via SEC Form 4.\",\"relevance\":0.5,\"entities\":[\"equity:US:AI\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 987,
+            "prompt_tokens": 1518,
+            "provider_cost_usd": "0.000602802",
+            "reasoning_tokens": 207
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-6",
+          "gold_entities_by_event_id": {
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6": [],
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727": [],
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab": [],
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13": [],
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a": [],
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f": [],
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082": [],
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5": [],
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0": [],
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad": [
+              "equity:US:MO"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6": "MONTHS_1_12",
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727": "WEEKS_1_4",
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab": "MONTHS_1_12",
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13": "WEEKS_1_4",
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a": "MONTHS_1_12",
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f": "WEEKS_1_4",
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082": "MONTHS_1_12",
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5": "WEEKS_1_4",
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0": "INTRADAY",
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad",
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6",
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a",
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082",
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5",
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f",
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727",
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13",
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab",
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0"
+          ],
+          "input_symbols": [],
+          "latency_ms": 12410,
+          "raw_text": "{\"briefs\":[{\"entities\":[\"equity:US:MO\"],\"event_id\":\"dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad\",\"relevance\":0.8,\"summary\":\"SEC Form 4 signals insider purchase guidance for Altria Group (MO).\"},{\"entities\":[],\"event_id\":\"6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6\",\"relevance\":0.7,\"summary\":\"FRED signals upcoming consumer price index releases.\"},{\"entities\":[],\"event_id\":\"a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a\",\"relevance\":0.75,\"summary\":\"FRED signals policy rate path expectations over the next year.\"},{\"entities\":[],\"event_id\":\"b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082\",\"relevance\":0.65,\"summary\":\"FRED notes an annual revision to the unemployment rate.\"},{\"entities\":[],\"event_id\":\"bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5\",\"relevance\":0.7,\"summary\":\"FRED reports a Treasury yield update.\"},{\"entities\":[],\"event_id\":\"b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f\",\"relevance\":0.7,\"summary\":\"FRED reports a two-year yield update.\"},{\"entities\":[],\"event_id\":\"798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727\",\"relevance\":0.7,\"summary\":\"FRED reports a high-yield spread update.\"},{\"entities\":[],\"event_id\":\"8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13\",\"relevance\":0.65,\"summary\":\"FRED reports a revision to an output series.\"},{\"entities\":[],\"event_id\":\"87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab\",\"relevance\":0.7,\"summary\":\"FRED reports an updated consumer price index.\"},{\"entities\":[],\"event_id\":\"db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0\",\"relevance\":0.8,\"summary\":\"GPR flags a geopolitical risk shock.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 256,
+            "completion_tokens": 1073,
+            "prompt_tokens": 1209,
+            "provider_cost_usd": "0.000311775",
+            "reasoning_tokens": 406
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-7",
+          "gold_entities_by_event_id": {
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7": [],
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87": [],
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba": [],
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51": [],
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752": [],
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431": [],
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40": [],
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604": [],
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100": [],
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e": []
+          },
+          "gold_horizons_by_event_id": {
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7": "WEEKS_1_4",
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87": "DAYS_1_5",
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba": "DAYS_1_5",
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51": "INTRADAY",
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752": "INTRADAY",
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431": "INTRADAY",
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40": "DAYS_1_5",
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604": "DAYS_1_5",
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100": "INTRADAY",
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87",
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604",
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431",
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba",
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40",
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51",
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752",
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e",
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7",
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100"
+          ],
+          "input_symbols": [],
+          "latency_ms": 6942,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87\",\"summary\":\"Geopolitical risk escalation reported.\",\"relevance\":0.8,\"entities\":[]},{\"event_id\":\"ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604\",\"summary\":\"GPR daily index update released.\",\"relevance\":0.7,\"entities\":[]},{\"event_id\":\"90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431\",\"summary\":\"Geopolitical risk index spike reported.\",\"relevance\":0.8,\"entities\":[]},{\"event_id\":\"38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba\",\"summary\":\"GPR threat index update released.\",\"relevance\":0.7,\"entities\":[]},{\"event_id\":\"ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40\",\"summary\":\"Geopolitical risk outlook worsens.\",\"relevance\":0.8,\"entities\":[]},{\"event_id\":\"7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51\",\"summary\":\"Geopolitical risk shock update reported.\",\"relevance\":0.8,\"entities\":[]},{\"event_id\":\"89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752\",\"summary\":\"Global conflict intensifies.\",\"relevance\":0.75,\"entities\":[]},{\"event_id\":\"ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e\",\"summary\":\"New sanctions announced.\",\"relevance\":0.75,\"entities\":[]},{\"event_id\":\"11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7\",\"summary\":\"Energy supply disruption reported.\",\"relevance\":0.75,\"entities\":[]},{\"event_id\":\"fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100\",\"summary\":\"Military exercises expand.\",\"relevance\":0.7,\"entities\":[]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 256,
+            "completion_tokens": 890,
+            "prompt_tokens": 1205,
+            "provider_cost_usd": "0.000283645",
+            "reasoning_tokens": 270
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-8",
+          "gold_entities_by_event_id": {
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350": [
+              "equity:US:AAPL"
+            ],
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6": [
+              "equity:US:PSQH"
+            ],
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab": [
+              "equity:US:AAPL"
+            ],
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1": [],
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140": [
+              "equity:US:AAPL"
+            ],
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3": [],
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31": [],
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd": [
+              "equity:US:AAPL"
+            ],
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212": [
+              "equity:US:AAPL"
+            ],
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a": []
+          },
+          "gold_horizons_by_event_id": {
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350": "WEEKS_1_4",
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6": "WEEKS_1_4",
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab": "WEEKS_1_4",
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1": "INTRADAY",
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140": "WEEKS_1_4",
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3": "INTRADAY",
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31": "WEEKS_1_4",
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd": "WEEKS_1_4",
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212": "WEEKS_1_4",
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31",
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350",
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6",
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd",
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140",
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a",
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212",
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3",
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab",
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1"
+          ],
+          "input_symbols": [],
+          "latency_ms": 4444,
+          "raw_text": "{\"briefs\":[{\"entities\":[],\"event_id\":\"5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31\",\"relevance\":0.5,\"summary\":\"Shipping route blockade reported.\"},{\"entities\":[\"equity:US:AAPL\"],\"event_id\":\"0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350\",\"relevance\":0.9,\"summary\":\"Apple Inc. announced quarterly results and a buyback.\"},{\"entities\":[\"equity:US:PSQH\"],\"event_id\":\"0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6\",\"relevance\":0.7,\"summary\":\"PublicSquare announced a buyback.\"},{\"entities\":[\"equity:US:AAPL\"],\"event_id\":\"7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd\",\"relevance\":0.8,\"summary\":\"Apple Inc. shares dropped in pre-market trading.\"},{\"entities\":[\"equity:US:AAPL\"],\"event_id\":\"51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140\",\"relevance\":0.9,\"summary\":\"Apple Inc. warned of structural decline.\"},{\"entities\":[],\"event_id\":\"f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a\",\"relevance\":0.4,\"summary\":\"Global trade outlook for coming weeks was discussed.\"},{\"entities\":[\"equity:US:AAPL\"],\"event_id\":\"8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212\",\"relevance\":0.6,\"summary\":\"Apple Inc. set its annual capital budget.\"},{\"entities\":[],\"event_id\":\"55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3\",\"relevance\":0.3,\"summary\":\"Global conflict update reported today.\"},{\"entities\":[\"equity:US:AAPL\"],\"event_id\":\"105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab\",\"relevance\":0.8,\"summary\":\"Apple Inc. announced a leadership overhaul.\"},{\"entities\":[],\"event_id\":\"51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1\",\"relevance\":0.5,\"summary\":\"Election probability update was reported.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1076,
+            "prompt_tokens": 1515,
+            "provider_cost_usd": "0.00057238792",
+            "reasoning_tokens": 409
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-9",
+          "gold_entities_by_event_id": {
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc": [],
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44": [],
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f": [],
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92": [],
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62": [],
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218": [],
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0": [],
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d": [],
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc": [],
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468": []
+          },
+          "gold_horizons_by_event_id": {
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc": "INTRADAY",
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44": "INTRADAY",
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f": "INTRADAY",
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92": "INTRADAY",
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62": "INTRADAY",
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218": "INTRADAY",
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0": "INTRADAY",
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d": "INTRADAY",
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc": "INTRADAY",
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468": "INTRADAY"
+          },
+          "input_event_ids": [
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc",
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d",
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62",
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92",
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0",
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44",
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218",
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f",
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468"
+          ],
+          "input_symbols": [],
+          "latency_ms": 5341,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc\",\"summary\":\"Polymarket contract price update with no body or named entities.\",\"relevance\":0.1,\"entities\":[]},{\"event_id\":\"a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d\",\"summary\":\"Polymarket contract bid update with no body or named entities.\",\"relevance\":0.1,\"entities\":[]},{\"event_id\":\"5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62\",\"summary\":\"Polymarket contract ask update with no body or named entities.\",\"relevance\":0.1,\"entities\":[]},{\"event_id\":\"4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92\",\"summary\":\"Polymarket contract midpoint update with no body or named entities.\",\"relevance\":0.1,\"entities\":[]},{\"event_id\":\"82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0\",\"summary\":\"Polymarket contract candlestick update with no body or named entities.\",\"relevance\":0.1,\"entities\":[]},{\"event_id\":\"11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44\",\"summary\":\"Polymarket election odds shift reported without body or named entities.\",\"relevance\":0.35,\"entities\":[]},{\"event_id\":\"116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc\",\"summary\":\"Kalshi rate contract price update with no body or named entities.\",\"relevance\":0.15,\"entities\":[]},{\"event_id\":\"7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218\",\"summary\":\"Kalshi rate contract midpoint update with no body or named entities.\",\"relevance\":0.15,\"entities\":[]},{\"event_id\":\"146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f\",\"summary\":\"Kalshi rate contract bid update with no body or named entities.\",\"relevance\":0.15,\"entities\":[]},{\"event_id\":\"e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468\",\"summary\":\"Kalshi rate contract ask update with no body or named entities.\",\"relevance\":0.15,\"entities\":[]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 892,
+            "prompt_tokens": 1401,
+            "provider_cost_usd": "0.000546499",
+            "reasoning_tokens": 200
+          }
+        },
+        {
+          "call_id": "digestor-deepseek-deepseek-v4.1-flash-1017-10",
+          "gold_entities_by_event_id": {
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7": [],
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68": [],
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277": [],
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774": [],
+            "psq-etf-track": [
+              "etf:US:PSQ"
+            ],
+            "psq-full-string": [
+              "etf:US:PSQ"
+            ],
+            "psqh-acquisition": [
+              "equity:US:PSQH"
+            ],
+            "psqh-full-name": [
+              "equity:US:PSQH"
+            ],
+            "psqh-network": [
+              "equity:US:PSQH"
+            ],
+            "psqh-q3": [
+              "equity:US:PSQH"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7": "INTRADAY",
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68": "INTRADAY",
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277": "INTRADAY",
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774": "INTRADAY",
+            "psq-etf-track": "INTRADAY",
+            "psq-full-string": "INTRADAY",
+            "psqh-acquisition": "DAYS_1_5",
+            "psqh-full-name": "INTRADAY",
+            "psqh-network": "WEEKS_1_4",
+            "psqh-q3": "INTRADAY"
+          },
+          "input_event_ids": [
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68",
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277",
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774",
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7",
+            "psqh-q3",
+            "psqh-network",
+            "psqh-acquisition",
+            "psq-etf-track",
+            "psq-full-string",
+            "psqh-full-name"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2645,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68\",\"summary\":\"Kalshi rate contract token update; no body or named entities provided.\",\"relevance\":0.5,\"entities\":[]},{\"event_id\":\"af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277\",\"summary\":\"Kalshi rate contract market update; no body or named entities provided.\",\"relevance\":0.5,\"entities\":[]},{\"event_id\":\"eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774\",\"summary\":\"Kalshi rate contract prices history update; no body or named entities provided.\",\"relevance\":0.5,\"entities\":[]},{\"event_id\":\"392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7\",\"summary\":\"Kalshi signals rising rate cut odds; no body or named entities provided.\",\"relevance\":0.7,\"entities\":[]},{\"event_id\":\"psqh-q3\",\"summary\":\"PSQ Holdings reports Q3 revenue growth.\",\"relevance\":0.8,\"entities\":[\"equity:US:PSQH\"]},{\"event_id\":\"psqh-network\",\"summary\":\"PublicSquare expands its merchant network with outlook over coming weeks.\",\"relevance\":0.7,\"entities\":[\"equity:US:PSQH\"]},{\"event_id\":\"psqh-acquisition\",\"summary\":\"PSQ Holdings announces an acquisition.\",\"relevance\":0.8,\"entities\":[\"equity:US:PSQH\"]},{\"event_id\":\"psq-etf-track\",\"summary\":\"ProShares Short QQQ (PSQ) inverse Nasdaq-100 ETF tracks its daily move.\",\"relevance\":0.5,\"entities\":[\"etf:US:PSQ\"]},{\"event_id\":\"psq-full-string\",\"summary\":\"Title only references PSQ; no additional detail provided.\",\"relevance\":0.2,\"entities\":[\"etf:US:PSQ\"]},{\"event_id\":\"psqh-full-name\",\"summary\":\"Title only references PSQ Holdings; no additional detail provided.\",\"relevance\":0.4,\"entities\":[\"equity:US:PSQH\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1004,
+            "prompt_tokens": 1089,
+            "provider_cost_usd": "0.00095805",
+            "reasoning_tokens": 453
+          }
+        }
+      ],
+      "model_id": "deepseek/deepseek-v4.1-flash-1017",
+      "role": "digestor"
+    },
+    {
+      "calls": [
+        {
+          "call_id": "sentiment-deepseek-deepseek-v4.1-flash-1017-11",
+          "gold_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO"
+          ],
+          "latency_ms": 2566,
+          "raw_text": "{\"scores\":[{\"symbol\":\"PSQ\",\"score\":7.5,\"label\":\"bullish\",\"rationale\":\"PSQ is reported to jump 3% as the Nasdaq tumbles, a positive move for the inverse Nasdaq-100 ETF.\"},{\"symbol\":\"AAPL\",\"score\":6.2,\"label\":\"bullish\",\"rationale\":\"Apple’s announced expanded buyback is a supportive signal, though the quarterly results details are not specified.\"},{\"symbol\":\"MSFT\",\"score\":5,\"label\":\"neutral\",\"rationale\":\"Microsoft’s announcements are routine quarterly results, Regulation FD disclosure, and a material agreement without clear directional detail.\"},{\"symbol\":\"KEY\",\"score\":6.5,\"label\":\"bullish\",\"rationale\":\"Disclosed insider buying at KeyCorp is generally a positive sentiment signal.\"},{\"symbol\":\"MO\",\"score\":6.5,\"label\":\"bullish\",\"rationale\":\"An disclosed insider purchase at Altria Group is generally viewed as a positive sentiment signal.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 540,
+            "prompt_tokens": 474,
+            "provider_cost_usd": "0.0005097",
+            "reasoning_tokens": 337
+          }
+        },
+        {
+          "call_id": "sentiment-deepseek-deepseek-v4.1-flash-1017-12",
+          "gold_symbols": [
+            "ALL",
+            "AI",
+            "PSQH",
+            "PSQ",
+            "AAPL"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "ALL",
+            "AI",
+            "PSQH",
+            "PSQ",
+            "AAPL"
+          ],
+          "latency_ms": 4015,
+          "raw_text": "{\"scores\":[{\"symbol\":\"ALL\",\"score\":6.5,\"label\":\"bullish\",\"rationale\":\"Reported aggregate insider purchases at Allstate are a modest positive governance and confidence signal.\"},{\"symbol\":\"AI\",\"score\":6.3,\"label\":\"bullish\",\"rationale\":\"Announced insider purchases at C3.ai suggest increased insider confidence, a mildly bullish signal.\"},{\"symbol\":\"PSQH\",\"score\":7.5,\"label\":\"bullish\",\"rationale\":\"PublicSquare’s buyback, Q3 revenue growth, and merchant-network expansion outlook are collectively positive.\"},{\"symbol\":\"PSQ\",\"score\":6.5,\"label\":\"bullish\",\"rationale\":\"PSQ jumping as the Nasdaq tumbles reflects short-term demand for its inverse Nasdaq-100 exposure.\"},{\"symbol\":\"AAPL\",\"score\":7.8,\"label\":\"bullish\",\"rationale\":\"Apple’s quarterly results and expanded buyback are a strong positive combination for sentiment.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 541,
+            "prompt_tokens": 467,
+            "provider_cost_usd": "0.00031572",
+            "reasoning_tokens": 341
+          }
+        }
+      ],
+      "model_id": "deepseek/deepseek-v4.1-flash-1017",
+      "role": "sentiment"
+    },
+    {
+      "calls": [
+        {
+          "call_id": "digestor-meta-muse-ember-13",
+          "gold_entities_by_event_id": {
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6": [
+              "equity:US:KEY"
+            ],
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100": [],
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f": [
+              "equity:US:MSFT"
+            ],
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3": [
+              "equity:US:AAPL"
+            ],
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798": [
+              "equity:US:AAPL"
+            ],
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de": [
+              "equity:US:AAPL"
+            ],
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82": [
+              "etf:US:PSQ"
+            ],
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57": [
+              "etf:US:PSQ"
+            ],
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531": [
+              "equity:US:AAPL"
+            ],
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa": []
+          },
+          "gold_horizons_by_event_id": {
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6": "DAYS_1_5",
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100": "INTRADAY",
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f": "DAYS_1_5",
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3": "STRUCTURAL",
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798": "DAYS_1_5",
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de": "DAYS_1_5",
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82": "INTRADAY",
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57": "INTRADAY",
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531": "WEEKS_1_4",
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa": "MONTHS_1_12"
+          },
+          "input_event_ids": [
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82",
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de",
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798",
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f",
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6",
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100",
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531",
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2366,
+          "raw_text": "{\"briefs\": [{\"entities\": [\"etf:US:PSQ\"], \"event_id\": \"956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57\", \"relevance\": 0.8, \"summary\": \"PSQ jumps 3% as Nasdaq tumbles\"}, {\"entities\": [\"etf:US:PSQ\"], \"event_id\": \"89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82\", \"relevance\": 0.8, \"summary\": \"PSQ Climbs As Nasdaq Falls\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de\", \"relevance\": 0.95, \"summary\": \"Apple Inc. announces quarterly results and expanded buyback\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798\", \"relevance\": 0.9, \"summary\": \"Apple Inc. announces quarterly results\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f\", \"relevance\": 0.9, \"summary\": \"Microsoft Corporation announces quarterly results\"}, {\"entities\": [\"equity:US:KEY\"], \"event_id\": \"01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6\", \"relevance\": 0.7, \"summary\": \"KeyCorp insider buying announced today\"}, {\"entities\": [], \"event_id\": \"b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa\", \"relevance\": 0.6, \"summary\": \"FRED series CPIAUCSL revised\"}, {\"entities\": [], \"event_id\": \"07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100\", \"relevance\": 0.6, \"summary\": \"Global trade conflict escalates today\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531\", \"relevance\": 0.9, \"summary\": \"Apple Inc. announces quarterly results. Additional context: management reiterated prior guidance and confirmed the record date.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3\", \"relevance\": 0.85, \"summary\": \"Apple Inc. files for bankruptcy protection\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1125,
+            "prompt_tokens": 1429,
+            "provider_cost_usd": "0.0007054",
+            "reasoning_tokens": 351
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-14",
+          "gold_entities_by_event_id": {
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0": [
+              "equity:US:AAPL"
+            ],
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c": [
+              "equity:US:MSFT"
+            ],
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec": [
+              "equity:US:AAPL"
+            ],
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027": [
+              "equity:US:MSFT"
+            ],
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103": [
+              "equity:US:AAPL"
+            ],
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf": [
+              "equity:US:AAPL"
+            ],
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065": [
+              "equity:US:AAPL"
+            ],
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998": [
+              "equity:US:AAPL"
+            ],
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f": [
+              "equity:US:MSFT"
+            ],
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf": [
+              "equity:US:MSFT"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0": "UNCLASSIFIED",
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c": "INTRADAY",
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec": "DAYS_1_5",
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027": "WEEKS_1_4",
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103": "STRUCTURAL",
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf": "MONTHS_1_12",
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065": "STRUCTURAL",
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998": "MONTHS_1_12",
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f": "WEEKS_1_4",
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf": "INTRADAY"
+          },
+          "input_event_ids": [
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0",
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065",
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c",
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec",
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f",
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998",
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027",
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf",
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103",
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2618,
+          "raw_text": "{\"briefs\": [{\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0\", \"relevance\": 0.8, \"summary\": \"Apple Inc. reworks supplier network as China footprint shrinks; company describes a relocation of production capacity.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065\", \"relevance\": 0.7, \"summary\": \"Apple Inc. discloses material definitive agreement.\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c\", \"relevance\": 0.5, \"summary\": \"Microsoft Corporation furnishes regulation FD disclosure.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec\", \"relevance\": 0.9, \"summary\": \"Apple Inc. reports operating results.\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f\", \"relevance\": 0.7, \"summary\": \"Microsoft Corporation enters material agreement.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998\", \"relevance\": 0.6, \"summary\": \"Apple Inc. certifies annual accounts.\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027\", \"relevance\": 0.8, \"summary\": \"Microsoft Corporation issues guidance for the next weeks.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf\", \"relevance\": 0.6, \"summary\": \"Apple Inc. outlines annual capital plan.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103\", \"relevance\": 1.0, \"summary\": \"Apple Inc. warns of bankruptcy risk.\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf\", \"relevance\": 0.4, \"summary\": \"Microsoft Corporation shares jump today.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 993,
+            "prompt_tokens": 1422,
+            "provider_cost_usd": "0.0006387",
+            "reasoning_tokens": 224
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-15",
+          "gold_entities_by_event_id": {
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb": [
+              "equity:US:AAPL"
+            ],
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499": [
+              "equity:US:AAPL"
+            ],
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef": [
+              "equity:US:MSFT"
+            ],
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07": [
+              "equity:US:MSFT"
+            ],
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46": [
+              "equity:US:AAPL"
+            ],
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2": [
+              "equity:US:AAPL"
+            ],
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c": [
+              "equity:US:AAPL"
+            ],
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0": [
+              "equity:US:MSFT"
+            ],
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148": [
+              "equity:US:AAPL"
+            ],
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71": [
+              "equity:US:AAPL"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb": "MONTHS_1_12",
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499": "STRUCTURAL",
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef": "WEEKS_1_4",
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07": "MONTHS_1_12",
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46": "WEEKS_1_4",
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2": "INTRADAY",
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c": "STRUCTURAL",
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0": "DAYS_1_5",
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148": "DAYS_1_5",
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71": "DAYS_1_5"
+          },
+          "input_event_ids": [
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71",
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef",
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb",
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c",
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2",
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0",
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46",
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07",
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499",
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2654,
+          "raw_text": "{\"briefs\": [{\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71\", \"relevance\": 0.9, \"summary\": \"Apple Inc. announces earnings results\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef\", \"relevance\": 0.85, \"summary\": \"Microsoft Corporation upgrades outlook\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb\", \"relevance\": 0.2, \"summary\": \"Apple Inc. sets annual meeting date\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c\", \"relevance\": 0.95, \"summary\": \"Apple Inc. files 8-K on leadership overhaul\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2\", \"relevance\": 0.9, \"summary\": \"Apple Inc. reports breaking supply disruption\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0\", \"relevance\": 0.2, \"summary\": \"Microsoft Corporation announces conference call\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46\", \"relevance\": 0.8, \"summary\": \"Apple Inc. raises price target outlook\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07\", \"relevance\": 0.8, \"summary\": \"Microsoft Corporation forecasts annual revenue growth\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499\", \"relevance\": 0.75, \"summary\": \"Apple Inc. plans long-term buyback\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148\", \"relevance\": 0.95, \"summary\": \"Apple Inc. immediate leadership change announced\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1343,
+            "prompt_tokens": 1419,
+            "provider_cost_usd": "0.0008134",
+            "reasoning_tokens": 585
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-16",
+          "gold_entities_by_event_id": {
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4": [
+              "equity:US:MSFT"
+            ],
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd": [
+              "equity:US:AAPL"
+            ],
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab": [
+              "equity:US:AAPL"
+            ],
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd": [
+              "equity:US:MSFT"
+            ],
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82": [
+              "equity:US:MSFT"
+            ],
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b": [
+              "equity:US:AAPL"
+            ],
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2": [
+              "equity:US:MSFT"
+            ],
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa": [
+              "equity:US:AAPL"
+            ],
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb": [
+              "equity:US:AAPL"
+            ],
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47": [
+              "equity:US:MSFT"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4": "STRUCTURAL",
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd": "MONTHS_1_12",
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab": "WEEKS_1_4",
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd": "WEEKS_1_4",
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82": "WEEKS_1_4",
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b": "MONTHS_1_12",
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2": "DAYS_1_5",
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa": "INTRADAY",
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb": "DAYS_1_5",
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47": "STRUCTURAL"
+          },
+          "input_event_ids": [
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2",
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd",
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd",
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47",
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb",
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82",
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b",
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab",
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4",
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa"
+          ],
+          "input_symbols": [],
+          "latency_ms": 3675,
+          "raw_text": "{\"briefs\": [{\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2\", \"relevance\": 0.5, \"summary\": \"Microsoft Corporation quarterly results due tomorrow.\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd\", \"relevance\": 0.8, \"summary\": \"Microsoft Corporation provides guidance.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd\", \"relevance\": 0.7, \"summary\": \"Apple Inc. publishes annual report.\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47\", \"relevance\": 1.0, \"summary\": \"Microsoft Corporation files for bankruptcy protection.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb\", \"relevance\": 0.4, \"summary\": \"Apple Inc. files 8-K item 5.02.\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82\", \"relevance\": 0.9, \"summary\": \"Microsoft Corporation raises quarterly guidance.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b\", \"relevance\": 0.8, \"summary\": \"Apple Inc. next quarter guidance.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab\", \"relevance\": 0.6, \"summary\": \"Apple Inc. receives analyst upgrade.\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4\", \"relevance\": 0.7, \"summary\": \"Microsoft Corporation announces structural reorganization.\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa\", \"relevance\": 0.8, \"summary\": \"Apple Inc. plunges in intraday trading.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 244,
+            "completion_tokens": 1424,
+            "prompt_tokens": 1299,
+            "provider_cost_usd": "0.000818476",
+            "reasoning_tokens": 664
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-17",
+          "gold_entities_by_event_id": {
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd": [
+              "equity:US:MSFT"
+            ],
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585": [
+              "equity:US:ALL"
+            ],
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b": [
+              "equity:US:MSFT"
+            ],
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f": [
+              "equity:US:AAPL"
+            ],
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5": [
+              "equity:US:MO"
+            ],
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82": [
+              "equity:US:AI"
+            ],
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e": [
+              "equity:US:KEY"
+            ],
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec": [
+              "equity:US:MSFT"
+            ],
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1": [
+              "equity:US:AAPL"
+            ],
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc": [
+              "equity:US:AAPL"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd": "MONTHS_1_12",
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585": "DAYS_1_5",
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b": "DAYS_1_5",
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f": "DAYS_1_5",
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5": "DAYS_1_5",
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82": "DAYS_1_5",
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e": "DAYS_1_5",
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec": "INTRADAY",
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1": "STRUCTURAL",
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b",
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc",
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd",
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1",
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec",
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f",
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e",
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5",
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585",
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2234,
+          "raw_text": "{\"briefs\": [{\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b\", \"relevance\": 0.95, \"summary\": \"Microsoft Corporation announces quarterly results and dividend\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc\", \"relevance\": 0.85, \"summary\": \"Apple Inc. issues guidance on price targets\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd\", \"relevance\": 0.5, \"summary\": \"Microsoft Corporation annual investor day planned\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1\", \"relevance\": 0.9, \"summary\": \"Apple Inc. announces permanent leadership change\"}, {\"entities\": [\"equity:US:MSFT\"], \"event_id\": \"a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec\", \"relevance\": 0.7, \"summary\": \"Microsoft Corporation rises in after-hours trading\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f\", \"relevance\": 0.4, \"summary\": \"Apple Inc. schedules earnings conference call\"}, {\"entities\": [\"equity:US:KEY\"], \"event_id\": \"537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e\", \"relevance\": 0.6, \"summary\": \"KeyCorp insider reports transaction\"}, {\"entities\": [\"equity:US:MO\"], \"event_id\": \"13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5\", \"relevance\": 0.6, \"summary\": \"Altria Group insider purchase disclosed\"}, {\"entities\": [\"equity:US:ALL\"], \"event_id\": \"0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585\", \"relevance\": 0.6, \"summary\": \"Allstate insiders aggregate purchases reported\"}, {\"entities\": [\"equity:US:AI\"], \"event_id\": \"4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82\", \"relevance\": 0.6, \"summary\": \"C3.ai insiders announce purchases today\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1007,
+            "prompt_tokens": 1419,
+            "provider_cost_usd": "0.0006454",
+            "reasoning_tokens": 245
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-18",
+          "gold_entities_by_event_id": {
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6": [],
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727": [],
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab": [],
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13": [],
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a": [],
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f": [],
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082": [],
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5": [],
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0": [],
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad": [
+              "equity:US:MO"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6": "MONTHS_1_12",
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727": "WEEKS_1_4",
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab": "MONTHS_1_12",
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13": "WEEKS_1_4",
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a": "MONTHS_1_12",
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f": "WEEKS_1_4",
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082": "MONTHS_1_12",
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5": "WEEKS_1_4",
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0": "INTRADAY",
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad",
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6",
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a",
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082",
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5",
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f",
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727",
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13",
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab",
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2854,
+          "raw_text": "{\"briefs\": [{\"entities\": [\"equity:US:MO\"], \"event_id\": \"dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad\", \"relevance\": 0.6, \"summary\": \"SEC Form 4 event titled Altria Group insider purchase guidance.\"}, {\"entities\": [], \"event_id\": \"6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6\", \"relevance\": 0.7, \"summary\": \"FRED event on consumer price index release in months ahead.\"}, {\"entities\": [], \"event_id\": \"a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a\", \"relevance\": 0.7, \"summary\": \"FRED event on policy rate path over the next year.\"}, {\"entities\": [], \"event_id\": \"b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082\", \"relevance\": 0.6, \"summary\": \"FRED event on unemployment rate annual revision.\"}, {\"entities\": [], \"event_id\": \"bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5\", \"relevance\": 0.6, \"summary\": \"FRED event providing a Treasury yield update.\"}, {\"entities\": [], \"event_id\": \"b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f\", \"relevance\": 0.6, \"summary\": \"FRED event providing a two-year yield update.\"}, {\"entities\": [], \"event_id\": \"798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727\", \"relevance\": 0.6, \"summary\": \"FRED event providing a high yield spread update.\"}, {\"entities\": [], \"event_id\": \"8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13\", \"relevance\": 0.5, \"summary\": \"FRED event on output series revision.\"}, {\"entities\": [], \"event_id\": \"87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab\", \"relevance\": 0.7, \"summary\": \"FRED event indicating consumer price index updated.\"}, {\"entities\": [], \"event_id\": \"db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0\", \"relevance\": 0.8, \"summary\": \"GPR event on geopolitical risk shock.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 244,
+            "completion_tokens": 926,
+            "prompt_tokens": 1196,
+            "provider_cost_usd": "0.000559176",
+            "reasoning_tokens": 202
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-19",
+          "gold_entities_by_event_id": {
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7": [],
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87": [],
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba": [],
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51": [],
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752": [],
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431": [],
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40": [],
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604": [],
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100": [],
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e": []
+          },
+          "gold_horizons_by_event_id": {
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7": "WEEKS_1_4",
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87": "DAYS_1_5",
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba": "DAYS_1_5",
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51": "INTRADAY",
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752": "INTRADAY",
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431": "INTRADAY",
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40": "DAYS_1_5",
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604": "DAYS_1_5",
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100": "INTRADAY",
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87",
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604",
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431",
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba",
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40",
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51",
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752",
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e",
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7",
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2900,
+          "raw_text": "{\"briefs\": [{\"entities\": [], \"event_id\": \"1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87\", \"relevance\": 0.9, \"summary\": \"Geopolitical risk escalation reported by gpr on 2026-11-14T15:20:00+00:00.\"}, {\"entities\": [], \"event_id\": \"ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604\", \"relevance\": 0.7, \"summary\": \"GPR daily index update reported by gpr on 2026-11-14T15:25:00+00:00.\"}, {\"entities\": [], \"event_id\": \"90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431\", \"relevance\": 0.95, \"summary\": \"Geopolitical risk index spike reported by gpr on 2026-11-14T15:30:00+00:00.\"}, {\"entities\": [], \"event_id\": \"38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba\", \"relevance\": 0.8, \"summary\": \"GPR threat index update reported by gpr on 2026-11-14T15:35:00+00:00.\"}, {\"entities\": [], \"event_id\": \"ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40\", \"relevance\": 0.85, \"summary\": \"Geopolitical risk outlook worsens reported by gpr on 2026-11-14T15:40:00+00:00.\"}, {\"entities\": [], \"event_id\": \"7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51\", \"relevance\": 0.9, \"summary\": \"Geopolitical risk shock update reported by gpr on 2026-11-14T15:45:00+00:00.\"}, {\"entities\": [], \"event_id\": \"89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752\", \"relevance\": 0.9, \"summary\": \"Global conflict intensifies reported by gdelt on 2026-11-14T15:50:00+00:00.\"}, {\"entities\": [], \"event_id\": \"ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e\", \"relevance\": 0.85, \"summary\": \"New sanctions announced reported by gdelt on 2026-11-14T15:55:00+00:00.\"}, {\"entities\": [], \"event_id\": \"11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7\", \"relevance\": 0.8, \"summary\": \"Energy supply disruption reported by gdelt on 2026-11-14T16:00:00+00:00.\"}, {\"entities\": [], \"event_id\": \"fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100\", \"relevance\": 0.8, \"summary\": \"Military exercises expand reported by gdelt on 2026-11-14T16:05:00+00:00.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1466,
+            "prompt_tokens": 1309,
+            "provider_cost_usd": "0.0008639",
+            "reasoning_tokens": 569
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-20",
+          "gold_entities_by_event_id": {
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350": [
+              "equity:US:AAPL"
+            ],
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6": [
+              "equity:US:PSQH"
+            ],
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab": [
+              "equity:US:AAPL"
+            ],
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1": [],
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140": [
+              "equity:US:AAPL"
+            ],
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3": [],
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31": [],
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd": [
+              "equity:US:AAPL"
+            ],
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212": [
+              "equity:US:AAPL"
+            ],
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a": []
+          },
+          "gold_horizons_by_event_id": {
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350": "WEEKS_1_4",
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6": "WEEKS_1_4",
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab": "WEEKS_1_4",
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1": "INTRADAY",
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140": "WEEKS_1_4",
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3": "INTRADAY",
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31": "WEEKS_1_4",
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd": "WEEKS_1_4",
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212": "WEEKS_1_4",
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31",
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350",
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6",
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd",
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140",
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a",
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212",
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3",
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab",
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2562,
+          "raw_text": "{\"briefs\": [{\"entities\": [], \"event_id\": \"5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31\", \"relevance\": 0.6, \"summary\": \"Shipping route blockade\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350\", \"relevance\": 0.9, \"summary\": \"Apple Inc. announces quarterly results and buyback\"}, {\"entities\": [\"equity:US:PSQH\"], \"event_id\": \"0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6\", \"relevance\": 0.4, \"summary\": \"PublicSquare announces buyback\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd\", \"relevance\": 0.85, \"summary\": \"Apple Inc. shares drop in pre-market trading\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140\", \"relevance\": 0.9, \"summary\": \"Apple Inc. warns of structural decline\"}, {\"entities\": [], \"event_id\": \"f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a\", \"relevance\": 0.5, \"summary\": \"Global trade outlook for coming weeks\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212\", \"relevance\": 0.7, \"summary\": \"Apple Inc. sets annual capital budget\"}, {\"entities\": [], \"event_id\": \"55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3\", \"relevance\": 0.5, \"summary\": \"Global conflict update today\"}, {\"entities\": [\"equity:US:AAPL\"], \"event_id\": \"105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab\", \"relevance\": 0.8, \"summary\": \"Apple Inc. announces leadership overhaul today\"}, {\"entities\": [], \"event_id\": \"51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1\", \"relevance\": 0.3, \"summary\": \"Election probability update\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 930,
+            "prompt_tokens": 1347,
+            "provider_cost_usd": "0.0005997",
+            "reasoning_tokens": 225
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-21",
+          "gold_entities_by_event_id": {
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc": [],
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44": [],
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f": [],
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92": [],
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62": [],
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218": [],
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0": [],
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d": [],
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc": [],
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468": []
+          },
+          "gold_horizons_by_event_id": {
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc": "INTRADAY",
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44": "INTRADAY",
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f": "INTRADAY",
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92": "INTRADAY",
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62": "INTRADAY",
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218": "INTRADAY",
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0": "INTRADAY",
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d": "INTRADAY",
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc": "INTRADAY",
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468": "INTRADAY"
+          },
+          "input_event_ids": [
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc",
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d",
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62",
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92",
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0",
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44",
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218",
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f",
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2491,
+          "raw_text": "{\"briefs\": [{\"entities\": [], \"event_id\": \"c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc\", \"relevance\": 0.1, \"summary\": \"Polymarket contract price update at 2026-11-14T17:05:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d\", \"relevance\": 0.1, \"summary\": \"Polymarket contract bid update at 2026-11-14T17:10:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62\", \"relevance\": 0.1, \"summary\": \"Polymarket contract ask update at 2026-11-14T17:15:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92\", \"relevance\": 0.1, \"summary\": \"Polymarket contract midpoint update at 2026-11-14T17:20:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0\", \"relevance\": 0.1, \"summary\": \"Polymarket contract candlestick update at 2026-11-14T17:25:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44\", \"relevance\": 0.2, \"summary\": \"Polymarket election odds shift at 2026-11-14T17:30:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc\", \"relevance\": 0.1, \"summary\": \"Kalshi rate contract price update at 2026-11-14T17:35:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218\", \"relevance\": 0.1, \"summary\": \"Kalshi rate contract midpoint update at 2026-11-14T17:40:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f\", \"relevance\": 0.1, \"summary\": \"Kalshi rate contract bid update at 2026-11-14T17:45:00+00:00 with no body content or named entities.\"}, {\"entities\": [], \"event_id\": \"e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468\", \"relevance\": 0.1, \"summary\": \"Kalshi rate contract ask update at 2026-11-14T17:50:00+00:00 with no body content or named entities.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 1238,
+            "prompt_tokens": 1307,
+            "provider_cost_usd": "0.0007497",
+            "reasoning_tokens": 293
+          }
+        },
+        {
+          "call_id": "digestor-meta-muse-ember-22",
+          "gold_entities_by_event_id": {
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7": [],
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68": [],
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277": [],
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774": [],
+            "psq-etf-track": [
+              "etf:US:PSQ"
+            ],
+            "psq-full-string": [
+              "etf:US:PSQ"
+            ],
+            "psqh-acquisition": [
+              "equity:US:PSQH"
+            ],
+            "psqh-full-name": [
+              "equity:US:PSQH"
+            ],
+            "psqh-network": [
+              "equity:US:PSQH"
+            ],
+            "psqh-q3": [
+              "equity:US:PSQH"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7": "INTRADAY",
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68": "INTRADAY",
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277": "INTRADAY",
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774": "INTRADAY",
+            "psq-etf-track": "INTRADAY",
+            "psq-full-string": "INTRADAY",
+            "psqh-acquisition": "DAYS_1_5",
+            "psqh-full-name": "INTRADAY",
+            "psqh-network": "WEEKS_1_4",
+            "psqh-q3": "INTRADAY"
+          },
+          "input_event_ids": [
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68",
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277",
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774",
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7",
+            "psqh-q3",
+            "psqh-network",
+            "psqh-acquisition",
+            "psq-etf-track",
+            "psq-full-string",
+            "psqh-full-name"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2428,
+          "raw_text": "{\"briefs\": [{\"entities\": [], \"event_id\": \"8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68\", \"relevance\": 0.3, \"summary\": \"Rate contract token update from Kalshi.\"}, {\"entities\": [], \"event_id\": \"af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277\", \"relevance\": 0.3, \"summary\": \"Rate contract market update from Kalshi.\"}, {\"entities\": [], \"event_id\": \"eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774\", \"relevance\": 0.3, \"summary\": \"Rate contract prices history update from Kalshi.\"}, {\"entities\": [], \"event_id\": \"392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7\", \"relevance\": 0.6, \"summary\": \"Rate cut odds rise.\"}, {\"entities\": [\"equity:US:PSQH\"], \"event_id\": \"psqh-q3\", \"relevance\": 0.9, \"summary\": \"PSQ Holdings reports Q3 revenue growth today.\"}, {\"entities\": [\"equity:US:PSQH\"], \"event_id\": \"psqh-network\", \"relevance\": 0.7, \"summary\": \"PublicSquare expands merchant network in outlook weeks ahead.\"}, {\"entities\": [\"equity:US:PSQH\"], \"event_id\": \"psqh-acquisition\", \"relevance\": 0.9, \"summary\": \"PSQ Holdings announces acquisition today.\"}, {\"entities\": [\"etf:US:PSQ\"], \"event_id\": \"psq-etf-track\", \"relevance\": 0.7, \"summary\": \"ProShares Short QQQ (PSQ) inverse Nasdaq-100 ETF tracks daily move today.\"}, {\"entities\": [\"etf:US:PSQ\"], \"event_id\": \"psq-full-string\", \"relevance\": 0.2, \"summary\": \"PSQ\"}, {\"entities\": [\"equity:US:PSQH\"], \"event_id\": \"psqh-full-name\", \"relevance\": 0.2, \"summary\": \"PSQ Holdings\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 898,
+            "prompt_tokens": 1186,
+            "provider_cost_usd": "0.0005676",
+            "reasoning_tokens": 336
+          }
+        }
+      ],
+      "model_id": "meta/muse-ember",
+      "role": "digestor"
+    },
+    {
+      "calls": [
+        {
+          "call_id": "sentiment-meta-muse-ember-23",
+          "gold_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO"
+          ],
+          "latency_ms": 2624,
+          "raw_text": "{\"scores\": [{\"label\": \"bullish\", \"rationale\": \"PSQ jumps 3% as the Nasdaq tumbles because the inverse Nasdaq-100 ETF benefits from the market decline.\", \"score\": 8, \"symbol\": \"PSQ\"}, {\"label\": \"bullish\", \"rationale\": \"Apple announced quarterly results alongside an expanded buyback, signaling management confidence.\", \"score\": 8, \"symbol\": \"AAPL\"}, {\"label\": \"neutral\", \"rationale\": \"Microsoft announced quarterly results and routine disclosures with no clear directional signal in the context.\", \"score\": 5, \"symbol\": \"MSFT\"}, {\"label\": \"bullish\", \"rationale\": \"KeyCorp insider buying announced today suggests management confidence in the company.\", \"score\": 7, \"symbol\": \"KEY\"}, {\"label\": \"bullish\", \"rationale\": \"Altria Group insider purchase disclosed suggests management confidence in the company.\", \"score\": 7, \"symbol\": \"MO\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 244,
+            "completion_tokens": 528,
+            "prompt_tokens": 462,
+            "provider_cost_usd": "0.000286776",
+            "reasoning_tokens": 313
+          }
+        },
+        {
+          "call_id": "sentiment-meta-muse-ember-24",
+          "gold_symbols": [
+            "ALL",
+            "AI",
+            "PSQH",
+            "PSQ",
+            "AAPL"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "ALL",
+            "AI",
+            "PSQH",
+            "PSQ",
+            "AAPL"
+          ],
+          "latency_ms": 2995,
+          "raw_text": "{\"scores\": [{\"label\": \"bullish\", \"rationale\": \"Insider aggregate purchases signal management confidence in Allstate's outlook.\", \"score\": 7.5, \"symbol\": \"ALL\"}, {\"label\": \"bullish\", \"rationale\": \"Insider purchases announced today signal confidence in C3.ai.\", \"score\": 7, \"symbol\": \"AI\"}, {\"label\": \"bullish\", \"rationale\": \"A buyback announcement combined with Q3 revenue growth and merchant network expansion supports a positive outlook for PublicSquare.\", \"score\": 8.5, \"symbol\": \"PSQH\"}, {\"label\": \"bullish\", \"rationale\": \"PSQ jumped 3% as Nasdaq tumbled, consistent with its inverse Nasdaq-100 tracking giving the symbol near-term positive momentum.\", \"score\": 6.5, \"symbol\": \"PSQ\"}, {\"label\": \"bullish\", \"rationale\": \"Quarterly results accompanied by an expanded buyback indicate strong performance and shareholder returns for Apple.\", \"score\": 8, \"symbol\": \"AAPL\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 881,
+            "prompt_tokens": 564,
+            "provider_cost_usd": "0.0004969",
+            "reasoning_tokens": 620
+          }
+        }
+      ],
+      "model_id": "meta/muse-ember",
+      "role": "sentiment"
+    },
+    {
+      "calls": [
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-25",
+          "gold_entities_by_event_id": {
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6": [
+              "equity:US:KEY"
+            ],
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100": [],
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f": [
+              "equity:US:MSFT"
+            ],
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3": [
+              "equity:US:AAPL"
+            ],
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798": [
+              "equity:US:AAPL"
+            ],
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de": [
+              "equity:US:AAPL"
+            ],
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82": [
+              "etf:US:PSQ"
+            ],
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57": [
+              "etf:US:PSQ"
+            ],
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531": [
+              "equity:US:AAPL"
+            ],
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa": []
+          },
+          "gold_horizons_by_event_id": {
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6": "DAYS_1_5",
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100": "INTRADAY",
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f": "DAYS_1_5",
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3": "STRUCTURAL",
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798": "DAYS_1_5",
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de": "DAYS_1_5",
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82": "INTRADAY",
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57": "INTRADAY",
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531": "WEEKS_1_4",
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa": "MONTHS_1_12"
+          },
+          "input_event_ids": [
+            "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+            "89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82",
+            "51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de",
+            "3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798",
+            "1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f",
+            "01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6",
+            "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+            "07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100",
+            "a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531",
+            "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3"
+          ],
+          "input_symbols": [],
+          "latency_ms": 4218,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57\",\"summary\":\"PSQ ETF rises 3% as the Nasdaq index declines.\",\"relevance\":0.7,\"entities\":[\"etf:US:PSQ\"]},{\"event_id\":\"89e5e040a29916d26b7f15b053228f7f21ceaf1ae989d7f5e8bb5423fdb35b82\",\"summary\":\"PSQ ETF gains while the Nasdaq falls, corroborating earlier report.\",\"relevance\":0.6,\"entities\":[\"etf:US:PSQ\"]},{\"event_id\":\"51ea008d60170df3efa23b33aae36ce65b6b5573a6f39bb28bd1763c543458de\",\"summary\":\"Apple announces quarterly results along with an expanded share buyback.\",\"relevance\":1.0,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"3636dc7811a122aed5d81817c79fe4bc23a24d819fa6b06d16a917b4fd683798\",\"summary\":\"Apple files 8-K announcing quarterly results.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"1a45609e26f529bbd40c6b3757460ab4b6c39f484421d3bc965ea9cddeb6ae2f\",\"summary\":\"Microsoft files 8-K announcing quarterly results.\",\"relevance\":0.5,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"01561f29e02e2ef8c43a92bc8024830e87beaf0469b0a302a5ff5f34b1b9fde6\",\"summary\":\"KeyCorp Form 4 reveals insider buying activity.\",\"relevance\":0.4,\"entities\":[\"equity:US:KEY\"]},{\"event_id\":\"b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa\",\"summary\":\"FRED revises the CPIAUCSL (CPI) series.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"07cce13669887959e26d2b1d5b2f73c5aa6de227ba1f5ac17f8e90ed9f1ba100\",\"summary\":\"Reports indicate an escalation of global trade conflict.\",\"relevance\":0.2,\"entities\":[]},{\"event_id\":\"a1ec55505b739f1ec02f56d9838bef4502d5ecd9e013043b2295d1eeaf784531\",\"summary\":\"Apple 8-K on quarterly results; management reiterated guidance and confirmed record date.\",\"relevance\":1.0,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3\",\"summary\":\"Apple 8-K filing indicates bankruptcy protection; older dated filing, unusual claim.\",\"relevance\":0.4,\"entities\":[\"equity:US:AAPL\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 786,
+            "prompt_tokens": 1363,
+            "provider_cost_usd": "0.00020187",
+            "reasoning_tokens": 0
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-26",
+          "gold_entities_by_event_id": {
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0": [
+              "equity:US:AAPL"
+            ],
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c": [
+              "equity:US:MSFT"
+            ],
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec": [
+              "equity:US:AAPL"
+            ],
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027": [
+              "equity:US:MSFT"
+            ],
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103": [
+              "equity:US:AAPL"
+            ],
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf": [
+              "equity:US:AAPL"
+            ],
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065": [
+              "equity:US:AAPL"
+            ],
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998": [
+              "equity:US:AAPL"
+            ],
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f": [
+              "equity:US:MSFT"
+            ],
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf": [
+              "equity:US:MSFT"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0": "UNCLASSIFIED",
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c": "INTRADAY",
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec": "DAYS_1_5",
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027": "WEEKS_1_4",
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103": "STRUCTURAL",
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf": "MONTHS_1_12",
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065": "STRUCTURAL",
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998": "MONTHS_1_12",
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f": "WEEKS_1_4",
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf": "INTRADAY"
+          },
+          "input_event_ids": [
+            "0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0",
+            "9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065",
+            "0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c",
+            "1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec",
+            "d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f",
+            "bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998",
+            "2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027",
+            "648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf",
+            "5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103",
+            "ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf"
+          ],
+          "input_symbols": [],
+          "latency_ms": 4586,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"0aaed323fbc93cda7b17e27aeb119071dd578069314ef22da9b644e666dd61b0\",\"summary\":\"Apple reworks supplier network as China production footprint shrinks.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"9c687c685e48f190cc9cf3850767d213223addcbce50b279915b734db374f065\",\"summary\":\"Apple discloses a material definitive agreement.\",\"relevance\":0.6,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"0b5724f60ac878ab9d82109cf87236917f2cab674cc0af73683299ccacb4a63c\",\"summary\":\"Microsoft furnishes Regulation FD disclosure.\",\"relevance\":0.4,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"1416546f2754e66c7d582082cca0cce3e90ab577bfc2f38c74fc9580b4fd4dec\",\"summary\":\"Apple reports operating results.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"d957a1cc46c74b892fdb076faba301ec17d67e68a8a64010bd70f9dd8cd7057f\",\"summary\":\"Microsoft enters a material agreement.\",\"relevance\":0.6,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"bf0692fd2b4a10261ffed7a4347165ab82ca83bf9ee97cace4e44dfa50641998\",\"summary\":\"Apple certifies annual accounts.\",\"relevance\":0.5,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"2791a351eedf5fddb71d8f77953500bf7effb81ff998acc871d13f8f3229f027\",\"summary\":\"Microsoft issues guidance for coming weeks.\",\"relevance\":0.7,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"648f8f8810ca658c365936c908f237a562490a555d7b081f36980d359abf66cf\",\"summary\":\"Apple outlines annual capital plan.\",\"relevance\":0.7,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"5c7f6551a635d4532e45cb72bb8f7f638620e2a8b2d818c19c6ed010202a5103\",\"summary\":\"Apple warns of bankruptcy risk.\",\"relevance\":1.0,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"ded042b70d0033ff10410eec17d7147a5033f42ba24f018e49d5926e9f6e73bf\",\"summary\":\"Microsoft shares jump today.\",\"relevance\":0.5,\"entities\":[\"equity:US:MSFT\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 735,
+            "prompt_tokens": 1371,
+            "provider_cost_usd": "0.00057315",
+            "reasoning_tokens": 0
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-27",
+          "gold_entities_by_event_id": {
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb": [
+              "equity:US:AAPL"
+            ],
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499": [
+              "equity:US:AAPL"
+            ],
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef": [
+              "equity:US:MSFT"
+            ],
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07": [
+              "equity:US:MSFT"
+            ],
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46": [
+              "equity:US:AAPL"
+            ],
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2": [
+              "equity:US:AAPL"
+            ],
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c": [
+              "equity:US:AAPL"
+            ],
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0": [
+              "equity:US:MSFT"
+            ],
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148": [
+              "equity:US:AAPL"
+            ],
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71": [
+              "equity:US:AAPL"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb": "MONTHS_1_12",
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499": "STRUCTURAL",
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef": "WEEKS_1_4",
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07": "MONTHS_1_12",
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46": "WEEKS_1_4",
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2": "INTRADAY",
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c": "STRUCTURAL",
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0": "DAYS_1_5",
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148": "DAYS_1_5",
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71": "DAYS_1_5"
+          },
+          "input_event_ids": [
+            "cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71",
+            "569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef",
+            "11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb",
+            "b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c",
+            "acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2",
+            "bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0",
+            "9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46",
+            "8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07",
+            "418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499",
+            "cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2698,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"cefc80fcd59906908ad3413d1ac4fca36676ab837cec6e5598f728f0262ebd71\",\"summary\":\"Apple Inc. announces earnings results via 8-K filing.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"569ab137d8978b0216c7b327b09c5c3d3c6fa5b1d1d91d989b13de34e320bfef\",\"summary\":\"Microsoft Corporation upgrades outlook in 8-K filing.\",\"relevance\":0.8,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"11fdbfcb88af94b71b959008cc7b322d43197922dd454138593d3e7626bd90fb\",\"summary\":\"Apple Inc. sets date for its annual shareholder meeting.\",\"relevance\":0.4,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"b8f51c835143ee259a12969d80f3baa679ced74dc8945e219a8ff47eaa20665c\",\"summary\":\"Apple Inc. files 8-K disclosing a leadership overhaul.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"acf100fdcf38df2d78b837840945fcb52346ae17e7a05f0a3d550ec02205afe2\",\"summary\":\"Apple Inc. reports a breaking supply disruption.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"bfd1314a920aff007eaf7720e6e0e5a55c227dcfbd54e1a19c53103b128914f0\",\"summary\":\"Microsoft Corporation announces an upcoming conference call.\",\"relevance\":0.4,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"9a56ae89562361f15c4d85ac28323eda53be8f1e112a79a280a012a2c02d7d46\",\"summary\":\"Apple Inc. raises its price target outlook.\",\"relevance\":0.7,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"8246b2b4852cc7c24a4e2bfc7a3f698eea25506de8a3ca11a98432fda3ffdf07\",\"summary\":\"Microsoft Corporation forecasts annual revenue growth.\",\"relevance\":0.8,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"418483114d2044a873d0b57a86b7766eb0093f9a0437772d32be53a2cd0b9499\",\"summary\":\"Apple Inc. plans a long-term share buyback program.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"cd00d8eae8c4c2f33e7924100faad3366077a1f81035110988bd7cd96624d148\",\"summary\":\"Apple Inc. announces an immediate leadership change.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 778,
+            "prompt_tokens": 1359,
+            "provider_cost_usd": "0.000407215",
+            "reasoning_tokens": 10
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-28",
+          "gold_entities_by_event_id": {
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4": [
+              "equity:US:MSFT"
+            ],
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd": [
+              "equity:US:AAPL"
+            ],
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab": [
+              "equity:US:AAPL"
+            ],
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd": [
+              "equity:US:MSFT"
+            ],
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82": [
+              "equity:US:MSFT"
+            ],
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b": [
+              "equity:US:AAPL"
+            ],
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2": [
+              "equity:US:MSFT"
+            ],
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa": [
+              "equity:US:AAPL"
+            ],
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb": [
+              "equity:US:AAPL"
+            ],
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47": [
+              "equity:US:MSFT"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4": "STRUCTURAL",
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd": "MONTHS_1_12",
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab": "WEEKS_1_4",
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd": "WEEKS_1_4",
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82": "WEEKS_1_4",
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b": "MONTHS_1_12",
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2": "DAYS_1_5",
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa": "INTRADAY",
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb": "DAYS_1_5",
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47": "STRUCTURAL"
+          },
+          "input_event_ids": [
+            "9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2",
+            "760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd",
+            "6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd",
+            "fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47",
+            "b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb",
+            "7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82",
+            "96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b",
+            "6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab",
+            "020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4",
+            "a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2281,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"9b7169062e7b26258b341ccb614d0457a6957b4ca624a36141cf8802386d2ec2\",\"summary\":\"Microsoft quarterly results scheduled for release tomorrow.\",\"relevance\":0.7,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"760e5ff974e89beecafa9c3e1dc48bd8d65366f90fdcfdd95e60ffde172d38cd\",\"summary\":\"Microsoft Corporation issues guidance.\",\"relevance\":0.7,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"6125ce2b7948608db4233c2c64a230af33da508307beb23badf0c8a91c195fdd\",\"summary\":\"Apple Inc. publishes its annual report.\",\"relevance\":0.6,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"fe92960aebd18b895fbdb29a30d83999e87072f252d7244bbf3d0b7b7dc43f47\",\"summary\":\"Microsoft Corporation files for bankruptcy protection, a highly material adverse event.\",\"relevance\":1.0,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"b402dab4f1f9328c53967af273bb26208253496372140b7c79a230f8884196bb\",\"summary\":\"Apple Inc. files 8-K item 5.02, typically signaling officer or director changes.\",\"relevance\":0.6,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"7769d69dad3886464c7ee0ec8f3b74372274b541384f3ac535f3b6254f0dad82\",\"summary\":\"Microsoft raises quarterly guidance, a positive signal for the company.\",\"relevance\":0.9,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"96f1742091028bc86ec81d543a171a9b030c323d1bd8023873779f852d0aa73b\",\"summary\":\"Apple Inc. provides next quarter guidance.\",\"relevance\":0.7,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"6e64ec39620381b0a0b8c18ada6e53a756ce7480e30c1d45a07bbe86e7ed58ab\",\"summary\":\"Apple Inc. receives an analyst upgrade, a positive sentiment catalyst.\",\"relevance\":0.7,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"020d2afd2b8fdd0362810508874ac4f398bf3f21f3e892c3292510c1b1cdc0d4\",\"summary\":\"Microsoft announces a structural reorganization.\",\"relevance\":0.8,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"a827ebce89c85ca98629d4bea69dbf1f07fcdb47d118a9518c3346b6293842fa\",\"summary\":\"Apple Inc. plunges in intraday trading, indicating significant negative market reaction.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 796,
+            "prompt_tokens": 1365,
+            "provider_cost_usd": "0.000413965",
+            "reasoning_tokens": 10
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-29",
+          "gold_entities_by_event_id": {
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd": [
+              "equity:US:MSFT"
+            ],
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585": [
+              "equity:US:ALL"
+            ],
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b": [
+              "equity:US:MSFT"
+            ],
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f": [
+              "equity:US:AAPL"
+            ],
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5": [
+              "equity:US:MO"
+            ],
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82": [
+              "equity:US:AI"
+            ],
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e": [
+              "equity:US:KEY"
+            ],
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec": [
+              "equity:US:MSFT"
+            ],
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1": [
+              "equity:US:AAPL"
+            ],
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc": [
+              "equity:US:AAPL"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd": "MONTHS_1_12",
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585": "DAYS_1_5",
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b": "DAYS_1_5",
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f": "DAYS_1_5",
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5": "DAYS_1_5",
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82": "DAYS_1_5",
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e": "DAYS_1_5",
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec": "INTRADAY",
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1": "STRUCTURAL",
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b",
+            "ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc",
+            "0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd",
+            "bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1",
+            "a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec",
+            "137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f",
+            "537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e",
+            "13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5",
+            "0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585",
+            "4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2658,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"1356e56bc583c3cb1de390ef4af4446f0ce8e5d25243a5742f3222f7741d616b\",\"summary\":\"Microsoft announced quarterly results and a dividend via 8-K.\",\"relevance\":0.9,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"ea7fe87a9ee1a689f46d96818db11b954a53934b119a6e773b1c1e41f89bdffc\",\"summary\":\"Apple issued guidance on price targets via 8-K.\",\"relevance\":0.6,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"0012ddccb30d598ba86df9fab0b589a9e79ba172a586cb55cf77f8b5845848dd\",\"summary\":\"Microsoft announced plans for an annual investor day.\",\"relevance\":0.5,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"bace67ee7ece31091fec117d37a4b559740d2c5bc2fef832bf473739482b73b1\",\"summary\":\"Apple announced a permanent leadership change.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"a61622bb009b62ab4307f0d731c1f5b13775882abcc72c232d57c1c4e7fc17ec\",\"summary\":\"Microsoft shares rose in after-hours trading.\",\"relevance\":0.7,\"entities\":[\"equity:US:MSFT\"]},{\"event_id\":\"137d77a4e42adf5f8eebc6118dea331c36e9c74f0e6216a8b85d555a95cdf97f\",\"summary\":\"Apple scheduled its earnings conference call.\",\"relevance\":0.6,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"537dd84e5bd42d5be4aac741d222c906b7df05e714f0937da71c3aa5f91ad42e\",\"summary\":\"KeyCorp insider reported a transaction on Form 4.\",\"relevance\":0.5,\"entities\":[\"equity:US:KEY\"]},{\"event_id\":\"13ad75a6aefd8604bff470cd8b8762437c798e7d63da357e0a3ecb498df965c5\",\"summary\":\"Altria Group insider purchase disclosed via Form 4.\",\"relevance\":0.6,\"entities\":[\"equity:US:MO\"]},{\"event_id\":\"0a7c16b9cfe544561ac7144f76bb09cd6a6bbd98c08fb85bb191e534cb3d5585\",\"summary\":\"Allstate insiders reported aggregate purchases.\",\"relevance\":0.6,\"entities\":[\"equity:US:ALL\"]},{\"event_id\":\"4fb630e2726d3759d597efcaae48584af1c938272cdc9f87303d85afd2619b82\",\"summary\":\"C3.ai insiders announced purchases today.\",\"relevance\":0.6,\"entities\":[\"equity:US:AI\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 758,
+            "prompt_tokens": 1352,
+            "provider_cost_usd": "0.00046544",
+            "reasoning_tokens": 1
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-30",
+          "gold_entities_by_event_id": {
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6": [],
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727": [],
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab": [],
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13": [],
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a": [],
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f": [],
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082": [],
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5": [],
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0": [],
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad": [
+              "equity:US:MO"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6": "MONTHS_1_12",
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727": "WEEKS_1_4",
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab": "MONTHS_1_12",
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13": "WEEKS_1_4",
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a": "MONTHS_1_12",
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f": "WEEKS_1_4",
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082": "MONTHS_1_12",
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5": "WEEKS_1_4",
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0": "INTRADAY",
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad",
+            "6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6",
+            "a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a",
+            "b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082",
+            "bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5",
+            "b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f",
+            "798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727",
+            "8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13",
+            "87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab",
+            "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2867,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"dfcecc2e58a99838cdaaf48f2c764bfb151f3c05686fbcd359f686e9cdb96fad\",\"summary\":\"SEC Form 4 filing signals insider purchase activity at Altria Group, potentially indicating management confidence.\",\"relevance\":0.7,\"entities\":[\"equity:US:MO\"]},{\"event_id\":\"6f34b9fa6ef1ee064022e8edadc47c9c6b702a2b0e13060b826d4273ae4520a6\",\"summary\":\"FRED release notes upcoming consumer price index data points in the months ahead.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"a51008107a4867ab3dbe4ecacdfea1ad0e391b04adeb5d18dd5de11bc259011a\",\"summary\":\"FRED data outlines the expected policy rate path over the next year.\",\"relevance\":0.5,\"entities\":[]},{\"event_id\":\"b530bb9efc32158fd4d344c490b77423316078f5c1b12b1d06fec6536e404082\",\"summary\":\"FRED publishes an annual revision to the unemployment rate series.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"bedbcc4213402c8bc1e2a96dc8c428194fdf5eb2548ad395dc6112de9ee4f4d5\",\"summary\":\"FRED updates Treasury yield data, reflecting current fixed-income market conditions.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"b3ac8aa9382c12820447f3aa43ddab990eb0cffe1ba2f18509e8c89c93afdb8f\",\"summary\":\"FRED updates the two-year Treasury yield, a key short-rate market signal.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"798fc454e9de00efcd2186b13404ea1f3f843aad19216d7d10cd0a3e7262c727\",\"summary\":\"FRED updates high yield credit spreads, indicating shifts in credit risk sentiment.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"8b11b21c0c5b98f9abf75003b076c6ca6af048e3da76e2748787d5473b0aba13\",\"summary\":\"FRED revises an output series, adjusting measured economic production figures.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"87178bc91b0708d762d91313784532d5dcb31e28a0ae98e45b36762abd6d43ab\",\"summary\":\"FRED publishes updated consumer price index figures reflecting latest inflation readings.\",\"relevance\":0.5,\"entities\":[]},{\"event_id\":\"db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0\",\"summary\":\"Geopolitical risk indicator registers a shock, suggesting elevated global risk conditions.\",\"relevance\":0.5,\"entities\":[]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 786,
+            "prompt_tokens": 1237,
+            "provider_cost_usd": "0.000397125",
+            "reasoning_tokens": 38
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-31",
+          "gold_entities_by_event_id": {
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7": [],
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87": [],
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba": [],
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51": [],
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752": [],
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431": [],
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40": [],
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604": [],
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100": [],
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e": []
+          },
+          "gold_horizons_by_event_id": {
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7": "WEEKS_1_4",
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87": "DAYS_1_5",
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba": "DAYS_1_5",
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51": "INTRADAY",
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752": "INTRADAY",
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431": "INTRADAY",
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40": "DAYS_1_5",
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604": "DAYS_1_5",
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100": "INTRADAY",
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87",
+            "ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604",
+            "90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431",
+            "38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba",
+            "ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40",
+            "7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51",
+            "89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752",
+            "ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e",
+            "11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7",
+            "fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100"
+          ],
+          "input_symbols": [],
+          "latency_ms": 2309,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"1a8ce0fa70db3121ee601732e4682e67d6287bdf31036e6f789f26fba6ff2c87\",\"summary\":\"GPR source reports geopolitical risk escalation.\",\"relevance\":0.7,\"entities\":[]},{\"event_id\":\"ba372ce2986087d34d5320eff298c8ff45cbe6fedf0109743240194d12661604\",\"summary\":\"GPR daily index update published.\",\"relevance\":0.5,\"entities\":[]},{\"event_id\":\"90d9aace6ae314c65bc0b927b9c2695a9ef3e1fdce52a189d23888990783a431\",\"summary\":\"GPR index shows a spike in geopolitical risk.\",\"relevance\":0.8,\"entities\":[]},{\"event_id\":\"38bbc405d6f00e51e1bfb1283cb8762c6c95494208c061902dfc40f6d656e4ba\",\"summary\":\"GPR threat index updated.\",\"relevance\":0.5,\"entities\":[]},{\"event_id\":\"ad857eaa473f5514528eb9d06b48eea15efaedb82ffaecc9c2c0923dc69fab40\",\"summary\":\"GPR outlook indicates worsening geopolitical risk.\",\"relevance\":0.7,\"entities\":[]},{\"event_id\":\"7db448a6b2e8a1ee40b820ae8ae356473ccaf563a882ba70a7e5c699a716cf51\",\"summary\":\"GPR shock update reported.\",\"relevance\":0.6,\"entities\":[]},{\"event_id\":\"89b3e85828df4df8c4711123de8e4c34ece3f48fe0a226e0c862c6a11fb58752\",\"summary\":\"GDELT reports intensifying global conflict.\",\"relevance\":0.7,\"entities\":[]},{\"event_id\":\"ffd0a746b06963a9a15afe0b4be8344f1e0438223f22bfe6411cfe943f370e6e\",\"summary\":\"GDELT reports new sanctions announced.\",\"relevance\":0.8,\"entities\":[]},{\"event_id\":\"11aff0b2ac411b197f3bcc0f0f39a39e299a2b3bbccf959b09b24cd2fa7cb0c7\",\"summary\":\"GDELT reports energy supply disruption.\",\"relevance\":0.8,\"entities\":[]},{\"event_id\":\"fa2bb4644cab81056fb4a2dc303f1a35238a6b20b1eb528155a8581714800100\",\"summary\":\"GDELT reports expansion of military exercises.\",\"relevance\":0.6,\"entities\":[]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 684,
+            "prompt_tokens": 1245,
+            "provider_cost_usd": "0.00052875",
+            "reasoning_tokens": 0
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-32",
+          "gold_entities_by_event_id": {
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350": [
+              "equity:US:AAPL"
+            ],
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6": [
+              "equity:US:PSQH"
+            ],
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab": [
+              "equity:US:AAPL"
+            ],
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1": [],
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140": [
+              "equity:US:AAPL"
+            ],
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3": [],
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31": [],
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd": [
+              "equity:US:AAPL"
+            ],
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212": [
+              "equity:US:AAPL"
+            ],
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a": []
+          },
+          "gold_horizons_by_event_id": {
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350": "WEEKS_1_4",
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6": "WEEKS_1_4",
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab": "WEEKS_1_4",
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1": "INTRADAY",
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140": "WEEKS_1_4",
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3": "INTRADAY",
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31": "WEEKS_1_4",
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd": "WEEKS_1_4",
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212": "WEEKS_1_4",
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a": "WEEKS_1_4"
+          },
+          "input_event_ids": [
+            "5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31",
+            "0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350",
+            "0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6",
+            "7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd",
+            "51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140",
+            "f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a",
+            "8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212",
+            "55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3",
+            "105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab",
+            "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1"
+          ],
+          "input_symbols": [],
+          "latency_ms": 1915,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"5ea6e6d679bab6ea8b46ca4ab46720128957b4165c116878089161c2e95bef31\",\"summary\":\"Report of a shipping route blockade.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"0869a0223c8d08d33b08756bd74b3696f4d11100c9d8c9b5548a62217d5c3350\",\"summary\":\"Apple Inc. announces quarterly results and a share buyback.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"0fd227c18c4762b2387c9850bf67cdf703c01e17cb8134d4bd889869619593f6\",\"summary\":\"PublicSquare announces a share buyback.\",\"relevance\":0.5,\"entities\":[\"equity:US:PSQH\"]},{\"event_id\":\"7bf23bfc51498b7295999f87692b95489344a640714b69bb85577e82688606dd\",\"summary\":\"Apple Inc. shares drop in pre-market trading.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"51fa89f43fbda31c2e5a6d130b0ddac94c33d3b0ea228329a00bd895edac5140\",\"summary\":\"Apple Inc. warns of structural decline.\",\"relevance\":0.9,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"f883b3284e838ef3d5d213ba152bc427776326ebbc00e55050ffe8a14a8da56a\",\"summary\":\"Outlook piece on global trade for coming weeks.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"8f812f929f11509a4910d0bcee231320fa13387873daceffe578d04072ca0212\",\"summary\":\"Apple Inc. sets its annual capital budget.\",\"relevance\":0.7,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"55bf823dfe92109f3a0fda680dc5a7c6808d274ebdd450f8a633b04a57adf0a3\",\"summary\":\"General global conflict update.\",\"relevance\":0.2,\"entities\":[]},{\"event_id\":\"105599ee9cd48bf15bf1e5fb1ab1e4502051af53c61ff39463efc30ab6aa47ab\",\"summary\":\"Apple Inc. announces a leadership overhaul.\",\"relevance\":0.8,\"entities\":[\"equity:US:AAPL\"]},{\"event_id\":\"51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1\",\"summary\":\"Polymarket election probability update.\",\"relevance\":0.2,\"entities\":[]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 718,
+            "prompt_tokens": 1295,
+            "provider_cost_usd": "0.00055325",
+            "reasoning_tokens": 0
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-33",
+          "gold_entities_by_event_id": {
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc": [],
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44": [],
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f": [],
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92": [],
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62": [],
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218": [],
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0": [],
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d": [],
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc": [],
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468": []
+          },
+          "gold_horizons_by_event_id": {
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc": "INTRADAY",
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44": "INTRADAY",
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f": "INTRADAY",
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92": "INTRADAY",
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62": "INTRADAY",
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218": "INTRADAY",
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0": "INTRADAY",
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d": "INTRADAY",
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc": "INTRADAY",
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468": "INTRADAY"
+          },
+          "input_event_ids": [
+            "c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc",
+            "a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d",
+            "5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62",
+            "4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92",
+            "82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0",
+            "11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44",
+            "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+            "7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218",
+            "146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f",
+            "e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468"
+          ],
+          "input_symbols": [],
+          "latency_ms": 1569,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"c343a9f5407af92a1dedf6f49f6af15a066f1d227eaaf435bd837c1cb022eefc\",\"summary\":\"Polymarket contract price update.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"a1a5020112cc2f22d2419cef2bfc7a4dc6a74a01ef65436918846a5f2d73d82d\",\"summary\":\"Polymarket contract bid update.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"5e73b8e32c8f0580e2fe99106d652d8ced0e36d8043f9498fd23c1aef481ed62\",\"summary\":\"Polymarket contract ask update.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"4d847ac24cd3420ea68a23a76591c86dcddb3a47838f0883b1fc095e9b6ead92\",\"summary\":\"Polymarket contract midpoint update.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"82d12d91762ce7a11875dcb0697eb0ad90f5680783b80f507953febb78f1e6e0\",\"summary\":\"Polymarket contract candlestick update.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"11ef43802ace919d96abfaad402db8e57667d15e975db56287dc02db25e28c44\",\"summary\":\"Polymarket election odds shifted.\",\"relevance\":0.6,\"entities\":[]},{\"event_id\":\"116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc\",\"summary\":\"Kalshi rate contract price update.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"7fd59650232bc6639459819b8bfd9f185f1fecb491b24fcf2085df164e684218\",\"summary\":\"Kalshi rate contract midpoint update.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"146a3225e94b9a5e2a17bb4b533ca46f1ec314112da6ca28f1e41670b2af003f\",\"summary\":\"Kalshi rate contract bid update.\",\"relevance\":0.4,\"entities\":[]},{\"event_id\":\"e7020b96d9fddf8aaf38effc45f2231f55231b5d4f6867d0b8ec41100fc94468\",\"summary\":\"Kalshi rate contract ask update.\",\"relevance\":0.4,\"entities\":[]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 677,
+            "prompt_tokens": 1241,
+            "provider_cost_usd": "0.00041972",
+            "reasoning_tokens": 1
+          }
+        },
+        {
+          "call_id": "digestor-z-ai-glm-5.3-flash-34",
+          "gold_entities_by_event_id": {
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7": [],
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68": [],
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277": [],
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774": [],
+            "psq-etf-track": [
+              "etf:US:PSQ"
+            ],
+            "psq-full-string": [
+              "etf:US:PSQ"
+            ],
+            "psqh-acquisition": [
+              "equity:US:PSQH"
+            ],
+            "psqh-full-name": [
+              "equity:US:PSQH"
+            ],
+            "psqh-network": [
+              "equity:US:PSQH"
+            ],
+            "psqh-q3": [
+              "equity:US:PSQH"
+            ]
+          },
+          "gold_horizons_by_event_id": {
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7": "INTRADAY",
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68": "INTRADAY",
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277": "INTRADAY",
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774": "INTRADAY",
+            "psq-etf-track": "INTRADAY",
+            "psq-full-string": "INTRADAY",
+            "psqh-acquisition": "DAYS_1_5",
+            "psqh-full-name": "INTRADAY",
+            "psqh-network": "WEEKS_1_4",
+            "psqh-q3": "INTRADAY"
+          },
+          "input_event_ids": [
+            "8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68",
+            "af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277",
+            "eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774",
+            "392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7",
+            "psqh-q3",
+            "psqh-network",
+            "psqh-acquisition",
+            "psq-etf-track",
+            "psq-full-string",
+            "psqh-full-name"
+          ],
+          "input_symbols": [],
+          "latency_ms": 5793,
+          "raw_text": "{\"briefs\":[{\"event_id\":\"8df95a7961a34b817fde5710763b0ef5d1d3fab2df26e22012c20f5a85d2fe68\",\"summary\":\"Kalshi rate contract token update.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"af8835aa56a2cd965f4d446936f5344c1f13869c85ac6036cae4919229ca1277\",\"summary\":\"Kalshi rate contract market update.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"eb07ced133461bdd7cc5c18e26bd83c701f4439c548fac3945f8f12f312b9774\",\"summary\":\"Kalshi rate contract price history update.\",\"relevance\":0.3,\"entities\":[]},{\"event_id\":\"392c6a61ea3a9c6999f78eac8e3e94a7d7ea0e8e2eb2ae13ae6f439b9a30ddc7\",\"summary\":\"Kalshi odds of a rate cut rise.\",\"relevance\":0.5,\"entities\":[]},{\"event_id\":\"psqh-q3\",\"summary\":\"PSQ Holdings reports Q3 revenue growth.\",\"relevance\":0.8,\"entities\":[\"equity:US:PSQH\"]},{\"event_id\":\"psqh-network\",\"summary\":\"PublicSquare expands merchant network in outlook.\",\"relevance\":0.7,\"entities\":[\"equity:US:PSQH\"]},{\"event_id\":\"psqh-acquisition\",\"summary\":\"PSQ Holdings announces an acquisition.\",\"relevance\":0.8,\"entities\":[\"equity:US:PSQH\"]},{\"event_id\":\"psq-etf-track\",\"summary\":\"ProShares Short QQQ (PSQ) inverse Nasdaq-100 ETF tracks daily move.\",\"relevance\":0.6,\"entities\":[\"etf:US:PSQ\"]},{\"event_id\":\"psq-full-string\",\"summary\":\"Bare ticker mention of PSQ.\",\"relevance\":0.2,\"entities\":[\"etf:US:PSQ\"]},{\"event_id\":\"psqh-full-name\",\"summary\":\"Bare name mention of PSQ Holdings.\",\"relevance\":0.2,\"entities\":[\"equity:US:PSQH\"]}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 513,
+            "prompt_tokens": 1086,
+            "provider_cost_usd": "0.00033552",
+            "reasoning_tokens": 1
+          }
+        }
+      ],
+      "model_id": "z-ai/glm-5.3-flash",
+      "role": "digestor"
+    },
+    {
+      "calls": [
+        {
+          "call_id": "sentiment-z-ai-glm-5.3-flash-35",
+          "gold_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO"
+          ],
+          "latency_ms": 3282,
+          "raw_text": "{\"scores\":[{\"symbol\":\"PSQ\",\"score\":7,\"label\":\"bullish\",\"rationale\":\"PSQ jumped 3% as the Nasdaq tumbled, benefiting the inverse ETF's daily objective.\"},{\"symbol\":\"AAPL\",\"score\":6,\"label\":\"neutral\",\"rationale\":\"Quarterly results with an expanded buyback are modestly positive but lack clear earnings direction.\"},{\"symbol\":\"MSFT\",\"score\":5,\"label\":\"neutral\",\"rationale\":\"Routine quarterly results and regulatory filings provide no clear bullish or bearish signal.\"},{\"symbol\":\"KEY\",\"score\":6,\"label\":\"neutral\",\"rationale\":\"Insider buying is a mild positive signal but limited in scope.\"},{\"symbol\":\"MO\",\"score\":6,\"label\":\"neutral\",\"rationale\":\"Disclosed insider purchases suggest mild confidence but are not strongly bullish.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 170,
+            "prompt_tokens": 454,
+            "provider_cost_usd": "0.000038275",
+            "reasoning_tokens": 0
+          }
+        },
+        {
+          "call_id": "sentiment-z-ai-glm-5.3-flash-36",
+          "gold_symbols": [
+            "ALL",
+            "AI",
+            "PSQH",
+            "PSQ",
+            "AAPL"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "ALL",
+            "AI",
+            "PSQH",
+            "PSQ",
+            "AAPL"
+          ],
+          "latency_ms": 1316,
+          "raw_text": "{\"scores\":[{\"symbol\":\"ALL\",\"score\":7,\"label\":\"bullish\",\"rationale\":\"Aggregate insider purchases signal confidence from those with the closest view of the company.\"},{\"symbol\":\"AI\",\"score\":6,\"label\":\"neutral\",\"rationale\":\"Insider purchases are a positive signal, but a single-day announcement lacks broader confirmation.\"},{\"symbol\":\"PSQH\",\"score\":7,\"label\":\"bullish\",\"rationale\":\"A buyback, Q3 revenue growth, and merchant network expansion form a stack of positive catalysts.\"},{\"symbol\":\"PSQ\",\"score\":6,\"label\":\"neutral\",\"rationale\":\"The inverse ETF benefits from the Nasdaq's tumble today, but its value depends on continued declines rather than fundamentals.\"},{\"symbol\":\"AAPL\",\"score\":7,\"label\":\"bullish\",\"rationale\":\"Quarterly results paired with an expanded buyback indicate performance and shareholder-return confidence.\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 208,
+            "prompt_tokens": 445,
+            "provider_cost_usd": "0.0001366",
+            "reasoning_tokens": 24
+          }
+        }
+      ],
+      "model_id": "z-ai/glm-5.3-flash",
+      "role": "sentiment"
+    },
+    {
+      "calls": [
+        {
+          "call_id": "curator-agy-gemini-4-carbon-high-37",
+          "gold_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO",
+            "ALL",
+            "AI",
+            "PSQH"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO",
+            "ALL",
+            "AI",
+            "PSQH"
+          ],
+          "latency_ms": 177423,
+          "raw_text": "{\"selected\": [{\"rationale\": \"PSQ leads with a top quant score of 90 and provides liquid inverse Nasdaq exposure supported by intraday momentum during an equity pullback in a risk-aware macro regime.\", \"sector\": \"sector_0\", \"symbol\": \"PSQ\"}, {\"rationale\": \"AAPL combines mega-cap liquidity and an 85 quant score with fresh quarterly earnings and an expanded buyback program that bolster downside resilience in a risk-aware regime.\", \"sector\": \"sector_1\", \"symbol\": \"AAPL\"}, {\"rationale\": \"MSFT brings deep mega-cap liquidity, a strong 80 quant score, and an active quarterly earnings catalyst with durable cash flows suited to a risk-aware macro environment.\", \"sector\": \"sector_2\", \"symbol\": \"MSFT\"}, {\"rationale\": \"MO adds liquid consumer staples diversification with a 70 quant score and defensive dividend characteristics that align well with a risk-aware macro posture.\", \"sector\": \"sector_1\", \"symbol\": \"MO\"}, {\"rationale\": \"ALL rounds out sector diversification as a liquid insurance carrier with a 65 quant score and non-cyclical demand profile well suited to a risk-aware regime over higher-beta alternatives.\", \"sector\": \"sector_2\", \"symbol\": \"ALL\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 13473,
+            "prompt_tokens": 11948,
+            "provider_cost_usd": "0",
+            "reasoning_tokens": 0
+          }
+        },
+        {
+          "call_id": "curator-agy-gemini-4-carbon-high-38",
+          "gold_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO",
+            "ALL",
+            "AI",
+            "PSQH"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "PSQ",
+            "AAPL",
+            "MSFT",
+            "KEY",
+            "MO",
+            "ALL",
+            "AI",
+            "PSQH"
+          ],
+          "latency_ms": 36728,
+          "raw_text": "{\"selected\": [{\"rationale\": \"PSQ leads the universe with a quant score of 90 and strong intraday momentum as the Nasdaq falls, providing a liquid downside hedge suited to a neutral macro regime.\", \"sector\": \"sector_0\", \"symbol\": \"PSQ\"}, {\"rationale\": \"AAPL combines a top-tier quant score of 85 and high liquidity with multi-day catalyst support from quarterly results and an expanded buyback in a neutral macro environment.\", \"sector\": \"sector_1\", \"symbol\": \"AAPL\"}, {\"rationale\": \"MSFT offers high liquidity, sector diversification, and a strong quant score of 80 backed by a multi-day quarterly results catalyst under a neutral macro regime.\", \"sector\": \"sector_2\", \"symbol\": \"MSFT\"}, {\"rationale\": \"KEY ranks fourth with a solid quant score of 75 and adds liquid non-tech diversification to balance the active universe within a neutral macro regime.\", \"sector\": \"sector_0\", \"symbol\": \"KEY\"}]}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 4531,
+            "prompt_tokens": 11949,
+            "provider_cost_usd": "0",
+            "reasoning_tokens": 0
+          }
+        }
+      ],
+      "model_id": "agy/gemini-4-carbon-high",
+      "role": "curator"
+    },
+    {
+      "calls": [
+        {
+          "call_id": "strategist-agy-gemini-4-carbon-high-39",
+          "gold_symbols": [
+            "PSQ"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "PSQ"
+          ],
+          "latency_ms": 131356,
+          "raw_text": "{\"rationale\": \"PSQ is climbing 3% as the Nasdaq tumbles, performing as expected as an inverse Nasdaq-100 ETF tracking the daily move.\", \"symbol\": \"PSQ\", \"verdict\": \"keep\"}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 9904,
+            "prompt_tokens": 7230,
+            "provider_cost_usd": "0",
+            "reasoning_tokens": 0
+          }
+        },
+        {
+          "call_id": "strategist-agy-gemini-4-carbon-high-40",
+          "gold_symbols": [
+            "AAPL"
+          ],
+          "input_event_ids": [],
+          "input_symbols": [
+            "AAPL"
+          ],
+          "latency_ms": 30829,
+          "raw_text": "{\"rationale\": \"We uphold the reentry restriction for AAPL because the research headlines report quarterly results and an expanded buyback without providing concrete earnings metrics to resolve post-announcement uncertainty.\", \"symbol\": \"AAPL\", \"verdict\": \"uphold\"}",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 3439,
+            "prompt_tokens": 11315,
+            "provider_cost_usd": "0",
+            "reasoning_tokens": 0
+          }
+        }
+      ],
+      "model_id": "agy/gemini-4-carbon-high",
+      "role": "strategist"
+    }
+  ],
+  "schema_version": "1.0.0",
+  "schema_version_prompts": "1.0.0",
+  "template_version": "1.0.0"
+}

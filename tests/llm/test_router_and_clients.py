@@ -597,6 +597,31 @@ def test_agy_client_invokes_readonly_plan_mode_and_parses_json():
 
     client3 = AgyClient(runner=lambda *a, **k: StrResult(), clock=_Clock())
     assert json.loads(client3.chat(req).content) == {"selected": []}
+    # Real agy CLI v1.5.25 envelope with structured_output + input_tokens / output_tokens.
+    class RealAgyResult:
+        returncode = 0
+        stdout = json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "Here is the JSON:\n```json\n{\"selected\": []}\n```",
+                "structured_output": {"selected": []},
+                "usage": {
+                    "input_tokens": 1200,
+                    "output_tokens": 80,
+                    "thinking_tokens": 40,
+                    "cache_read_tokens": 0,
+                    "total_tokens": 1280,
+                },
+            }
+        )
+        stderr = ""
+
+    client4 = AgyClient(runner=lambda *a, **k: RealAgyResult(), clock=_Clock())
+    resp4 = client4.chat(req)
+    assert json.loads(resp4.content) == {"selected": []}
+    assert resp4.usage.prompt_tokens == 1200
+    assert resp4.usage.completion_tokens == 80
+    assert resp4.usage.provider_cost_usd == Decimal("0")
 
 
 # ---------------------------------------------------------------------------

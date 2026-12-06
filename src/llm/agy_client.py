@@ -23,7 +23,7 @@ from src.llm.models import AgyClientError, ChatRequest, ChatResponse, Usage
 
 logger = logging.getLogger(__name__)
 
-_ENVELOPE_KEYS = ("result", "response", "content", "text", "output", "data")
+_ENVELOPE_KEYS = ("structured_output", "result", "response", "content", "text", "output", "data")
 
 
 class _MalformedInnerOutput(Exception):
@@ -387,15 +387,21 @@ class AgyClient:
                     ) from None
                 return value
 
-            if "prompt_tokens" not in usage_obj or "completion_tokens" not in usage_obj:
+            if "prompt_tokens" in usage_obj and "completion_tokens" in usage_obj:
+                usage_hint = (
+                    _hint(usage_obj["prompt_tokens"], "prompt_tokens"),
+                    _hint(usage_obj["completion_tokens"], "completion_tokens"),
+                )
+            elif "input_tokens" in usage_obj and "output_tokens" in usage_obj:
+                usage_hint = (
+                    _hint(usage_obj["input_tokens"], "input_tokens"),
+                    _hint(usage_obj["output_tokens"], "output_tokens"),
+                )
+            else:
                 raise AgyClientError(
                     "agy usage missing prompt_tokens/completion_tokens",
                     retryable=True,
                 ) from None
-            usage_hint = (
-                _hint(usage_obj["prompt_tokens"], "prompt_tokens"),
-                _hint(usage_obj["completion_tokens"], "completion_tokens"),
-            )
 
         for key in _ENVELOPE_KEYS:
             if key in parsed:
