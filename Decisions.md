@@ -693,3 +693,18 @@ structurally validated. Determinism + fail-closed parsing retained.
 4. **Trust boundary continuity:** extends `D-029`/`D-030` across `src/llm/` — strict validation at external HTTP/CLI/SQLite/JSON boundaries; in-process Python callers are trusted; no in-process DRM.
 
 **Tradeoffs:** replaces `xiaomi/mimo-v2.6-flash`/`pro` with owner-chosen faster/cheaper Tier-A (`deepseek-v4.1-flash-1017` → `meta/muse-ember`) and zero-OpenRouter-cost frontier Tier-B (`agy/gemini-4-carbon-high` → `google/gemini-4-carbon` → `meta/muse-ember` → `deepseek-v4.1-flash-1017`). When deployed to `/opt/financebot` (`User=financebot`), `agy` requires explicit host setup (documented in `OPERATIONS.md`); if unavailable, Tier-B degrades cleanly to OpenRouter inside the `$0.50/day` ledger.
+
+
+---
+
+## D-032 — Single-Reviewer Gate (No `alt-reviewer`), 2-Fail Owner Escalation, & Pragmatic Blocking Bar (2026-12-06)
+
+**Status:** owner-approved; supersedes the dual cross-vendor `alt-reviewer` escalation and 3-round loop in `docs/agent-guides/02-review-and-verification.md` and `specs/ACCEPTANCE-PROTOCOL.md` (historical Wave 1–3 records and `SPEC-W4-01` stay unchanged).
+
+**Decision:**
+1. **Single independent reviewer only — no `alt-reviewer`:** Every spec item and wave gate is independently audited by **`reviewer` (`Claude Sonnet 5.5`, read-only)**. **`alt-reviewer` (`GPT-6.2 Sol`) is retired and not used.** (`GPT-6.1 Terra` remains permanently banned in every role.) Non-Claude implementers (`worker` — Muse Ember / DeepSeek V4.1 Flash) author implementation diffs so `Claude Sonnet 5.5` remains strictly cross-vendor.
+2. **2-fail stop & escalate to owner:** If a spec item returns `FAIL` **twice** (2 review failures), **stop work on that task immediately and escalate to the owner** with the concrete findings and options. Do not automatically run a 3rd round or invoke a second reviewer; further work requires explicit owner authorization.
+3. **Pragmatic blocking bar (no fuzz-theater `FAIL`s):** Keep binary `PASS`/`FAIL` verdicts (no silent waivers), but reviewers may only `FAIL` on **real safety, money/budget, leakage, fail-open, regression, or spec-contract defects**. Synthetic adversarial fuzz probes with no real trading impact — e.g., `$1e-40` sub-cent rounding, 30-decimal provider invoices, lone UTF-16 surrogates (`\ud800`), 5,000-digit ints, or manually running `DROP TABLE`/row corruption against the bot's own local SQLite DB — must never trigger a `FAIL`.
+4. **Lean module discipline:** Keep remaining Wave 4 (`SPEC-W4-03`..`SPEC-W4-05`) and future wave implementations compact and readable; avoid defensive bloat.
+
+**Tradeoffs:** Removes the second cross-vendor fuzzer pass (`GPT-6.2 Sol`) that caused 3–4 round loops and 10,000+ lines of defensive code on `SPEC-W4-01` and `SPEC-W4-02`, aligning the written rulebook with the fast, clean single-reviewer workflow that already succeeded across Wave 3 (`W3-02`..`W3-12`) while putting the owner directly in the loop whenever an item fails twice.

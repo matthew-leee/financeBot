@@ -38,7 +38,7 @@ still apply — these guides add project gates and never narrow them.
 | Read when | File |
 |---|---|
 | Planning/implementing a wave; spec content, wave map, acceptance protocol | `docs/agent-guides/01-spec-and-waves.md` |
-| Dispatching/reviewing tasks; tiers, escalation, evidence, 3-round cap, commit-per-item, wave gate, sizing, harness, economics | `docs/agent-guides/02-review-and-verification.md` |
+| Dispatching/reviewing tasks; tiers, 2-fail owner escalation, single reviewer (D-032), evidence, commit-per-item, wave gate, sizing, harness, economics | `docs/agent-guides/02-review-and-verification.md` |
 | Writing bot code; stack, APIs, guardrails, testing standards, persona | `docs/agent-guides/03-engineering-standards.md` |
 | Closing work; tests → commit → changelog → README | `docs/agent-guides/04-delivery-and-docs.md` |
 

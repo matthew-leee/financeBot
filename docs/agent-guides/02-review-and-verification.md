@@ -5,13 +5,11 @@ a wave gate in `/root/financeBot`.
 
 ## End-of-Wave Reviewer Audit Gate
 
-When `worker` (or an escalation implementer `escalate-opus` / `escalate-fable` —
-corresponding to `Vision.md`'s `implementer` role) finishes a wave **and**
-`.venv/bin/python -m pytest -q` is green, an independent cross-vendor reviewer
-(`reviewer` when non-Claude agents authored the code; `alt-reviewer` whenever a
-Claude model authored any code in the diff, and dual cross-vendor sign-off where
-rule 4 requires it) MUST audit the working tree / diff **item by item** against
-`specs/WAVE-<N>-<slug>.md` **and** `Vision.md`:
+When `worker` (corresponding to `Vision.md`'s `implementer` role) finishes a
+wave **and** `.venv/bin/python -m pytest -q` is green, the independent
+cross-vendor reviewer (`reviewer` — `anthropic/claude-sonnet-5.5`, read-only;
+no `alt-reviewer` per `D-032`) MUST audit the working tree / diff **item by
+item** against `specs/WAVE-<N>-<slug>.md` **and** `Vision.md`:
 
 - Score every `SPEC-W<N>-*` item **`PASS`** or **`FAIL`**. There is no third
   state; `UNVERIFIED`, `PARTIAL`, `N/A` and "follow-up" all count as `FAIL`.
@@ -49,9 +47,9 @@ change or by requirement-linked counterevidence — even when its own files did
 not change**, plus `Vision.md` alignment and cross-item regressions; an item
 unchanged since its `PASS` and not re-opened is inherited with its original
 evidence and the commit that proved it. Historical verdicts stay anchored at
-their original recorded SHA and are never rewritten by a later re-check. Both
-`reviewer` and `alt-reviewer` have shell access and **must execute the evidence
-commands themselves** — pasted output from `build` or `worker` is not evidence.
+their original recorded SHA and are never rewritten by a later re-check. `reviewer`
+has read-only shell access and **must execute the evidence commands itself** —
+pasted output from `build` or `worker` is not evidence.
 
 ## Per-Task Reviewer Gate (OpenCode v2 Routing & Verification Tiers)
 
@@ -69,36 +67,25 @@ All roles are defined in `/root/.config/opencode/opencode.jsonc` and follow
   architect-never-edits rule), **`build` never self-certifies any `SPEC-*` item**
   — every spec-item closure still requires independent cross-vendor review before
   commit.
-- **Default implementer — `worker` (`openrouter/deepseek/deepseek-v4.1-flash-1017`,
-  `steps: 60`, sizing target `<= 45`):** handles bounded per-item implementation,
-  tests, refactors, and docs (corresponds to `Vision.md`'s `implementer` role).
-  Cannot commit, spawn subagents, or ask the user.
-- **Escalation implementers — `escalate-opus` (`openrouter/anthropic/claude-opus-5.5`,
-  `steps: 60`) and `escalate-fable` (`openrouter/anthropic/claude-fable-5.2`,
-  `steps: 60`):** use `escalate-opus` after two failures on the same ID/issue or
-  for high-blast-radius changes (rule 4 risk-path files, migrations, auth/secrets,
-  release/deploy); use `escalate-fable` if Opus is also stuck or the problem is
-  genuinely frontier-hard.
-- **Independent cross-vendor reviewers (read-only — `edit`/`write`/`patch` denied
-  in OpenCode config; shell access enabled to run targeted evidence commands):**
-  - **`reviewer`** (`openrouter/anthropic/claude-sonnet-5.5`, `steps: 40`):
-    default independent per-task and wave reviewer when non-Claude agents
-    (`worker` or `build`) authored the code.
-  - **`alt-reviewer`** (`openrouter/openai/gpt-6.2-sol`, `steps: 40`):
-    **mandatory** independent reviewer whenever a Claude model (`escalate-opus`
-    or `escalate-fable`) authored any code in the diff, and used as the **second
-    independent cross-vendor gate** for rule 4 risk-path, post-`FAIL`, and
-    escalated wave checks.
+- **Default implementer — `worker` (Muse Ember / DeepSeek V4.1 Flash,
+  non-Claude, `steps: 60`, sizing target `<= 45`):** handles bounded per-item
+  implementation, tests, refactors, and docs (corresponds to `Vision.md`'s
+  `implementer` role). Cannot commit, spawn subagents, or ask the user.
+- **Independent cross-vendor reviewer (read-only — `edit`/`write`/`patch` denied;
+  shell access enabled to run targeted evidence commands):**
+  - **`reviewer`** (`anthropic/claude-sonnet-5.5`, `steps: 40`): the sole
+    independent per-task and wave reviewer (`D-032`). Because implementation is
+    authored by non-Claude models (`worker` / `build`), `reviewer` is always
+    cross-vendor.
+  - **No `alt-reviewer` (`D-032`):** `alt-reviewer` (`openai/gpt-6.2-sol`) is
+    retired and must not be invoked. If an item fails review twice, stop and
+    escalate to the owner (§4).
   - **Banned model:** **Never use `GPT-6.1 Terra` (`openrouter/openai/gpt-6.1-terra`)
-    in any role.** (Replaces Pi's retired `reviewer-task`/`implementer`/Kimi
-    coding-harness tiers. Note: `xiaomi/mimo-v2.6-flash` and `xiaomi/mimo-v2.6-pro`
-    in `Vision.md`, `OPERATIONS.md`, and `specs/WAVE-4-mimo-system2-router.md`
-    remain the trading bot's own runtime intelligence LLMs under `FBOT-05`,
-    separate from coding-harness agents.)
+    in any role.**
 
-Both `reviewer` and `alt-reviewer` hold shell access to execute evidence
-commands; for them any file-mutating shell command is a protocol violation and
-its result is discarded, not an accepted change. They verify, they do not fix.
+`reviewer` holds read-only shell access to execute evidence commands; any
+file-mutating shell command is a protocol violation and its result is discarded,
+not an accepted change. `reviewer` verifies; it does not fix.
 
 ### 2. Per-task closure contract
 
@@ -119,30 +106,27 @@ small `build` edit) the primary agent must, before accepting it:
   expected outcome is missing or ambiguous, that item is
   `FAIL — blocked: missing evidence contract` — never invent a command,
   threshold or expected value to fill the gap.
-- Dispatch the appropriate independent reviewer (`reviewer` for non-Claude diffs;
-  `alt-reviewer` whenever Claude authored the diff) with a brief scoped to
-  **those IDs only**: the spec section for those IDs,
+- Dispatch `reviewer` (`anthropic/claude-sonnet-5.5`, read-only) with a brief
+  scoped to **those IDs only**: the spec section for those IDs,
   `git diff <commit-at-task-start>..HEAD` (or the working-tree diff from the
   baseline commit), the touched files, and the evidence commands. Never hand a
   per-task audit the whole wave.
-- The brief must require an **adversarial fail-closed check per ID**, not bare
-  conformance: for **every** invariant the item states, the reviewer names the
-  `file:line` that enforces it **and** a call path where it could be **bypassed**
-  (a second caller of the same helper, a missing-input branch, a retry/recovery
-  path, a test-only entry point). It must also **hunt silent fallbacks** — a
-  value fabricated from `last_price`, `spread` or a hard-coded default when the
-  real input is missing — and report every one it finds as that ID's `FAIL` with
-  its `file:line`. Basis (Wave 2): a shallow single-pass review `PASS`ed
-  `SPEC-W2-04` while `src/tactical_executor.py:357-397` fabricated a bid/ask from
-  `last_price + MAX_SPREAD_BPS` when quotes were absent.
-- **At most two items per per-task reviewer call.** `reviewer` and `alt-reviewer`
-  each have a 40-step per-call budget; bundling three or more items exhausts
-  adversarial review depth, so a third item is a separate reviewer call with its
-  own evidence commands, not an extension of this one.
+- **Pragmatic adversarial check (`D-032`):** For every stated invariant, the
+  reviewer verifies the `file:line` that enforces it, checks realistic alternate
+  call paths, and hunts silent fallbacks (e.g. fabricating a bid/ask, quote,
+  timestamp, or default when real input is missing). **Blocking bar:** `FAIL`
+  strictly on real **safety, money/budget, leakage, fail-open, regression, or
+  spec-contract** defects. Do **not** `FAIL` on synthetic adversarial fuzz
+  probes with no real trading impact (such as `$1e-40` sub-cent rounding,
+  30-decimal invoices, lone UTF-16 surrogates `\ud800`, 5,000-digit ints, or
+  manual `DROP TABLE`/row sabotage of local SQLite files).
+- **At most two items per per-task reviewer call.** `reviewer` has a 40-step
+  per-call budget; bundling three or more items exhausts review depth, so a
+  third item is a separate reviewer call with its own evidence commands, not an
+  extension of this one.
 - The verdict is `PASS` or `FAIL` **per ID**, each with `file:line` evidence and
   the output of the evidence command the reviewer ran itself.
-- On `FAIL` the implementer (`worker`, or `escalate-opus`/`escalate-fable` on
-  escalation) fixes **only the named gaps**, then the independent reviewer
+- On a first `FAIL`, `worker` fixes **only the named gaps**, then `reviewer`
   re-checks **the failed IDs plus every ID affected or re-opened by the fix** —
   a dependency, fixture, contract or cross-item change inside the fix, or
   requirement-linked counterevidence, re-opens an inherited ID even when its
@@ -156,27 +140,23 @@ small `build` edit) the primary agent must, before accepting it:
   exist strictly to preserve bytes on isolated branches — they record `FAIL` /
   unreviewed state, grant no acceptance, no wave advance, and no deploy
   authority, and set no precedent for committing failed work to `master`.
-- **Targeted pytest rule.** Inside per-item `worker` / escalation and per-task
-  reviewer runs, run ONLY the targeted test file(s) for that item (e.g.
+- **Targeted pytest rule.** Inside per-item `worker` and per-task reviewer
+  runs, run ONLY the targeted test file(s) for that item (e.g.
   `.venv/bin/python -m pytest tests/intel/test_<module>.py -q`), NEVER the full
   1,500+ test suite (`pytest -q`, which takes ~3 minutes due to
   `test_ablation.py`). The full `pytest -q` suite runs before the End-of-Wave
   gate (or when shared core files are modified).
-- **Commit-per-item rule.** Commit each spec item immediately after the
-  independent reviewer (and any rule 4 escalation) returns `PASS`, so every
-  closed item gets an immutable commit SHA anchor right away and working trees
-  never accumulate multi-hour uncommitted diffs.
-- **Hard 3-round stopping rule.** At most **3** fix<->audit rounds per spec
-  item. If an item is not `PASS` after 3 rounds, stop and ask the owner; a
-  further round needs an explicit, bounded owner authorization — the counters
-  are durable and the loop is never endless. **The cap never narrows what
-  blocks:** a newly discovered **in-scope** safety, correctness, fail-open or
-  regression defect (inside the item's stated invariants or its requirement
-  mapping `Vision.md` ID → behavior) **always blocks** the affected item, even
-  when found late in a re-audit. Only genuine **out-of-scope enhancements** go
-  to the backlog. A defect in an out-of-scope **dependency** is routed as a
-  blocking dependency escalation to the primary agent/owner — never silently
-  deferred, and no safety issue is ever silenced by this rule.
+- **Commit-per-item rule.** Commit each spec item immediately after `reviewer`
+  returns `PASS`, so every closed item gets an immutable commit SHA anchor
+  right away and working trees never accumulate multi-hour uncommitted diffs.
+- **Hard 2-fail stopping & owner-escalation rule (`D-032`).** If a spec item
+  returns `FAIL` **twice** (2 review failures), **stop the task immediately and
+  escalate to the owner** with the concrete findings and options. Do not
+  automatically launch a 3rd round or an `alt-reviewer`; further rounds require
+  explicit owner authorization. Counters are durable across sessions/branches.
+  Real **in-scope** safety, money/budget, leakage, fail-open, or regression
+  defects always block; genuine out-of-scope enhancements and synthetic fuzz
+  probes do not block.
 
 ### 3. Evidence ownership
 
@@ -189,44 +169,28 @@ state — and the commit stays blocked: record it as
 `FAIL — tooling blocker: <command>`, a `FAIL` attributable to the tooling
 rather than to the item's code.
 
-### 4. Escalation & Dual Cross-Vendor Verification
+### 4. Escalation Policy (`D-032`: Stop on 2nd `FAIL`, No `alt-reviewer`)
 
-A single per-task review `PASS` is not sufficient when any of the following
-holds:
+Per owner decision `D-032`:
 
-- the task touched `src/guardrails.py`, `src/execution.py`, `src/model_io.py`,
-  `ops/watchdog.py`, or anything on the circuit-breaker / quarantine or
-  risk-profile path;
-- the per-task reviewer returns `FAIL` twice on the same ID — a sign the fix is
-  misunderstood, not nearly done (also escalate implementation to
-  `escalate-opus`, and `escalate-fable` if Opus is also stuck);
-- the item has already returned `FAIL` anywhere in this wave — its fix must pass
-  elevated independent verification before acceptance, preserving `Vision.md:164`
-  that a previously failed item stays blocked until fixed and independently
-  re-verified.
-
-When any trigger fires:
-
-- If strictly non-Claude agents (`worker` / `build`) wrote the entire diff →
-  **both** `reviewer` (`anthropic/claude-sonnet-5.5`) **and** `alt-reviewer`
-  (`openai/gpt-6.2-sol`) must independently audit and `PASS` before acceptance
-  (dual cross-vendor gate).
-- If a Claude escalation agent (`escalate-opus` / `escalate-fable`) wrote any
-  part of the diff — including **mixed non-Claude + Claude diffs** (always
-  treat a mixed diff as Claude-authored) → `alt-reviewer`
-  (`openai/gpt-6.2-sol`) performs the mandatory cross-vendor audit (same-vendor
-  Claude models never sign off Claude-authored code), supplemented by `build`
-  (`google/gemini-4-neon`) verifying the final diff and evidence commands.
-
-**The escalation check runs at task closure, not at the wave gate.** Before an
-item is accepted, run `git diff --name-only <commit-at-task-start>..HEAD` (or
-against the task baseline SHA) and match every changed path against the triggers
-above; if **any** path matches, the escalated gate runs **before** the task is
-accepted. Deferring escalation to the wave gate is a **protocol violation**, not
-a scheduling choice. Basis (Wave 2): **9 of 12** items escaped a single shallow
-gate (`SPEC-W2-01`, `04`, `05`, `06`, `08`, `09`, `10`, `11`, `12`) and were
-`FAIL`ed by the deeper wave gate, and `src/execution.py` / `src/guardrails.py` —
-both listed triggers — were touched with **no** task-closure escalation at all.
+- **Single independent reviewer only:** `reviewer` (`anthropic/claude-sonnet-5.5`,
+  read-only) is the sole independent audit gate for per-task and wave closure.
+  **Do not invoke `alt-reviewer` (`openai/gpt-6.2-sol`).**
+- **Normal Round-1 fix flow:** When `reviewer` returns a first `FAIL`, `worker`
+  fixes the named gaps and `reviewer` re-audits. A clean Round-2 `PASS` from
+  `reviewer` closes and accepts the item immediately.
+- **2-fail stop & escalate to owner:** If `reviewer` returns `FAIL` **a second
+  time** on the same spec item (2 failures total), **stop the task immediately
+  and escalate to the owner** with the exact remaining gaps, `file:line`
+  evidence, and concrete options. Do not burn further rounds or spin up a second
+  reviewer without owner direction.
+- **High-risk path awareness:** When a task touches live-capital / execution
+  risk-path files (`src/guardrails.py`, `src/execution.py`, `src/model_io.py`,
+  `ops/watchdog.py`, or the circuit-breaker / risk-profile path), explicitly
+  note those paths in the `reviewer` brief and run the targeted tests plus
+  relevant core regression checks before acceptance — still audited by
+  `reviewer` (no `alt-reviewer`), escalating directly to the owner if anything
+  fails twice or raises a safety doubt.
 
 ### 5. The wave gate is incremental
 

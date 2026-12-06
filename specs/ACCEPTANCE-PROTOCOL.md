@@ -19,10 +19,11 @@ short version:
 - **Real evidence, honestly labelled.** Mocked tests prove behavior; captured
   public data proves facts — and only when its origin, binding, capture time and
   hash are recorded. A URL or a "sec.gov" label alone proves nothing.
-- **Stop after three tries.** Three regular fix↔audit rounds per item, plus
-  only an explicit, bounded owner-authorized exception (granted by the owner
-  only — never by the primary agent (`build`)). The counters carry across
-  sessions and branches. Stopped work stays `FAIL` until an owner decides.
+- **Stop after two failures and escalate to the owner (`D-032`).** Single
+  independent reviewer (`Claude Sonnet 5.5`; no `alt-reviewer`). If an item
+  returns `FAIL` twice, stop the task immediately and escalate to the owner.
+  Counters carry across sessions and branches; stopped work stays `FAIL` until
+  the owner decides.
 
 **Authority.** [Vision.md](../Vision.md) is the destination contract and is
 **unchanged** by this protocol; nothing here narrows any `FBOT-*`/`RD-*`
@@ -141,12 +142,14 @@ thresholds and unapproved quality cuts — it does not forbid designing the plan
 - The reviewer **executes the evidence commands itself** and adds its own
   requirement-linked probes on public alternate call paths. The builder may
   author tests but can never self-certify.
-- Escalated dual cross-vendor verification before acceptance is mandatory for
-  previously-`FAIL`ed items and risk-path items (`AGENTS.md` rule 4 triggers),
-  unchanged.
-- A genuinely newly discovered **in-scope** safety, correctness, fail-open or
-  regression defect **blocks** the affected item — even when found late in a
-  review. Only genuinely **out-of-scope enhancements** go to the backlog.
+- Single independent cross-vendor verification (`reviewer` — `Claude Sonnet 5.5`,
+  read-only; no `alt-reviewer` per `D-032`) is the required gate before
+  acceptance.
+- A genuinely newly discovered **in-scope** real safety, money/budget, leakage,
+  fail-open, regression, or spec-contract defect **blocks** the affected item —
+  even when found late in a review. Synthetic adversarial fuzz probes with no
+  real trading impact (`D-032`) and genuine **out-of-scope enhancements** do
+  not block.
 - **Re-check scope after a fix.** A fix round re-checks the failed IDs **plus**
   every ID affected or re-opened by the fix (dependency, fixture, contract or
   cross-item changes, or requirement-linked counterevidence) — never the
@@ -161,8 +164,11 @@ thresholds and unapproved quality cuts — it does not forbid designing the plan
 
 ## 6. Rounds, counters and paused work
 
-- At most **3** fix↔audit rounds per spec item (plus any explicit, bounded
-  owner exception). Round counters **persist across sessions and branches**.
+- **2-fail stopping & owner-escalation rule (`D-032`):** If a spec item returns
+  `FAIL` **twice** (2 review failures), stop work on that item immediately and
+  escalate to the owner; no `alt-reviewer` and no automatic extra round without
+  explicit owner authorization. Failure counters **persist across sessions and
+  branches**.
 - **`SPEC-W3-02` is exhausted:** its rounds are spent (recorded: 4 audits,
   every one `FAIL`), no further fix round is authorized without an explicit
   owner decision, and its two open defects and the paused owner question stay
@@ -201,8 +207,8 @@ thresholds and unapproved quality cuts — it does not forbid designing the plan
   separately.
 - **Budgets:** the product intelligence budget (`$0.50/day`, FBOT-05) is
   separate from agent/role run budgets. Under OpenCode v2 (`AGENTS.md`),
-  `worker` runs with a 60-step cap and sizing target `<= 45` steps (`reviewer` /
-  `alt-reviewer` 40 steps; `escalate-opus` / `escalate-fable` 60 steps).
+  `worker` runs with a 60-step cap and sizing target `<= 45` steps (`reviewer`
+  40 steps; no `alt-reviewer` per `D-032`).
   Recorded historical figures such as "40 steps" from the Pi-era W3-02 source
   session are **measured consumption**, not cap settings; that session recorded
   0 step-limit stops. No diagnosis beyond the recorded numbers is inferred here.
