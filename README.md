@@ -596,6 +596,85 @@ or changed driver weight lifts it to `1.0.0+<sha256[:12]>`.
   (TLT/IEF, LQD, HYG, SGOV, PSQ/SH/DOG/RWM, SETH/BITI, GLD, USO, SARK).
 - **Evidence:** `/root/financeBot/.venv/bin/python -m pytest tests/intel/test_ontology.py -q` (offline test suite passes); store suite passes.
 
+## Wave 4 — Cost-Bounded Hybrid System 2 Router (`FBOT-05`, `RD-05`, `RD-07`)
+
+Wave 4 replaces the single-model LLM configuration with a role-separated,
+cache-aware **2-tier hybrid router** (`src/llm/`) protected by a durable
+SQLite **$0.50/day** hard OpenRouter budget ledger and per-role daily AGY
+call caps. Spec: `specs/WAVE-4-mimo-system2-router.md` (`SPEC-W4-01`..`SPEC-W4-05`,
+Lean Wave 4 per `D-031`, as amended by `D-033`). The LLM must never be the
+reason the system loses money, and must never silently switch to an
+undeclared or unbudgeted model.
+
+### 2-tier hybrid routing architecture & role table
+
+| Tier | Roles | Primary | Fallback chain (ordered, logged, budget-capped) | Daily cap / budget |
+|---|---|---|---|---|
+| **Tier-A (`fast`)** | `digestor`, `sentiment` | OpenRouter `deepseek/deepseek-v4.1-flash-1017` | OpenRouter `meta/muse-ember` | Hard `$0.50/day` shared OpenRouter SQLite cap |
+| **Tier-B (`deep`)** | `curator` (≤2/day), `strategist` (≤10/day) | Antigravity CLI `agy/gemini-4-carbon-high` (`$0.00` OpenRouter spend) | 1. OpenRouter `google/gemini-4-carbon` 2. OpenRouter `meta/muse-ember` 3. OpenRouter `deepseek/deepseek-v4.1-flash-1017` | AGY primary caps above; OpenRouter fallbacks inside the `$0.50/day` SQLite cap |
+
+Every rung is live-verified in
+`tests/llm/fixtures/openrouter_catalog_verified.json` before wiring;
+unverified specs are non-runnable planning/test material only and may never
+occupy any runnable primary or fallback slot. `z-ai/glm-5.3-flash` is
+permanently banned everywhere per `D-033` (catalog, router, bake-off,
+`config.LLM_MODEL`, and all active/fallback paths), and `config.LLM_MODEL`
+defaults to `deepseek/deepseek-v4.1-flash-1017` — setting a banned model
+fails closed.
+
+### Durable $0.50/day SQLite budget ledger
+
+`src/llm/ledger.py` (`BudgetLedger`) persists the hard ceiling in SQLite
+(WAL mode, `BEGIN IMMEDIATE` per reservation so concurrent threads and
+processes serialize):
+
+| Table | Columns |
+|---|---|
+| `budget_days` | `day`, `limit_usd`, `spent_usd`, `reserved_usd`, `updated_at` |
+| `calls` | `call_id`, `day`, `role`, `provider`, `model_id`, `reserved_usd`, `max_cost_usd`, `prompt_tokens`, `cached_tokens`, `cache_write_tokens`, `completion_tokens`, `reasoning_tokens`, `provider_cost_usd`, `cost_usd`, `savings_usd`, `status`, `reason`, `created_at`, `reconciled_at` |
+| `day_state` | `day`, `mode`, `budget_refusals`, `last_reason`, `updated_at` |
+
+**Reserve → call → reconcile flow:** every OpenRouter and AGY call through
+`LLMService` must first obtain a durable reservation (conservative prompt
+estimate × 1.10 safety multiplier; AGY calls reserve exactly `$0` and are
+admitted by the role's daily call cap instead), then call the transport/CLI,
+then reconcile immediately on the provider response — releasing the
+reservation on any transport/CLI error, expiring orphaned reservations, and
+billing the greater of the computed cost and the provider-reported cost.
+An overrun past the limit clamps `remaining_usd` to `Decimal("0")`, logs
+`[budget] OVERRUN`, and trips `HALT_INTEL` for that UTC day.
+
+**Degradation modes** (`DegradationMode`, per UTC day):
+`NORMAL` → `CACHED_ONLY` / `DETERMINISTIC` → `HALT_INTEL`. A budget refusal
+advances the day toward deterministic fallback; after 3 budget refusals
+(`HALT_REFUSAL_THRESHOLD = 3`) or an overrun, the day is `HALT_INTEL`:
+zero further provider/CLI calls are attempted, callers receive the
+deterministic/cached fallback (`source="deterministic"` or `"halt_intel"`,
+`degraded=True`), and the mode resets automatically on the next UTC day.
+Exhausted-budget degradation never returns an empty string and never crashes
+into the trading loop.
+
+### API-key resolution & budget validation
+
+`src/llm/client.py::resolve_openrouter_api_key` resolves the key as
+`OPENROUTER_API_KEY` first, then the fallback named by
+`config.LLM_API_KEY_ENV` (`OPENAI_API_KEY` by default); if neither is
+non-empty it fails closed with `OpenRouterError`, and the key value never
+appears in errors or logs. `config.LLM_DAILY_BUDGET_USD` is parsed by
+`parse_llm_daily_budget_usd` from `FINANCEBOT_LLM_DAILY_BUDGET_USD`
+(default `0.50`) and any value that is non-numeric, non-finite, `<= 0`, or
+`> 0.50` raises `ValueError` at import — the `$0.50/day` ceiling cannot be
+raised by configuration.
+
+### Read-only daily spend inspection
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, timezone; from src.llm.ledger import BudgetLedger; import config, json; print(json.dumps(BudgetLedger(config.LLM_LEDGER_PATH, daily_limit_usd=config.LLM_DAILY_BUDGET_USD).daily_report(datetime.now(timezone.utc).date()), indent=2, default=str))"
+```
+
+`/opt/financebot` remains untouched on the verified Wave 2 paper build;
+Wave 4 runs in the dev tree until an owner-authorized deploy.
+
 ## Dual-Horizon Engine (additive, opt-in)
 
 A second, additive engine layers a **slow interday Strategist** and a **fast
@@ -1743,11 +1822,18 @@ assumption.
 | `FINANCEBOT_SENTIMENT_MISSING_IS_PASS` | bool | default `true`; absent sentiment = neutral-pass |
 | `FINANCEBOT_BUY_THRESHOLD` / `FINANCEBOT_SELL_THRESHOLD` | float | decision conviction gates (defaults 0.58/0.42; validated 0<sell<buy<1) |
 | `FINANCEBOT_LLM_BASE_URL` | URL | default OpenRouter (`https://openrouter.ai/api/v1`) |
-| `FINANCEBOT_LLM_MODEL` | str | default `z-ai/glm-5.3-flash` (cheap flash tier, reasoning off) |
+| `FINANCEBOT_LLM_MODEL` | str | default `deepseek/deepseek-v4.1-flash-1017` (cheap flash tier, reasoning off); `z-ai/glm-5.3-flash` is permanently banned per `D-033` and fails closed if set |
 | `FINANCEBOT_LLM_MAX_TOKENS` | int | default 8000 (headroom for 32-symbol JSON) |
 | `FINANCEBOT_SIZING_MODE` | enum | `conviction_vol` (default) or `flat` |
 | `FINANCEBOT_RESIZE_COOLDOWN_SECONDS` | float | per-symbol hand-off rule (default 3600) |
 | `OPENAI_API_KEY` (or custom via `FINANCEBOT_LLM_API_KEY_ENV`) | str | REQUIRED for sentiment + universe curator |
+| `OPENROUTER_API_KEY` | str | preferred OpenRouter key (resolved before `OPENAI_API_KEY`); never hardcoded, never logged |
+| `FINANCEBOT_LLM_DAILY_BUDGET_USD` | Decimal USD | default `0.50`; must be `> 0` and `<= 0.50`, otherwise fails closed (`config.LLM_DAILY_BUDGET_USD`) |
+| `FINANCEBOT_LLM_LEDGER_PATH` | path | default `models/llm_budget_ledger.db` (`config.LLM_LEDGER_PATH`) |
+| `FINANCEBOT_MAX_STRATEGIST_CALLS_PER_DAY` | int | default `10` (`config.MAX_STRATEGIST_CALLS_PER_DAY`) |
+| `FINANCEBOT_MAX_CURATOR_CALLS_PER_DAY` | int | default `2` (`config.MAX_CURATOR_CALLS_PER_DAY`) |
+| `FINANCEBOT_AGY_CLI_BIN` | str | default `agy` (`config.AGY_CLI_BIN`) |
+| `FINANCEBOT_AGY_ENABLED` | bool | default `true` (`config.AGY_ENABLED`); set `false` to skip the headless `agy` CLI and use OpenRouter fallbacks inside the `$0.50/day` ledger |
 | `FINANCEBOT_LOOP_INTERVAL_SECONDS` | float | execution loop cadence (default 60; >= 5 validated) |
 | `FINANCEBOT_ACCOUNT_LEDGER_PATH` | path | dashboard's read-only account ledger; otherwise the sole `models/account_ledger*.db` file is discovered |
 | `FINANCEBOT_CURATOR_TARGET_SIZE` | int | weekly pool size (default 32) |

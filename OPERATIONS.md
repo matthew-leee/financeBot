@@ -4,10 +4,13 @@
 > risk-adjusted net-profitable autonomous multi-asset trading and
 > prediction-market platform (financeBot)—combining a leakage-safe Dual-Horizon
 > quantitative engine, a Political-Economical & Asymmetric Primary Intelligence
-> Engine v2 powered by Xiaomi MiMo v2.6 (xiaomi/mimo-v2.6-flash and
-> xiaomi/mimo-v2.6-pro), an event-driven calibrated System 1 tactical rubric over
-> OpenRouter's native /api/v1/systemone endpoint (perplexity/pplx-decider-v1.1-27b
-> and typesafe/jev-1.14), idle-cash Treasury yield sweep (SGOV), and parallel
+> Engine v2 powered by a cost-bounded 2-tier hybrid System 2 router
+> (`deepseek/deepseek-v4.1-flash-1017` + `meta/muse-ember` Tier-A on OpenRouter
+> and `agy/gemini-4-carbon-high` + `google/gemini-4-carbon` Tier-B, superseding
+> the original 26 Oct 2026 Xiaomi MiMo v2.6 planning input per `Decisions.md`
+> `D-031`), an event-driven calibrated System 1 tactical rubric over OpenRouter's
+> native /api/v1/systemone endpoint (perplexity/pplx-decider-v1.1-27b and
+> typesafe/jev-1.14), idle-cash Treasury yield sweep (SGOV), and parallel
 > evidence-gated paper-trading tracks for Polymarket CLOB and Hyperliquid
 > perpetuals/funding-rate arbitrage.
 
@@ -642,6 +645,57 @@ hash-linked JSONL segments (size-based rotation carrying the previous hash,
 tamper-detectable via `verify_chain()`). `/opt/financebot` remains on its
 verified Wave 2 paper build; do not edit or deploy the Intel v2 tree
 there without an explicit owner-authorized deploy.
+
+### Wave 4 LLM budget & router runbook (`SPEC-W4-05`, dev tree; live tree untouched)
+
+Wave 4 (`FBOT-05`, `RD-05`, `RD-07`) routes every LLM call through the
+durable SQLite `$0.50/day` budget ledger (`src/llm/ledger.py`,
+`models/llm_budget_ledger.db` by default; `config.LLM_LEDGER_PATH`). This
+subsection is the operator runbook for that budget. It describes the dev
+tree only: **`/opt/financebot` remains untouched on the verified Wave 2
+paper build** — do not edit, deploy, or copy the Wave 4 tree there without
+an explicit owner-authorized deploy through the §1 Wave 2 deployment gate.
+
+- **Daily spend inspection (read-only).** Run from the dev tree to see
+  today's spend, remaining budget, calls, cache hit rate, savings, and
+  degradation mode. It opens the ledger via `BudgetLedger.daily_report(...)`
+  and records no spend rows (note: if the ledger DB does not yet exist, opening
+  `BudgetLedger` initializes the empty schema in WAL mode):
+
+  ```bash
+  PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, timezone; from src.llm.ledger import BudgetLedger; import config, json; print(json.dumps(BudgetLedger(config.LLM_LEDGER_PATH, daily_limit_usd=config.LLM_DAILY_BUDGET_USD).daily_report(datetime.now(timezone.utc).date()), indent=2, default=str))"
+  ```
+
+- **`HALT_INTEL` alert semantics.** A `[budget] OVERRUN` log line (a
+  provider-billed cost pushed the day past its limit) or 3 budget refusals
+  in one UTC day trips `HALT_INTEL` for the rest of that UTC day: no further
+  LLM calls are attempted, and callers get the deterministic fallback
+  (`source="deterministic"` / `"halt_intel"`, `degraded=True`) instead of
+  spending more. The state resets automatically on the next UTC day — no
+  operator action is needed. **Never delete
+  `models/llm_budget_ledger.db`** to clear a halt: the ledger is the audit
+  trail for the day's spend, and a missing/corrupt ledger fails closed
+  rather than resetting the budget.
+
+- **API-key handling (`/etc/financebot.env`).** The OpenRouter key is taken
+  from `OPENROUTER_API_KEY` (preferred), falling back to `OPENAI_API_KEY`
+  (the name configured in `config.LLM_API_KEY_ENV`). Both live only in
+  `/etc/financebot.env` (mode `600`, root-owned); **never `cat` / `echo`
+  that file** — inspect variable *names* only with
+  `grep -oE '^[A-Z_]+' /etc/financebot.env`. No key value may appear in
+  code, docs, logs, or exception text.
+
+- **`User=financebot` `agy` CLI host setup (for a future deploy).** When
+  Wave 4 is later deployed to `/opt/financebot`, the Tier-B primary
+  (`agy/gemini-4-carbon-high`) is a headless `agy` CLI that runs as the
+  service user (`User=financebot`). The CLI is installed and authenticated
+  **per-user**, so the `financebot` account needs its own install/auth on
+  the host before Tier-B can use it. If that is not set up, set
+  `FINANCEBOT_AGY_ENABLED=false` in `/etc/financebot.env`: Tier-B then
+  degrades cleanly to the OpenRouter fallbacks
+  (`google/gemini-4-carbon` → `meta/muse-ember` →
+  `deepseek/deepseek-v4.1-flash-1017`) inside the same `$0.50/day` ledger,
+  with no config change and no extra spend.
 
 **Tests are hermetic:** `tests/conftest.py` redirects every runtime-state path
 to per-test tmp dirs and forces `SIZING_MODE=flat` for legacy-semantics tests.

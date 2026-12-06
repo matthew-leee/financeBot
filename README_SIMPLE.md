@@ -432,6 +432,33 @@ News:
 
 ---
 
+## The smart-helper allowance (Wave 4: fast helpers, deep helpers, and a piggy bank that never borrows)
+
+The robot now has two kinds of helpers that read and write for it:
+
+- **Fast helpers** help with everyday reading: sorting the trusted news
+  facts into a short brief, and writing the daily mood cards. They are the
+  quick helpers.
+- **Deep helpers** help with the big, rare jobs: picking this week's shelf
+  list (at most **2 times a day**), and the turtle's once-a-day re-check
+  (at most **10 times a day**). One of the deep helpers works inside the
+  house, so it costs **no extra piggy-bank money** to ask it — but it still
+  counts toward those daily limits, and if it is not installed the robot
+  uses the piggy-bank helpers instead and never spends extra.
+
+All the piggy-bank helpers share **one piggy bank with a hard $0.50 lid
+per day**. The robot writes down every coin it plans to spend *before*
+spending it, then settles the real bill afterwards. When the piggy bank is
+empty, the robot does not borrow, does not open a new piggy bank, and does
+not ask for more: **it switches to deterministic rules** — plain,
+always-the-same counting rules written in code — and keeps trading safely
+that way for the rest of the day. At midnight (UTC) the piggy bank is
+emptied and refilled for a fresh $0.50 day. If the piggy bank overflows or
+refuses three times in one day, the helpers stop for the day and the robot
+keeps using the plain rules until the fresh day arrives.
+
+---
+
 ## The rulebook, the phonebook, and the checked name book
 
 **The rulebook** ([`specs/ACCEPTANCE-PROTOCOL.md`](specs/ACCEPTANCE-PROTOCOL.md))
