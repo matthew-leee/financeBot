@@ -1,0 +1,1305 @@
+"""Polymarket paper gym with blind estimates and depth-walked costs.
+
+Paper-only venue track (SPEC-W6-01).  No live write path exists in
+this module: URLs are validated against a read-only allow-list, blind
+probability estimates are persisted (hash-chained, fsynced) before any
+odds are considered, fills are priced by walking visible depth, and
+tradability requires a conservative edge plus fractional binary Kelly
+subject to market, cluster and depth caps.  Scoring is delegated to
+:mod:`src.venues.scoring`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import numbers
+import os
+import threading
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+from src.intel.models import canonical_json, ensure_utc
+from src.intel.recorder import BookSnapshot, InsufficientDepth
+
+from .scoring import (
+    SCORE_VERSION,
+    ContractScore,
+    PolymarketScoringLedger,
+    score_contract,
+)
+
+POLYMARKET_PAPER_VERSION = "1.0.0"
+POLYMARKET_ALLOWED_HOSTS: frozenset[str] = frozenset(
+    {"clob.polymarket.com", "gamma-api.polymarket.com"}
+)
+POLYMARKET_ALLOWED_READ_PATHS: frozenset[str] = frozenset(
+    {"/book", "/markets", "/prices-history", "/fee-rate", "/tick-size"}
+)
+POLYMARKET_FORBIDDEN_SEGMENTS: frozenset[str] = frozenset(
+    {"order", "orders", "cancel", "trade", "post-order", "sign"}
+)
+
+_GENESIS_PREV_HASH = "0" * 64
+
+
+def _finite_number(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{field} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{field} must be finite")
+    return number
+
+
+def _non_empty_text(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
+
+
+def _coerce_text_tuple(value: Any, field: str) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes)):
+        raise ValueError(f"{field} must be an iterable of strings")
+    try:
+        items = tuple(value)
+    except TypeError as exc:
+        raise ValueError(f"{field} must be an iterable of strings") from exc
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{field} must contain only non-empty strings")
+    return items
+
+
+@dataclass(frozen=True)
+class MarketMeta:
+    market_id: str
+    question: str
+    resolution_rules: str
+    close_time: datetime
+    cluster_id: str
+    yes_token_id: str
+    no_token_id: str | None = None
+    category: str = "other"
+    ambiguous_rules: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("market_id", "question", "resolution_rules", "cluster_id", "yes_token_id", "category"):
+            _non_empty_text(getattr(self, name), name)
+        if self.no_token_id is not None:
+            _non_empty_text(self.no_token_id, "no_token_id")
+        if not isinstance(self.ambiguous_rules, bool):
+            raise ValueError("ambiguous_rules must be a bool")
+        object.__setattr__(self, "close_time", ensure_utc(self.close_time, "close_time"))
+
+
+@dataclass(frozen=True)
+class BlindEstimate:
+    estimate_id: str
+    market_id: str
+    decided_at: datetime
+    probability: float
+    lower_bound: float
+    rationale: str
+    evidence_event_ids: tuple[str, ...]
+    model_or_rule: str
+    prompt_hash: str | None
+    odds_seen: bool = False
+
+    def __post_init__(self) -> None:
+        _non_empty_text(self.estimate_id, "estimate_id")
+        _non_empty_text(self.market_id, "market_id")
+        if self.odds_seen is not False:
+            raise ValueError("odds_seen must be False at write time")
+        object.__setattr__(self, "decided_at", ensure_utc(self.decided_at, "decided_at"))
+        prob = _finite_number(self.probability, "probability")
+        lower = _finite_number(self.lower_bound, "lower_bound")
+        if not 0.0 <= prob <= 1.0:
+            raise ValueError("probability must be in [0, 1]")
+        if not 0.0 <= lower <= 1.0:
+            raise ValueError("lower_bound must be in [0, 1]")
+        if lower > prob:
+            raise ValueError("lower_bound must not exceed probability")
+        object.__setattr__(self, "probability", prob)
+        object.__setattr__(self, "lower_bound", lower)
+        _non_empty_text(self.rationale, "rationale")
+        _non_empty_text(self.model_or_rule, "model_or_rule")
+        object.__setattr__(
+            self, "evidence_event_ids", _coerce_text_tuple(self.evidence_event_ids, "evidence_event_ids")
+        )
+        if self.prompt_hash is not None:
+            _non_empty_text(self.prompt_hash, "prompt_hash")
+
+
+@dataclass(frozen=True)
+class ExecutionCost:
+    side: Literal["YES", "NO"]
+    requested_notional_usd: float
+    filled_notional_usd: float
+    contracts: float
+    vwap: float
+    worst_price: float
+    levels_consumed: int
+    venue_fee_usd: float
+    execution_buffer_usd: float
+    intel_cost_usd: float
+    all_in_cost_per_contract: float
+    depth_capped: bool
+
+    def __post_init__(self) -> None:
+        if self.side not in ("YES", "NO"):
+            raise ValueError("side must be 'YES' or 'NO'")
+        for name in (
+            "requested_notional_usd",
+            "filled_notional_usd",
+            "contracts",
+            "vwap",
+            "worst_price",
+            "venue_fee_usd",
+            "execution_buffer_usd",
+            "intel_cost_usd",
+            "all_in_cost_per_contract",
+        ):
+            object.__setattr__(self, name, _finite_number(getattr(self, name), name))
+        if isinstance(self.levels_consumed, bool) or not isinstance(self.levels_consumed, int) or self.levels_consumed < 0:
+            raise ValueError("levels_consumed must be a non-negative integer")
+        if not isinstance(self.depth_capped, bool):
+            raise ValueError("depth_capped must be a bool")
+        if self.requested_notional_usd < 0.0 or self.filled_notional_usd < 0.0 or self.contracts <= 0.0:
+            raise ValueError("notionals and contracts must be positive")
+        if not 0.0 < self.vwap < 1.0 or not 0.0 < self.worst_price < 1.0:
+            raise ValueError("vwap and worst_price must be in (0, 1)")
+        if self.venue_fee_usd < 0.0 or self.execution_buffer_usd < 0.0 or self.intel_cost_usd < 0.0:
+            raise ValueError("fees must be non-negative")
+        if self.all_in_cost_per_contract <= 0.0:
+            raise ValueError("all_in_cost_per_contract must be positive")
+
+
+@dataclass(frozen=True)
+class PositionCaps:
+    max_market_pct: float = 0.05
+    max_cluster_pct: float = 0.15
+    max_depth_pct: float = 0.20
+    min_position_pct: float = 0.002
+    min_contracts: float = 1.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_market_pct",
+            "max_cluster_pct",
+            "max_depth_pct",
+            "min_position_pct",
+            "min_contracts",
+        ):
+            value = _finite_number(getattr(self, name), name)
+            object.__setattr__(self, name, value)
+        if not 0.0 <= self.max_market_pct <= 1.0:
+            raise ValueError("max_market_pct must be in [0, 1]")
+        if not 0.0 <= self.max_cluster_pct <= 1.0:
+            raise ValueError("max_cluster_pct must be in [0, 1]")
+        if not 0.0 < self.max_depth_pct <= 1.0:
+            raise ValueError("max_depth_pct must be in (0, 1]")
+        if self.min_position_pct < 0.0 or self.min_contracts < 0.0:
+            raise ValueError("min caps must be non-negative")
+
+
+@dataclass(frozen=True)
+class TradeAuthorization:
+    authorized: bool
+    edge_per_contract: float
+    kelly_full: float
+    kelly_fractional: float
+    size_usd: float
+    contracts: float
+    cluster_exposure_pct: float
+    binding_cap: str | None
+    reasons: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.authorized, bool):
+            raise ValueError("authorized must be a bool")
+        for name in (
+            "edge_per_contract",
+            "kelly_full",
+            "kelly_fractional",
+            "size_usd",
+            "contracts",
+            "cluster_exposure_pct",
+        ):
+            object.__setattr__(self, name, _finite_number(getattr(self, name), name))
+        if self.size_usd < 0.0 or self.contracts < 0.0:
+            raise ValueError("size_usd and contracts must be non-negative")
+        if self.binding_cap is not None and not isinstance(self.binding_cap, str):
+            raise ValueError("binding_cap must be a string or None")
+        if isinstance(self.reasons, (str, bytes)):
+            raise ValueError("reasons must be a tuple of strings")
+        object.__setattr__(self, "reasons", _coerce_text_tuple(self.reasons, "reasons") if len(self.reasons) else ())
+
+
+@dataclass(frozen=True)
+class PaperPosition:
+    position_id: str
+    market_id: str
+    side: Literal["YES", "NO"]
+    contracts: float
+    notional_usd: float
+    entry_vwap: float
+    market_prob_at_entry: float
+    fee_paid_usd: float
+    buffer_usd: float
+    intel_cost_usd: float
+    opened_at: datetime
+    cluster_id: str
+    blind_estimate_id: str
+
+    def __post_init__(self) -> None:
+        _non_empty_text(self.position_id, "position_id")
+        _non_empty_text(self.market_id, "market_id")
+        _non_empty_text(self.cluster_id, "cluster_id")
+        _non_empty_text(self.blind_estimate_id, "blind_estimate_id")
+        if self.side not in ("YES", "NO"):
+            raise ValueError("side must be 'YES' or 'NO'")
+        for name in (
+            "contracts",
+            "notional_usd",
+            "entry_vwap",
+            "market_prob_at_entry",
+            "fee_paid_usd",
+            "buffer_usd",
+            "intel_cost_usd",
+        ):
+            object.__setattr__(self, name, _finite_number(getattr(self, name), name))
+        if self.contracts <= 0.0 or self.notional_usd <= 0.0:
+            raise ValueError("contracts and notional must be positive")
+        if not 0.0 < self.entry_vwap < 1.0:
+            raise ValueError("entry_vwap must be in (0, 1)")
+        if not 0.0 <= self.market_prob_at_entry <= 1.0:
+            raise ValueError("market_prob_at_entry must be in [0, 1]")
+        if self.fee_paid_usd < 0.0 or self.buffer_usd < 0.0 or self.intel_cost_usd < 0.0:
+            raise ValueError("fees must be non-negative")
+        object.__setattr__(self, "opened_at", ensure_utc(self.opened_at, "opened_at"))
+
+
+@dataclass(frozen=True)
+class Settlement:
+    market_id: str
+    outcome: int | None
+    resolved_at: datetime
+    position_ids: tuple[str, ...] = ()
+    score_version: str = SCORE_VERSION
+
+    def __post_init__(self) -> None:
+        _non_empty_text(self.market_id, "market_id")
+        if self.outcome is not None:
+            if isinstance(self.outcome, bool) or self.outcome not in (0, 1):
+                raise ValueError("outcome must be None, 0 or 1")
+            object.__setattr__(self, "outcome", int(self.outcome))
+        object.__setattr__(self, "resolved_at", ensure_utc(self.resolved_at, "resolved_at"))
+        object.__setattr__(self, "position_ids", _coerce_text_tuple(self.position_ids, "position_ids") if len(self.position_ids) else ())
+        if not isinstance(self.score_version, str) or not self.score_version.strip():
+            raise ValueError("score_version must be a non-empty string")
+
+
+def validate_polymarket_url(url: str) -> str:
+    if not isinstance(url, str) or not url:
+        raise ValueError("url must be a non-empty string")
+    if url != url.strip() or any(ch.isspace() for ch in url):
+        raise ValueError("url must not contain whitespace")
+    if "\\" in url:
+        raise ValueError("url must not contain backslashes")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ValueError("url must not contain control characters")
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise ValueError(f"invalid url {url!r}: {exc}") from exc
+    if parsed.scheme.lower() != "https":
+        raise ValueError("url must use https")
+    if hostname is None or hostname.lower() not in POLYMARKET_ALLOWED_HOSTS:
+        raise ValueError("url host is not in the read-only allow-list")
+    if parsed.username is not None or parsed.password is not None or port is not None:
+        raise ValueError("url must not carry credentials or a port")
+    if parsed.fragment:
+        raise ValueError("url must not carry a fragment")
+    path = parsed.path or ""
+    if not path.startswith("/"):
+        raise ValueError("url path must be absolute")
+    lowered = path.lower()
+    if ".." in path or "%2e" in lowered or "//" in path:
+        raise ValueError("url path contains traversal sequences")
+    segments = [seg for seg in path.split("/") if seg != ""]
+    lowered_segments = [seg.lower() for seg in segments]
+    for segment in lowered_segments:
+        if segment in POLYMARKET_FORBIDDEN_SEGMENTS:
+            raise ValueError("url path is a forbidden write endpoint")
+    allowed = False
+    for root in POLYMARKET_ALLOWED_READ_PATHS:
+        if path == root:
+            allowed = True
+            break
+        if path.startswith(root + "/"):
+            remainder = path[len(root) + 1 :]
+            if remainder and "/" not in remainder:
+                allowed = True
+                break
+            if remainder == "":
+                allowed = True
+                break
+    if not allowed:
+        raise ValueError("url path is not in the read-only allow-list")
+    return url
+
+
+def compute_polymarket_taker_fee_usd(
+    *,
+    contracts: float,
+    price: float,
+    fee_rate: float = 0.0,
+    fee_bps: float = 0.0,
+) -> float:
+    n_contracts = _finite_number(contracts, "contracts")
+    px = _finite_number(price, "price")
+    rate = _finite_number(fee_rate, "fee_rate")
+    bps = _finite_number(fee_bps, "fee_bps")
+    if n_contracts < 0.0:
+        raise ValueError("contracts must be non-negative")
+    if not 0.0 <= px <= 1.0:
+        raise ValueError("price must be between 0.0 and 1.0 inclusive")
+    if rate < 0.0 or bps < 0.0:
+        raise ValueError("fee_rate and fee_bps must be non-negative")
+    quadratic = rate * n_contracts * px * (1.0 - px)
+    linear = (bps / 1e4) * (n_contracts * px)
+    total = quadratic + linear
+    if not math.isfinite(total) or total < 0.0:
+        raise ValueError("fee must be finite and non-negative")
+    return float(total)
+
+
+def depth_walked_cost(
+    snapshot: BookSnapshot,
+    *,
+    side: Literal["YES", "NO"],
+    notional_usd: float,
+    fee_bps: float = 0.0,
+    taker_fee_rate: float = 0.0,
+    buffer_bps: float = 25.0,
+    intel_cost_usd: float = 0.0,
+    max_depth_pct: float = 0.20,
+    min_contracts: float = 1.0,
+) -> ExecutionCost:
+    if not isinstance(snapshot, BookSnapshot):
+        raise ValueError("snapshot must be a BookSnapshot")
+    if side not in ("YES", "NO"):
+        raise ValueError("side must be 'YES' or 'NO'")
+    if isinstance(notional_usd, bool) or not isinstance(notional_usd, numbers.Real):
+        raise InsufficientDepth("notional_usd must be a finite number")
+    requested = float(notional_usd)
+    if not math.isfinite(requested) or requested <= 0.0:
+        raise InsufficientDepth("notional_usd must be finite and greater than zero")
+
+    fee_bps_v = _finite_number(fee_bps, "fee_bps")
+    taker_rate_v = _finite_number(taker_fee_rate, "taker_fee_rate")
+    buffer_bps_v = _finite_number(buffer_bps, "buffer_bps")
+    intel_v = _finite_number(intel_cost_usd, "intel_cost_usd")
+    max_depth_v = _finite_number(max_depth_pct, "max_depth_pct")
+    min_contracts_v = _finite_number(min_contracts, "min_contracts")
+    if fee_bps_v < 0.0 or taker_rate_v < 0.0 or buffer_bps_v < 0.0 or intel_v < 0.0:
+        raise ValueError("fee_bps, taker_fee_rate, buffer_bps and intel_cost_usd must be non-negative")
+    if not 0.0 < max_depth_v <= 1.0:
+        raise ValueError("max_depth_pct must be in (0, 1]")
+    if min_contracts_v < 0.0:
+        raise ValueError("min_contracts must be non-negative")
+
+    if side == "YES":
+        raw = list(snapshot.asks)
+        levels = [(float(p), float(s)) for (p, s) in raw if 0.0 < float(p) < 1.0 and float(s) > 0.0 and math.isfinite(float(p)) and math.isfinite(float(s))]
+        levels.sort(key=lambda item: item[0])
+    else:
+        raw = list(snapshot.bids)
+        levels = [
+            (1.0 - float(p), float(s))
+            for (p, s) in raw
+            if 0.0 < float(p) < 1.0 and float(s) > 0.0 and math.isfinite(float(p)) and math.isfinite(float(s))
+        ]
+        levels.sort(key=lambda item: item[0])
+
+    visible = math.fsum(p * s for p, s in levels)
+    if not math.isfinite(visible) or visible <= 0.0:
+        raise InsufficientDepth(f"visible depth is empty for {snapshot.market_id}")
+
+    cap = max_depth_v * visible
+    filled = min(requested, cap)
+    depth_capped = requested > cap
+
+    remaining = filled
+    contracts = 0.0
+    levels_consumed = 0
+    worst: float | None = None
+    for price, size in levels:
+        if remaining <= 0.0:
+            break
+        level_notional = price * size
+        take = min(level_notional, remaining)
+        contracts += take / price
+        remaining -= take
+        worst = price
+        levels_consumed += 1
+
+    if remaining > 1e-9:
+        raise InsufficientDepth(
+            f"requested {requested!r} notional exceeds visible depth {visible!r}"
+        )
+    if worst is None or contracts <= 0.0:
+        raise InsufficientDepth("no fillable depth")
+    if contracts < min_contracts_v:
+        raise InsufficientDepth(f"fillable contracts {contracts!r} below minimum {min_contracts_v!r}")
+
+    filled_actual = filled - remaining if remaining > 0.0 else filled
+    vwap = filled_actual / contracts
+    if not 0.0 < vwap < 1.0:
+        raise InsufficientDepth("computed vwap is outside (0, 1)")
+    venue_fee = compute_polymarket_taker_fee_usd(
+        contracts=contracts, price=vwap, fee_rate=taker_rate_v, fee_bps=fee_bps_v
+    )
+    buffer = (buffer_bps_v / 1e4) * filled_actual
+    all_in = vwap + (venue_fee + buffer) / contracts
+    return ExecutionCost(
+        side=side,
+        requested_notional_usd=requested,
+        filled_notional_usd=filled_actual,
+        contracts=contracts,
+        vwap=vwap,
+        worst_price=worst,
+        levels_consumed=levels_consumed,
+        venue_fee_usd=venue_fee,
+        execution_buffer_usd=buffer,
+        intel_cost_usd=intel_v,
+        all_in_cost_per_contract=all_in,
+        depth_capped=depth_capped,
+    )
+
+
+def _check_number(value: Any, field: str, out: list[str]) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        out.append(f"{field} missing or not a number")
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        out.append(f"{field} must be finite")
+        return None
+    return number
+
+
+def authorize_trade(
+    *,
+    p_lower: float,
+    payoff: float = 1.0,
+    cost_per_contract: float,
+    required_margin: float = 0.0,
+    intel_cost_usd: float,
+    contracts: float,
+    equity_usd: float,
+    kelly_fraction: float = 0.25,
+    caps: PositionCaps = PositionCaps(),
+    existing_cluster_exposure_pct: float = 0.0,
+    existing_market_exposure_pct: float = 0.0,
+) -> TradeAuthorization:
+    problems: list[str] = []
+    raw = {
+        "p_lower": p_lower,
+        "payoff": payoff,
+        "cost_per_contract": cost_per_contract,
+        "required_margin": required_margin,
+        "intel_cost_usd": intel_cost_usd,
+        "contracts": contracts,
+        "equity_usd": equity_usd,
+        "kelly_fraction": kelly_fraction,
+        "existing_cluster_exposure_pct": existing_cluster_exposure_pct,
+        "existing_market_exposure_pct": existing_market_exposure_pct,
+    }
+    values: dict[str, float] = {}
+    for field, item in raw.items():
+        parsed = _check_number(item, field, problems)
+        if parsed is not None:
+            values[field] = parsed
+    caps_ok = isinstance(caps, PositionCaps)
+    if not caps_ok:
+        problems.append("caps must be a PositionCaps")
+
+    existing_cluster = values.get("existing_cluster_exposure_pct", 0.0)
+    if problems:
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=0.0,
+            kelly_full=0.0,
+            kelly_fractional=0.0,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=float(existing_cluster) if math.isfinite(float(existing_cluster)) else 0.0,
+            binding_cap=None,
+            reasons=tuple(problems),
+        )
+
+    p = values["p_lower"]
+    pay = values["payoff"]
+    cost = values["cost_per_contract"]
+    margin = values["required_margin"]
+    intel = values["intel_cost_usd"]
+    n_contracts = values["contracts"]
+    equity = values["equity_usd"]
+    kelly_frac = values["kelly_fraction"]
+    existing_market = values["existing_market_exposure_pct"]
+    existing_cluster = values["existing_cluster_exposure_pct"]
+
+    fail: list[str] = []
+    if not 0.0 <= p <= 1.0:
+        fail.append("p_lower must be in [0, 1]")
+    if pay <= 0.0:
+        fail.append("payoff must be positive")
+    if cost <= 0.0:
+        fail.append("cost_per_contract must be positive")
+    if margin < 0.0:
+        fail.append("required_margin must be non-negative")
+    if intel < 0.0:
+        fail.append("intel_cost_usd must be non-negative")
+    if n_contracts <= 0.0:
+        fail.append("contracts must be positive")
+    if equity <= 0.0:
+        fail.append("equity_usd must be positive")
+    if kelly_frac < 0.0:
+        fail.append("kelly_fraction must be non-negative")
+    if existing_market < 0.0 or existing_cluster < 0.0:
+        fail.append("existing exposures must be non-negative")
+    if not caps_ok:
+        fail.append("caps must be a PositionCaps")
+
+    if fail:
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=0.0,
+            kelly_full=0.0,
+            kelly_fractional=0.0,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=existing_cluster,
+            binding_cap=None,
+            reasons=tuple(fail),
+        )
+    assert caps_ok
+
+    if cost >= pay:
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=float(p * pay - cost - margin - intel / n_contracts),
+            kelly_full=0.0,
+            kelly_fractional=0.0,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=existing_cluster,
+            binding_cap=None,
+            reasons=("cost_per_contract must be below payoff",),
+        )
+
+    edge = p * pay - cost - margin - (intel / n_contracts)
+    denom = pay - cost
+    kelly_full = (p - cost) / denom if denom != 0.0 else 0.0
+    kelly_fractional = kelly_frac * kelly_full
+
+    if edge <= 0.0:
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=edge,
+            kelly_full=kelly_full,
+            kelly_fractional=kelly_fractional,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=existing_cluster,
+            binding_cap=None,
+            reasons=("conservative edge is non-positive",),
+        )
+    if kelly_fractional <= 0.0:
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=edge,
+            kelly_full=kelly_full,
+            kelly_fractional=kelly_fractional,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=existing_cluster,
+            binding_cap=None,
+            reasons=("fractional kelly is non-positive",),
+        )
+
+    size_kelly = kelly_fractional * equity
+    remaining_market = max(0.0, caps.max_market_pct - existing_market)
+    size_market = remaining_market * equity
+    remaining_cluster = max(0.0, caps.max_cluster_pct - existing_cluster)
+    size_cluster = remaining_cluster * equity
+    size_depth = n_contracts * cost
+    candidates = (
+        ("kelly", size_kelly),
+        ("market_cap", size_market),
+        ("cluster_cap", size_cluster),
+        ("depth_cap", size_depth),
+    )
+    binding_cap, size_usd = min(candidates, key=lambda item: item[1])
+
+    if size_usd <= 0.0 or not math.isfinite(size_usd):
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=edge,
+            kelly_full=kelly_full,
+            kelly_fractional=kelly_fractional,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=existing_cluster,
+            binding_cap=binding_cap,
+            reasons=("caps leave no room",),
+        )
+
+    position_pct = size_usd / equity
+    if position_pct < caps.min_position_pct:
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=edge,
+            kelly_full=kelly_full,
+            kelly_fractional=kelly_fractional,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=existing_cluster,
+            binding_cap=binding_cap,
+            reasons=("position below dust minimum",),
+        )
+
+    raw_contracts = size_usd / cost
+    candidate_raw = min(raw_contracts, n_contracts)
+    candidate = math.floor(candidate_raw * 1e6) / 1e6
+    guard = 0
+    while candidate > 0.0 and candidate * cost > size_usd and guard < 10000:
+        candidate = math.floor((candidate - 1e-6) * 1e6) / 1e6
+        guard += 1
+    if candidate * cost > size_usd:
+        candidate = 0.0
+    if candidate < caps.min_contracts:
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=edge,
+            kelly_full=kelly_full,
+            kelly_fractional=kelly_fractional,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=existing_cluster,
+            binding_cap=binding_cap,
+            reasons=("contracts below minimum",),
+        )
+
+    final_edge = p * pay - cost - margin - (intel / candidate)
+    if final_edge <= 0.0:
+        return TradeAuthorization(
+            authorized=False,
+            edge_per_contract=final_edge,
+            kelly_full=kelly_full,
+            kelly_fractional=kelly_fractional,
+            size_usd=0.0,
+            contracts=0.0,
+            cluster_exposure_pct=existing_cluster,
+            binding_cap=binding_cap,
+            reasons=("conservative edge non-positive after sizing caps",),
+        )
+    final_size_usd = candidate * cost
+    resulting_cluster = existing_cluster + final_size_usd / equity
+    return TradeAuthorization(
+        authorized=True,
+        edge_per_contract=final_edge,
+        kelly_full=kelly_full,
+        kelly_fractional=kelly_fractional,
+        size_usd=final_size_usd,
+        contracts=candidate,
+        cluster_exposure_pct=resulting_cluster,
+        binding_cap=binding_cap,
+        reasons=(f"binding_cap={binding_cap}",),
+    )
+
+
+def _entry_hash(payload: dict[str, Any]) -> str:
+    body = {k: v for k, v in payload.items() if k != "entry_hash"}
+    return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
+
+
+def _market_to_dict(market: MarketMeta) -> dict[str, Any]:
+    return {
+        "market_id": market.market_id,
+        "question": market.question,
+        "resolution_rules": market.resolution_rules,
+        "close_time": market.close_time.isoformat(),
+        "cluster_id": market.cluster_id,
+        "yes_token_id": market.yes_token_id,
+        "no_token_id": market.no_token_id,
+        "category": market.category,
+        "ambiguous_rules": market.ambiguous_rules,
+    }
+
+
+def _estimate_to_dict(est: BlindEstimate) -> dict[str, Any]:
+    return {
+        "estimate_id": est.estimate_id,
+        "market_id": est.market_id,
+        "decided_at": est.decided_at.isoformat(),
+        "probability": est.probability,
+        "lower_bound": est.lower_bound,
+        "rationale": est.rationale,
+        "evidence_event_ids": list(est.evidence_event_ids),
+        "model_or_rule": est.model_or_rule,
+        "prompt_hash": est.prompt_hash,
+        "odds_seen": est.odds_seen,
+    }
+
+
+def _parse_dt(value: Any) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("timestamp must be a string")
+    parsed = datetime.fromisoformat(value)
+    return ensure_utc(parsed, "timestamp")
+
+
+def _market_from_dict(data: dict[str, Any]) -> MarketMeta:
+    return MarketMeta(
+        market_id=data["market_id"],
+        question=data["question"],
+        resolution_rules=data["resolution_rules"],
+        close_time=_parse_dt(data["close_time"]),
+        cluster_id=data["cluster_id"],
+        yes_token_id=data["yes_token_id"],
+        no_token_id=data.get("no_token_id"),
+        category=data.get("category", "other"),
+        ambiguous_rules=data.get("ambiguous_rules", False),
+    )
+
+
+def _estimate_from_dict(data: dict[str, Any]) -> BlindEstimate:
+    return BlindEstimate(
+        estimate_id=data["estimate_id"],
+        market_id=data["market_id"],
+        decided_at=_parse_dt(data["decided_at"]),
+        probability=data["probability"],
+        lower_bound=data["lower_bound"],
+        rationale=data["rationale"],
+        evidence_event_ids=tuple(data["evidence_event_ids"]),
+        model_or_rule=data["model_or_rule"],
+        prompt_hash=data.get("prompt_hash"),
+        odds_seen=data.get("odds_seen", False),
+    )
+
+
+class PolymarketPaperEngine:
+    def __init__(
+        self,
+        blind_log_path: str | Path | None = None,
+        scoring_db_path: str | Path | None = None,
+        *,
+        blind_path: str | Path | None = None,
+        scoring_path: str | Path | None = None,
+        scoring_ledger: PolymarketScoringLedger | None = None,
+        **_extra: Any,
+    ) -> None:
+        # Accept the canonical kw names, positional paths, or short aliases
+        # so offline callers converge on one construction shape.
+        if blind_log_path is None and blind_path is not None:
+            blind_log_path = blind_path
+        if blind_log_path is None and "path" in _extra:
+            blind_log_path = _extra.pop("path")
+        if scoring_db_path is None and scoring_path is not None:
+            scoring_db_path = scoring_path
+        if scoring_db_path is None and "db_path" in _extra:
+            scoring_db_path = _extra.pop("db_path")
+        if blind_log_path is None:
+            raise TypeError("blind_log_path is required")
+        if _extra:
+            raise TypeError(f"unexpected keyword arguments: {sorted(_extra)}")
+        try:
+            location = Path(blind_log_path)
+        except TypeError as exc:
+            raise TypeError("blind_log_path must be a path") from exc
+        if not location.name:
+            raise ValueError("blind_log_path must name a file")
+        if location.exists() and not location.is_file():
+            raise ValueError("blind_log_path is not a file")
+        location.parent.mkdir(parents=True, exist_ok=True)
+        self._blind_log_path = location
+        if scoring_ledger is not None:
+            if not isinstance(scoring_ledger, PolymarketScoringLedger):
+                raise ValueError("scoring_ledger must be a PolymarketScoringLedger")
+            self._scoring_ledger = scoring_ledger
+            self._own_ledger = False
+        elif scoring_db_path is not None:
+            self._scoring_ledger = PolymarketScoringLedger(scoring_db_path)
+            self._own_ledger = True
+        else:
+            default_db = location.parent / (location.name + ".scores.db")
+            # Keep tests inside the given temp tree when the caller only
+            # supplies the blind log: derive the db next to it.
+            self._scoring_ledger = PolymarketScoringLedger(default_db)
+            self._own_ledger = True
+        self._lock = threading.RLock()
+        self._tail_hash = _GENESIS_PREV_HASH
+        self._markets: dict[str, MarketMeta] = {}
+        self._blind: dict[str, list[BlindEstimate]] = {}
+        self._positions: dict[str, PaperPosition] = {}
+        self._position_estimates: dict[str, BlindEstimate] = {}
+        self._settlements: list[Settlement] = []
+        self._load_locked()
+
+    # -- introspection -------------------------------------------------
+    @property
+    def blind_log_path(self) -> Path:
+        return self._blind_log_path
+
+    @property
+    def scoring_ledger(self) -> PolymarketScoringLedger:
+        return self._scoring_ledger
+
+    @property
+    def open_positions(self) -> tuple[PaperPosition, ...]:
+        with self._lock:
+            return tuple(sorted(self._positions.values(), key=lambda p: p.position_id))
+
+    @property
+    def settlements(self) -> tuple[Settlement, ...]:
+        with self._lock:
+            return tuple(self._settlements)
+
+    @property
+    def markets(self) -> dict[str, MarketMeta]:
+        with self._lock:
+            return dict(self._markets)
+
+    def blind_estimates_for(self, market_id: str) -> tuple[BlindEstimate, ...]:
+        with self._lock:
+            return tuple(self._blind.get(market_id, ()))
+
+    # -- blind log persistence ----------------------------------------
+    def _scan_and_verify(self) -> dict[str, Any]:
+        markets: dict[str, MarketMeta] = {}
+        blind: dict[str, list[BlindEstimate]] = {}
+        tail = _GENESIS_PREV_HASH
+        path = self._blind_log_path
+        if not path.exists():
+            return {"tail": tail, "markets": markets, "blind": blind}
+        data = path.read_bytes()
+        if not data:
+            return {"tail": tail, "markets": markets, "blind": blind}
+        if not data.endswith(b"\n"):
+            raise ValueError("blind log does not end with a newline")
+        lines = data[:-1].split(b"\n")
+        expected_prev = _GENESIS_PREV_HASH
+        for index, raw in enumerate(lines, start=1):
+            if not raw.strip():
+                raise ValueError(f"blind log line {index}: empty line")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"blind log line {index}: not valid UTF-8") from exc
+            try:
+                entry = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"blind log line {index}: invalid JSON: {exc}") from exc
+            if not isinstance(entry, dict):
+                raise ValueError(f"blind log line {index}: JSON value is not an object")
+            digest = entry.get("entry_hash")
+            prev = entry.get("prev_hash")
+            if not isinstance(digest, str) or len(digest) != 64:
+                raise ValueError(f"blind log line {index}: bad entry_hash")
+            if not isinstance(prev, str) or len(prev) != 64:
+                raise ValueError(f"blind log line {index}: bad prev_hash")
+            recomputed = _entry_hash(entry)
+            if recomputed != digest:
+                raise ValueError(f"blind log line {index}: entry_hash mismatch")
+            if prev != expected_prev:
+                raise ValueError(f"blind log line {index}: broken hash chain")
+            if entry.get("entry_type") != "blind_estimate":
+                raise ValueError(f"blind log line {index}: unexpected entry_type")
+            try:
+                market = _market_from_dict(entry["market"])
+                estimate = _estimate_from_dict(entry["estimate"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"blind log line {index}: invalid payload: {exc}") from exc
+            if estimate.market_id != market.market_id:
+                raise ValueError(f"blind log line {index}: market mismatch")
+            if estimate.odds_seen is not False:
+                raise ValueError(f"blind log line {index}: odds_seen must be False")
+            if market.market_id in markets and markets[market.market_id] != market:
+                raise ValueError(f"blind log line {index}: mutated market metadata")
+            markets[market.market_id] = market
+            blind.setdefault(estimate.market_id, []).append(estimate)
+            expected_prev = digest
+        return {"tail": expected_prev, "markets": markets, "blind": blind}
+
+    def _load_locked(self) -> None:
+        state = self._scan_and_verify()
+        self._tail_hash = state["tail"]
+        self._markets = dict(state["markets"])
+        self._blind = {k: list(v) for k, v in state["blind"].items()}
+
+    def verify_blind_log(self) -> bool:
+        with self._lock:
+            self._scan_and_verify()
+            return True
+
+    def reload(self) -> None:
+        with self._lock:
+            self._load_locked()
+
+    # -- blind estimation ----------------------------------------------
+    def estimate_blind(
+        self,
+        market: MarketMeta,
+        *,
+        probability: float,
+        lower_bound: float,
+        rationale: str,
+        evidence_event_ids: Sequence[str],
+        model_or_rule: str,
+        prompt_hash: str | None = None,
+        decided_at: datetime | None = None,
+    ) -> BlindEstimate:
+        if not isinstance(market, MarketMeta):
+            raise ValueError("market must be a MarketMeta")
+        if market.ambiguous_rules is True:
+            raise ValueError("ambiguous resolution rules are refused")
+        if not isinstance(market.resolution_rules, str) or not market.resolution_rules.strip():
+            raise ValueError("resolution_rules must be non-empty")
+        if decided_at is None:
+            decided = datetime.now(timezone.utc)
+        else:
+            decided = ensure_utc(decided_at, "decided_at")
+        evidence = _coerce_text_tuple(evidence_event_ids, "evidence_event_ids")
+
+        with self._lock:
+            # Re-verify the on-disk chain before appending (fail closed on
+            # tampering that happened after init).
+            self._load_locked()
+            if market.market_id in self._markets and self._markets[market.market_id] != market:
+                raise ValueError("mutated market metadata for existing market_id")
+
+            # BlindEstimate ctor validates probability ordering and ranges.
+            # Build estimate_id deterministically from content + tail.
+            material = canonical_json(
+                {
+                    "market_id": market.market_id,
+                    "decided_at": decided.isoformat(),
+                    "probability": probability,
+                    "lower_bound": lower_bound,
+                    "evidence": list(evidence),
+                    "model": model_or_rule,
+                    "prev": self._tail_hash,
+                    "count": sum(len(v) for v in self._blind.values()),
+                }
+            )
+            estimate_id = hashlib.sha256(material.encode("utf-8")).hexdigest()
+            estimate = BlindEstimate(
+                estimate_id=estimate_id,
+                market_id=market.market_id,
+                decided_at=decided,
+                probability=probability,
+                lower_bound=lower_bound,
+                rationale=rationale,
+                evidence_event_ids=evidence,
+                model_or_rule=model_or_rule,
+                prompt_hash=prompt_hash,
+                odds_seen=False,
+            )
+
+            payload = {
+                "entry_type": "blind_estimate",
+                "market": _market_to_dict(market),
+                "estimate": _estimate_to_dict(estimate),
+                "prev_hash": self._tail_hash,
+            }
+            digest = _entry_hash(payload)
+            entry = dict(payload)
+            entry["entry_hash"] = digest
+            line = canonical_json(entry).encode("utf-8") + b"\n"
+            with open(self._blind_log_path, "ab") as handle:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._tail_hash = digest
+            self._markets[market.market_id] = market
+            self._blind.setdefault(market.market_id, []).append(estimate)
+            return estimate
+
+    # -- booking --------------------------------------------------------
+    def on_book(
+        self,
+        snapshot: BookSnapshot,
+        *,
+        now: datetime,
+        equity_usd: float,
+        requested_notional_usd: float,
+        intel_cost_usd: float,
+        fee_bps: float = 0.0,
+        taker_fee_rate: float = 0.0,
+        buffer_bps: float = 25.0,
+        kelly_fraction: float = 0.25,
+        caps: PositionCaps = PositionCaps(),
+    ) -> list[PaperPosition]:
+        if not isinstance(snapshot, BookSnapshot):
+            raise ValueError("snapshot must be a BookSnapshot")
+        now_utc = ensure_utc(now, "now")
+        # In-process callers are trusted for types, but money inputs still
+        # fail closed to no-trade rather than a fabricated fill.
+        for name, value in (
+            ("equity_usd", equity_usd),
+            ("requested_notional_usd", requested_notional_usd),
+            ("intel_cost_usd", intel_cost_usd),
+        ):
+            if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(float(value)):
+                return []
+        equity = float(equity_usd)
+        requested = float(requested_notional_usd)
+        intel = float(intel_cost_usd)
+        if equity <= 0.0 or requested <= 0.0 or intel < 0.0:
+            return []
+        if not isinstance(caps, PositionCaps):
+            return []
+
+        with self._lock:
+            estimates = self._blind.get(snapshot.market_id, [])
+            eligible = [
+                e
+                for e in estimates
+                if e.odds_seen is False and e.decided_at < snapshot.received_at
+            ]
+            if not eligible:
+                return []
+            estimate = max(eligible, key=lambda e: e.decided_at)
+            market = self._markets.get(snapshot.market_id)
+            if market is None:
+                return []
+            if now_utc < snapshot.received_at:
+                return []
+            if not snapshot.asks:
+                return []
+            best_ask = min(p for p, _ in snapshot.asks)
+            if estimate.lower_bound > best_ask:
+                side: Literal["YES", "NO"] = "YES"
+                p_lower = estimate.lower_bound
+                side_market_prob = best_ask
+            else:
+                side = "NO"
+                if not snapshot.bids:
+                    return []
+                best_bid = max(p for p, _ in snapshot.bids)
+                half_width = estimate.probability - estimate.lower_bound
+                yes_upper = min(1.0, estimate.probability + half_width)
+                p_lower = max(0.0, 1.0 - yes_upper)
+                side_market_prob = 1.0 - best_bid
+                if not 0.0 <= side_market_prob <= 1.0:
+                    return []
+
+            # Never allow mixed YES + NO open positions on one market.
+            for _open in self._positions.values():
+                if _open.market_id == snapshot.market_id and _open.side != side:
+                    return []
+
+            cluster_id = market.cluster_id
+            market_exposure = (
+                math.fsum(p.notional_usd for p in self._positions.values() if p.market_id == snapshot.market_id)
+                / equity
+            )
+            cluster_exposure = (
+                math.fsum(p.notional_usd for p in self._positions.values() if p.cluster_id == cluster_id)
+                / equity
+            )
+
+            try:
+                cost = depth_walked_cost(
+                    snapshot,
+                    side=side,
+                    notional_usd=requested,
+                    fee_bps=fee_bps,
+                    taker_fee_rate=taker_fee_rate,
+                    buffer_bps=buffer_bps,
+                    intel_cost_usd=intel,
+                    max_depth_pct=caps.max_depth_pct,
+                    min_contracts=caps.min_contracts,
+                )
+            except (InsufficientDepth, ValueError):
+                return []
+
+            auth = authorize_trade(
+                p_lower=p_lower,
+                payoff=1.0,
+                cost_per_contract=cost.all_in_cost_per_contract,
+                required_margin=0.0,
+                intel_cost_usd=intel,
+                contracts=cost.contracts,
+                equity_usd=equity,
+                kelly_fraction=kelly_fraction,
+                caps=caps,
+                existing_cluster_exposure_pct=cluster_exposure,
+                existing_market_exposure_pct=market_exposure,
+            )
+            if not auth.authorized:
+                return []
+
+            ratio = (auth.contracts / cost.contracts) if cost.contracts > 0.0 else 0.0
+            fee_paid = cost.venue_fee_usd * ratio
+            buffer_paid = cost.execution_buffer_usd * ratio
+            notional = auth.contracts * cost.vwap
+            count = len(self._positions) + len(self._settlements)
+            material = canonical_json(
+                {
+                    "market_id": snapshot.market_id,
+                    "side": side,
+                    "received_at": snapshot.received_at.isoformat(),
+                    "now": now_utc.isoformat(),
+                    "contracts": auth.contracts,
+                    "estimate": estimate.estimate_id,
+                    "count": count,
+                }
+            )
+            position_id = hashlib.sha256(material.encode("utf-8")).hexdigest()
+            if position_id in self._positions:
+                return []
+            position = PaperPosition(
+                position_id=position_id,
+                market_id=snapshot.market_id,
+                side=side,
+                contracts=auth.contracts,
+                notional_usd=notional,
+                entry_vwap=cost.vwap,
+                market_prob_at_entry=side_market_prob,
+                fee_paid_usd=fee_paid,
+                buffer_usd=buffer_paid,
+                intel_cost_usd=intel,
+                opened_at=now_utc,
+                cluster_id=cluster_id,
+                blind_estimate_id=estimate.estimate_id,
+            )
+            self._positions[position_id] = position
+            self._position_estimates[position_id] = estimate
+            return [position]
+
+    # -- resolution -----------------------------------------------------
+    def on_resolution(
+        self, market_id: str, outcome: int | None, *, resolved_at: datetime
+    ) -> list[ContractScore]:
+        if not isinstance(market_id, str) or not market_id.strip():
+            raise ValueError("market_id must be a non-empty string")
+        if outcome is not None:
+            if isinstance(outcome, bool) or outcome not in (0, 1):
+                raise ValueError("outcome must be None, 0 or 1")
+        resolved = ensure_utc(resolved_at, "resolved_at")
+        if outcome is None:
+            return []
+        y = int(outcome)
+        with self._lock:
+            open_here = [
+                p for p in self._positions.values() if p.market_id == market_id
+            ]
+            if not open_here:
+                return []
+            if len({p.side for p in open_here}) != 1:
+                raise ValueError("mixed-side positions on same market cannot be merged")
+            # Aggregate all fills for this market into ONE score: the ledger
+            # PK is (market_id, score_version), so one ContractScore per
+            # resolved market_id is mandatory even with multiple fills.
+            open_here.sort(key=lambda p: (p.opened_at, p.position_id))
+            settled_ids = [p.position_id for p in open_here]
+            earliest = open_here[0]
+            estimate = self._position_estimates.get(earliest.position_id)
+            if estimate is None:
+                # Fall back to the latest blind for the market.
+                candidates = self._blind.get(market_id, [])
+                if not candidates:
+                    raise ValueError("blind estimate missing for open position")
+                estimate = max(candidates, key=lambda e: e.decided_at)
+            model_prob = estimate.probability
+            if earliest.side == "YES":
+                market_prob = earliest.market_prob_at_entry
+            else:
+                market_prob = 1.0 - earliest.market_prob_at_entry
+            if len(open_here) == 1:
+                total_contracts = earliest.contracts
+                weighted_vwap = earliest.entry_vwap
+                total_fees = earliest.fee_paid_usd + earliest.buffer_usd
+                total_intel = earliest.intel_cost_usd
+            else:
+                total_contracts = math.fsum(p.contracts for p in open_here)
+                if total_contracts <= 0.0:
+                    raise ValueError("open positions have non-positive contracts")
+                weighted_vwap = (
+                    math.fsum(p.contracts * p.entry_vwap for p in open_here)
+                    / total_contracts
+                )
+                total_fees = math.fsum(
+                    p.fee_paid_usd + p.buffer_usd for p in open_here
+                )
+                total_intel = math.fsum(p.intel_cost_usd for p in open_here)
+            score = score_contract(
+                market_id=market_id,
+                model_prob=model_prob,
+                market_prob_at_entry=market_prob,
+                outcome=y,
+                contracts=total_contracts,
+                entry_vwap=weighted_vwap,
+                fees=total_fees,
+                intel_cost=total_intel,
+                resolved_at=resolved,
+                side=earliest.side,
+                score_version=SCORE_VERSION,
+            )
+            self._scoring_ledger.insert(score)
+            scores = [score]
+            for position in open_here:
+                del self._positions[position.position_id]
+                self._position_estimates.pop(position.position_id, None)
+            self._settlements.append(
+                Settlement(
+                    market_id=market_id,
+                    outcome=y,
+                    resolved_at=resolved,
+                    position_ids=tuple(settled_ids),
+                    score_version=SCORE_VERSION,
+                )
+            )
+            return scores
+
+    def close(self) -> None:
+        with self._lock:
+            if self._own_ledger:
+                self._scoring_ledger.close()
+
+    def __enter__(self) -> "PolymarketPaperEngine":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.close()
+
+
+__all__ = [
+    "POLYMARKET_ALLOWED_HOSTS",
+    "POLYMARKET_ALLOWED_READ_PATHS",
+    "POLYMARKET_FORBIDDEN_SEGMENTS",
+    "POLYMARKET_PAPER_VERSION",
+    "BlindEstimate",
+    "ExecutionCost",
+    "MarketMeta",
+    "PaperPosition",
+    "PolymarketPaperEngine",
+    "PositionCaps",
+    "Settlement",
+    "TradeAuthorization",
+    "authorize_trade",
+    "compute_polymarket_taker_fee_usd",
+    "depth_walked_cost",
+    "validate_polymarket_url",
+]
