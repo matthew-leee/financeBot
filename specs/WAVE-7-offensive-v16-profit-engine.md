@@ -1,0 +1,262 @@
+---
+project: financebot
+wave: 7
+slug: offensive-v16-profit-engine
+title: "Offensive Wave 7 — Small-Capital Multi-Venue Velocity Engine ($1k–$5k), Plumbing Unblocks & Live-Paper Tournament"
+requirements: [FBOT-01, FBOT-02, FBOT-03, FBOT-04, FBOT-05, FBOT-06, FBOT-07, FBOT-08, FBOT-09, FBOT-10, FBOT-11, FBOT-12, FBOT-13, FBOT-14, RD-09, RD-10]
+status: active-offensive-spec
+authored: 2026-12-06
+amendment_decision: D-037
+baseline_commit: 3db50a6
+depends_on: WAVE-1..6
+authority: Vision.md (repository copy)
+---
+<!-- acceptance-protocol-link:start -->
+**Acceptance protocol — applies to every item in this file.** Central protocol:
+[`specs/ACCEPTANCE-PROTOCOL.md`](ACCEPTANCE-PROTOCOL.md) · per-item coverage inventory:
+[`specs/ACCEPTANCE-COVERAGE.md`](ACCEPTANCE-COVERAGE.md) · pre-dispatch template:
+[`specs/ACCEPTANCE-TEMPLATE.md`](ACCEPTANCE-TEMPLATE.md). Every `SPEC-W7-01..06` item carries exact
+`file:line` anchors, shared Python interfaces, mathematical invariants, required offline positive +
+negative/adversarial tests, and targeted PASS-evidence commands. Single-reviewer discipline applies
+per `D-032` (independent cross-vendor read-only audit; 2-fail owner escalation; binary `PASS`/`FAIL`
+verdicts only). `D-033` permanent ban (`z-ai/glm-5.3-flash`, `gpt-6.1-terra`) and `D-029`/`D-030`
+trust boundary apply throughout.
+<!-- acceptance-protocol-link:end -->
+
+# Offensive Wave 7 — Small-Capital Multi-Venue Profit Engine (`$1,000 – $5,000`)
+
+**Owner Mandate (`D-037`, 2026-12-06):** *"There's enough guard — it's time to go OFFENSIVE."*
+Waves 1–6 built the safety floor (`2,332` passing offline tests). Wave 7 unblocks all verified
+live-execution bugs, activates Argon's full 6-wave chassis (`Dual-Horizon` + `src/intel/` + `$0`
+AGY Carbon & cached DeepSeek System 2 + signed `pplx-decider` System 1 + 4 venues), and launches a
+24/7 live-book paper tournament engineered specifically for **micro-to-small real capital
+(`$1,000 – $5,000`)** across **Polymarket, Kalshi, Hyperliquid, and Alpaca**.
+
+**Paper-Pure Staging (`SPEC-W7-01..06` → Wave 7B):** Wave 7 keeps `FINANCEBOT_PAPER=true` and keeps
+all `src/venues/*_paper.py` modules strictly AST-pure (zero signing libraries, zero private keys,
+zero mainnet order endpoints). `SPEC-W7-06` ships the `src/venues/live/` interface contract and
+dual-latch arming schema (`FINANCEBOT_LIVE_<VENUE>_ARMED=true` + owner-written
+`models/live_arm/<engine>.json`). Each engine that clears its independent Weeks 2–4 graduation gate
+earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-07+` / Wave 7B).
+
+---
+
+## 0. Entry Gate & Batch Parallelization Map
+
+| # | Condition | Status |
+|---|---|---|
+| E1 | Waves 1–6 closed (`d6bbc83` 5/5 PASS; `3db50a6` clean `master`, `2,332` tests green) | Verified (`3db50a6`) |
+| E2 | Step 0 live fire resolved on `/opt/financebot` (`financebot.service` + watchdog paused, `1,000` queued paper sells cancelled → `0` open orders, `risk_state.json` backed up & stepped down to `FREEZE_NEW_ENTRIES`, W6 soak voided `D-036`) | Verified (`2026-12-06`) |
+| E3 | External facts verified: FINRA RN 26-10 (PDT retired 4 Jun 2026; Reg T `$2k` margin floor), Alpaca fractional `day` limit orders, Polymarket Global vs US fee schedules, Hyperliquid non-withdrawable agent wallets / `1.5/4.5` perp & `4/7` spot bps / `0.01%/8h` (`~11%` APR) interest baseline | Verified (`2026-12-06`) |
+
+**Disjoint Parallel Execution Batches (Zero File Overlap Inside Batch 1):**
+- **Batch 1 (4 parallel worktrees off `master`):** `SPEC-W7-01`, `SPEC-W7-02`, `SPEC-W7-03`, `SPEC-W7-05`.
+- **Batch 2 (after Batch 1 merges cleanly to `master`):** `SPEC-W7-04` (builds on `W7-01` `src/strategist.py`) and `SPEC-W7-06` (integrates all engines, tournament, graduation gate, systemd unit, and docs sync + 6/6 Wave 7 closure gate).
+
+---
+
+## 1. Coverage Map & Traceability
+
+| Spec ID | Covers | Deliverable Summary | Owned Files (Disjoint in Batch 1) |
+|---|---|---|---|
+| `SPEC-W7-01` | `FBOT-01`, `FBOT-02`, `FBOT-03(d)`, `FBOT-10` | 10 verified live-blocking plumbing fixes + `offensive_micro` profile & drawdown ladder | `src/broker.py`, `src/portfolio_manager.py`, `src/tactical_executor.py`, `src/strategist.py`, `src/edge.py`, `src/guardrails.py`, `src/data.py`, `src/macro.py`, `run_bot.py`, `config.py` |
+| `SPEC-W7-02` | `FBOT-08`, `FBOT-11`, `RD-09` | Polymarket + Kalshi Velocity Printer (durable SQLite `_positions`, Global/US fee profiles, Kalshi paper collector, NegRisk/monotonicity/cross-venue parity arb, resolution-lag sniper, blind-Kelly + `trade_through` maker) | `src/venues/polymarket_paper.py`, NEW `src/venues/kalshi_paper.py`, NEW `src/venues/pm_arb_scanner.py`, NEW `src/venues/pm_velocity_engine.py`, `tests/venues/` |
+| `SPEC-W7-03` | `FBOT-09`, `FBOT-12`, `RD-10` | Hyperliquid Spot+Perp Carry (`2A`) + Carry-Aligned TSMOM (`2B`) + Shadow-Only Squeeze (`2C`), `fundingHistory` backfill, taker-costed hard stops, AST read-only guard | `src/venues/hyperliquid_paper.py`, NEW `src/venues/hl_offensive_engine.py`, `tests/venues/` |
+| `SPEC-W7-04` | `FBOT-03`, `FBOT-04`, `FBOT-13` | Alpaca Concentrated Catalyst Engine (`PEAD`, `Form 4` clusters, material `8-K`), dynamic SEC CIK ontology loader, fractional `day` limit execution, `src/validation.py` positive-OOS floor | `src/intel/ontology.py`, `src/intel/service.py`, NEW `src/catalyst_scanner.py`, `src/strategist.py`, `src/validation.py`, `tests/intel/`, `tests/test_validation_gate.py` |
+| `SPEC-W7-05` | `FBOT-05`, `FBOT-06` | Active AI Offense Stack: fix `_gate_passed()` for Wave 3 `IntelEvent`s, 3 signed System 1 rubrics + Bayesian unlock (`n>=60` paper / `n>=100` live), refresh router catalog + 7d expiry alert, `$0` AGY `pm_forecaster`/`pm_rule_auditor` (`30/day`), signed `DigestBrief`, `$0.15/day` offensive runtime default + equity-scaled soft governor + Day-60 `>10%` ROI demotion | `src/system1/triggers.py`, `src/system1/rubrics.py`, `src/system1/sizing_gate.py`, `src/system1/calibration.py`, `src/llm/router.py`, `src/llm/prompts.py`, `src/llm/digestor.py`, `src/llm/ledger.py`, `tests/system1/`, `tests/llm/` |
+| `SPEC-W7-06` | `FBOT-07`, `FBOT-10`, `FBOT-14` | `src/capital_router.py` (equity-tier splits, `exp(2·ĝ)` tilt, Dual-Horizon `[0.7, 1.2]` regime throttle, `-30%` sleeve demotion), `ops/offensive_tournament.py`, `ops/graduation_gate.py`, `src/venues/live/` interface contract & `models/live_arm/<engine>.json` dual-latch schema + AST ban, `deploy/financebot-venues.service`, docs sync & 6/6 closure gate | NEW `src/capital_router.py`, NEW `src/venues/live/__init__.py`, NEW `ops/offensive_tournament.py`, NEW `ops/graduation_gate.py`, NEW `deploy/financebot-venues.service`, docs sync |
+
+---
+
+## 2. Global Offensive Invariants
+
+1. **Hard-coded, non-overridable single-order caps:** Per-profile ceilings in `config.py` / `src/guardrails.py` (`soak`: `$5.00`; `offensive_micro`: `min(0.25 * equity, 1250.00)`). No AI output, LLM field, or env var may raise them. **`reduce_only=True` exits are NEVER clamped** by `MAX_POSITION_SIZE`.
+2. **Drawdown ladder (`offensive_micro`):**
+   - Rolling 24h loss `<= -6.0%` equity → durable dual-latch quarantine + `sys.exit(1)`.
+   - Peak-to-trough `<= -10.0%` → halve Kelly multiplier (`λ -> 0.5λ`), tighten edge hurdle `+50%`.
+   - Trailing 7-day loss `<= -12.0%` → `FREEZE_NEW_ENTRIES` for 72h.
+   - Peak-to-trough `<= -18.0%` → cut directional exposure cap to `50%` (carry/arb only).
+   - Peak-to-trough `<= -25.0%` → `KILL_PROCESS` halt, cancel open orders, require operator `models/breaker_clear.json`.
+   - Single-sleeve drawdown `<= -30.0%` → auto-demote that sleeve to shadow-only (`0%` live).
+3. **Fail-closed & zero silent fallbacks:** Missing prices, missing quotes, mismatched cross-venue oracle rules, or corrupt state fail closed. Stale market data maps to `FREEZE_NEW_ENTRIES` — never blind `LIQUIDATE_ONLY`.
+4. **AST zero-real-money guard preserved during Wave 7:** All `src/venues/*_paper.py` and `src/venues/*_engine.py` / `pm_arb_scanner.py` modules must pass AST checks proving zero signing libraries (`eth_account`, `web3`, `py_clob_client`, `cryptography.hazmat`), zero private keys, and zero write endpoints. `src/venues/live/` holds only the abstract interface contract (`BaseLiveAdapter` + dual-latch schema) until Wave 7B graduation.
+5. **Model bans (`D-033`):** `z-ai/glm-5.3-flash` and `GPT-6.1 Terra` remain permanently banned everywhere.
+6. **100% offline `pytest`:** Zero live/paper network calls in tests, zero `*.db` files committed, zero secrets printed or committed.
+
+---
+
+## `SPEC-W7-01` — Live-Blocking Plumbing Unblocks & `offensive_micro` Profile
+
+**Covers:** `FBOT-01`, `FBOT-02`, `FBOT-03(d)`, `FBOT-10`.
+
+### Exact File Targets & Contracts
+1. **Withdrawable cash & scoped ledger path** — `src/broker.py:263-401`, `src/portfolio_manager.py:653-733`:
+   - In `Broker.get_withdrawable_cash()`: when `cash_withdrawable` is absent on Alpaca paper/margin accounts (`is_cash_account() is False` or `config.PAPER is True`), compute `max(0.0, float(acct.cash) - unsettled_from_ledger)` (using `0.0` unsettled when the ledger has zero unsettled cash-account sales); fail closed (`None`) only when `cash` and `non_marginable_buying_power` are ALL absent/unreadable. Keep strict `cash_withdrawable` / ledger subtraction for live cash accounts.
+   - In `Broker.get_accounting_ledger()` (`src/broker.py:383-387`): resolve `FINANCEBOT_ACCOUNT_LEDGER_PATH` → `namespaced_db_path(config.ACCOUNT_LEDGER_PATH, paper=config.PAPER)` (`models/account_ledger.{paper|live}.db`) → `config.ACCOUNT_LEDGER_PATH`. Support `FINANCEBOT_AUTO_INIT_LEDGER=true` on paper boot to initialize an empty schema cleanly rather than deadlocking boot.
+2. **Open-order pagination (fixes 50-order truncation)** — `src/broker.py:849-872`:
+   - Pass `limit=500` to `GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)` and paginate via `after` / `until` cursor whenever a page returns `500` orders, deduplicating by order ID, until all open orders are retrieved.
+3. **Dual-engine risk policy wiring, uncapped `reduce_only` exits, and crypto spot flag** — `run_bot.py:34-128`, `src/tactical_executor.py:770-860`, `src/tactical_executor.py:1089-1161`:
+   - Call `resolve_risk_policy()` inside `run_dual()` (`run_bot.py`) and construct `RiskLimits` from the resolved policy (never raw `-$10` / `$5` config defaults when an offensive/growth profile is active).
+   - In `TacticalExecutor`, **never clamp `reduce_only=True` exits** by `MAX_POSITION_SIZE` (exits must close full held quantity).
+   - Enforce `config.CRYPTO_SPOT_EXECUTION_ENABLED=False` in `TacticalExecutor` (block new spot crypto entries when disabled; always allow `reduce_only` sells).
+4. **XNYS session-hours gate & `stale -> FREEZE_NEW_ENTRIES`** — `src/tactical_executor.py:1089-1161, 1302, 1773-1807`, `src/guardrails.py:1945-1965`:
+   - Determine equity market open status from broker clock + XNYS calendar (`exchange_calendars`, handling holidays & half-days); never pass `market_open=None` to guess session hours.
+   - Measure staleness per asset class/venue (so 1 fresh crypto/FRED timestamp cannot mask stale equities). Outside XNYS regular session hours, anchor equity bar age to the prior regular session close rather than flagging overnight/weekends as stale.
+   - In `RiskStateMachine._required_state()` (`src/guardrails.py:1945-1946`), map `data_staleness_seconds > max_staleness * 3` (and unknown staleness) to **`FREEZE_NEW_ENTRIES`**, never blind `LIQUIDATE_ONLY`.
+5. **Covariance annualization (`* 252.0`)** — `src/strategist.py:1031-1064, 1226, 1261-1263, 1350`:
+   - Add `annualization_factor: float = 252.0` to `estimate_covariance()` and scale daily covariance once before shrinkage/PSD floor so `port_vol = sqrt(w' Σ w)` and `TargetAllocation.expected_volatility` match annualized `VOLATILITY_TARGET_ANNUAL` (a 1% daily-vol asset yields `~15.87%` annualized vol).
+6. **Strategist exposure caps, hedge overlay gate, and equity-only regime** — `src/strategist.py:977-1027, 1084-1129, 1308-1321`:
+   - In `_apply_exposure_caps()`: when `not cfg.allow_core_shorts` (long-only book) and `net > cfg.max_net_exposure`, scale positive weights **proportionally** (`weights * (cfg.max_net_exposure / net)`) instead of uniform subtraction — zero weights may go negative.
+   - In `compute_portfolio_hedge_overlay()`: return empty/zero overlay immediately when `not config.MACRO_HEDGE_OVERLAY_ENABLED`.
+   - In `_classify_regime()`: compute `vol_63` / `drawdown_252` strictly over non-crypto equity symbols so crypto volatility cannot falsely trigger equity `liquidity_stress`/`crisis`.
+7. **Once-per-trade net-edge hurdle** — `src/edge.py:746-752, 894-903`, `src/tactical_executor.py:196-210`:
+   - Replace `MIN_TRADE_EDGE_BPS * horizon_days` with:
+     `required_edge_bps = all_in_rt_cost_bps + max(MIN_TRADE_EDGE_BPS, OPPORTUNITY_CARRY_BPS_DAY * horizon_days)`
+     with `MIN_TRADE_EDGE_BPS = 15.0` (charged once per round trip) and `OPPORTUNITY_CARRY_BPS_DAY = 1.5` (`~3.8%/yr` opportunity carry). Preserve existing `exit_is_market_and_ungated` and `missing_horizon_fails_closed` invariants.
+8. **Multi-process safe PIT persistence** — `src/data.py:715-755`:
+   - Guard `records.jsonl` persistence with `fcntl.flock` + reload-merge-atomic-replace (plus optional live-quote snapshot helper `models/live_market_snapshot.json`) so concurrent processes (`financebot.service` + `financebot-venues.service` + `build_feature_store.py`) never clobber each other's records.
+9. **Historical FRED `available_at` vintage fix** — `src/macro.py:256-280`:
+   - Keep `retrieved_at` as explicit audit metadata while allowing historical backfill (`backfill_mode=True` / historical observations older than `lag_days`) to stamp `available_at = event_time + timedelta(days=lag_days)` (when `retrieval` is later than `event_time + lag_days` in backfill mode; preserving strict live-vintage `max(event_time + lag, retrieved_at)` for real-time fetches so `SPEC-W1-03` tests remain 100% green!).
+10. **`offensive_micro` risk profile & drawdown ladder** — `config.py`, `src/guardrails.py:2147-2205`:
+    - Add `offensive_micro` profile to `_RISK_PROFILES`: `max_position_pct=0.25`, `max_position_size_abs=1250.00`, `max_gross_exposure_pct=1.00`, `daily_loss_pct=0.06`, `daily_loss_limit_abs=600.00`, `max_open_positions=6`, plus the `-6%` 24h / `-10%` half-Kelly / `-12%` 7d 72h freeze / `-18%` 50% directional cut / `-25%` `KILL_PROCESS` ladder. Keep `soak` (`$5.00` / `-$10.00`) intact as the breaker step-down target.
+
+### Required Offline Tests & PASS Evidence (`SPEC-W7-01`)
+- New `tests/test_w7_01_plumbing.py` covering every item 1–10 with failing-before / passing-after regression tests (including negative/adversarial tests: missing cash fields fail closed, 1,000-order pagination returns all 1,000, `reduce_only` sells full position even above `MAX_POSITION_SIZE`, Sunday/overnight stale tick stays `NORMAL` or `FREEZE_NEW_ENTRIES` never `LIQUIDATE_ONLY`, 1%-daily-vol covariance yields `~15.87%` annual vol, long-only `_apply_exposure_caps` produces `min(weights) >= 0`, `MACRO_HEDGE_OVERLAY_ENABLED=False` emits zero hedges, crypto vol excluded from equity regime, 10-day `+120 bps` trade passes once-per-trade hurdle, concurrent `flock` writes lose zero records, `offensive_micro` enforces `-6%` daily / `-25%` peak and rejects AI/env cap escalation).
+- **PASS Command:** `.venv/bin/python -m pytest tests/test_w7_01_plumbing.py tests/test_edge.py tests/test_horizon_edge_gate.py tests/test_staleness.py tests/test_risk_fail_closed.py tests/test_strategist.py tests/test_macro_connectors.py tests/test_treasury_sweep.py -q`
+
+---
+
+## `SPEC-W7-02` — Polymarket + Kalshi Velocity Printer (Paper-Pure, `#1` Small-Capital Earner)
+
+**Covers:** `FBOT-08`, `FBOT-11`, `RD-09`.
+
+### Exact File Targets & Contracts
+1. **Durable SQLite `_positions` & Venue Fee Profiles** — `src/venues/polymarket_paper.py`:
+   - Persist open `PaperPosition` rows and linked `BlindEstimate` metadata in SQLite (next to `PolymarketScoringLedger`) so restarts never wipe open paper positions or tournament evidence.
+   - Add configurable venue fee profile `FINANCEBOT_POLYMARKET_VENUE_PROFILE` (`"polymarket_global"` default vs `"polymarket_us"`):
+     - `polymarket_global`: maker `0%`; taker `C * rate * p * (1 - p)` with `rate = 0.0` (geopolitics), `0.01` (economics/culture/weather/non-election politics/general crypto), `0.05` (finance/sports/elections/tech/short-duration crypto).
+     - `polymarket_us`: maker `0%`; taker `C * 0.0695 * p * (1 - p)`.
+   - Add `simulate_maker_fill(order_price, next_book)` requiring strict **`trade_through`** (subsequent ask `<= order_price` for buy, or observed trade print `< order_price`; never mid-price fills).
+   - Add offensive `PositionCaps` preset (`max_market_pct=0.10` structural/lag, `0.04` forecast, `max_cluster_pct=0.25` arb / `0.15` cluster, `max_depth_pct=0.25`).
+2. **Kalshi Read-Only Paper Collector & Fee Model** — NEW `src/venues/kalshi_paper.py`:
+   - Pure-stdlib read-only public Kalshi API client (URL allow-list strictly read-only market/orderbook/candlestick GET endpoints; zero signing/auth/POST order paths; AST-guarded identical to `polymarket_paper.py`).
+   - Exact Kalshi quadratic fee math: `taker_fee = ceil_cent(0.07 * N * P * (1 - P))`, `maker_fee = ceil_cent(0.0175 * N * P * (1 - P))`.
+   - Depth-walked VWAP cost `depth_walked_cost()` with strict bid/ask sorting and zero extrapolation past visible depth.
+3. **Deterministic Structural Arb Scanner** — NEW `src/venues/pm_arb_scanner.py`:
+   - **E1 — Intra-Venue NegRisk Multi-Outcome Partition Arb:** Exhaustive mutually exclusive partition `{M_1..M_k}` (including "Other") where `K(Q) = sum(vwap_ask_i(Q) + fee_i(Q))`, `(Q - K)/K >= 0.006`, annualized velocity `((Q - K)/K) * 365 / max(T_days, 1) >= 0.25`, and `T_days <= 30`.
+   - **E2 — Cross-Venue Parity Arb (Polymarket ↔ Kalshi):** Edge `e = 1.0 - (vwap_A + fee_A/N + vwap_B + fee_B/N + delta_leg)` (`delta_leg = 0.01`), requiring **3-way resolution equivalence** (`RuleEquivalenceReceipt`: deterministic source/deadline/threshold match + `$0` AGY Carbon `pm_rule_auditor` match + System 1 `resolution_equivalence == "same"`). **Hard-reject on any mismatch or ambiguity.** Mismatch risk `q` defaults `0.01`, gate `(1 - q)*e - q*K > 0.005`, annualized `>= 25% APR`, `T_days <= 30`. Simulate leg-2 partial-fill unwind at bid minus 1 tick.
+   - **Logical Monotonicity / Term-Structure Arb:** Dominating pair `A ⊆ B` where `ask_B + ask_not_A + fees + delta_leg < 1.00 - 0.006`.
+4. **Velocity & Resolution-Lag Engine** — NEW `src/venues/pm_velocity_engine.py`:
+   - **E3 — Primary-Source Resolution-Lag Sniper (`<= 21d`):** Triggered by Tier-1 `src/intel/` PIT events (`sec_8k`, `fred`, `gdelt`, `gpr`) mapped to market resolution rules + System 1 `pm_resolution_signal`. Conservative `p_L = 1 - q_dispute` (default `0.985`), enter when `c_all_in <= p_L - 0.01`, fractional Kelly `λ = 0.50`, capped at `10% E` per market / `25% E` sniper cluster.
+   - **E4 — Calibrated Blind-Kelly Directional (`<= 21d`):** Preserves hash-chained `BlindEstimate(odds_seen=False)` written before any quote fetch; shrunk `p_L = p_mkt + κ*(p_model - p_mkt)` (`κ` initialized `0.30`, learned from resolved Brier scores); enter when `p_L - c_all_in - C_intel/N >= 0.035`; fractional Kelly `λ = 0.25`, capped at `4% E` per bet. Maker-first limit posting when spread `> $0.03`.
+   - **E5 — Maker-Reward Quoting (Shadow/Tournament Only):** Logs simulated passive quote PnL and adverse-selection drift; `0%` live-eligible until measured positive.
+   - Taker shadow fill realism: walk decision-time L2 book, then compare against delayed `t + 2s` snapshot when available and take the **worse** price.
+
+### Required Offline Tests & PASS Evidence (`SPEC-W7-02`)
+- New `tests/venues/test_w7_02_pm_velocity.py` testing: SQLite position persistence across engine restarts, Global vs US Polymarket fee math, Kalshi quadratic `ceil_cent` fees, NegRisk 4-bucket arb, cross-venue rule-mismatch hard rejection, leg-2 partial-fill unwind loss accounting, E3 lag sniper, E4 blind-before-odds hash chain + shrinkage, `trade_through` maker fill realism (rejecting mid-price fills), and AST zero-real-money guards across all `src/venues/` paper/scanner/velocity modules.
+- **PASS Command:** `.venv/bin/python -m pytest tests/venues/test_w7_02_pm_velocity.py tests/venues/test_polymarket_paper.py -q`
+
+---
+
+## `SPEC-W7-03` — Hyperliquid Spot+Perp Carry & Carry-Aligned TSMOM (Paper-Pure)
+
+**Covers:** `FBOT-09`, `FBOT-12`, `RD-10`.
+
+### Exact File Targets & Contracts
+1. **Read-Only `fundingHistory` Collector & Multi-Asset Universe** — `src/venues/hyperliquid_paper.py`:
+   - Add `fetch_funding_history(coin, start_ms, end_ms)` using existing allow-listed read-only `POST /info {"type": "fundingHistory"}` to compute `funding_ema_24h_apr`, `funding_ema_72h_apr`, and `oi_zscore_14d`.
+   - Add `select_spot_perp_universe(contexts, spot_assets, min_oi_usd=5_000_000)` restricting live-eligible carry strictly to perps with a verified native HL spot pair (`BTC, ETH, SOL, HYPE` + any verified native HL spot wrapper meeting `OI >= $5M`).
+   - Use verified base fees (`1.5 bps` perp maker / `4.5 bps` perp taker; `4.0 bps` spot maker / `7.0 bps` spot taker; zero gas) and track the `0.01%/8h` (`~10.95%` APR) baseline interest component in RD-10 metrics.
+2. **Offensive HL Paper Engine (`2A` + `2B` + Shadow `2C`)** — NEW `src/venues/hl_offensive_engine.py`:
+   - **Sleeve 2A — True Delta-Neutral Spot+Perp Carry (`50%` of HL):** Long Spot + Short Perp on native HL spot pairs (`leverage = 2.0×–2.5×` isolated margin only, `liquidation_buffer >= 25%`, auto-rebalance collateral at `15%` buffer). Enter when `funding_ema_72h_apr >= 14.0%` AND `expected_7d_carry - round_trip_maker_fees_and_spread > 0.15%`. Exit hysteresis when `funding_ema_24h_apr < 5.0%` for 24h OR `6` consecutive negative funding hours.
+   - **Sleeve 2B — Carry-Aligned Time-Series Momentum (`50%` of HL):** Low-parameter vol-targeted TSMOM on `BTC, ETH, SOL, HYPE` (expandable up to top-8 `OI >= $25M` perps only when replay improves Sharpe): signal `s = sign(0.5*r_20 + 0.5*r_60)`, notional `min(2.0, 0.40 / sigma_ann) * sleeve_capital` (isolated margin, max `2.0%` sleeve risk to stop, max `3` concurrent positions). **Anti-crowding filter:** skip any entry paying `> 30% APR` funding; incorporate Wave 3 GPR shock + OI z-score + System 1 `crypto_crowding_regime` veto/modulation. Entries modeled strictly as `trade_through` maker limits (`1.5 bps`); **all `3.0× ATR_14` hard stop-loss exits modeled strictly as taker (`4.5 bps` + full spread + ATR slippage)**.
+   - **Sleeve 2C — Cross-Perp Alt Carry / Crowding Squeeze (Shadow-Only, `0%` Live-Eligible):** Explicitly isolated at `0.0` live-eligible weight, capped at `1.25×` isolated leverage, logging replay/paper stress behavior across alt short-squeeze episodes (cannot enter graduation without `>= 30` episodes, worst episode `< 1.5×` stop, `max_dd < 12%`, `CI-low > 0`).
+
+### Required Offline Tests & PASS Evidence (`SPEC-W7-03`)
+- New `tests/venues/test_w7_03_hl_offensive.py` testing: `fundingHistory` EMA & OI z-score math, spot+perp fee/carry entry & exit hysteresis, isolated liquidation buffer rebalance, TSMOM anti-crowding filter (`>30%` paying funding blocked), taker-costed hard stop exits (never maker-costed), `2C` strictly locked to `0%` live-eligible shadow mode, and AST zero-mainnet-write guard across `hyperliquid_paper.py` and `hl_offensive_engine.py`.
+- **PASS Command:** `.venv/bin/python -m pytest tests/venues/test_w7_03_hl_offensive.py tests/venues/test_hyperliquid_paper.py -q`
+
+---
+
+## `SPEC-W7-04` — Alpaca Concentrated Catalyst Engine & Validation Floor
+
+**Covers:** `FBOT-03`, `FBOT-04`, `FBOT-13`. *(Runs in Batch 2 after `SPEC-W7-01` merges.)*
+
+### Exact File Targets & Contracts
+1. **Dynamic SEC CIK Ontology Expansion** — `src/intel/ontology.py`:
+   - Add deterministic `load_sec_cik_ontology(path)` ingesting a PIT SEC `company_tickers.json` snapshot so `IntelService` and `sec_edgar.py` resolve small/mid-cap `$300M–$10B` catalyst equities cleanly while keeping `AMBIGUOUS_TICKERS` and all `PSQ` vs `PSQH` collision tests 100% intact.
+2. **Catalyst Scanner (`PEAD` + `Form 4` + Material `8-K`)** — NEW `src/catalyst_scanner.py`:
+   - Universe filter: market cap `$300M–$10B`, price `>= $5.00`, `ADV >= $2M` (preferred `$5M`), quoted spread `<= 25 bps`, hard-banning `TLT, IEF, LQD, HYG` and inverse ETFs.
+   - **S1 — Form 4 Insider Cluster:** `>= 2` distinct officers/directors with open-market code `P` (non-10b5-1) within 10–14 trading days totaling `>= $100,000`, zero distress `8-K` (`1.03/3.01/4.02`), `close > SMA_20`. Hold `20–60d` (`2.5× ATR_14` trailing stop).
+   - **S2 — PEAD (Earnings Drift without Paid Consensus):** `8-K Item 2.02` (`available_at` within 24h) + overnight/earnings-day abnormal gap `>= +4.0%` + volume confirmation (`RVOL >= 2.0×`) + System 1 `catalyst_direction == "bullish_catalyst"` (`p >= 0.65`). Entry via fractional/whole-share `time_in_force="day"` marketable limit (ask + 5 bps) after opening stabilization. Hold `20–60d` (`2.0× ATR_14` trailing stop).
+   - **S3 — Material 8-K Asymmetric Catalyst (`1.01/2.01/5.02`):** DeepSeek signed `DigestBrief` (`relevance >= 0.75`, `direction == +1`) + System 1 `catalyst_authenticity == "authentic"`. Hold `10–20d`.
+3. **Concentrated Offensive Strategist Integration** — `src/intel/service.py`, `src/strategist.py`:
+   - Wire signed Intel v2 + System 1 features (`intel:pead_gap_z`, `intel:insider_cluster_usd_pct_mcap`, `intel:digest_signed_score`, `intel:s1_signed_conviction`) into offensive strategist scoring, using Dual-Horizon `expected_return` as ranker/filter and annualized covariance (`W7-01`) for slot correlation caps.
+   - Concentrated slot rules: `4–5` slots (`$2.5k–$5k`) scaling to `6–8` slots (`>= $5k`), `max_symbol_weight = 0.25`, `VOLATILITY_TARGET_ANNUAL = 0.25`, `SGOV` residual-only (`$0` when slots are full). Exits (`reduce_only=True`): trailing ATR stop, `-12%` hard stop, time stop, or System 1 `thesis_integrity == "broken"` (`p >= 0.70`).
+4. **Validation Gate Positive-Expectancy Floor** — `src/validation.py:955-1035`:
+   - Extend `assert_validation_gate()` with rule **G8**: reject any model whose out-of-sample aggregate `cost_adjusted_pnl <= 0` or `mean_return <= 0` (preventing `-4.3%` models from ever being registered or promoted; explicit opt-in flag `allow_negative_oos=False` default strictly `False`).
+
+### Required Offline Tests & PASS Evidence (`SPEC-W7-04`)
+- New `tests/test_w7_04_catalysts.py` covering: dynamic CIK ontology load + zero `PSQ`/`PSQH` regression, S1/S2/S3 candidate scoring with strict `available_at <= decision_time` PIT checks, `TLT/IEF/LQD/HYG` & inverse ETF hard exclusion, fractional `day` limit order shape, `SGOV` dropping to `$0` when catalyst slots fill, and `assert_validation_gate()` rejecting `-4.3%` OOS models.
+- **PASS Command:** `.venv/bin/python -m pytest tests/test_w7_04_catalysts.py tests/intel/test_ontology.py tests/test_validation_gate.py -q`
+
+---
+
+## `SPEC-W7-05` — Active AI Offense Stack (`$0.15/day` Default + Equity Scaler + Signed System 1)
+
+**Covers:** `FBOT-05`, `FBOT-06`.
+
+### Exact File Targets & Contracts
+1. **Fix System 1 `_gate_passed()` for Wave 3 `IntelEvent`s** — `src/system1/triggers.py:183-192`:
+   - Accept 4-gate-stamped Wave 3 `IntelEvent` payloads (including `filter_verdict`, `gate_verdict`, `metadata["gate_passed"]`, `metadata["verdict"]`, and `FilterVerdict.passed is True`) without accepting unfiltered/failed events (`passed is False` or missing verdict still fail closed!).
+2. **Signed System 1 Offensive Rubrics & Bayesian Unlock** — `src/system1/rubrics.py`, `src/system1/sizing_gate.py`, `src/system1/calibration.py`:
+   - Add 3 signed 3-way offensive rubrics (preserving all 4 Wave 5 rubrics intact):
+     1. `catalyst_direction`: `("bullish_catalyst", "bearish_catalyst", "abstain")`
+     2. `pm_resolution_signal`: `("resolves_yes", "resolves_no", "abstain")`
+     3. `crypto_crowding_regime`: `("squeeze_up", "squeeze_down", "abstain")`
+     *(plus `resolution_equivalence`: `("same", "different", "abstain")` for cross-venue PM parity arb)*
+   - Add `signed_conviction_score(verdict) -> float` returning `p_pos - p_neg ∈ [-1.0, +1.0]` when `p_abstain <= 0.25` and `max(p_pos, p_neg) >= 0.60`, else `0.0`.
+   - Extend `sizing_gate.py` / `calibration.py` with `mode: Literal["paper_tournament", "live"]`: unlock `0.5×–1.5×` modulation when `ECE <= 0.08`, Bayesian/bootstrap `P(BSS > 0) >= 0.90`, and **`n >= 60`** (`paper_tournament`) or **`n >= 100`** (`live`). Exits remain unconditionally `1.0×`.
+3. **Router Catalog Refresh, Expiry Alert & `$0` AGY Offensive Roles** — `src/llm/router.py`, `src/llm/prompts.py`, `src/llm/digestor.py`, `src/llm/ledger.py`:
+   - Refresh `_VERIFIED_AT` in `src/llm/router.py` (with helper check emitting a structured warning `7` days before `MODEL_VERIFICATION_MAX_AGE_DAYS` expiry so it never silently dies on `2027-01-04`). Keep `BANNED_MODELS` (`z-ai/glm-5.3-flash`, `gpt-6.1-terra`) strictly enforced (`D-033`).
+   - Add two Tier-B `$0` AGY Carbon roles (`agy/gemini-4-carbon-high` primary → `google/gemini-4-carbon` → `meta/muse-ember` → `deepseek/deepseek-v4.1-flash-1017`): `pm_forecaster` (strict blind prompt with AST/unit guard proving zero odds/prices enter prompt) and `pm_rule_auditor` (structured `RuleEquivalenceReceipt` JSON). Raise `$0` AGY daily call cap to `30/day`.
+   - Extend `DigestBrief` (`src/llm/digestor.py`) with signed `direction: Literal[-1, 0, 1]` and `catalyst_type`, using a static `>= 1024`-token cacheable system prefix for DeepSeek V4.1 Flash cache-read hits.
+   - **Spend Governor & Day-60 ROI Demotion:** Keep Wave 4/5 hard SQLite ledger ceilings (`$0.50` / `$0.10`) intact (zero Wave 4/5 test regressions). Add offensive runtime budget profile (`$0.10` System 2 + `$0.05` System 1 = `$0.15/day` hard runtime default) AND equity-scaled soft governor `soft_cap_usd = min(0.12, 0.015 * total_equity / 365.0)` deferring non-urgent Tier-A batch digests while preserving `$0` AGY and System 1 calls. Book exact per-trade `C_intel` into trade/sleeve PnL; implement `evaluate_ai_roi_demotion(sleeve_ai_cost_30d, sleeve_gross_profit_30d, days_active)` auto-demoting any sleeve to deterministic + `$0` AGY-only after Day 60 if AI spend `> 10%` of gross profit (or gross profit `<= 0`).
+
+### Required Offline Tests & PASS Evidence (`SPEC-W7-05`)
+- New `tests/system1/test_w7_05_system1_offense.py` and `tests/llm/test_w7_05_llm_offense.py` testing: `_gate_passed` accepts 4-gate-passed `IntelEvent`s and rejects failed/unfiltered events, signed conviction scores + Bayesian `n >= 60 / n >= 100` unlock, `7`-day catalog expiry warning, `pm_forecaster` blind-prompt zero-odds-leak assertion, `D-033` ban intact, equity-scaled soft governor at `$1k` (`~$0.04/day`) vs `$5k` (`$0.12/day`), and Day-60 ROI demotion trigger.
+- **PASS Command:** `.venv/bin/python -m pytest tests/system1/ tests/llm/ -q`
+
+---
+
+## `SPEC-W7-06` — Cross-Venue Capital Router, 24/7 Paper Tournament, Independent Graduation Gate & Docs Sync
+
+**Covers:** `FBOT-07`, `FBOT-10`, `FBOT-14`. *(Runs in Batch 2 after Batch 1 + `SPEC-W7-04` merge.)*
+
+### Exact File Targets & Contracts
+1. **Cross-Venue Capital Router** — NEW `src/capital_router.py`:
+   - Equity-tier base splits:
+     - `$1,000 – $2,499`: `55%` PM (`30%` Poly / `25%` Kalshi), `40%` HL (`20%` Carry / `20%` TSMOM), `5%` reserve, `0%` live Alpaca *(Alpaca still paper-active from Day 1)*.
+     - `$2,500 – $4,999`: `45%` PM, `35%` HL, `20%` Alpaca Catalysts (once graduated; else redistributed to passing sleeves/reserve).
+     - `$5,000 – $14,999`: `35%` PM, `35%` HL, `30%` Alpaca.
+     - `>= $15,000`: `25%` PM, `35%` HL, `40%` Alpaca (`SGOV` idle-cash buffer at `>= $25k`).
+   - Dynamic weighting: `w_i = base_i * clip(exp(2.0 * g_hat_28d_i), 0.5, 1.5)` renormalized, capacity-clipped by 14d median fillable depth, multiplied by Dual-Horizon global regime throttle in `[0.7, 1.2]`, respecting hard venue caps (`PM <= 60%`, `HL <= 45%`, `Alpaca <= 50%`), and enforcing `-30%` single-sleeve shadow demotion.
+2. **Wave 7B Live-Adapter Interface Contract & Dual-Latch Schema** — NEW `src/venues/live/__init__.py`:
+   - Abstract `BaseLiveAdapter` protocol + `LiveArmReceipt` verifier requiring **both** `FINANCEBOT_LIVE_<VENUE>_ARMED=true` AND an owner-written `models/live_arm/<engine>.json` referencing a valid `GRADUATE_LIVE` receipt hash from `ops/graduation_gate.py`.
+   - Zero signing libraries, zero private keys, zero mainnet order calls in Wave 7 (enforced by AST test across `src/venues/`).
+3. **24/7 Live-Paper Tournament & Independent Per-Engine Graduation Gate** — NEW `ops/offensive_tournament.py`, NEW `ops/graduation_gate.py`:
+   - Read-only CLI aggregating SQLite ledgers (`account_ledger.{paper|live}.db`, PM/Kalshi `scoring.db`, HL `hl_paper.db`, LLM & System 1 budget ledgers) into a reproducible daily tournament scorecard + binary per-engine verdict (`GRADUATE_LIVE` / `CONTINUE_PAPER` / `KILL_AND_REBUILD`):
+     - **1A — PM Structural Arb:** `>= 20–30` verified opportunities over `>= 14d`, `0` unrecovered leg failures, fill integrity `>= 90%`, net PnL `> 0` after fees + `1¢` leg-slip.
+     - **1B — PM Lag + Blind Kelly:** `>= 40` resolved contracts, `BSS > +0.02`, net PnL `> 0` after depth-walk + fees + `C_intel`.
+     - **2A — HL Spot+Perp Carry:** `>= 21d` (`>= 500` hourly ticks), net annualized yield `>= 12%`, `0` liquidations, `max_dd < 8%`.
+     - **2B — HL Carry-Aligned TSMOM:** 1-yr `trade_through` + taker-stop replay CI-low `> 0` AND `>= 25` live-paper round trips, net expectancy `> 0`, `max_dd < 12%`.
+     - **3 — Alpaca Concentrated Catalysts:** 2-yr PIT causal replay (`>= 100` events, CI-low `> 0`) AND `>= 15` live-paper round trips over `>= 21d`, slippage `<= 25 bps`, net PnL `> 0`.
+   - No `--force` or override flag (identical discipline to `ops/final_decision.py`).
+4. **24/7 Multi-Venue Paper Service Unit** — NEW `deploy/financebot-venues.service`:
+   - Systemd unit running the read-only live-book/funding 24/7 paper tournament loop on `/opt/financebot`, verified with `systemd-analyze verify` and wired into `ops/watchdog.py` monitoring.
+5. **Docs Sync & Wave 7 Independent Closure Gate:**
+   - Sync `Vision.md` (+ `/root/Knowledge/Projects/financebot/Vision.md` byte-identical mirror), `OPERATIONS.md`, `CHANGELOG.md`, `README.md`, `README_SIMPLE.md`, `specs/ACCEPTANCE-COVERAGE.md`, and run full offline test suite + independent cross-vendor read-only audit (`6/6 PASS`).
+
+### Required Offline Tests & PASS Evidence (`SPEC-W7-06`)
+- New `tests/test_w7_06_tournament_and_router.py` covering: tier splits across `$1k / $3k / $10k / $25k`, `exp(2·ĝ)` tilt + regime multiplier + venue caps + `-30%` sleeve demotion, `LiveArmReceipt` fail-closed verification (missing env or missing/tampered file refuses), per-engine `GRADUATE_LIVE` / `CONTINUE_PAPER` / `KILL_AND_REBUILD` verdicts with zero `--force` flag, AST zero-signing check across `src/venues/`, and `deploy/financebot-venues.service` directive checks.
+- **PASS Command:** `.venv/bin/python -m pytest tests/test_w7_06_tournament_and_router.py tests/test_watchdog.py -q` and full suite `.venv/bin/python -m pytest -q`.

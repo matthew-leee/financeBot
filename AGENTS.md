@@ -25,9 +25,13 @@ still apply — these guides add project gates and never narrow them.
 4. **Fail closed.** Never fabricate a price, quote, timestamp, or default when
    real input is missing. No silent fallbacks.
 5. **Never use `GPT-6.1 Terra` or `z-ai/glm-5.3-flash`** in any role, catalog, config, or benchmark.
-6. **Real capital, micro amounts.** Hard-coded `MAX_POSITION_SIZE` (e.g. 5.00)
-   not overridable by AI; daily-loss circuit breaker calls `sys.exit()`;
-   rate-limit sleeps between API calls.
+6. **Real capital, bounded micro-offensive risk.** Hard-coded per-profile
+   single-order notional caps in `config.py` / `src/guardrails.py`
+   (`soak`: `$5.00`; `offensive_micro`: `min(0.25 * equity, 1250.00)`) are
+   resolved once at startup and never overridable by AI/model logic or env
+   vars (`reduce_only` exits are never clamped); rolling-24h daily-loss
+   breaker (`-6%` for `offensive_micro`) persists durable quarantine and calls
+   `sys.exit(1)`; rate-limit sleeps between API calls.
 7. **No hardcoded secrets** — env vars only (`APCA_API_KEY_ID`,
    `APCA_API_SECRET_KEY`).
 8. **Tests never hit live/paper Alpaca** — mock all `alpaca-py` calls.
