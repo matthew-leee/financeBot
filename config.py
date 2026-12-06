@@ -286,10 +286,12 @@ SENTIMENT_MISSING_IS_PASS: bool = _env_flag("FINANCEBOT_SENTIMENT_MISSING_IS_PAS
 LLM_BASE_URL: str = os.environ.get(
     "FINANCEBOT_LLM_BASE_URL", "https://openrouter.ai/api/v1"
 ).rstrip("/")
-# Default: GLM 5.3 Flash via OpenRouter -- current-gen flash tier with
-# structured outputs at ~14x lower cost than Gemini 3.7 Flash, and no
-# invisible reasoning-token burn against max_tokens (Monday's truncation bug).
-LLM_MODEL: str = os.environ.get("FINANCEBOT_LLM_MODEL", "z-ai/glm-5.3-flash")
+# Default: DeepSeek V4.1 Flash via OpenRouter (D-033; banned models rejected
+# below). Structured outputs with no invisible reasoning-token burn against
+# max_tokens (Monday's truncation bug).
+LLM_MODEL: str = os.environ.get("FINANCEBOT_LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+if "glm-5.3-flash" in LLM_MODEL.lower():
+    raise ValueError("z-ai/glm-5.3-flash is permanently banned (D-033)")
 LLM_API_KEY_ENV: str = os.environ.get("FINANCEBOT_LLM_API_KEY_ENV", "OPENAI_API_KEY")
 LLM_TIMEOUT_SECONDS: float = 90.0
 # Headroom for full 32-symbol JSON responses; reasoning is disabled in the

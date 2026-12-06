@@ -206,7 +206,7 @@ def test_config_flag_wired_through_strict_parser():
     text = Path(config.__file__).read_text(encoding="utf-8")
     assert 'LEGACY_NEWS_ENABLED: bool = _env_flag_strict(' in text
     assert '"FINANCEBOT_LEGACY_NEWS_ENABLED", False' in text
-    assert config.LLM_MODEL == "z-ai/glm-5.3-flash"
+    assert config.LLM_MODEL == "deepseek/deepseek-v4.1-flash-1017"
 
 
 # ---------------------------------------------------------------------------

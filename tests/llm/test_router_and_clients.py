@@ -182,9 +182,19 @@ def test_default_routes_match_d031_and_no_glm_fallback():
 
 
 def test_catalog_matches_verified_fixture_verbatim():
+    from src.llm.router import DEFAULT_CATALOG
+
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     router = Router()
     assert set(router.catalog) == set(fixture["models"])
+    assert "z-ai/glm-5.3-flash" not in DEFAULT_CATALOG
+    assert "z-ai/glm-5.3-flash" not in router.catalog
+    assert set(fixture["models"]) == {
+        "agy/gemini-4-carbon-high",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "google/gemini-4-carbon",
+        "meta/muse-ember",
+    }
     for model_id, expected in fixture["models"].items():
         spec = router.catalog[model_id]
         assert spec.model_id == expected["model_id"]
@@ -1113,9 +1123,12 @@ def test_openrouter_hardening_cache_control_https_and_cost():
 def test_router_catalog_binding_glm_ban_and_freshness():
     # Finding-1: runnable specs must be listed+matching; GLM banned; freshness on routes.
     from src.llm.models import RoleRoute as _RoleRoute
-    from src.llm.router import HISTORICAL_BASELINE_MODELS, default_catalog
+    from src.llm.router import BANNED_MODELS, default_catalog
 
-    assert HISTORICAL_BASELINE_MODELS == frozenset({"z-ai/glm-5.3-flash"})
+    assert BANNED_MODELS == frozenset(
+        {"z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash-20260826", "openai/gpt-6.1-terra"}
+    )
+    assert "z-ai/glm-5.3-flash" not in default_catalog()
     # Unlisted primary rejected.
     unlisted = _spec(model_id="x/unlisted-model")
     route_unlisted = _RoleRoute(
@@ -1127,8 +1140,21 @@ def test_router_catalog_binding_glm_ban_and_freshness():
     # Empty catalog + default routes fails closed (never falls back).
     with pytest.raises(RouteConfigError):
         Router(catalog={}, routes=None)
-    # Custom route containing GLM rejected (catalog holds GLM, routes must not).
-    glm_spec = default_catalog()["z-ai/glm-5.3-flash"]
+    # Custom route containing GLM rejected (banned in catalog and routes).
+    glm_spec = _spec(
+        model_id="z-ai/glm-5.3-flash",
+        canonical_aliases=("z-ai/glm-5.3-flash-20260826",),
+    )
+    # A catalog containing a banned spec is rejected outright.
+    with pytest.raises(RouteConfigError):
+        Router(catalog={glm_spec.model_id: glm_spec})
+    # A banned canonical alias on an otherwise clean spec is also rejected.
+    alias_spec = _spec(
+        model_id="x/alias-ban",
+        canonical_aliases=("z-ai/glm-5.3-flash-20260826",),
+    )
+    with pytest.raises(RouteConfigError):
+        Router(catalog={alias_spec.model_id: alias_spec})
     route_glm_fb = _RoleRoute(
         role="digestor", tier="A", primary=default_catalog()["deepseek/deepseek-v4.1-flash-1017"],
         fallbacks=(glm_spec,), max_output_tokens=128, temperature=0.0,

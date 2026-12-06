@@ -15,14 +15,13 @@ from typing import Any, Mapping
 from src.llm.ledger import compute_actual_cost_usd
 from src.llm.models import ModelSpec, Role, SchemaValidationError, Usage
 from src.llm.prompts import SCHEMA_VERSION, TEMPLATE_VERSION, _SCHEMA_BY_ROLE, validate_json_output
-from src.llm.router import DEFAULT_CATALOG, Router
+from src.llm.router import BANNED_MODELS, DEFAULT_CATALOG, Router
 
 BAKEOFF_SCHEMA_VERSION = "1.0.0"
 MIN_JSON_VALIDITY: float = 0.98
 MIN_ENTITY_PRECISION: float = 0.95
 MAX_BAKEOFF_BUDGET_USD = Decimal("0.35")
-TIER_A_CANDIDATES = ("deepseek/deepseek-v4.1-flash-1017", "meta/muse-ember", "z-ai/glm-5.3-flash")
-HISTORICAL_BASELINE_MODEL = "z-ai/glm-5.3-flash"
+TIER_A_CANDIDATES = ("deepseek/deepseek-v4.1-flash-1017", "meta/muse-ember")
 TIER_B_PRIMARY_MODEL = "agy/gemini-4-carbon-high"
 TIER_B_OPENROUTER_FALLBACKS = ("google/gemini-4-carbon", "meta/muse-ember", "deepseek/deepseek-v4.1-flash-1017")
 _CANONICAL = frozenset({"INTRADAY", "DAYS_1_5", "WEEKS_1_4", "MONTHS_1_12", "STRUCTURAL"})
@@ -216,6 +215,9 @@ def evaluate_snapshot(snapshot: Mapping[str, Any], *, catalog: Mapping[str, Mode
         role, model_id, calls = run["role"], run["model_id"], run.get("calls") or []
         if role not in _ROLES:
             raise ValueError(f"unknown role: {role!r}")
+        _mid_lower = str(model_id).lower()
+        if model_id in BANNED_MODELS or "glm-5.3-flash" in _mid_lower or "gpt-6.1-terra" in _mid_lower:
+            raise ValueError(f"model is permanently banned (D-033): {model_id!r}")
         spec = cats.get(model_id)
         if spec is None:
             raise ValueError(f"model not in verified catalog: {model_id!r}")
@@ -409,7 +411,7 @@ def render_rd05_markdown(evaluation: BakeoffEvaluation) -> str:
 
 
 __all__ = ["BAKEOFF_SCHEMA_VERSION", "MIN_JSON_VALIDITY", "MIN_ENTITY_PRECISION", "MAX_BAKEOFF_BUDGET_USD",
-           "TIER_A_CANDIDATES", "HISTORICAL_BASELINE_MODEL", "TIER_B_PRIMARY_MODEL", "TIER_B_OPENROUTER_FALLBACKS",
+           "TIER_A_CANDIDATES", "TIER_B_PRIMARY_MODEL", "TIER_B_OPENROUTER_FALLBACKS",
            "ModelMetrics", "RoleEligibility", "FallbackEconomics", "BakeoffEvaluation", "load_wave3_bakeoff_corpus",
            "build_sentiment_scenarios", "build_curator_scenarios", "build_strategist_scenarios", "evaluate_snapshot",
            "check_migration_eligible", "corpus_digest", "render_rd07_markdown", "render_rd05_markdown"]

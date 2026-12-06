@@ -28,7 +28,7 @@ before wiring; unverified specs are non-runnable planning/test material only.
 # Lean Wave 4 — Cost-Bounded Hybrid System 2 Router
 
 Final goal: production-ready **risk-adjusted, net-profitable autonomous multi-asset trading and
-prediction-market platform**. Lean Wave 4 (`Decisions.md` `D-031`, owner-approved 2026-12-05)
+prediction-market platform**. Lean Wave 4 (`Decisions.md` `D-031`, owner-approved 2026-12-05, as amended by `D-033` 2026-12-06 permanently banning `z-ai/glm-5.3-flash` everywhere)
 replaces the single-model LLM configuration (`config.py:292`) with a role-separated, cache-aware
 **2-tier hybrid System 2 router (`src/llm/`)** protected by a durable SQLite **$0.50/day** hard
 OpenRouter budget ledger and per-role daily AGY call caps. The LLM must never be the reason the
@@ -58,10 +58,10 @@ system loses money, and must never silently switch to an undeclared or unbudgete
 
 | Tier | Roles | Primary (Verified 2026-12-05) | Fallback Chain (Ordered, Logged, Budget-Capped) | Daily Call Cap / Budget |
 |---|---|---|---|---|
-| **Tier-A (`fast`)** | `digestor`, `sentiment` | OpenRouter `deepseek/deepseek-v4.1-flash-1017` | OpenRouter `meta/muse-ember` *(NO `z-ai/glm-5.3-flash` fallback!)* | Hard `$0.50/day` shared OpenRouter SQLite cap |
+| **Tier-A (`fast`)** | `digestor`, `sentiment` | OpenRouter `deepseek/deepseek-v4.1-flash-1017` | OpenRouter `meta/muse-ember` | Hard `$0.50/day` shared OpenRouter SQLite cap |
 | **Tier-B (`deep`)** | `curator`, `strategist` | Antigravity CLI `agy/gemini-4-carbon-high` (`$0.00` OpenRouter spend) | 1. OpenRouter `google/gemini-4-carbon` (`reasoning_effort="high"`)<br>2. OpenRouter `meta/muse-ember`<br>3. OpenRouter `deepseek/deepseek-v4.1-flash-1017` | AGY primary: `MAX_CURATOR_CALLS_PER_DAY=2`, `MAX_STRATEGIST_CALLS_PER_DAY=10`; OpenRouter fallbacks inside `$0.50/day` SQLite cap |
 
-- `z-ai/glm-5.3-flash` stays ONLY as the historical bake-off baseline (`SPEC-W4-03`) and on `config.LLM_MODEL` for unmigrated/legacy compatibility; it is **never** in the active Tier-A or Tier-B fallback chains.
+- `z-ai/glm-5.3-flash` is permanently banned everywhere per `D-033` (catalog, router, bake-off, `config.LLM_MODEL`, and all active/fallback paths); `config.LLM_MODEL` defaults to `deepseek/deepseek-v4.1-flash-1017` and setting a banned model fails closed.
 - **Trust boundary (`D-029`/`D-030`/`D-031`):** strict fail-closed validation at external HTTP/CLI/SQLite/JSON/config boundaries; in-process Python callers are trusted; no in-process DRM (`ContextVar` mints or `weakref` registries).
 
 ## 3. Global invariants
@@ -113,7 +113,7 @@ system loses money, and must never silently switch to an undeclared or unbudgete
      - `I2` Primary and all fallbacks satisfy `route.require_structured` / `route.require_logprobs`; incapable spec raises `RouteConfigError`.
      - `I3` All prices are `Decimal >= 0`; `float` prices raise `RouteConfigError`.
      - `I4` Unknown role raises `RouteConfigError`; no silent default route.
-     - `I5` Default routes implement `D-031` verbatim: Tier-A (`digestor`, `sentiment`) = `deepseek/deepseek-v4.1-flash-1017` → `meta/muse-ember` (NO `z-ai/glm-5.3-flash`); Tier-B (`curator` cap 2/day, `strategist` cap 10/day) = `agy/gemini-4-carbon-high` → `google/gemini-4-carbon` (`reasoning_effort="high"`) → `meta/muse-ember` → `deepseek/deepseek-v4.1-flash-1017`.
+     - `I5` Default routes implement `D-031` verbatim as amended by `D-033`: Tier-A (`digestor`, `sentiment`) = `deepseek/deepseek-v4.1-flash-1017` → `meta/muse-ember` (`z-ai/glm-5.3-flash` permanently banned everywhere); Tier-B (`curator` cap 2/day, `strategist` cap 10/day) = `agy/gemini-4-carbon-high` → `google/gemini-4-carbon` (`reasoning_effort="high"`) → `meta/muse-ember` → `deepseek/deepseek-v4.1-flash-1017`.
 
 3. **`src/llm/client.py` (`OpenRouterClient`):**
    - `resolve_openrouter_api_key(env: Mapping[str, str] | None = None) -> str`: checks `OPENROUTER_API_KEY` first, then `config.LLM_API_KEY_ENV` (`OPENAI_API_KEY`); fails closed (`OpenRouterError`) if neither is non-empty; never includes key value in errors or logs.
@@ -265,7 +265,7 @@ PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm/
   - `MIN_ENTITY_PRECISION = 0.95`
   - Any model below either floor is explicitly marked `FAIL` and **blocked from role migration** (no "cheap but bad" promotion).
 - Evaluated candidates on production templates (`src/llm/prompts.py`) over the checked-in Wave 3 labeled corpus (`tests/intel/fixtures/rd01_sample_corpus.json` + `rd08_adversarial_corpus.json` passed events):
-  - Tier-A candidates: `deepseek/deepseek-v4.1-flash-1017`, `meta/muse-ember`, plus historical baseline `z-ai/glm-5.3-flash`.
+  - Tier-A candidates: `deepseek/deepseek-v4.1-flash-1017`, `meta/muse-ember` (`z-ai/glm-5.3-flash` permanently banned everywhere per `D-033`; not a candidate or baseline).
   - Tier-B sample: `agy/gemini-4-carbon-high` (on representative curator/strategist scenarios, `$0.00` OpenRouter spend) + OpenRouter fallback economics table.
 - Metrics computed deterministically from snapshot (`src/llm/bakeoff.py`):
   - `json_validity`, `entity_precision`, `entity_recall`, `causal_horizon_accuracy`, `grounding_rate` (cited `event_id`s present in input batch), `hallucination_rate` (`1 - grounding_rate`), `latency_p50_ms`, `latency_p95_ms` (labelled as local-network measurement), `cache_hit_rate`, `cost_per_successful_decision_usd`, `cost_per_1k_items_usd` (recomputed from measured token profiles, never sticker price alone).
@@ -293,7 +293,7 @@ PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm/
 
 ### Files
 - `src/llm/digestor.py`
-- `config.py` (around L286–325: add `LLM_DAILY_BUDGET_USD` capped `<= 0.50`, `LLM_LEDGER_PATH`, `MAX_STRATEGIST_CALLS_PER_DAY = 10`, `MAX_CURATOR_CALLS_PER_DAY = 2`, `AGY_CLI_BIN`, `AGY_ENABLED`; keep `LLM_MODEL` at L292 backward-compatible)
+- `config.py` (around L286–325: add `LLM_DAILY_BUDGET_USD` capped `<= 0.50`, `LLM_LEDGER_PATH`, `MAX_STRATEGIST_CALLS_PER_DAY = 10`, `MAX_CURATOR_CALLS_PER_DAY = 2`, `AGY_CLI_BIN`, `AGY_ENABLED`; `LLM_MODEL` at L292 defaults to `deepseek/deepseek-v4.1-flash-1017` per `D-033`, banned models fail closed)
 - `generate_sentiment.py` (migrate `role="sentiment"` only if `SPEC-W4-03` cleared quality floor)
 - `curate_universe.py` (migrate `role="curator"` with Wave 3 intel digests + structured output only if `SPEC-W4-03` cleared quality floor; preserve hard liquidity/sector validation)
 - `src/execution.py` (L3501 `_strategist_consult`, L3581 `_strategist_negotiate_reentry`: migrate `role="strategist"` with Wave 3 intel context, daily call cap, `KEEP`/`uphold` fail-safe; keep `src/strategist.py` 100% pure portfolio math!)
@@ -339,7 +339,7 @@ PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/llm/
 Every `SPEC-W4-01..05` must be `PASS` with `file:line` and reviewer-executed command output. The closure gate verifies:
 1. Simulated day + concurrent tests prove OpenRouter spend never exceeds `$0.50/day` and AGY daily caps hold.
 2. Zero un-reserved LLM call paths in `src/llm/` and migrated callers.
-3. Zero silent model substitution and zero `z-ai/glm-5.3-flash` fallback in active Tier-A/Tier-B chains.
+3. Zero silent model substitution and zero banned-model (`z-ai/glm-5.3-flash` per `D-033`) usage in any catalog, config, or active Tier-A/Tier-B chain.
 4. Every runnable primary and fallback model is live-verified in `tests/llm/fixtures/openrouter_catalog_verified.json` (zero unverified runnable models).
 5. Zero API secrets and zero real-spend `*.db` files in repo/diff.
 6. Full test suite (`tests/llm`, `tests/intel`, and repo-wide `pytest -q`) 100% green offline.

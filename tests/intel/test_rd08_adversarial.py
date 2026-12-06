@@ -593,7 +593,7 @@ def test_exit_all_configured_symbols_in_ontology() -> None:
                     continue
             assert found, symbol
     assert config.LEGACY_NEWS_ENABLED is False
-    assert config.LLM_MODEL == "z-ai/glm-5.3-flash"
+    assert config.LLM_MODEL == "deepseek/deepseek-v4.1-flash-1017"
 
 
 def test_exit_criteria_checks_in_report(report_dict: dict) -> None:

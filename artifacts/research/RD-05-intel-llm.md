@@ -15,7 +15,6 @@ This document covers only the LLM half of RD-05: Wave 3 intel digestion quality,
 |---|---|---|---|---|---|---|---|---|---|
 | deepseek/deepseek-v4.1-flash-1017 | 1.0000 | 1.0000 | 1.0000 | 0.4646 | 1.0000 | 0.0000 | 0.037680 | 0.059806 | PASS |
 | meta/muse-ember | 1.0000 | 1.0000 | 1.0000 | 0.5253 | 1.0000 | 0.0000 | 0.036601 | 0.069615 | PASS |
-| z-ai/glm-5.3-flash | 1.0000 | 1.0000 | 1.0000 | 0.4646 | 1.0000 | 0.0000 | 0.000000 | 0.042960 | PASS |
 
 ## All-role summary
 
@@ -24,10 +23,8 @@ This document covers only the LLM half of RD-05: Wave 3 intel digestion quality,
 | curator | agy/gemini-4-carbon-high | 1.0000 | 0.0000 | 1.0000 | n/a | 0.000000 | 0.000000 | PASS |
 | digestor | deepseek/deepseek-v4.1-flash-1017 | 1.0000 | 0.0000 | 1.0000 | 0.4646 | 0.037680 | 0.059806 | PASS |
 | digestor | meta/muse-ember | 1.0000 | 0.0000 | 1.0000 | 0.5253 | 0.036601 | 0.069615 | PASS |
-| digestor | z-ai/glm-5.3-flash | 1.0000 | 0.0000 | 1.0000 | 0.4646 | 0.000000 | 0.042960 | PASS |
 | sentiment | deepseek/deepseek-v4.1-flash-1017 | 1.0000 | 0.0000 | 1.0000 | n/a | 0.000000 | 0.082542 | PASS |
 | sentiment | meta/muse-ember | 1.0000 | 0.0000 | 1.0000 | n/a | 0.237817 | 0.078368 | PASS |
-| sentiment | z-ai/glm-5.3-flash | 1.0000 | 0.0000 | 1.0000 | n/a | 0.000000 | 0.017488 | PASS |
 | strategist | agy/gemini-4-carbon-high | 1.0000 | 0.0000 | 1.0000 | n/a | 0.000000 | 0.000000 | PASS |
 
 Latency, where measured in RD-07, is a local-network measurement. Cost per 1k items is recomputed from measured usage, never sticker price alone.

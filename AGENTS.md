@@ -24,7 +24,7 @@ still apply — these guides add project gates and never narrow them.
    commit and the next wave; `build` may not waive it.
 4. **Fail closed.** Never fabricate a price, quote, timestamp, or default when
    real input is missing. No silent fallbacks.
-5. **Never use `GPT-6.1 Terra`** in any role.
+5. **Never use `GPT-6.1 Terra` or `z-ai/glm-5.3-flash`** in any role, catalog, config, or benchmark.
 6. **Real capital, micro amounts.** Hard-coded `MAX_POSITION_SIZE` (e.g. 5.00)
    not overridable by AI; daily-loss circuit breaker calls `sys.exit()`;
    rate-limit sleeps between API calls.

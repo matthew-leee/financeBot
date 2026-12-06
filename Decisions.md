@@ -708,3 +708,17 @@ structurally validated. Determinism + fail-closed parsing retained.
 4. **Lean module discipline:** Keep remaining Wave 4 (`SPEC-W4-03`..`SPEC-W4-05`) and future wave implementations compact and readable; avoid defensive bloat.
 
 **Tradeoffs:** Removes the second cross-vendor fuzzer pass (`GPT-6.2 Sol`) that caused 3–4 round loops and 10,000+ lines of defensive code on `SPEC-W4-01` and `SPEC-W4-02`, aligning the written rulebook with the fast, clean single-reviewer workflow that already succeeded across Wave 3 (`W3-02`..`W3-12`) while putting the owner directly in the loop whenever an item fails twice.
+
+---
+
+## D-033 — Permanent Ban of `z-ai/glm-5.3-flash` Everywhere (2026-12-06)
+
+**Status:** owner-approved; supersedes `D-031`'s historical-baseline / legacy `config.LLM_MODEL` exception for `z-ai/glm-5.3-flash`.
+
+**Decision:**
+1. **Permanent ban:** `z-ai/glm-5.3-flash` (and its dated aliases, e.g. `z-ai/glm-5.3-flash-20260826`) is permanently banned from the catalog, router, bake-off, `config.LLM_MODEL`, and all active or fallback paths. Owner directive: "never use glm 5.3 flash again, never, anywhere in this project."
+2. **`config.LLM_MODEL` default** becomes `deepseek/deepseek-v4.1-flash-1017`; setting `FINANCEBOT_LLM_MODEL` to any `glm-5.3-flash` variant fails closed.
+3. **Router / bake-off:** `z-ai/glm-5.3-flash` is removed from `DEFAULT_CATALOG` / `BANNED_MODELS` (`src/llm/router.py`), from `TIER_A_CANDIDATES` (`src/llm/bakeoff.py`), and from the verified catalog fixture and bake-off snapshot/artifacts. Banned model ids (or aliases containing `glm-5.3-flash` / `gpt-6.1-terra`) are rejected fail-closed in catalog, routes, and snapshot evaluation.
+4. **No live API calls:** this decision is implemented 100% offline — the two `z-ai/glm-5.3-flash` bake-off runs are filtered from the committed snapshot and `RD-07`/`RD-05` are re-rendered deterministically from the remaining 28 real captured calls; no new API spend.
+
+**Tradeoffs:** the historical `RD-07`/`RD-05` baseline comparison against `z-ai/glm-5.3-flash` under `D-031` is retired; quality-floor evidence now covers only the non-banned candidates (`deepseek/deepseek-v4.1-flash-1017`, `meta/muse-ember`, `agy/gemini-4-carbon-high`).

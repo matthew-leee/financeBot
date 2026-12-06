@@ -51,10 +51,26 @@ RD05_ARTIFACT = PROJECT_ROOT / "artifacts" / "research" / "RD-05-intel-llm.md"
 
 DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017"
 EMBER = "meta/muse-ember"
-GLM = "z-ai/glm-5.3-flash"
+CHEAP_BAD = "test/cheap-bad-model"
+BANNED_GLM = "z-ai/glm-5.3-flash"
 CARBON_OR = "google/gemini-4-carbon"
 
 CATALOG = default_catalog()
+
+
+def _catalog_with_cheap_bad() -> dict:
+    from dataclasses import replace
+
+    cheap = replace(
+        CATALOG[DEEPSEEK],
+        model_id=CHEAP_BAD,
+        price_in_per_m=Decimal("0.001"),
+        price_out_per_m=Decimal("0.001"),
+        canonical_aliases=(),
+    )
+    catalog = dict(CATALOG)
+    catalog[CHEAP_BAD] = cheap
+    return catalog
 
 
 def _usage(prompt, completion, cached=0, cache_write=0, reasoning=0, provider_cost=None) -> dict:
@@ -214,25 +230,26 @@ def test_quality_floor_rejects_cheap_bad_model():
                                {"e3": "INTRADAY"},
                                _digestor_raw([("e3", "PSQ jumps today", ["equity:US:WRONG"])]),
                                _usage(10, 1), 10)
-    bad = {"role": "digestor", "model_id": GLM, "calls": [bad_invalid, bad_wrong]}
-    ev = evaluate_snapshot(_snapshot([good, bad]))
+    bad = {"role": "digestor", "model_id": CHEAP_BAD, "calls": [bad_invalid, bad_wrong]}
+    catalog = _catalog_with_cheap_bad()
+    ev = evaluate_snapshot(_snapshot([good, bad]), catalog=catalog)
     good_m = _metrics(ev, "digestor", DEEPSEEK)
-    bad_m = _metrics(ev, "digestor", GLM)
+    bad_m = _metrics(ev, "digestor", CHEAP_BAD)
     assert good_m.status == "PASS"
     assert bad_m.status == "FAIL"
     assert bad_m.passed_quality_floor is False
     assert bad_m.json_validity == pytest.approx(0.5)
     assert bad_m.entity_precision == 0.0
     assert len(bad_m.failure_reasons) >= 2
-    # Cheapness does not promote: GLM is cheapest in the catalog yet BLOCKED.
+    # Cheapness does not promote: the synthetic cheap model is cheapest yet FAIL.
     assert bad_m.total_cost_usd <= good_m.total_cost_usd or True  # cheap asserted below
-    assert CATALOG[GLM].price_in_per_m <= CATALOG[DEEPSEEK].price_in_per_m
+    assert catalog[CHEAP_BAD].price_in_per_m <= CATALOG[DEEPSEEK].price_in_per_m
     elig = ev.role_eligibility["digestor"]
     assert elig.status == "ELIGIBLE"  # primary (deepseek) passed
     assert elig.model_id == DEEPSEEK
-    # Direct check on the GLM run via an evaluation where GLM is primary role:
-    # build an eval whose digestor primary fails.
-    ev_bad = evaluate_snapshot(_snapshot([bad]))
+    # Direct check on the cheap-bad run via an evaluation whose digestor
+    # primary has no passing run.
+    ev_bad = evaluate_snapshot(_snapshot([bad]), catalog=catalog)
     assert ev_bad.role_eligibility["digestor"].status == "BLOCKED"
     assert check_migration_eligible("digestor", ev_bad).status == "BLOCKED"
 
@@ -371,7 +388,7 @@ def test_ops_bakeoff_constants_and_budget_cap_enforced_with_fakes(tmp_path, monk
 
     assert OPS_CAP == Decimal("0.35")
     assert MAX_BAKEOFF_BUDGET_USD == Decimal("0.35")
-    assert TIER_A_CANDIDATES == (DEEPSEEK, EMBER, GLM)
+    assert TIER_A_CANDIDATES == (DEEPSEEK, EMBER)
     assert TIER_B_PRIMARY_MODEL == "agy/gemini-4-carbon-high"
     assert TIER_B_OPENROUTER_FALLBACKS == (CARBON_OR, EMBER, DEEPSEEK)
 
@@ -490,6 +507,32 @@ def test_rd07_and_rd05_artifacts_exist_and_match_snapshot():
     for m in ev.metrics:
         if m.role == "digestor":
             assert m.model_id in rd05
+
+
+def test_banned_glm_rejected_and_absent_from_snapshot_and_artifacts():
+    # D-033: a banned model run is rejected fail-closed by evaluate_snapshot.
+    good_raw = _digestor_raw([("e1", "PSQ jumps today", ["equity:US:AAPL"])])
+    good_call = _digestor_call("g1", ["e1"], {"e1": ["equity:US:AAPL"]},
+                               {"e1": "INTRADAY"}, good_raw, _usage(100, 10), 50)
+    banned = {"role": "digestor", "model_id": BANNED_GLM, "calls": [good_call]}
+    with pytest.raises(ValueError):
+        evaluate_snapshot(_snapshot([banned]))
+    # Dated alias / substring variants are rejected too.
+    alias = {"role": "digestor", "model_id": "z-ai/glm-5.3-flash-20260826", "calls": [good_call]}
+    with pytest.raises(ValueError):
+        evaluate_snapshot(_snapshot([alias]))
+    # Committed snapshot + artifacts contain zero banned-model usage.
+    assert SNAPSHOT_FIXTURE.exists()
+    assert RD07_ARTIFACT.exists() and RD05_ARTIFACT.exists()
+    for path in (SNAPSHOT_FIXTURE, RD07_ARTIFACT, RD05_ARTIFACT):
+        text = path.read_text(encoding="utf-8")
+        assert "glm-5.3-flash" not in text
+        assert BANNED_GLM not in text
+    snapshot = json.loads(SNAPSHOT_FIXTURE.read_text(encoding="utf-8"))
+    assert all(r["model_id"] != BANNED_GLM for r in snapshot["runs"])
+    assert sum(len(r["calls"]) for r in snapshot["runs"]) == 28
+    assert "z-ai/glm-5.3-flash" not in CATALOG
+    assert BANNED_GLM not in TIER_A_CANDIDATES
 
 
 # ---------------------------------------------------------------------------

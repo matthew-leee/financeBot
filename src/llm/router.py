@@ -9,7 +9,7 @@ Default routes (``D-031``):
 
 * Tier-A ``digestor`` / ``sentiment``:
   ``deepseek/deepseek-v4.1-flash-1017`` -> ``meta/muse-ember``
-  (never ``z-ai/glm-5.3-flash``).
+  (banned models never appear).
 * Tier-B ``curator`` (cap 2/day) / ``strategist`` (cap 10/day):
   ``agy/gemini-4-carbon-high`` ->
   ``google/gemini-4-carbon`` -> ``meta/muse-ember`` ->
@@ -31,7 +31,14 @@ logger = logging.getLogger(__name__)
 
 ROUTER_VERSION = "2.0.0"
 MODEL_VERIFICATION_MAX_AGE_DAYS = 30
-HISTORICAL_BASELINE_MODELS = frozenset({"z-ai/glm-5.3-flash"})
+BANNED_MODELS = frozenset({"z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash-20260826", "openai/gpt-6.1-terra"})
+
+_BANNED_SUBSTRINGS = ("glm-5.3-flash", "gpt-6.1-terra")
+
+
+def _is_banned_model_id(model_id: str) -> bool:
+    lowered = str(model_id).lower()
+    return model_id in BANNED_MODELS or any(s in lowered for s in _BANNED_SUBSTRINGS)
 
 _VERIFIED_AT = datetime(2026, 12, 5, 14, 50, 58, tzinfo=timezone.utc)
 
@@ -116,32 +123,11 @@ def _default_catalog() -> dict[str, ModelSpec]:
         canonical_aliases=("gemini-4-carbon-high",),
         cli_model_arg="gemini-4-carbon-high",
     )
-    glm = ModelSpec(
-        model_id="z-ai/glm-5.3-flash",
-        provider="openrouter",
-        tier="A",
-        price_in_per_m=Decimal("0.0356"),
-        price_out_per_m=Decimal("0.0815"),
-        price_cache_read_per_m=Decimal("0.03"),
-        price_cache_write_per_m=Decimal("0"),
-        context_window=1048576,
-        supports_structured_outputs=True,
-        supports_logprobs=False,
-        supports_reasoning_effort=True,
-        verified_at=_VERIFIED_AT,
-        source=(
-            "https://openrouter.ai/api/v1/models/z-ai/glm-5.3-flash/endpoints"
-            "#sha256=87e2d4c2b3a2167a"
-        ),
-        canonical_aliases=("z-ai/glm-5.3-flash-20260826",),
-        cli_model_arg=None,
-    )
     return {
         deepseek.model_id: deepseek,
         ember.model_id: ember,
         carbon_or.model_id: carbon_or,
         carbon_agy.model_id: carbon_agy,
-        glm.model_id: glm,
     }
 
 
@@ -315,11 +301,13 @@ class Router:
                         f"route {role_key!r} model {spec.model_id!r} not in catalog "
                         "or does not match catalog entry"
                     )
-                # Historical baseline models are never runnable.
-                if spec.model_id in HISTORICAL_BASELINE_MODELS:
+                # Banned models are never runnable (D-033).
+                if _is_banned_model_id(spec.model_id) or any(
+                    _is_banned_model_id(a) for a in getattr(spec, "canonical_aliases", ())
+                ):
                     raise RouteConfigError(
-                        f"route {role_key!r} must not use historical baseline "
-                        f"model {spec.model_id!r}"
+                        f"route {role_key!r} must not use banned model "
+                        f"{spec.model_id!r}"
                     )
             # I2: capability requirements.
             for spec in (route.primary, *route.fallbacks):
@@ -339,6 +327,11 @@ class Router:
 
     @staticmethod
     def _validate_spec(spec: ModelSpec, *, context: str) -> None:
+        # D-033: banned models are rejected in catalog and routes alike.
+        _aliases = getattr(spec, "canonical_aliases", ()) or ()
+        for candidate in (getattr(spec, "model_id", None), *_aliases):
+            if isinstance(candidate, str) and _is_banned_model_id(candidate):
+                raise RouteConfigError(f"{context}: model {candidate!r} is permanently banned (D-033)")
         # I1: timezone-aware verified_at + non-empty source.
         verified_at = getattr(spec, "verified_at", None)
         if not isinstance(verified_at, datetime):
@@ -445,7 +438,7 @@ class Router:
 __all__ = [
     "ROUTER_VERSION",
     "MODEL_VERIFICATION_MAX_AGE_DAYS",
-    "HISTORICAL_BASELINE_MODELS",
+    "BANNED_MODELS",
     "DEFAULT_CATALOG",
     "DEFAULT_ROUTES",
     "ResolvedRoute",

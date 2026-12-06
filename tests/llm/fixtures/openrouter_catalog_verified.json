@@ -106,34 +106,6 @@
       "supports_structured_outputs": true,
       "total_endpoint_count": 2,
       "verified_at": "2026-12-05T14:50:58+00:00"
-    },
-    "z-ai/glm-5.3-flash": {
-      "active_endpoint_count": 36,
-      "canonical_aliases": [
-        "z-ai/glm-5.3-flash-20260826"
-      ],
-      "context_window": 1048576,
-      "display_name": "Z.ai: GLM 5.3 Flash",
-      "max_completion_tokens": 131072,
-      "model_id": "z-ai/glm-5.3-flash",
-      "price_cache_read_per_m": "0.03",
-      "price_cache_write_per_m": "0",
-      "price_in_per_m": "0.0356",
-      "price_out_per_m": "0.0815",
-      "provider": "openrouter",
-      "response_sha256": "87e2d4c2b3a2167adc481640fe3820079080a75e8e4ce09eed9e2bf603859a6d",
-      "selected_endpoint": {
-        "provider_name": "Relace",
-        "status": 0,
-        "tag": "relace/fp4",
-        "uptime_last_1d": 100
-      },
-      "source": "https://openrouter.ai/api/v1/models/z-ai/glm-5.3-flash/endpoints#sha256=87e2d4c2b3a2167a",
-      "supports_logprobs": false,
-      "supports_reasoning_effort": true,
-      "supports_structured_outputs": true,
-      "total_endpoint_count": 37,
-      "verified_at": "2026-12-05T14:50:58+00:00"
     }
   },
   "provenance": "Live read-only verification against OpenRouter /api/v1/models/<id>/endpoints and local agy CLI `agy models`.",

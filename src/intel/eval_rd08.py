@@ -916,7 +916,7 @@ def evaluate_rd08(
             "append_only_store": _append_only_ok(workdir),
             "all_configured_symbols_in_ontology": _symbols_ok(),
             "legacy_news_disabled": config.LEGACY_NEWS_ENABLED is False,
-            "llm_model_unchanged": config.LLM_MODEL == "z-ai/glm-5.3-flash",
+            "llm_model_unchanged": config.LLM_MODEL == "deepseek/deepseek-v4.1-flash-1017",
         }
     metrics = _entity_metrics(list(corpus["entity_disambiguation_cases"]))
     all_passed = (
