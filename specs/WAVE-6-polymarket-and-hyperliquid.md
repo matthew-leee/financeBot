@@ -501,3 +501,38 @@ git status --porcelain
 ```bash
 PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/test_accounting.py tests/test_account_sync.py tests/test_train_dual.py tests/test_startup_contract.py tests/test_watchdog.py -q -p no:cacheprovider
 ```
+
+---
+
+## SPEC-W6-07 — Dual-Horizon Live Boot & Audit CLI Fixes (500d Interday Lookback, Hourly Bar Grace & `audit_account.py` Human Output)
+
+**Covers:** `FBOT-01` (`D3`, `P0-D`), `FBOT-02`, operational paper-soak deploy (`OPERATIONS.md` §1 / §7).
+
+### Motivation (Observed on Live Alpaca Paper Account `PA38WDIGZJA9`, 2026-12-06)
+1. `PointInTimeFeatureStore.build_interday_snapshot()` sliced `price_lookback = timedelta(days=400)`, leaving thinly traded inverse ETFs (`SARK`, `SETH`, `RWM`, `DOG`) slightly below 253 trading closes for `ret_252` (`Feature coverage 64% < 90%`) even when 450+ calendar days were persisted.
+2. `populate_feature_store()` ingests completed **1-hour** (`3600s`) crypto bars (`BTC/USD`, `ETH/USD`), whose natural age spans `[0s, 3600s]` + API lag, so booting `run_bot.py --engine dual` between minutes `:15` and `:59` failed the raw `900s` startup check (`1726s > 900s`).
+3. `audit_account.py::_print_human()` formatted `account["scope"]` with `{scope_mode}` instead of `{mode}`, raising `KeyError: 'scope_mode'` after successful ledger ingestion.
+
+### Files
+- `src/data.py`, `build_feature_store.py`, `train_dual.py`
+- `src/startup_contract.py`, `run_bot.py`
+- `audit_account.py`
+- `tests/test_data.py`, `tests/test_startup_contract.py`, `tests/test_account_sync.py`, `CHANGELOG.md`
+
+### Contract
+1. **500-day interday lookback (`src/data.py`, `build_feature_store.py`, `train_dual.py`):**
+   - `PointInTimeFeatureStore.build_interday_snapshot` uses `price_lookback = timedelta(days=500)` (strictly `available_at <= as_of`, zero lookahead) so `ret_252` is populated for thinly traded ETFs; `build_feature_store.py` and `train_dual.py` default `--lookback-days` to `500`.
+2. **Opt-in hourly-bar cadence grace (`src/startup_contract.py`, `run_bot.py`):**
+   - Add optional `hourly_bar_grace_seconds: int = 0` to `verify_live_startup_contract(...)` (default `0`, 100% backward-compatible; reject bool or `< 0` with `ValueError`), adding `hourly_bar_grace_seconds` to `max_staleness_seconds` for completed hourly bars while still failing closed on stale (> `max_staleness + grace`) or future-dated records. `run_bot.run_dual()` passes `hourly_bar_grace_seconds=3600` (matching the 1h bar cadence of `populate_feature_store`).
+3. **`audit_account.py` human report fix:**
+   - `_print_human()` formats `account["scope"]` using `{mode}` (matching `AccountScope.to_dict()`).
+
+### Pinned Required Tests
+- `tests/test_data.py::test_interday_snapshot_500d_lookback_populates_ret_252_for_sparse_etf`
+- `tests/test_startup_contract.py::test_hourly_bar_grace_accepts_completed_hour_and_rejects_stale_or_negative`
+- `tests/test_account_sync.py::test_audit_account_print_human_formats_scope_mode_cleanly`
+
+### PASS evidence
+```bash
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/test_data.py tests/test_startup_contract.py tests/test_account_sync.py tests/test_train_dual.py tests/test_accounting.py -q -p no:cacheprovider
+```

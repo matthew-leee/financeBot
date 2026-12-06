@@ -179,3 +179,38 @@ def test_account_identity_is_namespaced_by_paper_live_and_account(tmp_path):
     resolved = namespaced_db_path(path, scope)
     assert "paper-abc_123" in resolved
     assert resolved != path
+
+
+def test_audit_account_print_human_formats_scope_mode_cleanly(capsys):
+    """SPEC-W6-07: audit_account._print_human reads AccountScope.to_dict()['mode']."""
+    import audit_account
+
+    payload = {
+        "sync": {
+            "pages": 1,
+            "activities": 2,
+            "inserted": 2,
+            "duplicates": 0,
+            "unreconciled": 0,
+        },
+        "reconciliation": {
+            "ok": True,
+            "cash_ok": True,
+            "positions_ok": True,
+            "cash_delta": "0",
+            "issues": [],
+            "unreconciled_activities": [],
+        },
+        "account": {
+            "scope": AccountScope("paper", "acct-42").to_dict(),
+            "balances": {
+                "cash": "100000",
+                "equity_basis": "100000",
+                "realized_pnl": "0",
+                "unreconciled_count": 0,
+            },
+        },
+    }
+    audit_account._print_human(payload)
+    out = capsys.readouterr().out
+    assert "account: mode=paper paper=True id=acct-42" in out

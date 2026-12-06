@@ -204,6 +204,7 @@ def verify_live_startup_contract(
     min_feature_coverage: float = config.MIN_FEATURE_COVERAGE,
     max_staleness_seconds: int = config.STARTUP_MAX_DATA_STALENESS_SECONDS,
     allow_closed_market_equity_close: bool = False,
+    hourly_bar_grace_seconds: int = 0,
 ) -> StartupContractReport:
     """Verify the live model/price/feature contract, or raise.
 
@@ -240,9 +241,18 @@ def verify_live_startup_contract(
         StartupContractError: listing every problem, the blind symbols, and the
             remediation commands.
     """
+    if (
+        isinstance(hourly_bar_grace_seconds, bool)
+        or not isinstance(hourly_bar_grace_seconds, int)
+        or hourly_bar_grace_seconds < 0
+    ):
+        raise ValueError(
+            "hourly_bar_grace_seconds must be a non-negative integer, "
+            f"got {hourly_bar_grace_seconds!r}."
+        )
     as_of_utc = _as_utc(as_of)
     symbol_tuple = _normalize_symbols(symbols)
-    max_staleness = float(max_staleness_seconds)
+    max_staleness = float(max_staleness_seconds) + float(hourly_bar_grace_seconds)
 
     problems: list[str] = []
 

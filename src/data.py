@@ -1115,7 +1115,7 @@ class PointInTimeFeatureStore:
         """Build daily strategic features for the strategist (see Module A)."""
         as_of_utc = _to_utc(as_of)
         universe = list(universe)
-        price_lookback = timedelta(days=400)
+        price_lookback = timedelta(days=500)
         # SPEC-W3-10 I1: the 7 intel:* columns are ALWAYS emitted in the
         # snapshot (like news_intensity). Absent intel stays NaN before
         # ``_add_missing_indicators`` so ``intel:<field>_missing == 1.0``

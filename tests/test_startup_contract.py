@@ -614,3 +614,74 @@ def test_closed_market_equity_close_allowed_off_hours_but_strict_during_session_
         )
     assert exc_info.value.coverage.price_coverage == pytest.approx(0.5)
     assert exc_info.value.coverage.missing_symbols == ("AAPL",)
+
+
+def test_hourly_bar_grace_accepts_completed_hour_and_rejects_stale_or_negative(
+    tmp_path: Path,
+) -> None:
+    """SPEC-W6-07: hourly_bar_grace_seconds=3600 accepts a 1,750s-old completed
+    hourly bar while rejecting > 4,500s stale bars and invalid negative/bool grace.
+    """
+    registry = _registry_with_expected_return(tmp_path / "registry")
+    as_of = datetime(2026, 12, 6, 11, 29, tzinfo=timezone.utc)
+    symbols = ["BTC/USD"]
+
+    def _build(name: str, age_seconds: float) -> PointInTimeFeatureStore:
+        store = PointInTimeFeatureStore(str(tmp_path / name))
+        _populate_prices(
+            store,
+            symbols,
+            as_of=as_of - timedelta(seconds=age_seconds),
+            days=HISTORY_DAYS,
+        )
+        return store
+
+    # 1,750s old (completed 11:00Z bar at 11:29Z): fails default grace=0, passes grace=3600
+    hour_store = _build("completed_hour", 1750.0)
+    with pytest.raises(StartupContractError):
+        verify_live_startup_contract(
+            feature_store=hour_store,
+            model_registry=registry,
+            symbols=symbols,
+            as_of=as_of,
+            max_staleness_seconds=900,
+        )
+    ok = verify_live_startup_contract(
+        feature_store=hour_store,
+        model_registry=registry,
+        symbols=symbols,
+        as_of=as_of,
+        max_staleness_seconds=900,
+        hourly_bar_grace_seconds=3600,
+    )
+    assert ok.coverage.price_coverage == pytest.approx(1.0)
+
+    # 5,000s old (> 900 + 3600 = 4500s): still fails closed
+    stale_store = _build("missed_hour", 5000.0)
+    with pytest.raises(StartupContractError):
+        verify_live_startup_contract(
+            feature_store=stale_store,
+            model_registry=registry,
+            symbols=symbols,
+            as_of=as_of,
+            max_staleness_seconds=900,
+            hourly_bar_grace_seconds=3600,
+        )
+
+    # Negative or bool grace rejected
+    with pytest.raises(ValueError, match="hourly_bar_grace_seconds"):
+        verify_live_startup_contract(
+            feature_store=hour_store,
+            model_registry=registry,
+            symbols=symbols,
+            as_of=as_of,
+            hourly_bar_grace_seconds=-1,
+        )
+    with pytest.raises(ValueError, match="hourly_bar_grace_seconds"):
+        verify_live_startup_contract(
+            feature_store=hour_store,
+            model_registry=registry,
+            symbols=symbols,
+            as_of=as_of,
+            hourly_bar_grace_seconds=True,  # type: ignore[arg-type]
+        )

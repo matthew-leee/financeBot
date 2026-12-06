@@ -307,3 +307,37 @@ def test_make_dataset_label_end_survives_duplicate_timestamps() -> None:
     assert len(ends) == len(x)
     assert ends.index.equals(x.index)
     assert not ends.isna().any()
+
+
+def test_interday_snapshot_500d_lookback_populates_ret_252_for_sparse_etf(tmp_path):
+    """SPEC-W6-07: thinly traded ETFs with ~260 closes over 460 calendar days
+    must populate ret_252 (requiring >= 253 closes) under the 500d lookback.
+    """
+    from datetime import datetime, timedelta, timezone
+    from src.data import PointInTimeFeatureStore, PointInTimeRecord
+
+    as_of = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    store = PointInTimeFeatureStore(str(tmp_path / "fs"))
+    records = []
+    # Emit 260 closes spread over 460 calendar days (~1.77d spacing -> <253 in 400d, >=253 in 500d)
+    for idx in range(260):
+        day_offset = int(round((259 - idx) * (460.0 / 259.0)))
+        ts = as_of - timedelta(days=day_offset, hours=2)
+        records.append(
+            PointInTimeRecord(
+                event_time=ts,
+                available_at=ts,
+                source="test",
+                entity_id="DOG",
+                field="close",
+                value=20.0 + idx * 0.05,
+            )
+        )
+    store.upsert_records(records)
+    snap = store.build_interday_snapshot(
+        universe=["DOG"], as_of=as_of, news_tau=timedelta(days=7)
+    )
+    assert float(snap.frame.loc["DOG", "ret_252_missing"]) == 0.0
+    import math
+
+    assert math.isfinite(float(snap.frame.loc["DOG", "ret_252"]))

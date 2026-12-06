@@ -192,7 +192,7 @@ def _resolve_embargo(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--lookback-days", type=int, default=400)
+    parser.add_argument("--lookback-days", type=int, default=500)
     parser.add_argument("--date-step", type=int, default=3,
                         help="Days between decision timestamps (runtime knob).")
     parser.add_argument("--horizon", type=int, default=5,

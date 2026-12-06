@@ -142,7 +142,7 @@ def _print_human(output: dict) -> None:
     recon = output["reconciliation"]
     account = output["account"]
     print(
-        "account: mode={scope_mode} paper={paper} id={account_id}".format(
+        "account: mode={mode} paper={paper} id={account_id}".format(
             **account["scope"]
         )
     )
