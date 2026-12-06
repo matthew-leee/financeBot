@@ -18,6 +18,23 @@ from src.system1.client import (
     resolve_openrouter_api_key,
     validate_system1_model,
 )
+from src.system1.calibration import (
+    CALIBRATION_MAX_AGE_DAYS,
+    CALIBRATION_MAX_ECE,
+    CALIBRATION_MIN_COVERAGE,
+    CALIBRATION_MIN_SAMPLES,
+    CalibrationReport,
+    CalibrationSample,
+    calibration_status_counts,
+    count_labeled_by_rubric,
+    evaluate_calibration,
+    get_calibration_status_counts,
+    load_calibration_rows,
+    load_calibration_samples,
+    load_raw_calibration_rows,
+    parse_calibration_row,
+    passes_calibration_gate,
+)
 from src.system1.kill_switch import (
     SCHEMA_ERROR_TRIP_THRESHOLD,
     KillSwitchStatus,
@@ -51,6 +68,7 @@ from src.system1.rubrics import (
     map_choice_decision,
     map_verdict_action,
 )
+from src.system1.sizing_gate import compute_entry_size_multiplier
 from src.system1.triggers import (
     TRIGGER_VERSION,
     Trigger,
@@ -78,4 +96,12 @@ __all__ = [
     "RubricVerdict", "SystemOneEntryGate", "build_rubric_request",
     "disambiguate_entity", "evaluate_rubric", "map_choice_decision",
     "map_verdict_action",
+    "CALIBRATION_MIN_SAMPLES", "CALIBRATION_MAX_ECE",
+    "CALIBRATION_MIN_COVERAGE", "CALIBRATION_MAX_AGE_DAYS",
+    "CalibrationSample", "CalibrationReport", "evaluate_calibration",
+    "passes_calibration_gate", "load_calibration_samples",
+    "load_calibration_rows", "load_raw_calibration_rows",
+    "parse_calibration_row", "calibration_status_counts",
+    "count_labeled_by_rubric", "get_calibration_status_counts",
+    "compute_entry_size_multiplier",
 ]
