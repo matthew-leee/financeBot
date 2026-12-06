@@ -1,5 +1,13 @@
-"""Paper venue tracks (SPEC-W6-01, SPEC-W6-02)."""
+"""Paper venue tracks and final ablation (SPEC-W6-01..03)."""
 
+from .final_ablation import (
+    DEFAULT_SEED as FINAL_ABLATION_DEFAULT_SEED,
+    FINAL_ABLATION_VERSION,
+    MIN_TRADES_FOR_CLAIM as FINAL_ABLATION_MIN_TRADES_FOR_CLAIM,
+    V3ComponentGates,
+    compute_reproducibility_sha256,
+    run_final_ablation,
+)
 from .hyperliquid_paper import (
     HYPERLIQUID_ALLOWED_INFO_TYPES,
     HYPERLIQUID_ALLOWED_URLS,
@@ -53,6 +61,9 @@ from .scoring import (
 )
 
 __all__ = [
+    "FINAL_ABLATION_DEFAULT_SEED",
+    "FINAL_ABLATION_MIN_TRADES_FOR_CLAIM",
+    "FINAL_ABLATION_VERSION",
     "HYPERLIQUID_ALLOWED_INFO_TYPES",
     "HYPERLIQUID_ALLOWED_URLS",
     "HYPERLIQUID_INFO_URL",
@@ -86,12 +97,15 @@ __all__ = [
     "ScoreSummary",
     "Settlement",
     "TradeAuthorization",
+    "V3ComponentGates",
     "aggregate_scores",
     "authorize_trade",
     "compute_polymarket_taker_fee_usd",
+    "compute_reproducibility_sha256",
     "depth_walked_cost",
     "plan_funding_arb",
     "plan_maker_breakout",
+    "run_final_ablation",
     "score_contract",
     "simulate_funding_arb",
     "simulate_maker_breakout",
