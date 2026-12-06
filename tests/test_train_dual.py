@@ -275,3 +275,78 @@ def test_default_model_factory_is_a_squared_error_regressor() -> None:
     model = train_dual.default_model_factory()
     assert isinstance(model, XGBRegressor)
     assert model.objective == "reg:squarederror"
+
+
+def test_train_dual_embargo_covers_holiday_spanning_labels() -> None:
+    """SPEC-W6-06: a holiday-spanning 11-day 5-bar label widens the embargo.
+
+    The legacy ``horizon * 2 == 10d`` base cannot cover 5-bar labels that
+    span US holidays (10-11+ calendar days). The resolver must widen to the
+    observed max span so the real validator reports
+    ``embargo_covers_max_label_horizon is True``.
+    """
+    import train_dual
+    from src.validation import walk_forward_validate_panel
+
+    holiday_panel = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2024-07-03", "2024-07-08", "2024-07-09"], utc=True
+            ),
+            "label_end_time_5": pd.to_datetime(
+                ["2024-07-14", "2024-07-19", "2024-07-20"], utc=True
+            ),
+        }
+    )
+    embargo = train_dual._resolve_embargo(
+        holiday_panel, label_end_col="label_end_time_5", horizon=5
+    )
+    assert embargo >= timedelta(days=11)
+    assert embargo == timedelta(days=11)
+
+    stamps = pd.date_range("2024-01-01", periods=200, freq="D", tz="UTC")
+    rng = np.random.default_rng(7)
+    panel = pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "symbol": ["AAA"] * len(stamps),
+            "feat_a": rng.normal(size=len(stamps)),
+            "feat_b": rng.normal(size=len(stamps)),
+            "fwd_return_5": rng.normal(scale=0.01, size=len(stamps)),
+            "label_end_time_5": stamps + timedelta(days=5),
+        }
+    )
+    # Inject the July 4 holiday span: Wed 2024-07-03 -> Sun 2024-07-14 (11d).
+    mask = panel["timestamp"] == pd.Timestamp("2024-07-03", tz="UTC")
+    assert mask.any()
+    panel.loc[mask, "label_end_time_5"] = panel.loc[mask, "timestamp"] + timedelta(
+        days=11
+    )
+    resolved = train_dual._resolve_embargo(
+        panel, label_end_col="label_end_time_5", horizon=5
+    )
+    assert resolved >= timedelta(days=11)
+    max_span = (panel["label_end_time_5"] - panel["timestamp"]).max()
+    assert resolved >= max_span.to_pytimedelta()
+
+    def _fast_factory():
+        return XGBRegressor(
+            n_estimators=2, max_depth=2, learning_rate=0.1,
+            objective="reg:squarederror",
+        )
+
+    report = walk_forward_validate_panel(
+        panel=panel,
+        feature_cols=["feat_a", "feat_b"],
+        target_col="fwd_return_5",
+        timestamp_col="timestamp",
+        symbol_col="symbol",
+        label_end_col="label_end_time_5",
+        model_factory=_fast_factory,
+        n_splits=2,
+        min_train_period=timedelta(days=90),
+        test_period=timedelta(days=20),
+        embargo=resolved,
+        transaction_cost_bps=0.0,
+    )
+    assert report.leakage_checks["embargo_covers_max_label_horizon"] is True

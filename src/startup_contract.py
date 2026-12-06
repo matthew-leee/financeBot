@@ -55,8 +55,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Iterable, Mapping
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -119,6 +120,10 @@ OPTIONAL_INTERDAY_FEATURE_COLUMNS: frozenset[str] = frozenset(
 _REMEDY_FEATURE_STORE = "python build_feature_store.py"
 _REMEDY_TRAIN = "python train_dual.py"
 _REMEDY_RERUN = "python run_bot.py --engine dual"
+
+# Off-hours equity freshness window (SPEC-W6-06): 4 calendar days of
+# staleness covers Fri 16:00 ET -> Mon 09:30 ET plus 3-day holiday weekends.
+CLOSED_MARKET_EQUITY_MAX_STALENESS_SECONDS: int = 4 * 24 * 3600
 
 
 class StartupContractError(RuntimeError):
@@ -198,6 +203,7 @@ def verify_live_startup_contract(
     min_price_coverage: float = config.MIN_PRICE_COVERAGE,
     min_feature_coverage: float = config.MIN_FEATURE_COVERAGE,
     max_staleness_seconds: int = config.STARTUP_MAX_DATA_STALENESS_SECONDS,
+    allow_closed_market_equity_close: bool = False,
 ) -> StartupContractReport:
     """Verify the live model/price/feature contract, or raise.
 
@@ -220,6 +226,12 @@ def verify_live_startup_contract(
         min_price_coverage: Minimum fresh-price fraction (``config``).
         min_feature_coverage: Minimum complete-feature-row fraction (``config``).
         max_staleness_seconds: Freshness window for prices.
+        allow_closed_market_equity_close: When ``True`` AND ``as_of`` is
+            outside XNYS regular hours, non-crypto equity symbols accept a
+            completed close with ``age <=
+            CLOSED_MARKET_EQUITY_MAX_STALENESS_SECONDS`` (4 calendar days).
+            Crypto symbols always strictly use ``max_staleness_seconds``.
+            Defaults to ``False`` (all symbols strict).
 
     Returns:
         StartupContractReport: on full success (``problems == ()``).
@@ -248,6 +260,7 @@ def verify_live_startup_contract(
         symbols=symbol_tuple,
         as_of=as_of_utc,
         max_staleness_seconds=max_staleness,
+        allow_closed_market_equity_close=allow_closed_market_equity_close,
     )
     problems.extend(price_problems)
 
@@ -381,12 +394,45 @@ def _registry_roles(model_registry: Any) -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
+def _is_us_equity_regular_hours(as_of_utc: datetime) -> bool:
+    """True iff ``as_of_utc`` falls in XNYS regular hours (Mon-Fri 09:30-16:00 ET)."""
+    if not isinstance(as_of_utc, datetime):
+        return False
+    as_of_norm = _as_utc(as_of_utc)
+    local = as_of_norm.astimezone(ZoneInfo("America/New_York"))
+    if local.weekday() > 4:
+        return False
+    local_time = local.time()
+    return time(9, 30) <= local_time < time(16, 0)
+
+
+def _is_crypto_symbol(symbol: str) -> bool:
+    """True for crypto symbols; equities are False (delegates when available)."""
+    checker = getattr(config, "is_crypto_asset", None)
+    if callable(checker):
+        try:
+            return bool(checker(symbol))
+        except Exception:  # noqa: BLE001 -- fall through to structural check
+            pass
+    text = str(symbol or "").strip().upper()
+    if not text:
+        return False
+    if "/" in text:
+        return True
+    crypto_symbols = {
+        str(entry).strip().upper()
+        for entry in (getattr(config, "CRYPTO_SYMBOLS", ()) or ())
+    }
+    return text in crypto_symbols
+
+
 def _scan_prices(
     *,
     feature_store: Any,
     symbols: tuple[str, ...],
     as_of: datetime,
     max_staleness_seconds: float,
+    allow_closed_market_equity_close: bool = False,
 ) -> tuple[tuple[str, ...], float, list[str]]:
     """Return ``(fresh_symbols, stalest_seconds, problems)`` for closes.
 
@@ -411,12 +457,21 @@ def _scan_prices(
     if not symbols:
         return (), math.inf, []
 
+    relaxed_equities = bool(allow_closed_market_equity_close) and not (
+        _is_us_equity_regular_hours(as_of)
+    )
+    requested_max_staleness = (
+        max(max_staleness_seconds, float(CLOSED_MARKET_EQUITY_MAX_STALENESS_SECONDS))
+        if relaxed_equities
+        else max_staleness_seconds
+    )
+
     try:
         report = coverage_fn(
             symbols=list(symbols),
             as_of=as_of,
             fields=("close",),
-            max_staleness_seconds=max_staleness_seconds,
+            max_staleness_seconds=requested_max_staleness,
         )
     except Exception as exc:  # noqa: BLE001 -- unreadable store is fatal
         return (
@@ -454,11 +509,18 @@ def _scan_prices(
         if age_seconds is not None and math.isfinite(age_seconds):
             ages.append(max(age_seconds, 0.0))
         has_price = bool(info.get("has_price", False))
+        if relaxed_equities and not _is_crypto_symbol(symbol):
+            effective_max_staleness = max(
+                max_staleness_seconds,
+                float(CLOSED_MARKET_EQUITY_MAX_STALENESS_SECONDS),
+            )
+        else:
+            effective_max_staleness = max_staleness_seconds
         if (
             has_price
             and age_seconds is not None
             and math.isfinite(age_seconds)
-            and age_seconds <= max_staleness_seconds
+            and age_seconds <= effective_max_staleness
         ):
             fresh.append(symbol)
 

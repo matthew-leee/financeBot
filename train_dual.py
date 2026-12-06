@@ -153,6 +153,43 @@ def default_model_factory():
     )
 
 
+def _resolve_embargo(
+    panel: pd.DataFrame,
+    *,
+    timestamp_col: str = "timestamp",
+    label_end_col: str,
+    horizon: int,
+) -> timedelta:
+    """Holiday-safe embargo: the widest calendar label span, if wider.
+
+    The legacy ``timedelta(days=horizon * 2)`` under-covers 5-bar labels
+    spanning US holidays (10-11+ calendar days), tripping
+    ``embargo_covers_max_label_horizon``. This helper strictly strengthens
+    the purge window to the panel's observed max label span.
+    """
+    base = timedelta(days=int(horizon) * 2)
+    if panel is None or panel.empty:
+        return base
+    if label_end_col not in panel.columns or timestamp_col not in panel.columns:
+        return base
+    spans = (panel[label_end_col] - panel[timestamp_col]).dropna()
+    if spans.empty:
+        return base
+    max_span = spans.max()
+    if max_span is None or (isinstance(max_span, float) and pd.isna(max_span)):
+        return base
+    if pd.isna(max_span):
+        return base
+    resolved = (
+        max_span.to_pytimedelta()
+        if hasattr(max_span, "to_pytimedelta")
+        else max_span
+    )
+    if resolved > base:
+        return resolved
+    return base
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--lookback-days", type=int, default=400)
@@ -212,7 +249,7 @@ def main() -> int:
         n_splits=args.n_splits,
         min_train_period=timedelta(days=90),
         test_period=timedelta(days=max(args.lookback_days // 8, 20)),
-        embargo=timedelta(days=args.horizon * 2),
+        embargo=_resolve_embargo(panel, label_end_col=label_end_col, horizon=args.horizon),
         transaction_cost_bps=float(config.TURNOVER_PENALTY_BPS),
     )
 

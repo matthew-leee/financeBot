@@ -4,7 +4,7 @@ Offline research entrypoint: populate the persisted point-in-time feature store.
 This is the production path that unblocks the dual-horizon engine. Run this
 BEFORE `run_bot.py --engine dual` / `python train_dual.py`:
 
-    python build_feature_store.py                 # default 400d lookback
+    python build_feature_store.py                 # default 450d lookback
     python build_feature_store.py --lookback-days 720
 
 What it does:
@@ -34,7 +34,7 @@ def main() -> int:
     parser.add_argument(
         "--lookback-days",
         type=int,
-        default=400,
+        default=450,
         help="How many days of history to pull from each provider.",
     )
     parser.add_argument(

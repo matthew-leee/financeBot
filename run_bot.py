@@ -85,6 +85,7 @@ def run_dual() -> None:
             model_registry=model_registry,
             symbols=list(config.CORE_UNIVERSE) + list(config.HEDGE_UNIVERSE),
             as_of=datetime.now(timezone.utc),
+            allow_closed_market_equity_close=True,
         )
     except (StartupContractError, ModelArtifactError, OSError) as exc:
         print(f"[startup] ABORT -- live startup contract failed: {exc}")

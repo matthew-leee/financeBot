@@ -462,3 +462,42 @@ git status --porcelain
 - Any real-capital Polymarket/Kalshi/Hyperliquid order, signing key, or mainnet write.
 - Fabricating 6–8 weeks of live forward-paper fills or claiming profitability before real paper fills accumulate.
 - Modifying Wave 4 `src/llm/` or Wave 5 `src/system1/` runtime logic.
+
+---
+
+## SPEC-W6-06 — Post-Wave-6 Live-Data Paper Deploy Fixes (Alpaca `CFEE`, Holiday-Safe Embargo & Off-Hours Startup Freshness)
+
+**Covers:** `FBOT-01` (`D1`, `D3`, `P0-D`), `FBOT-02`, operational paper-soak deploy (`OPERATIONS.md` §1 / §7).
+
+### Motivation (Observed on Live Alpaca Paper Account `PA38WDIGZJA9`, 2026-12-06)
+1. Live Alpaca `CFEE` activities arrive in two real shapes: (a) non-USD coin fee debits with negative `qty` (e.g. `qty="-0.000051105"`, `price="44789.67"`, `net_amount="0"`) and (b) USD cash crypto fees without a `symbol` field (e.g. `net_amount="-2.76"`, `currency="USD"`). `src/accounting.py` previously raised `AccountingValidationError` on both, blocking `audit_account.py` backfill.
+2. Live 5-trading-day forward labels (`fwd_return_5`) across US holidays span 10–11+ calendar days, exceeding `train_dual.py`'s hardcoded `embargo=timedelta(days=horizon * 2)` (`10d`) and tripping `embargo_covers_max_label_horizon=False`. Meanwhile, a 400-day calendar pull leaves inverse ETFs (`SARK`, `SETH`, `RWM`, `DOG`) slightly below 253 trading closes for `ret_252`.
+3. Booting `run_bot.py --engine dual` outside XNYS regular trading hours (weekend/overnight/holiday) failed `verify_live_startup_contract` because non-crypto equity closes were older than `900s` (Friday close on Sunday is ~1.6d old).
+
+### Files
+- `src/accounting.py` + `tests/test_accounting.py`
+- `train_dual.py` + `build_feature_store.py` + `tests/test_train_dual.py`
+- `src/startup_contract.py` + `run_bot.py` + `tests/test_startup_contract.py`
+- `CHANGELOG.md` + `OPERATIONS.md`
+
+### Contract
+1. **Alpaca `CFEE` compatibility (`src/accounting.py`):**
+   - Non-USD coin `CFEE` with negative `qty` (debit of coin from inventory): normalize `fee_qty = abs(raw_fee_qty)`. Zero `qty` (`raw_fee_qty == 0`) MUST still raise `AccountingValidationError`.
+   - When `fee_usd is None`, value via `fee_qty * conversion_rate` if `conversion_rate` is present, else `fee_qty * price` if `price is not None and price > 0`, else append `coin_fee_valuation_unavailable` (preserving `test_coin_fee_without_conversion_is_explicitly_unvalued`).
+   - USD-denominated `CFEE` with `raw_fee_qty is None`, `fee_currency in {"", "USD", "US$"}`, and non-null `fee_amount` (`fee_amount` / `net_amount`): allow missing `symbol` and book `cash_delta = -abs(fee_amount)`, `embedded_fee = abs(fee_amount)`, `fee_usd = embedded_fee`. Non-USD / coin `CFEE` without `symbol` MUST still raise `AccountingValidationError`.
+2. **Holiday-safe embargo & 450d feature lookback (`train_dual.py`, `build_feature_store.py`):**
+   - `train_dual.py` computes `max_label_span = (panel[label_end_col] - panel["timestamp"]).max()` and passes `embargo = max(timedelta(days=args.horizon * 2), max_label_span)` (when positive/finite) to `walk_forward_validate_panel(...)` — strictly strengthening (never weakening!) the purge window across market holidays.
+   - `build_feature_store.py` defaults `--lookback-days` to `450` (configurable) so `ret_252` is complete across the full core + hedge universe.
+3. **Off-hours XNYS equity startup freshness (`src/startup_contract.py`, `run_bot.py`):**
+   - Add optional `allow_closed_market_equity_close: bool = False` (default `False` — 100% backward-compatible with all existing `tests/test_startup_contract.py` invariants!) to `verify_live_startup_contract(...)`; `run_bot.run_dual()` passes `allow_closed_market_equity_close=True`.
+   - When `allow_closed_market_equity_close=True` AND `as_of` is strictly outside XNYS regular market hours (Mon–Fri 09:30–16:00 `America/New_York`): non-crypto equity symbols accept a completed close with `available_at <= as_of` and `age <= 4 * 86400s` (4 calendar days, covering 3-day holiday weekends); 24/7 crypto symbols (`/` in symbol or `is_crypto_asset(symbol)`) ALWAYS strictly enforce `max_staleness_seconds` (`900s`). During XNYS regular market hours, ALL symbols strictly enforce `max_staleness_seconds` (`900s`). Never accept future-dated records (`available_at > as_of`) or > 4d stale closes.
+
+### Pinned Required Tests
+- `tests/test_accounting.py::test_alpaca_cfee_negative_coin_qty_and_symbolless_usd_fee`
+- `tests/test_train_dual.py::test_train_dual_embargo_covers_holiday_spanning_labels`
+- `tests/test_startup_contract.py::test_closed_market_equity_close_allowed_off_hours_but_strict_during_session_and_for_crypto`
+
+### PASS evidence
+```bash
+PYTHONDONTWRITEBYTECODE=1 /root/financeBot/.venv/bin/python -m pytest tests/test_accounting.py tests/test_account_sync.py tests/test_train_dual.py tests/test_startup_contract.py tests/test_watchdog.py -q -p no:cacheprovider
+```

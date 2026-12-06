@@ -478,26 +478,30 @@ def _normalise_activity(raw: Mapping[str, Any]) -> dict[str, Any]:
         fee_usd = embedded_fee
         priority = 30
     elif activity_type == "CFEE":
-        if not symbol:
-            raise AccountingValidationError(f"CFEE {activity_id} has no symbol.")
         raw_fee_qty = _decimal(_first(activity, "qty", "quantity"), "fee qty")
         if raw_fee_qty is None and amount is not None and fee_currency not in {"", "USD", "US$"}:
             raw_fee_qty = abs(amount)
         if raw_fee_qty is None and amount is not None and symbol and symbol != "USD":
             raw_fee_qty = abs(amount)
         if raw_fee_qty is not None:
-            if raw_fee_qty <= _ZERO:
-                raise AccountingValidationError(f"CFEE {activity_id} fee qty must be positive.")
-            fee_qty = raw_fee_qty
+            if not symbol:
+                raise AccountingValidationError(f"CFEE {activity_id} has no symbol.")
+            if raw_fee_qty == _ZERO:
+                raise AccountingValidationError(f"CFEE {activity_id} fee qty must be non-zero.")
+            fee_qty = abs(raw_fee_qty)
             if fee_usd is None and conversion_rate is not None:
                 fee_usd = fee_qty * conversion_rate
+            elif fee_usd is None and price is not None and price > _ZERO:
+                fee_usd = fee_qty * price
             if fee_usd is None:
                 flags.append("coin_fee_valuation_unavailable")
             cash_delta = _ZERO
         else:
-            fee_amount = _decimal(_first(activity, "fee_amount", "net_amount"), "fee amount")
+            fee_amount = _decimal(_first(activity, "fee_amount", "net_amount", "amount"), "fee amount")
             if fee_amount is None:
                 raise AccountingValidationError(f"CFEE {activity_id} has no quantity or amount.")
+            if not symbol and fee_currency not in {"", "USD", "US$"}:
+                raise AccountingValidationError(f"CFEE {activity_id} has no symbol.")
             cash_delta = -abs(fee_amount)
             embedded_fee = abs(fee_amount)
             fee_usd = embedded_fee

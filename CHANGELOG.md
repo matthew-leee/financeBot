@@ -11,6 +11,7 @@ releases start being cut. Until then each entry maps to a push to `master`.
   relative to `datetime.now(UTC)` instead of hardcoded `2025-06-01`, so
   `test_build_panel_is_leakage_safe_and_complete` remains inside
   `build_panel(..., lookback_days=400)` as wall-clock time advances.
+- **`SPEC-W6-06` — Post-Wave-6 Live-Data Paper Deploy Fixes (`PENDING INDEPENDENT REVIEWER GATE`, never self-certified):** Alpaca `CFEE` now normalizes negative coin-qty debits (`fee_qty=abs(qty)`, `fee_usd=fee_qty*price`) and permits symbolless USD cash fees (`cash_delta=-abs(fee_amount)`) while rejecting zero-qty and non-USD symbolless fees; `train_dual.py` `_resolve_embargo` widens the purge to the panel max label span (holiday-safe) and `build_feature_store.py` defaults to a `450d` lookback; off-hours XNYS equity startup accepts completed closes up to `4d` when `allow_closed_market_equity_close=True` (`run_bot.py`) while crypto always stays on the `900s` budget and session trading stays strict.
 
 ### Changed
 - **Lean Wave 6 — Paper-Only Venue Tracks, Final 4-Way Ablation & Go/No-Go Decision Gate (`D-035`, Phase 0 `803d5a9`, `SPEC-W6-01` `fc10deb`, `SPEC-W6-02` `f2e01a3`, `SPEC-W6-03` `4496aae`, `SPEC-W6-04` `291e449`, `SPEC-W6-05` — `PENDING INDEPENDENT REVIEWER GATE`, recorded in `specs/ACCEPTANCE-COVERAGE.md` §9):**

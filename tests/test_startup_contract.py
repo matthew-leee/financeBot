@@ -506,3 +506,111 @@ def test_regime_role_is_declared_deterministic(tmp_path):
     message = str(exc_info.value)
     assert "deterministic" in message
     assert "regime" in message
+
+
+def test_closed_market_equity_close_allowed_off_hours_but_strict_during_session_and_for_crypto(
+    tmp_path,
+):
+    """SPEC-W6-06: off-hours equity closes relax, session/crypto stay strict."""
+    from src.startup_contract import (
+        CLOSED_MARKET_EQUITY_MAX_STALENESS_SECONDS,
+        _is_crypto_symbol,
+        _is_us_equity_regular_hours,
+    )
+
+    assert CLOSED_MARKET_EQUITY_MAX_STALENESS_SECONDS == 4 * 24 * 3600
+    # Sunday 2026-12-06 12:00 UTC == 07:00 ET Sunday (off-hours).
+    sunday = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    # Monday 2026-12-07 16:30 UTC == 11:30 ET (XNYS regular session).
+    monday_session = datetime(2026, 12, 7, 16, 30, tzinfo=timezone.utc)
+    assert _is_us_equity_regular_hours(sunday) is False
+    assert _is_us_equity_regular_hours(monday_session) is True
+    assert _is_crypto_symbol("BTC/USD") is True
+    assert _is_crypto_symbol("AAPL") is False
+
+    registry = _registry_with_expected_return(tmp_path / "registry")
+    symbols = ["AAPL", "BTC/USD"]
+
+    def _build(name: str, equity_end, crypto_end):
+        store = PointInTimeFeatureStore(str(tmp_path / name))
+        _populate_prices(store, ["AAPL"], as_of=equity_end)
+        _populate_prices(store, ["BTC/USD"], as_of=crypto_end)
+        store.save_to_disk()
+        return store
+
+    # 1. Sunday 1.6d-old equity + fresh crypto passes iff allow=True.
+    store = _build(
+        "sunday_1_6d",
+        sunday - timedelta(days=1.6),
+        sunday - timedelta(seconds=120),
+    )
+    report = verify_live_startup_contract(
+        feature_store=store,
+        model_registry=registry,
+        symbols=symbols,
+        as_of=sunday,
+        allow_closed_market_equity_close=True,
+    )
+    assert report.coverage.price_coverage == pytest.approx(1.0)
+    assert set(report.coverage.symbols_with_price) == set(symbols)
+    with pytest.raises(StartupContractError) as exc_info:
+        verify_live_startup_contract(
+            feature_store=store,
+            model_registry=registry,
+            symbols=symbols,
+            as_of=sunday,
+            allow_closed_market_equity_close=False,
+        )
+    assert exc_info.value.coverage.price_coverage == pytest.approx(0.5)
+    assert exc_info.value.coverage.missing_symbols == ("AAPL",)
+
+    # 2. Sunday >4d-old equity STILL fails even with allow=True.
+    stale_store = _build(
+        "sunday_stale",
+        sunday - timedelta(days=5),
+        sunday - timedelta(seconds=120),
+    )
+    with pytest.raises(StartupContractError) as exc_info:
+        verify_live_startup_contract(
+            feature_store=stale_store,
+            model_registry=registry,
+            symbols=symbols,
+            as_of=sunday,
+            allow_closed_market_equity_close=True,
+        )
+    assert exc_info.value.coverage.price_coverage == pytest.approx(0.5)
+    assert exc_info.value.coverage.missing_symbols == ("AAPL",)
+
+    # 3. Sunday stale crypto (>900s) STILL fails even with allow=True.
+    crypto_stale_store = _build(
+        "sunday_crypto_stale",
+        sunday - timedelta(days=1.6),
+        sunday - timedelta(seconds=2000),
+    )
+    with pytest.raises(StartupContractError) as exc_info:
+        verify_live_startup_contract(
+            feature_store=crypto_stale_store,
+            model_registry=registry,
+            symbols=symbols,
+            as_of=sunday,
+            allow_closed_market_equity_close=True,
+        )
+    assert exc_info.value.coverage.price_coverage == pytest.approx(0.5)
+    assert exc_info.value.coverage.missing_symbols == ("BTC/USD",)
+
+    # 4. Monday 11:30 AM ET session: 1.6d-old equity STILL fails even with allow.
+    monday_store = _build(
+        "monday_session",
+        monday_session - timedelta(days=1.6),
+        monday_session - timedelta(seconds=120),
+    )
+    with pytest.raises(StartupContractError) as exc_info:
+        verify_live_startup_contract(
+            feature_store=monday_store,
+            model_registry=registry,
+            symbols=symbols,
+            as_of=monday_session,
+            allow_closed_market_equity_close=True,
+        )
+    assert exc_info.value.coverage.price_coverage == pytest.approx(0.5)
+    assert exc_info.value.coverage.missing_symbols == ("AAPL",)

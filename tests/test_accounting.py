@@ -363,3 +363,81 @@ def test_trading_evidence_rejects_invalid_inputs(ledger):
         ledger.trading_evidence(min_trades=-1)
     with pytest.raises(AccountingValidationError):
         ledger.trading_evidence(now=datetime(2026, 1, 1))  # naive clock
+
+
+def test_alpaca_cfee_negative_coin_qty_and_symbolless_usd_fee(ledger):
+    # SPEC-W6-06: both live Alpaca CFEE shapes in one deterministic ledger.
+    ledger.ingest_activities(
+        [fill("buy", symbol="BTCUSD", qty="1", price="100")]
+    )
+    # (a) Non-USD coin fee: negative qty debit with price valuation.
+    ledger.ingest_activities(
+        [
+            activity(
+                "alpaca-coin-fee",
+                "CFEE",
+                symbol="BTCUSD",
+                date="2026-12-04",
+                qty="-0.000051105",
+                price="44789.67",
+                currency="USD",
+                net_amount="0",
+            )
+        ]
+    )
+    expected_coin_fee = Decimal("0.000051105") * Decimal("44789.67")
+    position = ledger.positions()["BTC/USD"]
+    assert position["qty"] == Decimal("1") - Decimal("0.000051105")
+    balances = ledger.balances()
+    assert balances["fees_paid"] == expected_coin_fee
+    assert balances["fee_valuation_unavailable_count"] == 0
+    assert balances["cash"] == Decimal("900")
+
+    # (b) USD cash crypto fee: no symbol, no qty, USD net_amount books as cash.
+    ledger.ingest_activities(
+        [
+            activity(
+                "alpaca-usd-fee",
+                "CFEE",
+                date="2026-12-04",
+                net_amount="-2.76",
+                currency="USD",
+            )
+        ]
+    )
+    balances = ledger.balances()
+    assert balances["cash"] == Decimal("900") - Decimal("2.76")
+    assert balances["fees_paid"] == expected_coin_fee + Decimal("2.76")
+    assert ledger.positions()["BTC/USD"]["qty"] == Decimal("1") - Decimal(
+        "0.000051105"
+    )
+
+    # (c) Zero fee qty is never a silent no-op.
+    with pytest.raises(AccountingValidationError, match="non-zero"):
+        ledger.ingest_activities(
+            [
+                activity(
+                    "zero-fee",
+                    "CFEE",
+                    symbol="BTCUSD",
+                    date="2026-12-04",
+                    qty="0",
+                    price="44789.67",
+                    currency="USD",
+                )
+            ]
+        )
+
+    # (d) Non-USD coin fee without a symbol must still fail closed.
+    with pytest.raises(AccountingValidationError, match="has no symbol"):
+        ledger.ingest_activities(
+            [
+                activity(
+                    "missing-symbol",
+                    "CFEE",
+                    date="2026-12-04",
+                    qty="0.001",
+                    currency="EUR",
+                )
+            ]
+        )
