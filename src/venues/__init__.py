@@ -1,5 +1,29 @@
-"""Paper venue tracks (SPEC-W6-01)."""
+"""Paper venue tracks (SPEC-W6-01, SPEC-W6-02)."""
 
+from .hyperliquid_paper import (
+    HYPERLIQUID_ALLOWED_INFO_TYPES,
+    HYPERLIQUID_ALLOWED_URLS,
+    HYPERLIQUID_INFO_URL,
+    HYPERLIQUID_TARGET_MAKER_FEE_BPS,
+    HYPERLIQUID_TIER0_MAKER_FEE_BPS,
+    HYPERLIQUID_TIER0_TAKER_FEE_BPS,
+    HYPERLIQUID_VENUE_VERSION,
+    FundingArbPlan,
+    FundingArbSimulationResult,
+    HlMarketSnapshot,
+    HyperliquidEndpointError,
+    HyperliquidError,
+    HyperliquidPayloadError,
+    HyperliquidReadOnlyCollector,
+    MakerBreakoutPlan,
+    MakerBreakoutResult,
+    plan_funding_arb,
+    plan_maker_breakout,
+    simulate_funding_arb,
+    simulate_maker_breakout,
+    validate_hyperliquid_url,
+    validate_info_payload,
+)
 from .polymarket_paper import (
     POLYMARKET_ALLOWED_HOSTS,
     POLYMARKET_ALLOWED_READ_PATHS,
@@ -29,6 +53,13 @@ from .scoring import (
 )
 
 __all__ = [
+    "HYPERLIQUID_ALLOWED_INFO_TYPES",
+    "HYPERLIQUID_ALLOWED_URLS",
+    "HYPERLIQUID_INFO_URL",
+    "HYPERLIQUID_TARGET_MAKER_FEE_BPS",
+    "HYPERLIQUID_TIER0_MAKER_FEE_BPS",
+    "HYPERLIQUID_TIER0_TAKER_FEE_BPS",
+    "HYPERLIQUID_VENUE_VERSION",
     "MIN_CONTRACTS_FOR_CLAIM",
     "POLYMARKET_ALLOWED_HOSTS",
     "POLYMARKET_ALLOWED_READ_PATHS",
@@ -38,6 +69,15 @@ __all__ = [
     "BlindEstimate",
     "ContractScore",
     "ExecutionCost",
+    "FundingArbPlan",
+    "FundingArbSimulationResult",
+    "HlMarketSnapshot",
+    "HyperliquidEndpointError",
+    "HyperliquidError",
+    "HyperliquidPayloadError",
+    "HyperliquidReadOnlyCollector",
+    "MakerBreakoutPlan",
+    "MakerBreakoutResult",
     "MarketMeta",
     "PaperPosition",
     "PolymarketPaperEngine",
@@ -50,6 +90,12 @@ __all__ = [
     "authorize_trade",
     "compute_polymarket_taker_fee_usd",
     "depth_walked_cost",
+    "plan_funding_arb",
+    "plan_maker_breakout",
     "score_contract",
+    "simulate_funding_arb",
+    "simulate_maker_breakout",
+    "validate_hyperliquid_url",
+    "validate_info_payload",
     "validate_polymarket_url",
 ]

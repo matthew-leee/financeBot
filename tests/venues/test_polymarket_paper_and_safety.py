@@ -730,9 +730,11 @@ def test_polymarket_zero_real_money_ast_url_allowlist_and_paper_only(tmp_path):
                     "py_clob_client",
                     "eth_account",
                 }
-        # No network client: the gym never fetches on its own; callers
-        # supply BookSnapshot values.
-        assert "urllib.request" not in text
+        # No network client in the Polymarket gym/scoring modules: callers
+        # supply BookSnapshot values (Hyperliquid's read-only /info collector
+        # in hyperliquid_paper.py uses stdlib urllib.request behind its URL allow-list).
+        if filepath.name in {"polymarket_paper.py", "scoring.py"}:
+            assert "urllib.request" not in text
 
     # dir() guard: public surface carries no write-path names.
     for module in (paper_module, scoring_module):
