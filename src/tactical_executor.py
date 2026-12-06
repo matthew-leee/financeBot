@@ -924,6 +924,7 @@ class TacticalExecutor:
         model_registry: object | None = None,
         equity_curve_path: str | None = None,
         cost_model: SymbolCostModel | None = None,
+        system1_gate: object | None = None,
     ) -> None:
         self.strategist = strategist
         # SECURITY/SAFETY: verify the live model-role contract FIRST -- before
@@ -938,6 +939,10 @@ class TacticalExecutor:
         self.feature_store = feature_store
         self.risk_machine = risk_machine
         self.broker = broker
+        # SPEC-W5-02: optional, default-off System 1 entry veto. ``None`` (and
+        # ``config.SYSTEM1_ENABLED == False``) keeps the deterministic path
+        # byte-identical; the gate can only block an entry, never price or size.
+        self.system1_gate = system1_gate
         self.loop_interval_seconds = loop_interval_seconds
         self.allocation_refresh_interval = allocation_refresh_interval or timedelta(
             seconds=config.ALLOCATION_STALE_SECONDS
@@ -2316,6 +2321,63 @@ class TacticalExecutor:
                 urgency = 1.0
             else:
                 return None
+
+        # SPEC-W5-02: opt-in, default-OFF System 1 veto. It runs strictly AFTER
+        # every deterministic entry gate has passed and only for exposure
+        # INCREASES. It may only block; it never supplies price, size, side,
+        # order style, or an exit, and ``SYSTEM1_ENABLED`` defaults to False so
+        # the deterministic path is byte-identical when the flag is off.
+        if (
+            increases_exposure
+            and self.system1_gate is not None
+            and bool(getattr(config, "SYSTEM1_ENABLED", False))
+        ):
+            try:
+                system1_verdict = self.system1_gate.evaluate_entry(
+                    symbol=symbol,
+                    target=target,
+                    allocation=allocation,
+                    breakdown=self._last_edge_breakdown.get(symbol),
+                    now=now,
+                    current_weight=current_weight,
+                    desired_delta_weight=desired_delta_weight,
+                )
+            except Exception as exc:  # never crash the trading loop
+                # Log the exception TYPE only: an exception message is not a
+                # trusted boundary and must never carry a secret into logs.
+                print(
+                    f"[executor] {symbol}: system1 gate error "
+                    f"({type(exc).__name__}); proceeding deterministically"
+                )
+                system1_verdict = None
+            if (
+                system1_verdict is not None
+                and getattr(system1_verdict, "action", None) == "block_entry"
+            ):
+                rubric_id = getattr(system1_verdict, "rubric_id", "unknown")
+                decision = getattr(system1_verdict, "decision", "veto")
+                self._refuse_downstream_entry(
+                    symbol=symbol,
+                    reason=f"system1_veto:{rubric_id}:{decision}",
+                )
+                print(
+                    f"[executor] skip entry {symbol}: system1_veto "
+                    f"{rubric_id} decision={decision} "
+                    f"p_best={getattr(system1_verdict, 'p_best', None)} "
+                    "(deterministic price/size/exits unchanged)"
+                )
+                if current_weight * target_weight < -_EPS:
+                    # A vetoed SIDE FLIP must still de-risk to flat, exactly
+                    # like a refused entry gate (SPEC-W2-04 I4 / SPEC-W5-02).
+                    target_weight = 0.0
+                    min_weight = 0.0
+                    max_weight = 0.0
+                    desired_delta_weight = target_weight - current_weight
+                    increases_exposure = False
+                    flush_to_flat = abs(current_weight) > _EPS
+                    urgency = 1.0
+                else:
+                    return None
 
         # SPEC-W2-04 I5: a reduction/exit is never gated (I4), but it is still
         # an edge decision and must publish its ``EdgeBreakdown`` -- including a

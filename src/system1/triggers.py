@@ -1,0 +1,441 @@
+"""Event-driven System 1 triggers (SPEC-W5-02).
+
+Pure, deterministic, PIT-safe: no timers, no threads, no periodic per-symbol
+polling.  A 24h window with no gate-passed event, no threshold crossing and no
+thesis invalidation returns zero triggers, therefore zero ``/api/alpha/decisions``
+calls.  The caller owns state (``last_run`` / ``last_seen_event_ids`` /
+``recent_call_timestamps``); this module owns only the decision arithmetic.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from typing import AbstractSet, Any
+
+TRIGGER_VERSION = "1.0.0"
+
+_EPS = 1e-12
+_ONE_HOUR = timedelta(hours=1)
+
+
+class TriggerReason(str, Enum):
+    NEW_MATERIAL_EVENT = "new_material_event"
+    CANDIDATE_THRESHOLD = "candidate_threshold"
+    THESIS_INVALIDATION = "thesis_invalidation"
+    MANUAL = "manual"
+
+
+@dataclass(frozen=True)
+class Trigger:
+    reason: TriggerReason
+    symbol: str
+    event_id: str | None
+    detail: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TriggerCollectionResult:
+    triggers: tuple[Trigger, ...]
+    dropped: tuple[tuple[Trigger, str], ...]
+    counts_by_reason: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _MaterialEvent:
+    event_id: str
+    available_at: datetime
+    symbols: tuple[str, ...]
+    tier1_contradiction: bool
+    detail: dict[str, Any]
+
+
+def _as_utc(value: object, field_name: str) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError(f"{field_name} must be a timezone-aware datetime")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field_name} must be timezone-aware (UTC)")
+    return value.astimezone(timezone.utc)
+
+
+def _maybe_utc(value: object) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return None
+    return value.astimezone(timezone.utc)
+
+
+def _read(obj: object, key: str, default: Any = None) -> Any:
+    """Read ``key`` from a mapping, an attribute, or the event's frozen ``raw``."""
+    if isinstance(obj, Mapping):
+        if key in obj:
+            return obj[key]
+        raw = obj.get("raw")
+    else:
+        if hasattr(obj, key):
+            return getattr(obj, key)
+        raw = getattr(obj, "raw", None)
+    if isinstance(raw, Mapping) and key in raw:
+        return raw[key]
+    return default
+
+
+def _norm_symbol(value: object) -> str:
+    return str(value or "").strip().upper().replace("_", "")
+
+
+def _symbol_aliases(symbol: str) -> frozenset[str]:
+    key = _norm_symbol(symbol)
+    aliases = {key}
+    for separator in ("/", "-", ":"):
+        if separator in key:
+            head = key.split(separator, 1)[0]
+            if head:
+                aliases.add(head)
+    return frozenset(aliases)
+
+
+def _nonzero(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(float(value)) and abs(float(value)) > _EPS
+    return False
+
+
+def _position_is_open(value: object) -> bool:
+    if _nonzero(value):
+        return True
+    if isinstance(value, Mapping):
+        return any(_nonzero(value.get(k)) for k in ("weight", "qty", "quantity", "market_value"))
+    return any(
+        _nonzero(getattr(value, attr, None))
+        for attr in ("weight", "qty", "quantity", "market_value")
+    )
+
+
+def _held_symbols(positions: object) -> tuple[str, ...]:
+    """Held symbols from a mapping or a ``PortfolioSnapshot``-like object."""
+    if positions is None:
+        return ()
+    source = positions
+    if not isinstance(positions, Mapping):
+        source = getattr(positions, "positions", None)
+        if source is None:
+            try:
+                source = {getattr(p, "symbol", ""): p for p in positions}  # type: ignore[union-attr]
+            except TypeError:
+                return ()
+    if not isinstance(source, Mapping):
+        return ()
+    return tuple(
+        sorted(str(symbol) for symbol, value in source.items() if symbol and _position_is_open(value))
+    )
+
+
+def _allocation_symbols(allocation: object) -> tuple[str, ...]:
+    if allocation is None:
+        return ()
+    rows = allocation if isinstance(allocation, Mapping) else getattr(allocation, "rows", None)
+    if not isinstance(rows, Mapping):
+        return ()
+    symbols: list[str] = []
+    for symbol, row in rows.items():
+        if not symbol or row is None:
+            continue
+        if isinstance(row, Mapping):
+            values = (row.get("target_weight"), row.get("min_weight"), row.get("max_weight"))
+        else:
+            values = (
+                getattr(row, "target_weight", None),
+                getattr(row, "min_weight", None),
+                getattr(row, "max_weight", None),
+            )
+        if any(_nonzero(value) for value in values):
+            symbols.append(str(symbol))
+    return tuple(sorted(symbols))
+
+
+def _event_symbols(event: object) -> frozenset[str]:
+    keys: set[str] = set()
+    for field_name in ("symbol", "ticker"):
+        value = _read(event, field_name)
+        if isinstance(value, str) and value.strip():
+            keys.add(_norm_symbol(value))
+    entity_ids = _read(event, "entity_ids", ()) or ()
+    if isinstance(entity_ids, str):
+        entity_ids = (entity_ids,)
+    for entity_id in entity_ids:
+        token = _norm_symbol(entity_id)
+        if not token:
+            continue
+        keys.add(token)
+        if ":" in token:
+            keys.add(token.rsplit(":", 1)[-1])
+    return frozenset(keys)
+
+
+def _gate_passed(event: object) -> bool:
+    if _read(event, "gate_passed") is True or _read(event, "passed") is True:
+        return True
+    verdict = _read(event, "verdict")
+    if isinstance(verdict, str):
+        return verdict.strip().upper() == "PASS"
+    if isinstance(verdict, Mapping):
+        return verdict.get("passed") is True
+    # A Wave 3 ``FilterVerdict`` may be attached directly.
+    return getattr(verdict, "passed", None) is True
+
+
+def _tier1_contradiction(event: object) -> bool:
+    tier = _read(event, "tier")
+    if tier is None:
+        tier = _read(event, "material_tier")
+    tier_one = not isinstance(tier, bool) and (tier == 1 or str(tier).strip() == "1")
+    if not tier_one:
+        return False
+    flag = _read(event, "contradicts_thesis")
+    if flag is None:
+        flag = _read(event, "thesis_contradiction")
+    if flag is None:
+        flag = _read(event, "contradiction")
+    return flag is True
+
+
+def _event_detail(event: object, available_at: datetime) -> dict[str, Any]:
+    detail: dict[str, Any] = {"available_at": available_at.isoformat()}
+    for key in ("source", "title", "event_time"):
+        value = _read(event, key)
+        if value is not None:
+            detail[key] = value.isoformat() if isinstance(value, datetime) else str(value)
+    return detail
+
+
+def _material_events(
+    events: Sequence[object],
+    *,
+    now: datetime,
+    last_run: datetime | None,
+    universe: Mapping[str, str],
+    seen: set[str],
+) -> list[_MaterialEvent]:
+    material: list[_MaterialEvent] = []
+    for event in sorted(events, key=lambda e: (
+        _maybe_utc(_read(e, "available_at")) or datetime.max.replace(tzinfo=timezone.utc),
+        str(_read(e, "event_id") or ""),
+    )):
+        event_id = _read(event, "event_id")
+        if not isinstance(event_id, str) or not event_id.strip():
+            continue  # cannot deduplicate: fail closed
+        event_id = event_id.strip()
+        if event_id in seen:
+            continue
+        available_at = _maybe_utc(_read(event, "available_at"))
+        if available_at is None or available_at > now:
+            continue  # not PIT-safe
+        if last_run is not None and available_at <= last_run:
+            continue
+        if not _gate_passed(event):
+            continue
+        seen.add(event_id)
+        matched = tuple(sorted({
+            universe[key]
+            for key in _event_symbols(event)
+            if key in universe
+        }))
+        if not matched:
+            continue
+        material.append(_MaterialEvent(
+            event_id=event_id,
+            available_at=available_at,
+            symbols=matched,
+            tier1_contradiction=_tier1_contradiction(event),
+            detail=_event_detail(event, available_at),
+        ))
+    return material
+
+
+def _sorted_norm(values: AbstractSet[str] | Sequence[str]) -> frozenset[str]:
+    return frozenset(_norm_symbol(value) for value in values)
+
+
+def collect_triggers(
+    *,
+    store: object | None = None,
+    events: Sequence[object] | None = None,
+    positions: object | None = None,
+    allocation: object | None = None,
+    now: datetime,
+    last_run: datetime | None = None,
+    last_seen_event_ids: AbstractSet[str] = frozenset(),
+    candidate_edges: Mapping[str, tuple[float, float]] | None = None,
+    regime_flips: AbstractSet[str] = frozenset(),
+    stop_breaches: AbstractSet[str] = frozenset(),
+    manual_triggers: Sequence[Trigger] = (),
+    recent_call_timestamps: Mapping[str, Sequence[datetime]] | None = None,
+    max_calls_per_symbol_per_hour: int = 3,
+    max_calls_per_day: int = 100,
+    threshold_band_pct: float = 0.20,
+) -> TriggerCollectionResult:
+    """Collect deterministic triggers; never polls, never sleeps, never calls out."""
+    now_utc = _as_utc(now, "now")
+    last_run_utc = _as_utc(last_run, "last_run") if last_run is not None else None
+    if last_run_utc is not None and last_run_utc > now_utc:
+        raise ValueError("last_run must not be after now")
+
+    if events is None:
+        events = ()
+        if store is not None:
+            loader = getattr(store, "events_as_of", None)
+            if not callable(loader):
+                raise TypeError("store must expose events_as_of(as_of)")
+            events = tuple(loader(now_utc))
+    events = tuple(events)
+
+    held = _held_symbols(positions)
+    candidates = _allocation_symbols(allocation)
+    edges: Mapping[str, tuple[float, float]] = candidate_edges or {}
+    universe_symbols = sorted(set(held) | set(candidates) | {str(s) for s in edges})
+    universe: dict[str, str] = {}
+    for symbol in universe_symbols:
+        for alias in _symbol_aliases(symbol):
+            universe.setdefault(alias, symbol)
+
+    seen = {
+        event_id.strip()
+        for event_id in last_seen_event_ids
+        if isinstance(event_id, str) and event_id.strip()
+    }
+    material = _material_events(
+        events, now=now_utc, last_run=last_run_utc, universe=universe, seen=seen
+    )
+
+    triggers: list[Trigger] = []
+    regime = _sorted_norm(regime_flips)
+    stops = _sorted_norm(stop_breaches)
+    for symbol in held:
+        reasons: list[str] = []
+        if _norm_symbol(symbol) in regime:
+            reasons.append("regime_flip")
+        if _norm_symbol(symbol) in stops:
+            reasons.append("stop_breach")
+        contradictory = [
+            event for event in material
+            if event.tier1_contradiction and symbol in event.symbols
+        ]
+        if contradictory:
+            reasons.append("contradictory_tier1_event")
+        if reasons:
+            triggers.append(Trigger(
+                reason=TriggerReason.THESIS_INVALIDATION,
+                symbol=symbol,
+                event_id=contradictory[0].event_id if contradictory else None,
+                detail={"reasons": tuple(reasons)},
+            ))
+
+    for event in material:
+        for symbol in event.symbols:
+            triggers.append(Trigger(
+                reason=TriggerReason.NEW_MATERIAL_EVENT,
+                symbol=symbol,
+                event_id=event.event_id,
+                detail=dict(event.detail),
+            ))
+
+    band = max(float(threshold_band_pct), 0.0)
+    if not math.isfinite(band):
+        band = 0.0
+    for symbol, pair in edges.items():
+        try:
+            expected_edge_bps, required_hurdle_bps = pair
+            expected_edge_bps = float(expected_edge_bps)
+            required_hurdle_bps = float(required_hurdle_bps)
+        except (TypeError, ValueError):
+            continue  # malformed candidate: fail closed
+        if not (math.isfinite(expected_edge_bps) and math.isfinite(required_hurdle_bps)):
+            continue
+        if required_hurdle_bps == 0.0:
+            triggered = abs(expected_edge_bps) <= band
+        else:
+            triggered = (
+                abs(expected_edge_bps - required_hurdle_bps)
+                <= band * abs(required_hurdle_bps)
+            )
+        if triggered:
+            triggers.append(Trigger(
+                reason=TriggerReason.CANDIDATE_THRESHOLD,
+                symbol=str(symbol),
+                event_id=None,
+                detail={
+                    "expected_edge_bps": expected_edge_bps,
+                    "required_hurdle_bps": required_hurdle_bps,
+                    "threshold_band_pct": band,
+                },
+            ))
+
+    for trigger in manual_triggers:
+        if not isinstance(trigger, Trigger):
+            raise TypeError("manual_triggers must contain Trigger instances")
+        triggers.append(trigger)
+
+    triggers.sort(key=lambda trigger: (
+        trigger.reason.value,
+        _norm_symbol(trigger.symbol),
+        trigger.event_id or "",
+        json.dumps(trigger.detail, sort_keys=True, default=str),
+    ))
+
+    per_symbol_hour: dict[str, list[datetime]] = {}
+    daily_calls = 0
+    for symbol, stamps in (recent_call_timestamps or {}).items():
+        key = _norm_symbol(symbol)
+        for stamp in stamps:
+            parsed = _maybe_utc(stamp)
+            if parsed is None or parsed > now_utc:
+                continue
+            per_symbol_hour.setdefault(key, []).append(parsed)
+            if parsed.date() == now_utc.date():
+                daily_calls += 1
+    hour_start = now_utc - _ONE_HOUR
+
+    daily_cap = max(int(max_calls_per_day), 0)
+    hour_cap = max(int(max_calls_per_symbol_per_hour), 0)
+    accepted: list[Trigger] = []
+    dropped: list[tuple[Trigger, str]] = []
+    counts = {reason.value: 0 for reason in TriggerReason}
+    for trigger in triggers:
+        key = _norm_symbol(trigger.symbol)
+        in_hour = sum(
+            1 for stamp in per_symbol_hour.get(key, ())
+            if stamp > hour_start and stamp <= now_utc
+        )
+        if daily_calls >= daily_cap:
+            dropped.append((trigger, "rate_cap_daily"))
+            continue
+        if in_hour >= hour_cap:
+            dropped.append((trigger, "rate_cap_symbol_hour"))
+            continue
+        accepted.append(trigger)
+        counts[trigger.reason.value] += 1
+        daily_calls += 1
+        per_symbol_hour.setdefault(key, []).append(now_utc)
+
+    return TriggerCollectionResult(
+        triggers=tuple(accepted),
+        dropped=tuple(dropped),
+        counts_by_reason=counts,
+    )
+
+
+__all__ = [
+    "TRIGGER_VERSION",
+    "Trigger",
+    "TriggerCollectionResult",
+    "TriggerReason",
+    "collect_triggers",
+]
