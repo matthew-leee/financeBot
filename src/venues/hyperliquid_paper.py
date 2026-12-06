@@ -34,6 +34,17 @@ HYPERLIQUID_ALLOWED_INFO_TYPES: frozenset[str] = frozenset(
 HYPERLIQUID_TIER0_MAKER_FEE_BPS = 1.5
 HYPERLIQUID_TIER0_TAKER_FEE_BPS = 4.5
 HYPERLIQUID_TARGET_MAKER_FEE_BPS = 1.0
+# Wave 7 verified native-spot fee schedule (zero gas on Hyperliquid).
+HYPERLIQUID_SPOT_MAKER_FEE_BPS = 4.0
+HYPERLIQUID_SPOT_TAKER_FEE_BPS = 7.0
+HYPERLIQUID_PERP_MAKER_FEE_BPS = HYPERLIQUID_TIER0_MAKER_FEE_BPS
+HYPERLIQUID_PERP_TAKER_FEE_BPS = HYPERLIQUID_TIER0_TAKER_FEE_BPS
+HYPERLIQUID_GAS_COST_USD = 0.0
+# 0.01% per 8h interest component == 0.0000125 per hour == 10.95% APR.
+HYPERLIQUID_BASELINE_FUNDING_RATE_HOURLY = 0.0001 / 8.0
+HYPERLIQUID_BASELINE_FUNDING_INTERVALS_PER_DAY = 3
+HYPERLIQUID_BASELINE_INTEREST_APR = 0.1095
+HYPERLIQUID_NATIVE_SPOT_BASES: tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE")
 
 _BPS_PER_UNIT = 1e4
 _HOURS_PER_DAY = 24.0
@@ -176,6 +187,12 @@ def _milliseconds_to_datetime(value: Any) -> datetime:
         raise HyperliquidPayloadError(
             "time is outside the representable datetime range"
         ) from exc
+
+
+def _positive_millisecond(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer millisecond stamp")
+    return value
 
 
 def _canonical_hash(value: Any) -> str:
@@ -638,6 +655,90 @@ class HyperliquidReadOnlyCollector:
             )
         return tuple(snapshots)
 
+    def fetch_funding_history(
+        self, coin: str, start_ms: int, end_ms: int
+    ) -> tuple["FundingHistoryPoint", ...]:
+        """Read the allow-listed public ``fundingHistory`` series.
+
+        Hyperliquid publishes one hourly funding rate per record.  Each point
+        is validated before it is returned; a malformed record fails the whole
+        read with zero partial points.  An empty venue series is represented
+        by an explicit empty tuple, never by a fabricated zero rate.
+        """
+
+        if not isinstance(coin, str) or not coin.strip():
+            raise ValueError("coin must be a non-empty string")
+        begin = _positive_millisecond(start_ms, "start_ms")
+        finish = _positive_millisecond(end_ms, "end_ms")
+        if not begin < finish:
+            raise ValueError("start_ms must be strictly below end_ms")
+        _milliseconds_to_datetime(begin)
+        _milliseconds_to_datetime(finish)
+        symbol = coin.strip().upper()
+        response = self._info_request(
+            {
+                "type": "fundingHistory",
+                "coin": symbol,
+                "startTime": begin,
+                "endTime": finish,
+            }
+        )
+        if not isinstance(response, (list, tuple)):
+            raise HyperliquidPayloadError(
+                "fundingHistory response must be a list of records"
+            )
+        points: list[FundingHistoryPoint] = []
+        for index, record in enumerate(response):
+            if not isinstance(record, Mapping):
+                raise HyperliquidPayloadError(
+                    f"fundingHistory[{index}] must be an object"
+                )
+            record_coin = record.get("coin")
+            if (
+                not isinstance(record_coin, str)
+                or record_coin.strip().upper() != symbol
+            ):
+                raise HyperliquidPayloadError(
+                    f"fundingHistory[{index}].coin does not match {symbol!r}"
+                )
+            time_value = record.get("time")
+            if (
+                isinstance(time_value, bool)
+                or not isinstance(time_value, int)
+                or time_value <= 0
+            ):
+                raise HyperliquidPayloadError(
+                    f"fundingHistory[{index}].time must be a positive "
+                    "integer millisecond stamp"
+                )
+            rate = _payload_number(
+                record.get("fundingRate"),
+                f"fundingHistory[{index}].fundingRate",
+            )
+            premium_value = record.get("premium")
+            premium = (
+                None
+                if premium_value is None
+                else _payload_number(
+                    premium_value, f"fundingHistory[{index}].premium"
+                )
+            )
+            points.append(
+                FundingHistoryPoint(
+                    coin=symbol,
+                    time_ms=time_value,
+                    funding_rate=rate,
+                    premium=premium,
+                )
+            )
+        points.sort(key=lambda point: point.time_ms)
+        for index in range(1, len(points)):
+            if points[index - 1].time_ms == points[index].time_ms:
+                raise HyperliquidPayloadError(
+                    "fundingHistory returned duplicate timestamps"
+                )
+        return tuple(points)
+
     def _info_request(self, payload: Mapping[str, Any]) -> Any:
         validate_hyperliquid_url(self.endpoint)
         validated = validate_info_payload(payload)
@@ -669,6 +770,515 @@ class HyperliquidReadOnlyCollector:
             return _as_utc(self.clock(), "clock")
         except (TypeError, ValueError) as exc:
             raise HyperliquidError(f"clock returned an invalid instant: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Read-only fundingHistory analytics and native spot+perp universe
+# ---------------------------------------------------------------------------
+
+
+def fetch_funding_history(
+    coin: str,
+    start_ms: int,
+    end_ms: int,
+    *,
+    collector: "HyperliquidReadOnlyCollector | None" = None,
+    transport: Transport | None = None,
+    clock: Callable[[], datetime] | None = None,
+    endpoint: str = HYPERLIQUID_INFO_URL,
+) -> tuple["FundingHistoryPoint", ...]:
+    """Read ``fundingHistory`` through the read-only collector.
+
+    Callers may inject a collector (preferred in offline tests) or the same
+    transport/clock injection points used by
+    :class:`HyperliquidReadOnlyCollector`.  No trading capability is exposed.
+    """
+
+    if collector is not None:
+        if transport is not None or clock is not None:
+            raise TypeError(
+                "pass either collector or transport/clock, not both"
+            )
+        if not isinstance(collector, HyperliquidReadOnlyCollector):
+            raise TypeError("collector must be a HyperliquidReadOnlyCollector")
+    else:
+        collector = HyperliquidReadOnlyCollector(
+            endpoint=endpoint, transport=transport, clock=clock
+        )
+    return collector.fetch_funding_history(coin, start_ms, end_ms)
+
+
+@dataclass(frozen=True)
+class FundingHistoryPoint:
+    """One verbatim hourly funding observation read from ``fundingHistory``.
+
+    ``funding_rate`` is the venue's hourly rate.  ``funding_apr`` applies the
+    same ``24 * 365`` annualisation used by :class:`HlMarketSnapshot`.
+    """
+
+    coin: str
+    time_ms: int
+    funding_rate: float
+    premium: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.coin, str) or not self.coin.strip():
+            raise ValueError("coin must be a non-empty string")
+        object.__setattr__(self, "coin", self.coin.strip().upper())
+        if (
+            isinstance(self.time_ms, bool)
+            or not isinstance(self.time_ms, int)
+            or self.time_ms <= 0
+        ):
+            raise ValueError("time_ms must be a positive integer millisecond stamp")
+        object.__setattr__(
+            self, "funding_rate", _finite_real(self.funding_rate, "funding_rate")
+        )
+        if self.premium is not None:
+            object.__setattr__(
+                self, "premium", _finite_real(self.premium, "premium")
+            )
+
+    @property
+    def timestamp(self) -> datetime:
+        return _milliseconds_to_datetime(self.time_ms)
+
+    @property
+    def funding_apr(self) -> float:
+        return self.funding_rate * _HOURS_PER_DAY * _DAYS_PER_YEAR
+
+
+@dataclass(frozen=True)
+class FundingHistoryMetrics:
+    """RD-10 funding metrics; ``None`` means the series was insufficient."""
+
+    funding_ema_24h_apr: float | None
+    funding_ema_72h_apr: float | None
+    oi_zscore_14d: float | None
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        return (
+            self.funding_ema_24h_apr is not None
+            and self.funding_ema_72h_apr is not None
+            and self.oi_zscore_14d is not None
+        )
+
+
+@dataclass(frozen=True)
+class SpotPerpUniverseEntry:
+    """A live-eligible perp with a verified native Hyperliquid spot pair."""
+
+    coin: str
+    spot_pair: str
+    mark_price: float
+    perp_open_interest_coin: float
+    perp_open_interest_usd: float
+    native: bool
+
+
+@dataclass(frozen=True)
+class CarryAprDecomposition:
+    """RD-10 baseline-interest decomposition for a funding carry series."""
+
+    funding_apr: float
+    baseline_interest_apr: float
+    excess_over_baseline_apr: float
+    fee_drag_apr: float
+    net_carry_apr: float
+
+
+def _coerce_funding_points(
+    points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
+) -> tuple[FundingHistoryPoint, ...]:
+    if isinstance(points, (str, bytes)):
+        raise TypeError("funding points must be an iterable of records")
+    try:
+        items = list(points)
+    except TypeError as exc:
+        raise TypeError("funding points must be an iterable of records") from exc
+    parsed: list[FundingHistoryPoint] = []
+    for index, item in enumerate(items):
+        if isinstance(item, FundingHistoryPoint):
+            parsed.append(item)
+            continue
+        if isinstance(item, Mapping):
+            coin_value = item.get("coin", "UNSPECIFIED")
+            time_value = item.get(
+                "time_ms", item.get("time", item.get("timestamp_ms"))
+            )
+            rate_value = item.get(
+                "funding_rate", item.get("fundingRate", item.get("rate"))
+            )
+            parsed.append(
+                FundingHistoryPoint(
+                    coin=str(coin_value),
+                    time_ms=time_value,  # type: ignore[arg-type]
+                    funding_rate=rate_value,  # type: ignore[arg-type]
+                    premium=item.get("premium"),
+                )
+            )
+            continue
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            parsed.append(
+                FundingHistoryPoint(
+                    coin="UNSPECIFIED",
+                    time_ms=item[0],
+                    funding_rate=item[1],
+                )
+            )
+            continue
+        raise TypeError(f"funding point {index} is not a supported record")
+    parsed.sort(key=lambda point: point.time_ms)
+    for index in range(1, len(parsed)):
+        if parsed[index - 1].time_ms == parsed[index].time_ms:
+            raise ValueError("funding points contain duplicate timestamps")
+    return tuple(parsed)
+
+
+def funding_ema_apr(
+    points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
+    window_hours: int,
+) -> float | None:
+    """Return the trailing hourly-funding EMA annualised to APR.
+
+    A window needs at least ``window_hours`` hourly observations spanning at
+    least ``window_hours - 1`` hours.  An empty or insufficient series returns
+    ``None``; it is never coerced to a zero rate.
+    """
+
+    if (
+        isinstance(window_hours, bool)
+        or not isinstance(window_hours, int)
+        or window_hours <= 0
+    ):
+        raise ValueError("window_hours must be a positive integer")
+    parsed = _coerce_funding_points(points)
+    if not parsed:
+        return None
+    end_ms = parsed[-1].time_ms
+    start_ms = end_ms - window_hours * 3_600_000
+    window = [point for point in parsed if point.time_ms >= start_ms]
+    if len(window) < window_hours:
+        return None
+    if (
+        window[-1].time_ms - window[0].time_ms
+        < (window_hours - 1) * 3_600_000
+    ):
+        return None
+    alpha = 2.0 / (window_hours + 1.0)
+    value = window[0].funding_rate
+    for point in window[1:]:
+        value = alpha * point.funding_rate + (1.0 - alpha) * value
+    apr = value * _HOURS_PER_DAY * _DAYS_PER_YEAR
+    return apr if math.isfinite(apr) else None
+
+
+def funding_ema_24h_apr(
+    points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
+) -> float | None:
+    return funding_ema_apr(points, 24)
+
+
+def funding_ema_72h_apr(
+    points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
+) -> float | None:
+    return funding_ema_apr(points, 72)
+
+
+def _coerce_oi_points(
+    observations: Sequence[Any],
+) -> tuple[tuple[int, float], ...]:
+    if isinstance(observations, (str, bytes)):
+        raise TypeError(
+            "open-interest observations must be an iterable of records"
+        )
+    try:
+        items = list(observations)
+    except TypeError as exc:
+        raise TypeError(
+            "open-interest observations must be an iterable of records"
+        ) from exc
+    parsed: list[tuple[int, float]] = []
+    for index, item in enumerate(items):
+        if isinstance(item, bool):
+            raise TypeError("open-interest observations must be numeric")
+        if isinstance(item, numbers.Real):
+            time_value = index + 1
+            oi_value = float(item)
+        elif isinstance(item, Mapping):
+            time_value = item.get(
+                "time_ms", item.get("time", item.get("timestamp_ms", index + 1))
+            )
+            oi_value = item.get(
+                "open_interest",
+                item.get("openInterest", item.get("oi")),
+            )
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            time_value, oi_value = item[0], item[1]
+        else:
+            raise TypeError(
+                f"open-interest observation {index} is not a supported record"
+            )
+        if (
+            isinstance(time_value, bool)
+            or not isinstance(time_value, int)
+            or time_value <= 0
+        ):
+            raise ValueError(
+                "open-interest timestamps must be positive integer millisecond "
+                "stamps or observation indices"
+            )
+        if isinstance(oi_value, bool) or oi_value is None:
+            raise ValueError("open_interest must be a finite number")
+        try:
+            oi_number = float(oi_value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("open_interest must be a finite number") from exc
+        if not math.isfinite(oi_number) or oi_number < 0.0:
+            raise ValueError("open_interest must be finite and non-negative")
+        parsed.append((time_value, oi_number))
+    parsed.sort(key=lambda pair: pair[0])
+    for index in range(1, len(parsed)):
+        if parsed[index - 1][0] == parsed[index][0]:
+            raise ValueError(
+                "open-interest observations contain duplicate timestamps"
+            )
+    return tuple(parsed)
+
+
+def oi_zscore_14d(observations: Sequence[Any]) -> float | None:
+    """Population z-score of the latest 14-day open-interest observation.
+
+    Fewer than 14 observations, a non-positive standard deviation, or a
+    non-finite result all return ``None`` rather than a fabricated score.
+    """
+
+    parsed = _coerce_oi_points(observations)
+    if len(parsed) < 14:
+        return None
+    window = parsed[-14:]
+    values = [value for _time_value, value in window]
+    mean = math.fsum(values) / float(len(values))
+    variance = (
+        math.fsum((value - mean) ** 2 for value in values)
+        / float(len(values))
+    )
+    if variance <= 0.0:
+        return None
+    std = math.sqrt(variance)
+    if not math.isfinite(std) or std <= 0.0:
+        return None
+    score = (values[-1] - mean) / std
+    return score if math.isfinite(score) else None
+
+
+def funding_history_metrics(
+    points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
+    open_interest: Sequence[Any] = (),
+) -> FundingHistoryMetrics:
+    """Compute the RD-10 24h/72h funding and 14d OI metrics."""
+
+    ema_24h = funding_ema_24h_apr(points)
+    ema_72h = funding_ema_72h_apr(points)
+    oi_score = oi_zscore_14d(open_interest)
+    reasons: list[str] = []
+    if ema_24h is None:
+        reasons.append("funding_history_insufficient_for_24h")
+    if ema_72h is None:
+        reasons.append("funding_history_insufficient_for_72h")
+    if oi_score is None:
+        reasons.append("open_interest_history_insufficient_for_14d")
+    return FundingHistoryMetrics(
+        funding_ema_24h_apr=ema_24h,
+        funding_ema_72h_apr=ema_72h,
+        oi_zscore_14d=oi_score,
+        reasons=tuple(reasons),
+    )
+
+
+def _spot_pair_metadata(base: str, value: Any) -> tuple[str, bool] | None:
+    if isinstance(value, str):
+        pair = value.strip().upper()
+        if "/" not in pair:
+            if pair == base and base in HYPERLIQUID_NATIVE_SPOT_BASES:
+                pair = f"{base}/USDC"
+            else:
+                return None
+        native = base in HYPERLIQUID_NATIVE_SPOT_BASES
+    elif value is True:
+        pair = f"{base}/USDC"
+        native = True
+    elif isinstance(value, Mapping):
+        pair_value = value.get(
+            "pair",
+            value.get("spot_pair", value.get("market", value.get("name"))),
+        )
+        native_value = value.get("native", value.get("is_native"))
+        canonical_value = value.get(
+            "canonical", value.get("is_canonical")
+        )
+        if native_value is None and isinstance(canonical_value, bool):
+            native_value = canonical_value
+        verified_value = value.get("verified")
+        if verified_value is not None and verified_value is not True:
+            return None
+        if native_value is None and verified_value is True:
+            native_value = True
+        if native_value is None:
+            native = base in HYPERLIQUID_NATIVE_SPOT_BASES
+        elif isinstance(native_value, bool):
+            native = native_value
+        else:
+            return None
+        if pair_value is None:
+            if not native:
+                return None
+            pair = f"{base}/USDC"
+        elif isinstance(pair_value, str):
+            pair = pair_value.strip().upper()
+        else:
+            return None
+    else:
+        return None
+    parts = pair.split("/")
+    if len(parts) != 2:
+        return None
+    if parts[0].strip() != base or not parts[1].strip():
+        return None
+    return f"{parts[0].strip()}/{parts[1].strip()}", native
+
+
+def _spot_asset_registry(spot_assets: Any) -> dict[str, tuple[str, bool]]:
+    registry: dict[str, tuple[str, bool]] = {}
+    if isinstance(spot_assets, Mapping) and isinstance(
+        spot_assets.get("universe"), (list, tuple)
+    ):
+        spot_assets = spot_assets["universe"]
+    if isinstance(spot_assets, Mapping):
+        source: list[tuple[Any, Any]] = list(spot_assets.items())
+    elif isinstance(spot_assets, (list, tuple)):
+        source = []
+        for entry in spot_assets:
+            if isinstance(entry, str):
+                pair = entry.strip().upper()
+                base = pair.split("/")[0]
+                if not base:
+                    raise ValueError("spot asset entry must name a base")
+                if "/" not in pair:
+                    pair = f"{base}/USDC"
+                # A sequence is an explicit verified-pair whitelist.
+                source.append((base, {"pair": pair, "native": True}))
+            elif isinstance(entry, Mapping):
+                base_value = entry.get("coin", entry.get("base"))
+                if not isinstance(base_value, str) or not base_value.strip():
+                    pair_value = entry.get("name", entry.get("pair"))
+                    if isinstance(pair_value, str) and "/" in pair_value:
+                        base_value = pair_value.split("/")[0]
+                if not isinstance(base_value, str) or not base_value.strip():
+                    raise ValueError("spot asset entry must carry a base")
+                source.append((base_value, entry))
+            else:
+                raise TypeError("spot asset entries must be strings or mappings")
+    else:
+        raise TypeError("spot_assets must be a mapping or a sequence")
+    for key, value in source:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("spot asset keys must be non-empty strings")
+        base = key.strip().upper()
+        metadata = _spot_pair_metadata(base, value)
+        if metadata is None:
+            continue
+        if base in registry and registry[base] != metadata:
+            raise ValueError(f"conflicting spot asset metadata for {base!r}")
+        registry[base] = metadata
+    return registry
+
+
+def select_spot_perp_universe(
+    contexts: Mapping[str, Mapping[str, Any]],
+    spot_assets: Any,
+    min_oi_usd: float = 5_000_000.0,
+) -> tuple[SpotPerpUniverseEntry, ...]:
+    """Return live-eligible carry perps with verified native spot pairs.
+
+    A perp is eligible only when its base has a verified native Hyperliquid
+    spot pair in ``spot_assets`` and its mark-to-market open interest is at
+    least ``min_oi_usd``.  The four canonical bases are verified by name; any
+    other wrapper must carry ``native``/``canonical``/``verified`` metadata.
+    Malformed or unverified contexts are omitted, never promoted with a
+    default price or a fabricated open interest.
+    """
+
+    if not isinstance(contexts, Mapping):
+        raise TypeError("contexts must be a mapping of coin to asset context")
+    floor = _nonnegative_real(min_oi_usd, "min_oi_usd")
+    registry = _spot_asset_registry(spot_assets)
+    if not registry:
+        return ()
+    entries: list[SpotPerpUniverseEntry] = []
+    seen: set[str] = set()
+    for key, context in contexts.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("context keys must be non-empty strings")
+        if not isinstance(context, Mapping):
+            raise HyperliquidPayloadError(
+                f"asset context for {key!r} must be an object"
+            )
+        base = key.strip().upper()
+        if base in seen:
+            raise HyperliquidPayloadError(
+                f"duplicate asset context for {base!r}"
+            )
+        seen.add(base)
+        metadata = registry.get(base)
+        if metadata is None:
+            continue
+        spot_pair, native = metadata
+        if not native:
+            continue
+        try:
+            mark_price = _payload_positive(
+                context.get("markPx"), f"metaAndAssetCtxs[{base}].markPx"
+            )
+            oi_coin = _payload_nonnegative(
+                context.get("openInterest"),
+                f"metaAndAssetCtxs[{base}].openInterest",
+            )
+        except HyperliquidPayloadError:
+            continue
+        oi_usd = oi_coin * mark_price
+        if not math.isfinite(oi_usd) or oi_usd < floor:
+            continue
+        entries.append(
+            SpotPerpUniverseEntry(
+                coin=base,
+                spot_pair=spot_pair,
+                mark_price=mark_price,
+                perp_open_interest_coin=oi_coin,
+                perp_open_interest_usd=oi_usd,
+                native=True,
+            )
+        )
+    return tuple(entries)
+
+
+def decompose_carry_apr(
+    funding_apr: float, fee_drag_apr: float = 0.0
+) -> CarryAprDecomposition:
+    """Split carry APR into its 0.01%/8h baseline and excess components."""
+
+    funding = _finite_real(funding_apr, "funding_apr")
+    fee_drag = _nonnegative_real(fee_drag_apr, "fee_drag_apr")
+    baseline = HYPERLIQUID_BASELINE_INTEREST_APR
+    return CarryAprDecomposition(
+        funding_apr=funding,
+        baseline_interest_apr=baseline,
+        excess_over_baseline_apr=funding - baseline,
+        fee_drag_apr=fee_drag,
+        net_carry_apr=funding - fee_drag,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1297,13 +1907,25 @@ def simulate_maker_breakout(
 __all__ = [
     "HYPERLIQUID_ALLOWED_INFO_TYPES",
     "HYPERLIQUID_ALLOWED_URLS",
+    "HYPERLIQUID_BASELINE_FUNDING_INTERVALS_PER_DAY",
+    "HYPERLIQUID_BASELINE_FUNDING_RATE_HOURLY",
+    "HYPERLIQUID_BASELINE_INTEREST_APR",
+    "HYPERLIQUID_GAS_COST_USD",
     "HYPERLIQUID_INFO_URL",
+    "HYPERLIQUID_NATIVE_SPOT_BASES",
+    "HYPERLIQUID_PERP_MAKER_FEE_BPS",
+    "HYPERLIQUID_PERP_TAKER_FEE_BPS",
+    "HYPERLIQUID_SPOT_MAKER_FEE_BPS",
+    "HYPERLIQUID_SPOT_TAKER_FEE_BPS",
     "HYPERLIQUID_TARGET_MAKER_FEE_BPS",
     "HYPERLIQUID_TIER0_MAKER_FEE_BPS",
     "HYPERLIQUID_TIER0_TAKER_FEE_BPS",
     "HYPERLIQUID_VENUE_VERSION",
+    "CarryAprDecomposition",
     "FundingArbPlan",
     "FundingArbSimulationResult",
+    "FundingHistoryMetrics",
+    "FundingHistoryPoint",
     "HlMarketSnapshot",
     "HyperliquidEndpointError",
     "HyperliquidError",
@@ -1311,8 +1933,17 @@ __all__ = [
     "HyperliquidReadOnlyCollector",
     "MakerBreakoutPlan",
     "MakerBreakoutResult",
+    "SpotPerpUniverseEntry",
+    "decompose_carry_apr",
+    "fetch_funding_history",
+    "funding_ema_24h_apr",
+    "funding_ema_72h_apr",
+    "funding_ema_apr",
+    "funding_history_metrics",
+    "oi_zscore_14d",
     "plan_funding_arb",
     "plan_maker_breakout",
+    "select_spot_perp_universe",
     "simulate_funding_arb",
     "simulate_maker_breakout",
     "validate_hyperliquid_url",
