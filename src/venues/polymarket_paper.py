@@ -16,6 +16,7 @@ import json
 import math
 import numbers
 import os
+import sqlite3
 import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -44,6 +45,36 @@ POLYMARKET_ALLOWED_READ_PATHS: frozenset[str] = frozenset(
 POLYMARKET_FORBIDDEN_SEGMENTS: frozenset[str] = frozenset(
     {"order", "orders", "cancel", "trade", "post-order", "sign"}
 )
+
+#: Configurable venue fee profile (SPEC-W7-02).  Read from the
+#: ``FINANCEBOT_POLYMARKET_VENUE_PROFILE`` environment variable; the
+#: global profile is the default.  Unknown profiles fail closed.
+POLYMARKET_VENUE_PROFILE_ENV = "FINANCEBOT_POLYMARKET_VENUE_PROFILE"
+POLYMARKET_VENUE_PROFILES: frozenset[str] = frozenset(
+    {"polymarket_global", "polymarket_us"}
+)
+POLYMARKET_DEFAULT_VENUE_PROFILE = "polymarket_global"
+
+#: Polymarket Global taker quadratic rates by market category
+#: (``C * rate * p * (1 - p)``; maker is always 0).
+POLYMARKET_GLOBAL_CATEGORY_RATES: dict[str, float] = {
+    "geopolitics": 0.0,
+    "economics": 0.01,
+    "culture": 0.01,
+    "weather": 0.01,
+    "politics": 0.01,
+    "crypto": 0.01,
+    "finance": 0.05,
+    "sports": 0.05,
+    "elections": 0.05,
+    "tech": 0.05,
+    "crypto_short": 0.05,
+    "short_duration_crypto": 0.05,
+    "short-duration-crypto": 0.05,
+}
+
+#: Polymarket US taker quadratic coefficient (``C * 0.0695 * p * (1-p)``).
+POLYMARKET_US_TAKER_RATE = 0.0695
 
 _GENESIS_PREV_HASH = "0" * 64
 
@@ -206,6 +237,258 @@ class PositionCaps:
             raise ValueError("max_depth_pct must be in (0, 1]")
         if self.min_position_pct < 0.0 or self.min_contracts < 0.0:
             raise ValueError("min caps must be non-negative")
+
+
+def resolve_venue_profile(profile: str | None = None) -> str:
+    """Resolve and validate the venue fee profile (fail closed)."""
+
+    if profile is None:
+        profile = os.environ.get(
+            POLYMARKET_VENUE_PROFILE_ENV, POLYMARKET_DEFAULT_VENUE_PROFILE
+        )
+    if not isinstance(profile, str) or profile.strip() != profile:
+        raise ValueError("venue profile must be a non-empty string")
+    normalized = profile.strip().lower()
+    if normalized not in POLYMARKET_VENUE_PROFILES:
+        raise ValueError(f"unknown venue profile {profile!r}")
+    return normalized
+
+
+def _normalize_category(category: Any) -> str:
+    if not isinstance(category, str) or not category.strip():
+        raise ValueError("category must be a non-empty string")
+    return category.strip().lower().replace(" ", "_")
+
+
+def polymarket_taker_rate_for_category(
+    category: str, profile: str | None = None
+) -> float:
+    """Return the Global/US quadratic taker rate for ``category``.
+
+    Global rates come from :data:`POLYMARKET_GLOBAL_CATEGORY_RATES`;
+    the US profile always uses :data:`POLYMARKET_US_TAKER_RATE`.
+    Unknown profiles or categories fail closed.
+    """
+
+    resolved = resolve_venue_profile(profile)
+    if resolved == "polymarket_us":
+        # Category is still validated as a non-empty string so callers
+        # cannot smuggle an empty/unknown category through the US path.
+        _normalize_category(category)
+        return float(POLYMARKET_US_TAKER_RATE)
+    normalized = _normalize_category(category)
+    if normalized not in POLYMARKET_GLOBAL_CATEGORY_RATES:
+        raise ValueError(f"unknown Global fee category {category!r}")
+    return float(POLYMARKET_GLOBAL_CATEGORY_RATES[normalized])
+
+
+# Backwards-friendly alias.
+polymarket_fee_rate_for_category = polymarket_taker_rate_for_category
+
+
+@dataclass(frozen=True)
+class VenueFeeProfile:
+    """Resolved venue fee profile: maker 0% on both venues."""
+
+    name: str
+    maker_rate: float = 0.0
+    taker_rate: float | None = None
+    category: str | None = None
+
+    def __post_init__(self) -> None:
+        resolved = resolve_venue_profile(self.name)
+        object.__setattr__(self, "name", resolved)
+        maker = _finite_number(self.maker_rate, "maker_rate")
+        if maker != 0.0:
+            raise ValueError("maker rate must be 0% on both venue profiles")
+        object.__setattr__(self, "maker_rate", maker)
+        if self.category is not None:
+            rate = polymarket_taker_rate_for_category(self.category, resolved)
+            object.__setattr__(self, "taker_rate", rate)
+        elif self.taker_rate is not None:
+            rate = _finite_number(self.taker_rate, "taker_rate")
+            if rate < 0.0:
+                raise ValueError("taker_rate must be non-negative")
+            object.__setattr__(self, "taker_rate", rate)
+
+
+def get_venue_fee_profile(
+    category: str | None = None, profile: str | None = None
+) -> VenueFeeProfile:
+    """Build the resolved :class:`VenueFeeProfile` (fail closed)."""
+
+    resolved = resolve_venue_profile(profile)
+    if category is None:
+        if resolved == "polymarket_us":
+            return VenueFeeProfile(name=resolved, taker_rate=POLYMARKET_US_TAKER_RATE)
+        raise ValueError("category is required for polymarket_global")
+    return VenueFeeProfile(name=resolved, category=category)
+
+
+def compute_venue_taker_fee_usd(
+    *,
+    contracts: float,
+    price: float,
+    category: str,
+    profile: str | None = None,
+    fee_bps: float = 0.0,
+) -> float:
+    """Quadratic taker fee under the resolved venue profile."""
+
+    rate = polymarket_taker_rate_for_category(category, profile)
+    return compute_polymarket_taker_fee_usd(
+        contracts=contracts, price=price, fee_rate=rate, fee_bps=fee_bps
+    )
+
+
+def compute_polymarket_maker_fee_usd(
+    *, contracts: float, price: float
+) -> float:
+    """Maker fee is 0% under both Global and US profiles."""
+
+    n_contracts = _finite_number(contracts, "contracts")
+    px = _finite_number(price, "price")
+    if n_contracts < 0.0:
+        raise ValueError("contracts must be non-negative")
+    if not 0.0 <= px <= 1.0:
+        raise ValueError("price must be between 0.0 and 1.0 inclusive")
+    return 0.0
+
+
+#: Offensive structural/lag caps (SPEC-W7-02).  Wave 6 defaults on
+#: :class:`PositionCaps` itself are unchanged for existing callers.
+OFFENSIVE_POSITION_CAPS = PositionCaps(
+    max_market_pct=0.10, max_cluster_pct=0.25, max_depth_pct=0.25
+)
+OFFENSIVE_ARB_CAPS = PositionCaps(
+    max_market_pct=0.10, max_cluster_pct=0.25, max_depth_pct=0.25
+)
+OFFENSIVE_FORECAST_CAPS = PositionCaps(
+    max_market_pct=0.04, max_cluster_pct=0.15, max_depth_pct=0.25
+)
+OFFENSIVE_CLUSTER_CAPS = PositionCaps(
+    max_market_pct=0.10, max_cluster_pct=0.15, max_depth_pct=0.25
+)
+# Alias matching the spec wording.
+OFFENSIVE_STRUCTURAL_CAPS = OFFENSIVE_POSITION_CAPS
+
+
+def offensive_position_caps(kind: str = "structural") -> PositionCaps:
+    """Factory for offensive caps; unknown kinds fail closed."""
+
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("kind must be a non-empty string")
+    key = kind.strip().lower()
+    mapping = {
+        "structural": OFFENSIVE_POSITION_CAPS,
+        "lag": OFFENSIVE_POSITION_CAPS,
+        "arb": OFFENSIVE_ARB_CAPS,
+        "forecast": OFFENSIVE_FORECAST_CAPS,
+        "cluster": OFFENSIVE_CLUSTER_CAPS,
+    }
+    if key not in mapping:
+        raise ValueError(f"unknown offensive caps kind {kind!r}")
+    return mapping[key]
+
+
+@dataclass(frozen=True)
+class MakerFillResult:
+    filled: bool
+    fill_price: float | None
+    side: str
+    order_price: float
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.filled, bool):
+            raise ValueError("filled must be a bool")
+        if self.side not in ("buy", "sell"):
+            raise ValueError("side must be 'buy' or 'sell'")
+        price = _finite_number(self.order_price, "order_price")
+        if not 0.0 < price < 1.0:
+            raise ValueError("order_price must be in (0, 1)")
+        object.__setattr__(self, "order_price", price)
+        if self.filled:
+            if self.fill_price is None:
+                raise ValueError("filled result requires fill_price")
+            fp = _finite_number(self.fill_price, "fill_price")
+            if not 0.0 < fp < 1.0:
+                raise ValueError("fill_price must be in (0, 1)")
+            object.__setattr__(self, "fill_price", fp)
+        elif self.fill_price is not None:
+            raise ValueError("unfilled result must not carry fill_price")
+        _non_empty_text(self.reason, "reason")
+
+
+def simulate_maker_fill(
+    order_price: float,
+    next_book: BookSnapshot | None = None,
+    *,
+    side: Literal["buy", "sell"] = "buy",
+    trade_print: float | None = None,
+    next_ask: float | None = None,
+    next_bid: float | None = None,
+) -> MakerFillResult:
+    """Simulate a maker fill under strict trade-through only.
+
+    A buy maker order fills only when the subsequent best ask is
+    ``<= order_price`` or an observed trade print is ``< order_price``.
+    A sell fills symmetrically (best bid ``>= order_price`` or a print
+    ``> order_price``).  Mid-price crossing alone never fills.
+    """
+
+    price = _finite_number(order_price, "order_price")
+    if not 0.0 < price < 1.0:
+        raise ValueError("order_price must be in (0, 1)")
+    if side not in ("buy", "sell"):
+        raise ValueError("side must be 'buy' or 'sell'")
+    ask: float | None = next_ask
+    bid: float | None = next_bid
+    if next_book is not None:
+        if not isinstance(next_book, BookSnapshot):
+            raise ValueError("next_book must be a BookSnapshot")
+        if next_book.asks:
+            ask = min(float(p) for p, _ in next_book.asks)
+        if next_book.bids:
+            bid = max(float(p) for p, _ in next_book.bids)
+    if ask is not None:
+        ask = _finite_number(ask, "next_ask")
+    if bid is not None:
+        bid = _finite_number(bid, "next_bid")
+    printed: float | None = None
+    if trade_print is not None:
+        printed = _finite_number(trade_print, "trade_print")
+        if not 0.0 < printed < 1.0:
+            raise ValueError("trade_print must be in (0, 1)")
+    if side == "buy":
+        if ask is not None and ask <= price:
+            return MakerFillResult(
+                filled=True, fill_price=price, side=side,
+                order_price=price, reason="trade_through: ask <= order_price",
+            )
+        if printed is not None and printed < price:
+            return MakerFillResult(
+                filled=True, fill_price=price, side=side,
+                order_price=price, reason="trade_through: print < order_price",
+            )
+        return MakerFillResult(
+            filled=False, fill_price=None, side=side,
+            order_price=price, reason="no trade-through; mid-price never fills",
+        )
+    if bid is not None and bid >= price:
+        return MakerFillResult(
+            filled=True, fill_price=price, side=side,
+            order_price=price, reason="trade_through: bid >= order_price",
+        )
+    if printed is not None and printed > price:
+        return MakerFillResult(
+            filled=True, fill_price=price, side=side,
+            order_price=price, reason="trade_through: print > order_price",
+        )
+    return MakerFillResult(
+        filled=False, fill_price=None, side=side,
+        order_price=price, reason="no trade-through; mid-price never fills",
+    )
 
 
 @dataclass(frozen=True)
@@ -393,11 +676,21 @@ def depth_walked_cost(
     intel_cost_usd: float = 0.0,
     max_depth_pct: float = 0.20,
     min_contracts: float = 1.0,
+    venue_profile: str | None = None,
+    category: str | None = None,
 ) -> ExecutionCost:
     if not isinstance(snapshot, BookSnapshot):
         raise ValueError("snapshot must be a BookSnapshot")
     if side not in ("YES", "NO"):
         raise ValueError("side must be 'YES' or 'NO'")
+    if venue_profile is not None or category is not None:
+        if category is None:
+            raise ValueError("category is required with venue_profile")
+        # Venue profile rate replaces the generic taker_fee_rate (fail
+        # closed on unknown profile/category inside the resolver).
+        taker_fee_rate = polymarket_taker_rate_for_category(
+            category, venue_profile
+        )
     if isinstance(notional_usd, bool) or not isinstance(notional_usd, numbers.Real):
         raise InsufficientDepth("notional_usd must be a finite number")
     requested = float(notional_usd)
@@ -807,6 +1100,8 @@ class PolymarketPaperEngine:
         blind_path: str | Path | None = None,
         scoring_path: str | Path | None = None,
         scoring_ledger: PolymarketScoringLedger | None = None,
+        positions_db_path: str | Path | None = None,
+        positions_path: str | Path | None = None,
         **_extra: Any,
     ) -> None:
         # Accept the canonical kw names, positional paths, or short aliases
@@ -819,6 +1114,10 @@ class PolymarketPaperEngine:
             scoring_db_path = scoring_path
         if scoring_db_path is None and "db_path" in _extra:
             scoring_db_path = _extra.pop("db_path")
+        if positions_db_path is None and positions_path is not None:
+            positions_db_path = positions_path
+        if positions_db_path is None and "positions_db" in _extra:
+            positions_db_path = _extra.pop("positions_db")
         if blind_log_path is None:
             raise TypeError("blind_log_path is required")
         if _extra:
@@ -854,6 +1153,25 @@ class PolymarketPaperEngine:
         self._positions: dict[str, PaperPosition] = {}
         self._position_estimates: dict[str, BlindEstimate] = {}
         self._settlements: list[Settlement] = []
+        # Durable _positions store next to the scoring ledger.
+        if positions_db_path is not None:
+            self._positions_db_path = Path(positions_db_path)
+            if not self._positions_db_path.name:
+                raise ValueError("positions_db_path must name a file")
+        else:
+            ledger_path = self._scoring_ledger.db_path
+            if ledger_path.name.endswith(".db"):
+                self._positions_db_path = ledger_path.with_name(
+                    ledger_path.stem + ".positions.db"
+                )
+            else:
+                self._positions_db_path = ledger_path.with_name(
+                    ledger_path.name + ".positions.db"
+                )
+        self._positions_db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._positions_conn: sqlite3.Connection | None = None
+        self._positions_closed = False
+        self._init_positions_db()
         self._load_locked()
 
     # -- introspection -------------------------------------------------
@@ -864,6 +1182,176 @@ class PolymarketPaperEngine:
     @property
     def scoring_ledger(self) -> PolymarketScoringLedger:
         return self._scoring_ledger
+
+    @property
+    def positions_db_path(self) -> Path:
+        return self._positions_db_path
+
+    # -- durable _positions persistence ---------------------------------
+    def _init_positions_db(self) -> None:
+        conn = sqlite3.connect(
+            str(self._positions_db_path),
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS _positions ("
+                "position_id TEXT PRIMARY KEY, "
+                "market_id TEXT NOT NULL, "
+                "side TEXT NOT NULL, "
+                "contracts REAL NOT NULL, "
+                "notional_usd REAL NOT NULL, "
+                "entry_vwap REAL NOT NULL, "
+                "market_prob_at_entry REAL NOT NULL, "
+                "fee_paid_usd REAL NOT NULL, "
+                "buffer_usd REAL NOT NULL, "
+                "intel_cost_usd REAL NOT NULL, "
+                "opened_at TEXT NOT NULL, "
+                "cluster_id TEXT NOT NULL, "
+                "blind_estimate_id TEXT NOT NULL"
+                ")"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS _position_estimates ("
+                "position_id TEXT PRIMARY KEY, "
+                "estimate_json TEXT NOT NULL"
+                ")"
+            )
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        self._positions_conn = conn
+
+    def _persist_position_locked(
+        self, position: PaperPosition, estimate: BlindEstimate
+    ) -> None:
+        conn = self._positions_conn
+        if conn is None or self._positions_closed:
+            raise ValueError("positions store is closed")
+        estimate_json = canonical_json(_estimate_to_dict(estimate))
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute(
+                "SELECT position_id FROM _positions WHERE position_id = ?",
+                (position.position_id,),
+            ).fetchone()
+            if existing is not None:
+                conn.execute("ROLLBACK")
+                raise ValueError("duplicate position_id in positions store")
+            conn.execute(
+                "INSERT INTO _positions (position_id, market_id, side, "
+                "contracts, notional_usd, entry_vwap, market_prob_at_entry, "
+                "fee_paid_usd, buffer_usd, intel_cost_usd, opened_at, "
+                "cluster_id, blind_estimate_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    position.position_id,
+                    position.market_id,
+                    position.side,
+                    float(position.contracts),
+                    float(position.notional_usd),
+                    float(position.entry_vwap),
+                    float(position.market_prob_at_entry),
+                    float(position.fee_paid_usd),
+                    float(position.buffer_usd),
+                    float(position.intel_cost_usd),
+                    position.opened_at.isoformat(),
+                    position.cluster_id,
+                    position.blind_estimate_id,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO _position_estimates (position_id, estimate_json) "
+                "VALUES (?, ?)",
+                (position.position_id, estimate_json),
+            )
+            conn.execute("COMMIT")
+        except ValueError:
+            raise
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+    def _delete_position_locked(self, position_id: str) -> None:
+        conn = self._positions_conn
+        if conn is None or self._positions_closed:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "DELETE FROM _position_estimates WHERE position_id = ?",
+                (position_id,),
+            )
+            conn.execute(
+                "DELETE FROM _positions WHERE position_id = ?", (position_id,)
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+    def _load_positions_locked(self) -> None:
+        conn = self._positions_conn
+        if conn is None or self._positions_closed:
+            return
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT position_id, market_id, side, contracts, notional_usd, "
+            "entry_vwap, market_prob_at_entry, fee_paid_usd, buffer_usd, "
+            "intel_cost_usd, opened_at, cluster_id, blind_estimate_id "
+            "FROM _positions ORDER BY opened_at, position_id"
+        ).fetchall()
+        estimates: dict[str, BlindEstimate] = {}
+        erows = conn.execute(
+            "SELECT position_id, estimate_json FROM _position_estimates"
+        ).fetchall()
+        for erow in erows:
+            try:
+                payload = json.loads(erow["estimate_json"])
+                estimates[erow["position_id"]] = _estimate_from_dict(payload)
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise ValueError("stored position estimate is corrupt") from exc
+        positions: dict[str, PaperPosition] = {}
+        for row in rows:
+            try:
+                opened = datetime.fromisoformat(row["opened_at"])
+                position = PaperPosition(
+                    position_id=row["position_id"],
+                    market_id=row["market_id"],
+                    side=row["side"],
+                    contracts=float(row["contracts"]),
+                    notional_usd=float(row["notional_usd"]),
+                    entry_vwap=float(row["entry_vwap"]),
+                    market_prob_at_entry=float(row["market_prob_at_entry"]),
+                    fee_paid_usd=float(row["fee_paid_usd"]),
+                    buffer_usd=float(row["buffer_usd"]),
+                    intel_cost_usd=float(row["intel_cost_usd"]),
+                    opened_at=opened,
+                    cluster_id=row["cluster_id"],
+                    blind_estimate_id=row["blind_estimate_id"],
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("stored position is corrupt") from exc
+            if position.position_id not in estimates:
+                raise ValueError("stored position missing linked estimate")
+            if estimates[position.position_id].estimate_id != position.blind_estimate_id:
+                raise ValueError("stored position estimate id mismatch")
+            positions[position.position_id] = position
+        self._positions = positions
+        self._position_estimates = {
+            pid: estimates[pid] for pid in positions
+        }
 
     @property
     def open_positions(self) -> tuple[PaperPosition, ...]:
@@ -946,6 +1434,10 @@ class PolymarketPaperEngine:
         self._tail_hash = state["tail"]
         self._markets = dict(state["markets"])
         self._blind = {k: list(v) for k, v in state["blind"].items()}
+        # Reload durable open positions so a restart never wipes them.
+        # _positions_conn is set before the first _load_locked call.
+        if getattr(self, "_positions_conn", None) is not None:
+            self._load_positions_locked()
 
     def verify_blind_log(self) -> bool:
         with self._lock:
@@ -1049,6 +1541,7 @@ class PolymarketPaperEngine:
         buffer_bps: float = 25.0,
         kelly_fraction: float = 0.25,
         caps: PositionCaps = PositionCaps(),
+        venue_profile: str | None = None,
     ) -> list[PaperPosition]:
         if not isinstance(snapshot, BookSnapshot):
             raise ValueError("snapshot must be a BookSnapshot")
@@ -1120,17 +1613,20 @@ class PolymarketPaperEngine:
             )
 
             try:
-                cost = depth_walked_cost(
-                    snapshot,
-                    side=side,
-                    notional_usd=requested,
-                    fee_bps=fee_bps,
-                    taker_fee_rate=taker_fee_rate,
-                    buffer_bps=buffer_bps,
-                    intel_cost_usd=intel,
-                    max_depth_pct=caps.max_depth_pct,
-                    min_contracts=caps.min_contracts,
-                )
+                cost_kwargs: dict[str, Any] = {
+                    "side": side,
+                    "notional_usd": requested,
+                    "fee_bps": fee_bps,
+                    "taker_fee_rate": taker_fee_rate,
+                    "buffer_bps": buffer_bps,
+                    "intel_cost_usd": intel,
+                    "max_depth_pct": caps.max_depth_pct,
+                    "min_contracts": caps.min_contracts,
+                }
+                if venue_profile is not None:
+                    cost_kwargs["venue_profile"] = venue_profile
+                    cost_kwargs["category"] = market.category
+                cost = depth_walked_cost(snapshot, **cost_kwargs)  # type: ignore[arg-type]
             except (InsufficientDepth, ValueError):
                 return []
 
@@ -1184,6 +1680,7 @@ class PolymarketPaperEngine:
                 cluster_id=cluster_id,
                 blind_estimate_id=estimate.estimate_id,
             )
+            self._persist_position_locked(position, estimate)
             self._positions[position_id] = position
             self._position_estimates[position_id] = estimate
             return [position]
@@ -1260,6 +1757,7 @@ class PolymarketPaperEngine:
             self._scoring_ledger.insert(score)
             scores = [score]
             for position in open_here:
+                self._delete_position_locked(position.position_id)
                 del self._positions[position.position_id]
                 self._position_estimates.pop(position.position_id, None)
             self._settlements.append(
@@ -1275,6 +1773,15 @@ class PolymarketPaperEngine:
 
     def close(self) -> None:
         with self._lock:
+            if not self._positions_closed:
+                self._positions_closed = True
+                conn = getattr(self, "_positions_conn", None)
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._positions_conn = None
             if self._own_ledger:
                 self._scoring_ledger.close()
 
@@ -1286,20 +1793,40 @@ class PolymarketPaperEngine:
 
 
 __all__ = [
+    "OFFENSIVE_ARB_CAPS",
+    "OFFENSIVE_CLUSTER_CAPS",
+    "OFFENSIVE_FORECAST_CAPS",
+    "OFFENSIVE_POSITION_CAPS",
+    "OFFENSIVE_STRUCTURAL_CAPS",
     "POLYMARKET_ALLOWED_HOSTS",
     "POLYMARKET_ALLOWED_READ_PATHS",
+    "POLYMARKET_DEFAULT_VENUE_PROFILE",
     "POLYMARKET_FORBIDDEN_SEGMENTS",
+    "POLYMARKET_GLOBAL_CATEGORY_RATES",
     "POLYMARKET_PAPER_VERSION",
+    "POLYMARKET_US_TAKER_RATE",
+    "POLYMARKET_VENUE_PROFILE_ENV",
+    "POLYMARKET_VENUE_PROFILES",
     "BlindEstimate",
     "ExecutionCost",
+    "MakerFillResult",
     "MarketMeta",
     "PaperPosition",
     "PolymarketPaperEngine",
     "PositionCaps",
     "Settlement",
     "TradeAuthorization",
+    "VenueFeeProfile",
     "authorize_trade",
+    "compute_polymarket_maker_fee_usd",
     "compute_polymarket_taker_fee_usd",
+    "compute_venue_taker_fee_usd",
     "depth_walked_cost",
+    "get_venue_fee_profile",
+    "offensive_position_caps",
+    "polymarket_fee_rate_for_category",
+    "polymarket_taker_rate_for_category",
+    "resolve_venue_profile",
+    "simulate_maker_fill",
     "validate_polymarket_url",
 ]
