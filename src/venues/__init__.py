@@ -1,4 +1,4 @@
-"""Paper venue tracks and final ablation (SPEC-W6-01..03)."""
+"""Paper venue tracks, final ablation, and forward-paper evaluator (SPEC-W6-01..04)."""
 
 from .final_ablation import (
     DEFAULT_SEED as FINAL_ABLATION_DEFAULT_SEED,
@@ -7,6 +7,28 @@ from .final_ablation import (
     V3ComponentGates,
     compute_reproducibility_sha256,
     run_final_ablation,
+)
+from .forward_paper import (
+    DEFAULT_KILL_EXPECTANCY_THRESHOLD_BPS,
+    DEFAULT_MAX_DRAWDOWN_BUDGET_PCT,
+    DEFAULT_MIN_ADDITIONAL_FILLS,
+    FORWARD_PAPER_VERSION,
+    INITIAL_W6_BASELINE_COMMIT,
+    INITIAL_W6_PREREG_AT,
+    INITIAL_W6_WINDOW_END,
+    INITIAL_W6_WINDOW_START,
+    ForwardPaperInput,
+    ForwardPaperPreRegistration,
+    ForwardPaperReport,
+    build_initial_w6_forward_paper_report,
+    create_preregistration,
+    evaluate_forward_paper,
+    forward_paper_report_from_dict,
+    load_forward_paper_input_from_ledger,
+    load_forward_paper_report,
+    render_forward_paper_markdown,
+    verify_forward_report_hash,
+    verify_preregistration_hash,
 )
 from .hyperliquid_paper import (
     HYPERLIQUID_ALLOWED_INFO_TYPES,
@@ -61,9 +83,13 @@ from .scoring import (
 )
 
 __all__ = [
+    "DEFAULT_KILL_EXPECTANCY_THRESHOLD_BPS",
+    "DEFAULT_MAX_DRAWDOWN_BUDGET_PCT",
+    "DEFAULT_MIN_ADDITIONAL_FILLS",
     "FINAL_ABLATION_DEFAULT_SEED",
     "FINAL_ABLATION_MIN_TRADES_FOR_CLAIM",
     "FINAL_ABLATION_VERSION",
+    "FORWARD_PAPER_VERSION",
     "HYPERLIQUID_ALLOWED_INFO_TYPES",
     "HYPERLIQUID_ALLOWED_URLS",
     "HYPERLIQUID_INFO_URL",
@@ -71,6 +97,10 @@ __all__ = [
     "HYPERLIQUID_TIER0_MAKER_FEE_BPS",
     "HYPERLIQUID_TIER0_TAKER_FEE_BPS",
     "HYPERLIQUID_VENUE_VERSION",
+    "INITIAL_W6_BASELINE_COMMIT",
+    "INITIAL_W6_PREREG_AT",
+    "INITIAL_W6_WINDOW_END",
+    "INITIAL_W6_WINDOW_START",
     "MIN_CONTRACTS_FOR_CLAIM",
     "POLYMARKET_ALLOWED_HOSTS",
     "POLYMARKET_ALLOWED_READ_PATHS",
@@ -80,6 +110,9 @@ __all__ = [
     "BlindEstimate",
     "ContractScore",
     "ExecutionCost",
+    "ForwardPaperInput",
+    "ForwardPaperPreRegistration",
+    "ForwardPaperReport",
     "FundingArbPlan",
     "FundingArbSimulationResult",
     "HlMarketSnapshot",
@@ -100,11 +133,18 @@ __all__ = [
     "V3ComponentGates",
     "aggregate_scores",
     "authorize_trade",
+    "build_initial_w6_forward_paper_report",
     "compute_polymarket_taker_fee_usd",
     "compute_reproducibility_sha256",
+    "create_preregistration",
     "depth_walked_cost",
+    "evaluate_forward_paper",
+    "forward_paper_report_from_dict",
+    "load_forward_paper_input_from_ledger",
+    "load_forward_paper_report",
     "plan_funding_arb",
     "plan_maker_breakout",
+    "render_forward_paper_markdown",
     "run_final_ablation",
     "score_contract",
     "simulate_funding_arb",
@@ -112,4 +152,6 @@ __all__ = [
     "validate_hyperliquid_url",
     "validate_info_payload",
     "validate_polymarket_url",
+    "verify_forward_report_hash",
+    "verify_preregistration_hash",
 ]

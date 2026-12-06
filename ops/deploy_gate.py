@@ -36,10 +36,16 @@ Checks (all must pass):
 8. ``V1_vs_V0`` and ``V2_vs_V1`` are available, non-negative, and their paired
    bootstrap CI lower bound is >= 0. If ``target_variant == "V3"``, V3 must be
    available and ``V3_vs_V2`` must satisfy the same test.
+9. OPTIONAL (SPEC-W6-04): when ``--decision-record`` is supplied, the Wave 6
+   decision record must parse, carry ``PROMOTE`` or ``STAY_SOAK``, and match the
+   candidate's commit and ablation hash.  The check is read-only and is absent
+   from the legacy path when the flag is omitted.
 
 CLI::
 
     .venv/bin/python ops/deploy_gate.py --report artifacts/ablation/latest/report.json
+    .venv/bin/python ops/deploy_gate.py --report report.json \
+        --decision-record artifacts/research/W6-decision.md
 
 Exit codes: ``0`` allowed, ``1`` blocked, ``2`` invalid invocation or ``--force``.
 """
@@ -47,6 +53,7 @@ Exit codes: ``0`` allowed, ``1`` blocked, ``2`` invalid invocation or ``--force`
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -72,6 +79,7 @@ __all__ = [
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _REQUIRED_VARIANTS: tuple[str, ...] = ("V0", "V1", "V2")
 _UNAVAILABLE_STATUSES = frozenset({"unavailable", "not_run", "missing", "error", "failed"})
 
@@ -97,6 +105,10 @@ def _canonical_symbols(value: Iterable[str] | str | None) -> tuple[str, ...]:
 
 def _is_sha(value: Any) -> bool:
     return isinstance(value, str) and bool(_SHA_RE.fullmatch(value.strip()))
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value.strip()))
 
 
 def _commits_match(left: Any, right: Any) -> bool:
@@ -320,6 +332,7 @@ def evaluate_deploy_gate(
     target_variant: str = "V2",
     allow_dirty: bool = False,
     repo_root: str | Path | None = None,
+    decision_record_path: str | Path | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Return ``(allowed, reasons)`` for deploying against ``report_path``.
 
@@ -332,6 +345,9 @@ def evaluate_deploy_gate(
     checks. It is deliberately NOT wired to the CLI: SPEC-W2-09 I4 says a
     break-glass deploy is an operator decision in OPERATIONS.md section 7, never
     a flag. The default -- what the CLI always uses -- is ``False``.
+
+    ``decision_record_path`` is the additive SPEC-W6-04 check. When it is
+    ``None`` (the default) every existing behavior is unchanged.
     """
     reasons: list[str] = []
     path = Path(report_path)
@@ -348,6 +364,51 @@ def evaluate_deploy_gate(
         document = _load_report(path)
     except _GateInputError as exc:
         return False, (str(exc),)
+
+    # 1b. Optional Wave 6 decision record (SPEC-W6-04). This is additive: when
+    #     no path is supplied the gate behaves exactly as it did in Wave 2.
+    if decision_record_path is not None:
+        from ops.final_decision import load_decision_record
+
+        try:
+            decision = load_decision_record(decision_record_path)
+        except (TypeError, ValueError) as exc:
+            reasons.append(f"decision_record_unreadable: {exc}")
+        else:
+            verdict = decision.get("verdict")
+            if verdict not in {"PROMOTE", "STAY_SOAK"}:
+                reasons.append(
+                    "decision_record_verdict: Wave 6 verdict must be PROMOTE or "
+                    f"STAY_SOAK to deploy, got {verdict!r}"
+                )
+            if not _commits_match(decision.get("git_commit"), document.get("git_commit")):
+                reasons.append(
+                    "decision_record_commit_mismatch: decision record git_commit "
+                    f"{decision.get('git_commit')!r} does not match ablation report "
+                    f"{document.get('git_commit')!r}"
+                )
+            record_hash = decision.get("ablation_report_sha256")
+            if not _is_sha256(record_hash):
+                reasons.append(
+                    "decision_record_ablation_sha256: missing or not a 64-hex SHA-256"
+                )
+            else:
+                try:
+                    file_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+                except OSError as exc:
+                    reasons.append(
+                        f"decision_record_ablation_sha256: cannot hash candidate: {exc}"
+                    )
+                else:
+                    candidates = {file_hash}
+                    reported = document.get("reproducibility_sha256")
+                    if _is_sha256(reported):
+                        candidates.add(str(reported).strip().lower())
+                    if str(record_hash).strip().lower() not in candidates:
+                        reasons.append(
+                            "decision_record_ablation_sha256_mismatch: decision "
+                            "record hash does not match the candidate ablation report"
+                        )
 
     # 2. Evidence validity / zero-cost veto.
     if document.get("evidence_valid") is not True:
@@ -530,6 +591,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--decision-record",
+        default=None,
+        help=(
+            "Optional Wave 6 decision record (.json or .md); when supplied its "
+            "verdict, commit, and ablation hash must match this candidate."
+        ),
+    )
     return parser
 
 
@@ -563,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         # clean-tree requirement and the report's own git_dirty flag.
         allow_dirty=False,
         repo_root=repo_root,
+        decision_record_path=args.decision_record,
     )
     if allowed:
         print(f"[deploy-gate] ALLOWED: {args.report} (target={args.target_variant})")
