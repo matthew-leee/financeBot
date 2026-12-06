@@ -331,6 +331,57 @@ LLM_TIMEOUT_SECONDS: float = 90.0
 # request body so completion tokens ~= visible output.
 LLM_MAX_TOKENS: int = int(os.environ.get("FINANCEBOT_LLM_MAX_TOKENS", "8000"))
 
+# --- System 1 (SPEC-W5-01 / D-034) ------------------------------------------
+# Native Decisions client over POST /api/alpha/decisions with a single allowed
+# model and a dedicated $0.10/day ledger, isolated from the $0.50/day above.
+def parse_system1_daily_budget_usd(raw: str | Decimal | float | None) -> Decimal:
+    """Parse the System 1 daily budget; fail closed above $0.10."""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"System 1 daily budget must be a number (got {raw!r})")
+    try:
+        value = raw if isinstance(raw, Decimal) else Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"System 1 daily budget must be a number (got {raw!r})") from exc
+    if not value.is_finite() or value <= 0 or value > Decimal("0.10"):
+        raise ValueError(f"System 1 daily budget must be > 0 and <= 0.10 USD (got {raw!r})")
+    return value
+
+
+def validate_system1_model_config(raw: str) -> str:
+    """Allow only the native Perplexity Decider; reject banned/other models."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"System 1 model must be a non-empty string (got {raw!r})")
+    model = raw.strip()
+    lowered = model.lower()
+    if lowered in {"z-ai/glm-5.3-flash", "gpt-6.1-terra"} or "glm-5.3-flash" in lowered or "gpt-6.1-terra" in lowered:
+        raise ValueError(f"System 1 model {model!r} is permanently banned (D-033)")
+    if model == "~perplexity/pplx-decider-latest" or model.startswith("perplexity/pplx-decider-"):
+        return model
+    raise ValueError(f"System 1 model must be ~perplexity/pplx-decider-latest or perplexity/pplx-decider-* (got {model!r})")
+
+
+SYSTEM1_ENABLED: bool = _env_flag("FINANCEBOT_SYSTEM1_ENABLED", False)
+SYSTEM1_KILL_SWITCH: bool = _env_flag("FINANCEBOT_SYSTEM1_KILL_SWITCH", False)
+SYSTEM1_ENDPOINT: str = "https://openrouter.ai/api/alpha/decisions"
+SYSTEM1_MODEL: str = validate_system1_model_config(
+    os.environ.get("FINANCEBOT_SYSTEM1_MODEL", "~perplexity/pplx-decider-latest")
+)
+SYSTEM1_DAILY_BUDGET_USD: Decimal = parse_system1_daily_budget_usd(
+    os.environ.get("FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD", "0.10")
+)
+SYSTEM1_LEDGER_PATH: str = os.environ.get(
+    "FINANCEBOT_SYSTEM1_LEDGER_PATH", "models/system1_budget_ledger.db"
+)
+SYSTEM1_KILL_FILE_PATH: str = os.environ.get(
+    "FINANCEBOT_SYSTEM1_KILL_FILE_PATH", "models/system1_kill"
+)
+SYSTEM1_MAX_CALLS_PER_SYMBOL_PER_HOUR: int = max(
+    1, int(os.environ.get("FINANCEBOT_SYSTEM1_MAX_CALLS_PER_SYMBOL_PER_HOUR", "3"))
+)
+SYSTEM1_MAX_CALLS_PER_DAY: int = max(
+    1, int(os.environ.get("FINANCEBOT_SYSTEM1_MAX_CALLS_PER_DAY", "100"))
+)
+
 # --- Weekly universe curator (political-economical research engine) ---------
 # Target active-pool size; the curator selects from FULL_CANDIDATE_UNIVERSE.
 UNIVERSE_CURATOR_TARGET_SIZE: int = int(
