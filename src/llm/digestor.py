@@ -80,6 +80,14 @@ class DigestBrief:
     summary: str
     relevance: float
     entities: tuple[str, ...]
+    direction: int = 0
+    catalyst_type: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.direction, bool) or self.direction not in (-1, 0, 1):
+            raise ValueError("direction must be one of -1, 0, 1")
+        if not isinstance(self.catalyst_type, str):
+            raise ValueError("catalyst_type must be a string")
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,24 @@ def _event_payload(event: Any) -> dict[str, Any]:
     return {"event_id": str(get("event_id") or ""), "source": str(get("source") or ""),
             "available_at": available.isoformat() if isinstance(available, datetime) else str(available or ""),
             "entity_ids": entities, "title": str(get("title") or ""), "body": str(get("body") or "")}
+
+
+def _parse_direction(value: Any) -> int:
+    """Coerce LLM direction to -1/0/1 (missing/invalid -> 0, never raise)."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number in (-1, 0, 1) else 0
+
+
+def _parse_catalyst_type(value: Any) -> str:
+    """Coerce LLM catalyst_type to a short token (missing -> "")."""
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:64]
 
 
 def deterministic_digest_batch(events: Sequence[Any]) -> tuple[DigestBrief, ...]:
@@ -145,7 +171,8 @@ class IntelDigestor:
             rendered = build_digestor_prompt(payloads, as_of=when)
             def _fallback(chunk=chunk):  # noqa: B008
                 return {"briefs": [{"event_id": b.event_id, "summary": b.summary, "relevance": b.relevance,
-                                    "entities": list(b.entities)} for b in deterministic_digest_batch(chunk)]}
+                                    "entities": list(b.entities), "direction": b.direction,
+                                    "catalyst_type": b.catalyst_type} for b in deterministic_digest_batch(chunk)]}
             try:
                 res = self._service.call("digestor", rendered, deterministic_fallback=_fallback)
             except Exception as exc:  # noqa: BLE001 -- degrade, never crash
@@ -173,7 +200,9 @@ class IntelDigestor:
                     except (TypeError, ValueError):
                         relevance = 0.5
                     briefs.append(DigestBrief(event_id, str(raw.get("summary") or "")[:200] or event_id,
-                                              relevance, tuple(str(e) for e in (raw.get("entities") or []))))
+                                              relevance, tuple(str(e) for e in (raw.get("entities") or [])),
+                                              direction=_parse_direction(raw.get("direction", 0)),
+                                              catalyst_type=_parse_catalyst_type(raw.get("catalyst_type", ""))))
             else:
                 briefs.extend(deterministic_digest_batch(chunk)); degraded = True
                 mode, reason = res.mode, res.reason or "digestor LLM degraded"

@@ -1,5 +1,5 @@
 {
-  "captured_at": "2026-12-05T14:50:58+00:00",
+  "captured_at": "2026-12-06T00:00:00+00:00",
   "models": {
     "agy/gemini-4-carbon-high": {
       "agy_cli_version": "1.5.25",
@@ -21,7 +21,7 @@
       "supports_logprobs": false,
       "supports_reasoning_effort": false,
       "supports_structured_outputs": true,
-      "verified_at": "2026-12-05T14:50:58+00:00"
+      "verified_at": "2026-12-06T00:00:00+00:00"
     },
     "deepseek/deepseek-v4.1-flash-1017": {
       "active_endpoint_count": 54,
@@ -49,7 +49,7 @@
       "supports_reasoning_effort": true,
       "supports_structured_outputs": true,
       "total_endpoint_count": 56,
-      "verified_at": "2026-12-05T14:50:58+00:00"
+      "verified_at": "2026-12-06T00:00:00+00:00"
     },
     "google/gemini-4-carbon": {
       "active_endpoint_count": 5,
@@ -77,7 +77,7 @@
       "supports_reasoning_effort": true,
       "supports_structured_outputs": true,
       "total_endpoint_count": 5,
-      "verified_at": "2026-12-05T14:50:58+00:00"
+      "verified_at": "2026-12-06T00:00:00+00:00"
     },
     "meta/muse-ember": {
       "active_endpoint_count": 2,
@@ -105,7 +105,7 @@
       "supports_reasoning_effort": true,
       "supports_structured_outputs": true,
       "total_endpoint_count": 2,
-      "verified_at": "2026-12-05T14:50:58+00:00"
+      "verified_at": "2026-12-06T00:00:00+00:00"
     }
   },
   "provenance": "Live read-only verification against OpenRouter /api/v1/models/<id>/endpoints and local agy CLI `agy models`.",

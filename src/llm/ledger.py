@@ -50,7 +50,25 @@ DAILY_LIMIT_USD = Decimal("0.50")
 RESERVATION_SAFETY_MULTIPLIER = Decimal("1.10")
 HALT_REFUSAL_THRESHOLD = 3
 
-_VALID_ROLES = ("digestor", "sentiment", "curator", "strategist")
+# -- SPEC-W7-05 offensive runtime budget profile ---------------------------
+# Hard SQLite ceilings (``DAILY_LIMIT_USD`` above and System 1's $0.10/day
+# ledger) are unchanged; the profile below is the default *runtime*
+# allocation inside them: $0.10 System 2 (this ledger) + $0.05 System 1
+# (System 1 ledger) = $0.15/day hard runtime default.
+OFFENSIVE_SYSTEM2_DAILY_USD = Decimal("0.10")
+OFFENSIVE_SYSTEM1_DAILY_USD = Decimal("0.05")
+OFFENSIVE_RUNTIME_DAILY_USD = Decimal("0.15")
+# Equity-scaled soft governor: min($0.12, 1.5% of equity / 365 per day).
+SOFT_CAP_MAX_USD = Decimal("0.12")
+SOFT_CAP_RATE = Decimal("0.015")
+# Day-60 ROI demotion threshold (SPEC-W7-05).
+ROI_DEMOTION_MIN_DAYS = 60
+ROI_DEMOTION_COST_RATIO = Decimal("0.10")
+
+_VALID_ROLES = (
+    "digestor", "sentiment", "curator", "strategist",
+    "pm_forecaster", "pm_rule_auditor",
+)
 _VALID_PROVIDERS = ("openrouter", "antigravity")
 _CALL_STATUSES = ("reserved", "reconciled", "released", "failed")
 
@@ -1795,11 +1813,179 @@ class BudgetLedger:
         }
 
 
+# ---------------------------------------------------------------------------
+# SPEC-W7-05: offensive runtime budget, equity soft governor, C_intel, demotion
+# ---------------------------------------------------------------------------
+
+
+def offensive_runtime_budget() -> dict[str, Decimal]:
+    """Offensive hard runtime default: ``$0.10 + $0.05 = $0.15/day``."""
+    return {
+        "system2_usd": OFFENSIVE_SYSTEM2_DAILY_USD,
+        "system1_usd": OFFENSIVE_SYSTEM1_DAILY_USD,
+        "total_usd": OFFENSIVE_RUNTIME_DAILY_USD,
+    }
+
+
+def _coerce_decimal(value: Any, field_name: str) -> Decimal:
+    """Coerce an int/float/str/Decimal monetary input to ``Decimal``.
+
+    Floats go via ``str()`` so no binary noise enters accounting; bools,
+    non-finite values, and unparseable inputs raise ``ValueError``.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be Decimal-compatible (got bool)")
+    if isinstance(value, Decimal):
+        number = value
+    elif isinstance(value, int):
+        number = Decimal(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{field_name} must be finite (got {value!r})")
+        number = Decimal(str(value))
+    elif isinstance(value, str):
+        try:
+            number = Decimal(value.strip())
+        except (InvalidOperation, ValueError):
+            raise ValueError(f"{field_name} must be Decimal-compatible (got {value!r})") from None
+    else:
+        raise ValueError(f"{field_name} must be Decimal-compatible (got {type(value).__name__})")
+    if not number.is_finite():
+        raise ValueError(f"{field_name} must be finite (got {value!r})")
+    _require_sane_exponent(number, field_name, ValueError)
+    return number
+
+
+def equity_soft_cap_usd(total_equity: Any) -> Decimal:
+    """Equity-scaled soft cap ``min(0.12, 0.015 * total_equity / 365)``.
+
+    At ``$1,000`` equity this is ``~$0.041/day``; at ``$5,000`` it pins to
+    ``$0.12/day``.  Exact ``Decimal`` arithmetic; ``total_equity`` must be
+    a finite ``Decimal``-compatible value ``>= 0``.
+    """
+    equity = _coerce_decimal(total_equity, "total_equity")
+    if equity < 0:
+        raise ValueError("total_equity must be >= 0")
+    with localcontext() as ctx:
+        ctx.prec = 40
+        scaled = SOFT_CAP_RATE * equity / Decimal("365.0")
+    return min(SOFT_CAP_MAX_USD, scaled)
+
+
+# Spec shorthand name for the same soft-cap function.
+soft_cap_usd = equity_soft_cap_usd
+
+
+def should_defer_tier_a_batch(
+    *,
+    urgent: bool,
+    spent_usd: Any,
+    total_equity: Any,
+) -> bool:
+    """Whether a non-urgent Tier-A batch digest must be deferred today.
+
+    Urgent work is never deferred.  ``$0`` AGY (Tier-B) and System 1 calls
+    are never owned by this governor (it only gates Tier-A batch digests),
+    so they are always preserved.  A non-urgent batch is deferred once
+    today's spend has reached the equity-scaled soft cap.
+    """
+    if not isinstance(urgent, bool):
+        raise ValueError("urgent must be bool")
+    if urgent:
+        return False
+    spent = _coerce_decimal(spent_usd, "spent_usd")
+    if spent < 0:
+        raise ValueError("spent_usd must be >= 0")
+    return _exact_gt(spent, equity_soft_cap_usd(total_equity)) or _exact_eq(
+        spent, equity_soft_cap_usd(total_equity)
+    )
+
+
+@dataclass(frozen=True)
+class IntelCostBooking:
+    """Exact per-trade intelligence cost (``C_intel``) for PnL accounting."""
+
+    trade_id: str
+    sleeve: str
+    C_intel_usd: Decimal
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trade_id, str) or not self.trade_id.strip():
+            raise ValueError("trade_id must be a non-empty string")
+        if not isinstance(self.sleeve, str) or not self.sleeve.strip():
+            raise ValueError("sleeve must be a non-empty string")
+        if not isinstance(self.C_intel_usd, Decimal):
+            raise ValueError("C_intel_usd must be Decimal")
+        if not self.C_intel_usd.is_finite():
+            raise ValueError("C_intel_usd must be finite")
+        if self.C_intel_usd < 0:
+            raise ValueError("C_intel_usd must be >= 0")
+        _require_sane_exponent(self.C_intel_usd, "C_intel_usd", ValueError)
+
+
+def aggregate_intel_cost(bookings: Sequence[IntelCostBooking]) -> Decimal:
+    """Sum exact per-trade ``C_intel`` bookings for one sleeve."""
+    total = Decimal("0")
+    for booking in bookings:
+        if not isinstance(booking, IntelCostBooking):
+            raise ValueError("bookings must be IntelCostBooking instances")
+        total = _exact_add(total, booking.C_intel_usd)
+    return total
+
+
+def apply_intel_cost_to_pnl(
+    gross_pnl_usd: Any, c_intel_usd: Any
+) -> Decimal:
+    """Net PnL after booking one trade's exact ``C_intel``."""
+    gross = _coerce_decimal(gross_pnl_usd, "gross_pnl_usd")
+    c_intel = _coerce_decimal(c_intel_usd, "c_intel_usd")
+    if c_intel < 0:
+        raise ValueError("c_intel_usd must be >= 0")
+    return _exact_sub(gross, c_intel)
+
+
+def evaluate_ai_roi_demotion(
+    sleeve_ai_cost_30d: Any,
+    sleeve_gross_profit_30d: Any,
+    days_active: int,
+) -> bool:
+    """Day-60 ROI demotion predicate (SPEC-W7-05).
+
+    Returns ``True`` (auto-demote the sleeve to deterministic + ``$0``
+    AGY-only) when ``days_active >= 60`` and either AI spend exceeds 10%
+    of gross profit or gross profit is ``<= 0``.  Returns ``False`` before
+    Day 60 or when AI spend is ``<= 10%`` of positive gross profit.
+    """
+    ai_cost = _coerce_decimal(sleeve_ai_cost_30d, "sleeve_ai_cost_30d")
+    gross = _coerce_decimal(sleeve_gross_profit_30d, "sleeve_gross_profit_30d")
+    if ai_cost < 0:
+        raise ValueError("sleeve_ai_cost_30d must be >= 0")
+    if isinstance(days_active, bool) or not isinstance(days_active, int):
+        raise ValueError("days_active must be an int")
+    if days_active < 0:
+        raise ValueError("days_active must be >= 0")
+    if days_active < ROI_DEMOTION_MIN_DAYS:
+        return False
+    if gross <= 0:
+        return True
+    with localcontext() as ctx:
+        ctx.prec = 40
+        threshold = ROI_DEMOTION_COST_RATIO * gross
+    return _exact_gt(ai_cost, threshold)
+
+
 __all__ = [
     "LEDGER_SCHEMA_VERSION",
     "DAILY_LIMIT_USD",
     "RESERVATION_SAFETY_MULTIPLIER",
     "HALT_REFUSAL_THRESHOLD",
+    "OFFENSIVE_SYSTEM2_DAILY_USD",
+    "OFFENSIVE_SYSTEM1_DAILY_USD",
+    "OFFENSIVE_RUNTIME_DAILY_USD",
+    "SOFT_CAP_MAX_USD",
+    "SOFT_CAP_RATE",
+    "ROI_DEMOTION_MIN_DAYS",
+    "ROI_DEMOTION_COST_RATIO",
     "DegradationMode",
     "LedgerError",
     "LedgerCorruptError",
@@ -1809,6 +1995,14 @@ __all__ = [
     "ReconciledCall",
     "DayTotals",
     "BudgetLedger",
+    "IntelCostBooking",
     "estimate_max_cost_usd",
     "compute_actual_cost_usd",
+    "offensive_runtime_budget",
+    "equity_soft_cap_usd",
+    "soft_cap_usd",
+    "should_defer_tier_a_batch",
+    "aggregate_intel_cost",
+    "apply_intel_cost_to_pnl",
+    "evaluate_ai_roi_demotion",
 ]

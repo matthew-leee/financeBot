@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from .calibration import CalibrationReport, passes_calibration_gate
 from .rubrics import DECISION_MIN_PROB
@@ -23,8 +24,16 @@ def compute_entry_size_multiplier(
     now: datetime,
     is_exit: bool = False,
     max_age_days: int = 30,
+    mode: Literal["paper_tournament", "live"] | None = None,
 ) -> float:
-    """Return the locked ``1.0x`` unless a fresh passing report unlocks it."""
+    """Return the locked ``1.0x`` unless a fresh passing report unlocks it.
+
+    ``mode=None`` (default) preserves the Wave 5 legacy calibration gate.
+    ``mode="paper_tournament"`` / ``mode="live"`` selects the SPEC-W7-05
+    offensive gate (``ECE <= 0.08``, ``P(BSS > 0) >= 0.90``,
+    ``n >= 60`` / ``n >= 100``).  Exits are unconditionally ``1.0x`` in
+    every mode; any invalid input fails closed to ``1.0x``.
+    """
     if bool(is_exit):
         return 1.0
     if calibration_report is None:
@@ -32,7 +41,7 @@ def compute_entry_size_multiplier(
     if not isinstance(calibration_report, CalibrationReport):
         return 1.0
     try:
-        passed, _ = passes_calibration_gate(calibration_report)
+        passed, _ = passes_calibration_gate(calibration_report, mode=mode)
     except Exception:
         return 1.0
     if not passed:

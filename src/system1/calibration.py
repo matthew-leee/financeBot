@@ -22,7 +22,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .rubrics import RUBRICS
 
@@ -30,6 +30,13 @@ CALIBRATION_MIN_SAMPLES = 200
 CALIBRATION_MAX_ECE = 0.10
 CALIBRATION_MIN_COVERAGE = 0.70
 CALIBRATION_MAX_AGE_DAYS = 30
+
+# -- SPEC-W7-05 offensive (Bayesian) calibration thresholds ---------------
+CALIBRATION_MIN_SAMPLES_PAPER_TOURNAMENT = 60
+CALIBRATION_MIN_SAMPLES_LIVE = 100
+CALIBRATION_MAX_ECE_OFFENSIVE = 0.08
+CALIBRATION_MIN_P_BSS_POSITIVE = 0.90
+OFFENSIVE_MODES = ("paper_tournament", "live")
 
 _READ_ONLY_SQLITE_PREFIX = "file:"
 
@@ -67,6 +74,11 @@ class CalibrationReport:
     eval_window: tuple[datetime, datetime]
     generated_at: datetime
     kappa: float = 0.0
+    #: Fraction of day-blocked bootstrap replicates with BSS > 0
+    #: (SPEC-W7-05 offensive gate).  ``0.0`` also means "not measured"
+    #: for legacy/hand-built reports; the gate then falls back to
+    #: ``ci_low > 0`` (which implies P(BSS > 0) >= 0.975).
+    p_bss_positive: float = 0.0
 
 
 def _as_utc(value: object, field_name: str) -> datetime:
@@ -150,17 +162,17 @@ def _day_blocked_skill_ci(
     bootstrap: int,
     seed: int,
     baseline: float,
-) -> tuple[float, float]:
+) -> tuple[float, float, float]:
     # Degenerate inputs fail closed: the gate requires ci_low > 0.
     if not decided_by_day or baseline <= 0.0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     days = sorted(decided_by_day.keys())
     if not days:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     if bootstrap <= 0:
         # No resampling requested: report the point estimate so the caller
         # still sees a deterministic interval.
-        return float(0.0), float(0.0)
+        return float(0.0), float(0.0), 0.0
     rng = random.Random(seed)
     skills: list[float] = []
     m = len(days)
@@ -179,7 +191,8 @@ def _day_blocked_skill_ci(
     n = len(skills_sorted)
     low_idx = max(0, min(n - 1, int(0.025 * n)))
     high_idx = max(0, min(n - 1, int(0.975 * n)))
-    return float(skills_sorted[low_idx]), float(skills_sorted[high_idx])
+    p_bss_positive = float(sum(1 for s in skills if s > 0.0) / n) if n else 0.0
+    return float(skills_sorted[low_idx]), float(skills_sorted[high_idx]), p_bss_positive
 
 
 def evaluate_calibration(
@@ -296,9 +309,9 @@ def evaluate_calibration(
     ece = _ece(decided_pairs, n_bins)
 
     if n_decided == 0 or brier_baseline <= 0.0:
-        ci_low, ci_high = 0.0, 0.0
+        ci_low, ci_high, p_bss_positive = 0.0, 0.0, 0.0
     else:
-        ci_low, ci_high = _day_blocked_skill_ci(
+        ci_low, ci_high, p_bss_positive = _day_blocked_skill_ci(
             decided_by_day, bootstrap=bootstrap, seed=seed, baseline=brier_baseline
         )
 
@@ -323,6 +336,7 @@ def evaluate_calibration(
         eval_window=eval_win,
         generated_at=generated,
         kappa=float(kappa_value),
+        p_bss_positive=float(p_bss_positive),
     )
 
 
@@ -339,10 +353,25 @@ def _window_valid(window: object) -> tuple[datetime, datetime] | None:
     return (start, end)
 
 
-def passes_calibration_gate(report: CalibrationReport) -> tuple[bool, tuple[str, ...]]:
-    """Check ALL 6 gate conditions; finiteness failures also fail the gate."""
+def passes_calibration_gate(
+    report: CalibrationReport,
+    *,
+    mode: Literal["paper_tournament", "live"] | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Check ALL gate conditions; finiteness failures also fail the gate.
+
+    ``mode=None`` (default) preserves the Wave 5 legacy gate exactly
+    (``n >= 200``, ``ECE <= 0.10``, ``coverage >= 0.70``, ``ci_low > 0``).
+    ``mode="paper_tournament"`` / ``mode="live"`` selects the SPEC-W7-05
+    offensive gate: ``ECE <= 0.08``, bootstrap/Bayesian ``P(BSS > 0) >=
+    0.90``, and ``n >= 60`` (paper) or ``n >= 100`` (live).
+    """
     if not isinstance(report, CalibrationReport):
         raise TypeError("report must be a CalibrationReport")
+    if mode is not None and mode not in OFFENSIVE_MODES:
+        raise ValueError(
+            f"mode must be one of {OFFENSIVE_MODES} or None (got {mode!r})"
+        )
     reasons: list[str] = []
 
     # Finiteness of every numeric metric.
@@ -356,6 +385,7 @@ def passes_calibration_gate(report: CalibrationReport) -> tuple[bool, tuple[str,
         ("ci_low", report.ci_low),
         ("ci_high", report.ci_high),
         ("kappa", report.kappa),
+        ("p_bss_positive", getattr(report, "p_bss_positive", 0.0)),
     ]
     non_finite = False
     for name, value in numeric_fields:
@@ -367,9 +397,18 @@ def passes_calibration_gate(report: CalibrationReport) -> tuple[bool, tuple[str,
             reasons.append(f"non_finite:{name}")
             non_finite = True
 
-    # 1. Sample size.
+    # 1. Sample size (threshold depends on mode).
+    min_n = (
+        CALIBRATION_MIN_SAMPLES
+        if mode is None
+        else (
+            CALIBRATION_MIN_SAMPLES_PAPER_TOURNAMENT
+            if mode == "paper_tournament"
+            else CALIBRATION_MIN_SAMPLES_LIVE
+        )
+    )
     try:
-        if not isinstance(report.n, int) or isinstance(report.n, bool) or report.n < CALIBRATION_MIN_SAMPLES:
+        if not isinstance(report.n, int) or isinstance(report.n, bool) or report.n < min_n:
             reasons.append("n_below_min")
         if not isinstance(report.n_decided, int) or isinstance(report.n_decided, bool) or report.n_decided <= 0:
             reasons.append("n_decided_zero")
@@ -389,20 +428,43 @@ def passes_calibration_gate(report: CalibrationReport) -> tuple[bool, tuple[str,
         elif eval_win is not None and train_win[1] > eval_win[0]:
             reasons.append("train_eval_overlap")
 
-    # 3..6 numeric thresholds (only meaningful when finite).
+    max_ece = CALIBRATION_MAX_ECE if mode is None else CALIBRATION_MAX_ECE_OFFENSIVE
+    # 3.. numeric thresholds (only meaningful when finite).
     try:
         if isinstance(report.brier_skill, bool) or not isinstance(report.brier_skill, (int, float)) or not math.isfinite(float(report.brier_skill)) or not (float(report.brier_skill) > 0):
             if "non_finite:brier_skill" not in reasons:
                 reasons.append("brier_skill_not_positive")
-        if isinstance(report.ece, bool) or not isinstance(report.ece, (int, float)) or not math.isfinite(float(report.ece)) or not (float(report.ece) <= CALIBRATION_MAX_ECE):
+        if isinstance(report.ece, bool) or not isinstance(report.ece, (int, float)) or not math.isfinite(float(report.ece)) or not (float(report.ece) <= max_ece):
             if "non_finite:ece" not in reasons:
                 reasons.append("ece_too_high")
-        if isinstance(report.coverage, bool) or not isinstance(report.coverage, (int, float)) or not math.isfinite(float(report.coverage)) or not (float(report.coverage) >= CALIBRATION_MIN_COVERAGE):
-            if "non_finite:coverage" not in reasons:
-                reasons.append("coverage_too_low")
-        if isinstance(report.ci_low, bool) or not isinstance(report.ci_low, (int, float)) or not math.isfinite(float(report.ci_low)) or not (float(report.ci_low) > 0):
-            if "non_finite:ci_low" not in reasons:
-                reasons.append("ci_low_not_positive")
+        if mode is None:
+            if isinstance(report.coverage, bool) or not isinstance(report.coverage, (int, float)) or not math.isfinite(float(report.coverage)) or not (float(report.coverage) >= CALIBRATION_MIN_COVERAGE):
+                if "non_finite:coverage" not in reasons:
+                    reasons.append("coverage_too_low")
+            if isinstance(report.ci_low, bool) or not isinstance(report.ci_low, (int, float)) or not math.isfinite(float(report.ci_low)) or not (float(report.ci_low) > 0):
+                if "non_finite:ci_low" not in reasons:
+                    reasons.append("ci_low_not_positive")
+        else:
+            # Offensive gate: bootstrap/Bayesian P(BSS > 0) >= 0.90.
+            # ``ci_low > 0`` alone implies P >= 0.975 for a percentile CI,
+            # so it satisfies the probability criterion as a fallback for
+            # legacy/hand-built reports without a measured p_bss_positive.
+            p_bss = getattr(report, "p_bss_positive", 0.0)
+            p_ok = (
+                not isinstance(p_bss, bool)
+                and isinstance(p_bss, (int, float))
+                and math.isfinite(float(p_bss))
+                and float(p_bss) >= CALIBRATION_MIN_P_BSS_POSITIVE
+            )
+            ci_ok = (
+                not isinstance(report.ci_low, bool)
+                and isinstance(report.ci_low, (int, float))
+                and math.isfinite(float(report.ci_low))
+                and float(report.ci_low) > 0
+            )
+            if not (p_ok or ci_ok):
+                if "non_finite:p_bss_positive" not in reasons:
+                    reasons.append("p_bss_positive_too_low")
     except Exception:
         reasons.append("threshold_check_failed")
 
@@ -750,8 +812,13 @@ if __name__ == "__main__":  # pragma: no cover
 __all__ = [
     "CALIBRATION_MAX_AGE_DAYS",
     "CALIBRATION_MAX_ECE",
+    "CALIBRATION_MAX_ECE_OFFENSIVE",
     "CALIBRATION_MIN_COVERAGE",
+    "CALIBRATION_MIN_P_BSS_POSITIVE",
     "CALIBRATION_MIN_SAMPLES",
+    "CALIBRATION_MIN_SAMPLES_LIVE",
+    "CALIBRATION_MIN_SAMPLES_PAPER_TOURNAMENT",
+    "OFFENSIVE_MODES",
     "CalibrationReport",
     "CalibrationSample",
     "calibration_status_counts",

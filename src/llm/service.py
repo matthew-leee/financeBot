@@ -61,7 +61,10 @@ from src.llm.router import Router
 
 logger = logging.getLogger(__name__)
 
-_VALID_ROLES = ("digestor", "sentiment", "curator", "strategist")
+_VALID_ROLES = (
+    "digestor", "sentiment", "curator", "strategist",
+    "pm_forecaster", "pm_rule_auditor",
+)
 _SOURCE_VALUES = ("llm", "cached_only", "deterministic", "halt_intel")
 _FAILURE_BUDGET = "budget"
 _FAILURE_PROVIDER = "provider"

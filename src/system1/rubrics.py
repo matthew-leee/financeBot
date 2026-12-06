@@ -78,6 +78,84 @@ RUBRICS: dict[str, dict[str, Any]] = {
     },
 }
 
+# -- SPEC-W7-05 signed offensive rubrics ------------------------------------
+# Kept separate from ``RUBRICS`` (which stays exactly the four Wave 5
+# rubrics pinned by test_rubric_three_way_decision_margins_and_abstain_
+# boundaries).  All rubric helpers below resolve through ``_rubric_spec``,
+# so the offensive rubrics are first-class while ``RUBRICS`` stays intact.
+OFFENSIVE_RUBRICS: dict[str, dict[str, Any]] = {
+    "catalyst_direction": {
+        "choices": ("bullish_catalyst", "bearish_catalyst", "abstain"),
+        "evidence_required": (),
+        "instructions": (
+            "Given the verified catalyst evidence, does it point bullish or "
+            "bearish for the traded venue over its stated horizon? Abstain when "
+            "the evidence is insufficient or equally balanced."
+        ),
+        "criteria": {
+            "bullish_catalyst": "The catalyst credibly pressures price upward.",
+            "bearish_catalyst": "The catalyst credibly pressures price downward.",
+            "abstain": "The directional evidence is insufficient or contradictory.",
+        },
+    },
+    "pm_resolution_signal": {
+        "choices": ("resolves_yes", "resolves_no", "abstain"),
+        "instructions": (
+            "Given the primary-source evidence only (never market odds), does "
+            "the event resolve toward YES or NO under the stated rules? "
+            "Abstain when the evidence cannot pin the resolution direction."
+        ),
+        "criteria": {
+            "resolves_yes": "The evidence points toward resolution on YES.",
+            "resolves_no": "The evidence points toward resolution on NO.",
+            "abstain": "The resolution direction cannot be classified reliably.",
+        },
+    },
+    "crypto_crowding_regime": {
+        "choices": ("squeeze_up", "squeeze_down", "abstain"),
+        "evidence_required": (),
+        "instructions": (
+            "Classify the current crypto perpetual crowding regime from the "
+            "positioning evidence: crowded shorts (squeeze-up risk) versus "
+            "crowded longs (squeeze-down risk). Abstain when positioning is "
+            "balanced or unknown."
+        ),
+        "criteria": {
+            "squeeze_up": "Shorts are crowded; a squeeze upward is the dominant risk.",
+            "squeeze_down": "Longs are crowded; a squeeze downward is the dominant risk.",
+            "abstain": "Positioning evidence is balanced, missing, or contradictory.",
+        },
+    },
+    "resolution_equivalence": {
+        "choices": ("same", "different", "abstain"),
+        "instructions": (
+            "Compare the Polymarket and Kalshi resolution rules for the same "
+            "event: source, deadline, and threshold must all match exactly for "
+            "'same'. Abstain on any ambiguity; never infer equivalence."
+        ),
+        "criteria": {
+            "same": "Source, deadline, and threshold all match exactly.",
+            "different": "Any rule element differs or contradicts.",
+            "abstain": "Rules are incomplete or ambiguous; equivalence unproven.",
+        },
+    },
+}
+
+ALL_RUBRICS: dict[str, dict[str, Any]] = {**RUBRICS, **OFFENSIVE_RUBRICS}
+
+
+def _rubric_spec(rubric_id: str) -> dict[str, Any] | None:
+    """Resolve a Wave 5 or offensive rubric spec; ``None`` when unknown."""
+    return RUBRICS.get(rubric_id) or OFFENSIVE_RUBRICS.get(rubric_id)
+
+# Rubrics whose first two choices carry an economically signed direction
+# (positive / negative) and whose third choice is ``"abstain"``.
+SIGNED_RUBRICS: dict[str, tuple[str, str, str]] = {
+    "catalyst_direction": ("bullish_catalyst", "bearish_catalyst", "abstain"),
+    "pm_resolution_signal": ("resolves_yes", "resolves_no", "abstain"),
+    "crypto_crowding_regime": ("squeeze_up", "squeeze_down", "abstain"),
+}
+
 
 @dataclass(frozen=True)
 class RubricVerdict:
@@ -157,7 +235,7 @@ def build_rubric_request(
     model_id: str = "~perplexity/pplx-decider-latest",
     metadata: Mapping[str, Any] | None = None,
 ) -> SystemOneRequest:
-    rubric = RUBRICS.get(rubric_id)
+    rubric = _rubric_spec(rubric_id)
     if rubric is None:
         raise ValueError(f"unknown rubric_id {rubric_id!r}")
     choices = tuple(rubric["choices"])
@@ -188,7 +266,7 @@ def map_choice_decision(
     max_abstain_prob: float = ABSTAIN_MAX_PROB,
 ) -> tuple[str, float]:
     """Apply the calibrated 3-way margin; any malformed input abstains."""
-    rubric = RUBRICS.get(rubric_id)
+    rubric = _rubric_spec(rubric_id)
     if rubric is None or not isinstance(choice_probabilities, Mapping):
         return "abstain", 0.0
     choices = tuple(rubric["choices"])
@@ -218,7 +296,7 @@ def map_verdict_action(rubric_id: str, decision: str) -> Literal[
     "allow", "block_entry", "recommend_exit", "abstain", "resolve_entity"
 ]:
     """Veto-only action map: no label can enlarge an entry."""
-    rubric = RUBRICS.get(rubric_id)
+    rubric = _rubric_spec(rubric_id)
     if rubric is not None and decision not in rubric["choices"]:
         return "abstain"  # label does not belong to this rubric: fail closed
     if decision in ("not_authentic", "misaligned"):
@@ -229,7 +307,57 @@ def map_verdict_action(rubric_id: str, decision: str) -> Literal[
         return "allow"
     if decision in ("entity_a", "entity_b"):
         return "resolve_entity"
+    # SPEC-W7-05 signed offensive labels: positive -> allow, negative ->
+    # block_entry.  Crowding and parity rubrics veto symmetrically: an
+    # adverse regime / mismatched rules never permit an entry.
+    if decision in ("bullish_catalyst", "resolves_yes", "squeeze_up", "same"):
+        return "allow"
+    if decision in ("bearish_catalyst", "resolves_no", "squeeze_down", "different"):
+        return "block_entry"
     return "abstain"
+
+
+def signed_conviction_score(verdict: object) -> float:
+    """Signed directional conviction in ``[-1.0, +1.0]`` (SPEC-W7-05).
+
+    Returns ``p_pos - p_neg`` for the signed rubrics (``catalyst_direction``,
+    ``pm_resolution_signal``, ``crypto_crowding_regime``) when
+    ``p_abstain <= 0.25`` and ``max(p_pos, p_neg) >= 0.60``; otherwise
+    ``0.0``.  Missing/invalid probabilities and non-signed rubrics (the four
+    Wave 5 rubrics and the cross-venue ``resolution_equivalence`` parity
+    rubric) always fail closed to ``0.0`` — never a directional lean.
+    """
+    if isinstance(verdict, Mapping):
+        rubric_id = verdict.get("rubric_id")
+        probabilities = verdict.get("probabilities")
+        if probabilities is None:
+            probabilities = verdict.get("choice_probabilities")
+    else:
+        rubric_id = getattr(verdict, "rubric_id", None)
+        probabilities = getattr(verdict, "probabilities", None)
+        if probabilities is None:
+            probabilities = getattr(verdict, "choice_probabilities", None)
+    if rubric_id not in SIGNED_RUBRICS or not isinstance(probabilities, Mapping):
+        return 0.0
+    pos, neg, abstain = SIGNED_RUBRICS[rubric_id]  # type: ignore[index]
+    values: dict[str, float] = {}
+    for choice in (pos, neg, abstain):
+        value = probabilities.get(choice)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0.0
+        number = float(value)
+        if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+            return 0.0
+        values[choice] = number
+    if not 0.99 <= sum(values.values()) <= 1.01:
+        return 0.0  # not a 3-way distribution: fail closed
+    p_pos, p_neg, p_abstain = values[pos], values[neg], values[abstain]
+    if p_abstain > ABSTAIN_MAX_PROB or max(p_pos, p_neg) < DECISION_MIN_PROB:
+        return 0.0
+    score = p_pos - p_neg
+    if not math.isfinite(score):
+        return 0.0
+    return float(min(1.0, max(-1.0, score)))
 
 
 def _evidence_value(state: object, field_name: str) -> object:
@@ -295,7 +423,7 @@ def evaluate_rubric(
     """Evaluate one rubric; all failures collapse to ``abstain`` (zero raises)."""
     if _kill_engaged(kill_switch):
         return _abstain_verdict(rubric_id, "kill_switch")
-    rubric = RUBRICS.get(rubric_id)
+    rubric = _rubric_spec(rubric_id)
     if rubric is None:
         return _abstain_verdict(rubric_id, "unknown_rubric")
     event_id: str | None = None
@@ -606,6 +734,9 @@ __all__ = [
     "DECISION_MIN_PROB",
     "RUBRICS",
     "RUBRIC_VERSION",
+    "ALL_RUBRICS",
+    "OFFENSIVE_RUBRICS",
+    "SIGNED_RUBRICS",
     "RubricVerdict",
     "SystemOneEntryGate",
     "build_rubric_request",
@@ -613,4 +744,5 @@ __all__ = [
     "evaluate_rubric",
     "map_choice_decision",
     "map_verdict_action",
+    "signed_conviction_score",
 ]

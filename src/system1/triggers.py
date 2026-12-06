@@ -180,16 +180,49 @@ def _event_symbols(event: object) -> frozenset[str]:
     return frozenset(keys)
 
 
+def _stamp_passed(value: object) -> bool:
+    """True only when a gate stamp explicitly asserts a pass (fail closed).
+
+    Strict by design: booleans must be the singleton ``True`` (``1`` /
+    ``"true"`` / ``"yes"`` never pass), strings must strip to ``"PASS"``
+    (case-insensitive), mappings must carry ``passed`` / ``gate_passed``
+    as ``True``, and objects (e.g. a Wave 3 ``FilterVerdict``) must expose
+    ``passed`` / ``gate_passed`` as ``True``.  Everything else — ``None``,
+    missing, empty, or any falsy/ambiguous value — fails closed.
+    """
+    if isinstance(value, str):
+        return value.strip().upper() == "PASS"
+    if isinstance(value, Mapping):
+        if value.get("passed") is True or value.get("gate_passed") is True:
+            return True
+        # One nested hop: {"verdict": {...}}, {"filter_verdict": {...}}, etc.
+        for key in ("verdict", "filter_verdict", "gate_verdict"):
+            if key in value:
+                if _stamp_passed(value.get(key)):  # type: ignore[arg-type]
+                    return True
+        return False
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    # A Wave 3 ``FilterVerdict`` (or alike) attached directly.
+    return getattr(value, "passed", None) is True or getattr(value, "gate_passed", None) is True
+
+
 def _gate_passed(event: object) -> bool:
     if _read(event, "gate_passed") is True or _read(event, "passed") is True:
         return True
-    verdict = _read(event, "verdict")
-    if isinstance(verdict, str):
-        return verdict.strip().upper() == "PASS"
-    if isinstance(verdict, Mapping):
-        return verdict.get("passed") is True
-    # A Wave 3 ``FilterVerdict`` may be attached directly.
-    return getattr(verdict, "passed", None) is True
+    # Wave 3 4-gate stamps: top-level and metadata-nested, object or dict.
+    for key in ("filter_verdict", "gate_verdict", "verdict"):
+        if _stamp_passed(_read(event, key)):
+            return True
+    metadata = _read(event, "metadata")
+    if isinstance(metadata, Mapping):
+        if metadata.get("gate_passed") is True or metadata.get("passed") is True:
+            return True
+        for key in ("verdict", "filter_verdict", "gate_verdict"):
+            if key in metadata:
+                if _stamp_passed(metadata.get(key)):
+                    return True
+    return False
 
 
 def _tier1_contradiction(event: object) -> bool:
@@ -438,4 +471,6 @@ __all__ = [
     "TriggerCollectionResult",
     "TriggerReason",
     "collect_triggers",
+    "_gate_passed",
+    "_stamp_passed",
 ]

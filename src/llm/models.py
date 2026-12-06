@@ -15,11 +15,17 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
 
-Role = Literal["digestor", "sentiment", "curator", "strategist"]
+Role = Literal[
+    "digestor", "sentiment", "curator", "strategist",
+    "pm_forecaster", "pm_rule_auditor",
+]
 Provider = Literal["openrouter", "antigravity"]
 Tier = Literal["A", "B"]
 
-_VALID_ROLES = ("digestor", "sentiment", "curator", "strategist")
+_VALID_ROLES = (
+    "digestor", "sentiment", "curator", "strategist",
+    "pm_forecaster", "pm_rule_auditor",
+)
 _VALID_PROVIDERS = ("openrouter", "antigravity")
 _VALID_TIERS = ("A", "B")
 

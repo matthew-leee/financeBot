@@ -1,11 +1,11 @@
-"""Hybrid 2-tier router (``SPEC-W4-01`` / ``D-031``).
+"""Hybrid 2-tier router (``SPEC-W4-01`` / ``D-031``, ``SPEC-W7-05``).
 
 The default catalog is embedded verbatim from the live-verified snapshot
-``tests/llm/fixtures/openrouter_catalog_verified.json`` (2026-12-05) so
+``tests/llm/fixtures/openrouter_catalog_verified.json`` (2026-12-06) so
 ``src/`` never reads from ``tests/`` at runtime.  The unit test
 ``test_catalog_matches_verified_fixture_verbatim`` proves exact parity.
 
-Default routes (``D-031``):
+Default routes (``D-031`` + ``SPEC-W7-05``):
 
 * Tier-A ``digestor`` / ``sentiment``:
   ``deepseek/deepseek-v4.1-flash-1017`` -> ``meta/muse-ember``
@@ -14,6 +14,8 @@ Default routes (``D-031``):
   ``agy/gemini-4-carbon-high`` ->
   ``google/gemini-4-carbon`` -> ``meta/muse-ember`` ->
   ``deepseek/deepseek-v4.1-flash-1017``.
+* Tier-B ``pm_forecaster`` / ``pm_rule_auditor`` (``$0`` AGY Carbon,
+  cap 30/day each): same AGY Carbon chain as above.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 ROUTER_VERSION = "2.0.0"
 MODEL_VERIFICATION_MAX_AGE_DAYS = 30
+CATALOG_EXPIRY_WARNING_DAYS = 7
 BANNED_MODELS = frozenset({"z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash-20260826", "openai/gpt-6.1-terra"})
 
 _BANNED_SUBSTRINGS = ("glm-5.3-flash", "gpt-6.1-terra")
@@ -40,7 +43,72 @@ def _is_banned_model_id(model_id: str) -> bool:
     lowered = str(model_id).lower()
     return model_id in BANNED_MODELS or any(s in lowered for s in _BANNED_SUBSTRINGS)
 
-_VERIFIED_AT = datetime(2026, 12, 5, 14, 50, 58, tzinfo=timezone.utc)
+_VERIFIED_AT = datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)
+
+
+def check_catalog_expiry_warning(
+    now: datetime | None = None,
+    *,
+    verified_at: datetime | None = None,
+    max_age_days: int = MODEL_VERIFICATION_MAX_AGE_DAYS,
+    warn_days: int = CATALOG_EXPIRY_WARNING_DAYS,
+) -> dict[str, Any]:
+    """Structured 7-day expiry warning for the verified model catalog.
+
+    Returns a dict describing freshness and emits a ``logger.warning``
+    (and only then) when the catalog enters its final ``warn_days`` window
+    before ``verified_at + max_age_days`` expiry — or is already expired.
+    Never raises on stale data: an already-expired catalog reports
+    ``expired=True`` with a warning, so the refresh can never die silently.
+    """
+    current = now if now is not None else datetime.now(timezone.utc)
+    if not isinstance(current, datetime):
+        raise ValueError("now must be a datetime")
+    if current.tzinfo is None or current.utcoffset() is None:
+        current = current.replace(tzinfo=timezone.utc)
+    verified = verified_at if verified_at is not None else _VERIFIED_AT
+    if not isinstance(verified, datetime):
+        raise ValueError("verified_at must be a datetime")
+    if verified.tzinfo is None or verified.utcoffset() is None:
+        verified = verified.replace(tzinfo=timezone.utc)
+    current = current.astimezone(timezone.utc)
+    verified = verified.astimezone(timezone.utc)
+    expires_at = verified + timedelta(days=int(max_age_days))
+    days_until_expiry = (expires_at - current).total_seconds() / 86400.0
+    warn_from = expires_at - timedelta(days=int(warn_days))
+    expired = current >= expires_at
+    is_expiring_soon = (not expired) and current >= warn_from
+    if expired:
+        level = "expired"
+        warning: str | None = (
+            f"[router] CATALOG EXPIRED: verified_at={verified.isoformat()} "
+            f"expired at {expires_at.isoformat()} ({days_until_expiry:.2f} days "
+            "remaining); re-verify model prices immediately"
+        )
+    elif is_expiring_soon:
+        level = "warning"
+        warning = (
+            f"[router] CATALOG EXPIRY WARNING: verified_at={verified.isoformat()} "
+            f"expires at {expires_at.isoformat()} in {days_until_expiry:.2f} "
+            f"days (<= {int(warn_days)}-day window); re-verify before trusting prices"
+        )
+    else:
+        level = "info"
+        warning = None
+    if warning is not None:
+        logger.warning(warning)
+    return {
+        "verified_at": verified.isoformat(),
+        "expires_at": expires_at.isoformat(),
+        "now": current.isoformat(),
+        "max_age_days": int(max_age_days),
+        "warn_days": int(warn_days),
+        "days_until_expiry": days_until_expiry,
+        "is_expiring_soon": is_expiring_soon,
+        "is_expired": expired,
+        "level": level,
+        "warning": warning,
+    }
 
 
 def _default_catalog() -> dict[str, ModelSpec]:
@@ -186,6 +254,30 @@ def _default_routes(catalog: Mapping[str, ModelSpec]) -> dict[Role, RoleRoute]:
             reasoning_effort="high",
             daily_call_cap=10,
         ),
+        "pm_forecaster": RoleRoute(
+            role="pm_forecaster",
+            tier="B",
+            primary=carbon_agy,
+            fallbacks=tier_b_fallbacks,
+            max_output_tokens=8192,
+            temperature=0.0,
+            require_structured=True,
+            require_logprobs=False,
+            reasoning_effort="high",
+            daily_call_cap=30,
+        ),
+        "pm_rule_auditor": RoleRoute(
+            role="pm_rule_auditor",
+            tier="B",
+            primary=carbon_agy,
+            fallbacks=tier_b_fallbacks,
+            max_output_tokens=8192,
+            temperature=0.0,
+            require_structured=True,
+            require_logprobs=False,
+            reasoning_effort="high",
+            daily_call_cap=30,
+        ),
     }
 
 
@@ -278,7 +370,10 @@ class Router:
             else dict(routes)  # type: ignore[arg-type]
         )
         for role_key, route in resolved_routes.items():
-            if role_key not in ("digestor", "sentiment", "curator", "strategist"):
+            if role_key not in (
+                "digestor", "sentiment", "curator", "strategist",
+                "pm_forecaster", "pm_rule_auditor",
+            ):
                 raise RouteConfigError(f"unknown role in routes: {role_key!r}")
             if not isinstance(route, RoleRoute):
                 raise RouteConfigError(f"routes[{role_key!r}] must be a RoleRoute")
@@ -414,6 +509,34 @@ class Router:
                 logger.warning(msg)
         return (len(warnings) == 0, warnings)
 
+    def check_catalog_expiry_warning(
+        self, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """Structured 7-day expiry warning for this router's catalog.
+
+        Delegates to the module helper using the earliest ``verified_at``
+        across catalog + runnable route specs, so a stale spec can never be
+        reported fresh.  Never raises on stale data.
+        """
+        earliest: datetime | None = None
+        for spec in self.catalog.values():
+            if earliest is None or spec.verified_at < earliest:
+                earliest = spec.verified_at
+        for route in self.routes.values():
+            if not isinstance(route, RoleRoute):
+                continue
+            for spec in (route.primary, *route.fallbacks):
+                if not isinstance(spec, ModelSpec):
+                    continue
+                if earliest is None or spec.verified_at < earliest:
+                    earliest = spec.verified_at
+        resolved_now = now if now is not None else self._clock()
+        return check_catalog_expiry_warning(
+            resolved_now,
+            verified_at=earliest,
+            max_age_days=self.max_verification_age_days,
+        )
+
     def resolve_route(
         self, role: Role, *, reason: str | None = None
     ) -> ResolvedRoute:
@@ -438,11 +561,13 @@ class Router:
 __all__ = [
     "ROUTER_VERSION",
     "MODEL_VERIFICATION_MAX_AGE_DAYS",
+    "CATALOG_EXPIRY_WARNING_DAYS",
     "BANNED_MODELS",
     "DEFAULT_CATALOG",
     "DEFAULT_ROUTES",
     "ResolvedRoute",
     "Router",
+    "check_catalog_expiry_warning",
     "default_catalog",
     "default_routes",
 ]
