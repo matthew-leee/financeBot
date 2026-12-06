@@ -487,6 +487,39 @@ On top of the plain math rules, Wave 5 adds an optional fast checker
 
 ---
 
+## Two extra paper-only tracks and the final report card (Wave 6)
+
+Wave 6 adds **two extra paper-only tracks**, both scored honestly against real
+costs, plus a final four-way report card and go/no-go gate — still with
+**zero real money**:
+
+- **Track 1 — Prediction-market practice gym (Polymarket, paper only):**
+  before the robot is even allowed to peek at the market's price, it must write
+  down and lock its own blind probability guess in a tamper-evident diary. Only
+  then can it read the order book, walk the real depth of the shelf (sorting
+  the bids and asks properly so it never gets fooled), add fees and a safety
+  cushion, and size carefully with fractional Kelly and strict caps. Every
+  finished bet is graded honestly on accuracy (Brier score, log-loss, skill vs.
+  the market) and pretend profit/loss. There is **no signing key and no way to
+  place a real bet**.
+- **Track 2 — Low-cost crypto practice track (Hyperliquid, paper only):**
+  reads public market data strictly read-only (`POST /info` only; the order
+  endpoint is structurally blocked and unreachable) and paper-tests two
+  strategies with full fee, hourly funding, margin, and liquidation math:
+  delta-neutral funding-rate arbitrage and patient maker-limit multi-day
+  breakouts. Again, **zero real money and zero mainnet writes**.
+- **Final four-way report card (`V0`..`V3`) & honest `STAY_SOAK` verdict:**
+  all four robot versions run on the exact same calendar window, symbols, and
+  shared fee table. Any piece that has not yet passed its gate (like Wave 5's
+  System 1 bouncer) is honestly listed as excluded rather than pretended to be
+  turned on. Finally, the read-only decision checker (`ops/final_decision.py`,
+  no `--force` override!) checks the pre-registered forward-paper notebook and
+  currently keeps the verdict honestly at **`STAY_SOAK`** (**`0 / 100`** real
+  practice trades completed so far) until 100 real practice trades finish on
+  the live paper account.
+
+---
+
 ## The rulebook, the phonebook, and the checked name book
 
 **The rulebook** ([`specs/ACCEPTANCE-PROTOCOL.md`](specs/ACCEPTANCE-PROTOCOL.md))

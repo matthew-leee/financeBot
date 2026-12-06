@@ -764,6 +764,62 @@ Wave 2 deployment gate.
   PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, timezone; from src.system1.ledger import SystemOneBudgetLedger; import config, json; print(json.dumps(SystemOneBudgetLedger(config.SYSTEM1_LEDGER_PATH, daily_limit_usd=config.SYSTEM1_DAILY_BUDGET_USD).daily_report(datetime.now(timezone.utc).date()), indent=2, default=str))"
   ```
 
+### Wave 6 paper-venue runbook, forward-paper pre-registration & final decision gate (`SPEC-W6-05`, dev tree; live tree untouched)
+
+Lean Wave 6 (`FBOT-08`, `FBOT-09`, completes `FBOT-07`; `D-035`) adds paper-only
+venue tracks (`src/venues/polymarket_paper.py`, `src/venues/scoring.py`,
+`src/venues/hyperliquid_paper.py`), the final four-way causal ablation
+(`src/venues/final_ablation.py`), and the pre-registered forward-paper evaluator
++ pure no-override decision gate (`src/venues/forward_paper.py`,
+`ops/final_decision.py`, additive `--decision-record` in `ops/deploy_gate.py`).
+This subsection describes the dev tree only: **`/opt/financebot` remains
+untouched on the verified Wave 2 paper build** — do not edit, deploy, or flip
+`FINANCEBOT_PAPER=false` without an explicit owner-authorized deploy through §1.
+
+- **Paper-only venue invariants (zero real capital, zero signing keys):**
+  - Neither `src/venues/polymarket_paper.py` nor `src/venues/hyperliquid_paper.py`
+    imports signing libraries, private key loaders, `Exchange` clients, or order
+    endpoints (verified by AST, `dir()`, URL allow-list, and grep guards).
+  - Polymarket public reads are restricted to `clob.polymarket.com` /
+    `gamma-api.polymarket.com` read paths; blind estimates (`odds_seen=False`)
+    must be persisted and `fsync`ed before any book snapshot is evaluated.
+  - Hyperliquid public reads are pure stdlib `urllib.request` strictly allow-listed
+    to `POST https://api.hyperliquid.xyz/info` (`metaAndAssetCtxs`, `l2Book`,
+    `fundingHistory`); `https://api.hyperliquid.xyz/exchange` is structurally
+    unreachable. Verified venue fees/endpoints (`2026-12-06T09:07:58Z`, `$0.00`,
+    zero keys) live in `tests/venues/fixtures/venue_protocols_verified.json` and
+    `/root/Knowledge/Projects/financebot/Sources.md`.
+- **Pre-registered 6–8 week forward-paper window & kill-criteria status:**
+  - Committed artifacts `artifacts/research/W6-forward-paper.md` and
+    `artifacts/research/W6-decision.md` pin the immutable pre-registration
+    (`window_start=2026-12-07T00:00:00+00:00`,
+    `window_end=2027-02-01T00:00:00+00:00`, `min_additional_fills=100`,
+    `max_drawdown_budget_pct=0.08`, `kill_expectancy_threshold_bps=0.0`,
+    `git_commit=f2e01a3`,
+    `pre_reg_sha256=421f2c0f24424a1c602190dd7ba99dd944ca443373dbfff56bd3b95213086a60`).
+  - Current measured status: **`0 / 100` live forward fills**, reconciled
+    (`unreconciled_count=0`), verdict **`STAY_SOAK`** (honest pre-deploy posture;
+    zero fills fabricated, zero profitability claimed). Equities alpha, `SGOV`
+    carry, Polymarket paper PnL, and Hyperliquid paper PnL are reported on
+    strictly separate lines.
+  - Kill criteria remain armed per §7: once `>= 100` reconciled forward fills
+    accumulate, `net_expectancy_bps <= 0.0` triggers `KILL_CRITERIA` (signal
+    rebuild, not threshold tuning).
+- **Read-only decision & deploy-gate verification commands:**
+  `ops/final_decision.py` is pure and read-only; `--force` is refused with exit
+  code `2`. `ops/deploy_gate.py --decision-record <path>` checks matching
+  `git_commit`, `ablation_report_sha256`, and non-blocking verdict (`PROMOTE` or
+  `STAY_SOAK`; `BLOCKED` and `KILL_CRITERIA` block deploy).
+  ```bash
+  # Inspect the committed honest STAY_SOAK decision record
+  cat artifacts/research/W6-decision.md
+
+  # Verify a candidate ablation report against a Wave 6 decision record (read-only)
+  PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/deploy_gate.py \
+    --report artifacts/ablation/latest/report.json \
+    --decision-record artifacts/research/W6-decision.md
+  ```
+
 **Tests are hermetic:** `tests/conftest.py` redirects every runtime-state path
 to per-test tmp dirs and forces `SIZING_MODE=flat` for legacy-semantics tests.
 Never remove that fixture — without it, tests pollute real state files.
@@ -1540,6 +1596,21 @@ Operational notes:
     incremental net edge CI on realized fills. `/opt/financebot` remains
     untouched on the verified Wave 2 paper build until an owner-authorized
     deploy.
+11. **Post-deploy 6–8 week forward-paper window (`>= 100` fills) & Wave 6 go/no-go
+    decision milestone (`SPEC-W6-04`, `SPEC-W6-05`, `D-035`)** — **Pending
+    post-deploy live paper evidence (`STAY_SOAK`, `0 / 100` fills).** The
+    immutable pre-registration (`2026-12-07`..`2027-02-01`, `min_additional_fills=100`,
+    `max_drawdown_budget_pct=0.08`, `kill_expectancy_threshold_bps=0.0`,
+    `pre_reg_sha256=421f2c0f24424a1c602190dd7ba99dd944ca443373dbfff56bd3b95213086a60`)
+    is committed in `artifacts/research/W6-forward-paper.md` and
+    `artifacts/research/W6-decision.md` with honest verdict **`STAY_SOAK`**.
+    After an owner-authorized deploy to `/opt/financebot`, accumulate `>= 100`
+    reconciled live paper fills in `models/account_ledger.db`, re-run
+    `src/venues/final_ablation.py` + `src/venues/forward_paper.py` +
+    `ops/final_decision.py` (no `--force` override), and honor the resulting
+    verdict (`PROMOTE` eligibility only, `STAY_SOAK`, `KILL_CRITERIA` → signal
+    rebuild, or `BLOCKED`). Keep `FINANCEBOT_PAPER=true` and `/opt/financebot`
+    untouched on the verified Wave 2 paper build until explicitly authorized.
 
 **Pre-registered kill criteria:** if net-of-cost expectancy is ≤ 0 over ≥100
 additional fills at small size (6–8 weeks), declare the *price-model thesis*

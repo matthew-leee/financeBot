@@ -748,6 +748,99 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, ti
 `/opt/financebot` remains untouched on the verified Wave 2 paper build;
 Wave 5 runs in the dev tree until an owner-authorized deploy.
 
+## Wave 6 — Paper-Only Venue Tracks, Final 4-Way Ablation & Go/No-Go Decision Gate (`FBOT-08`, `FBOT-09`, completes `FBOT-07`)
+
+Lean Wave 6 (`specs/WAVE-6-polymarket-and-hyperliquid.md`, `SPEC-W6-01`..`SPEC-W6-05`,
+owner-approved `D-035`) delivers two evidence-gated **paper-only** venue tracks in
+`src/venues/`, completes the honest four-way causal ablation (`V0`..`V3`), and wires
+the pre-registered forward-paper evaluator + pure no-override go/no-go decision gate
+into `ops/deploy_gate.py`:
+
+- **Polymarket paper/calibration gym (`src/venues/polymarket_paper.py`, `src/venues/scoring.py`, `SPEC-W6-01`):**
+  - **Blind estimate before odds:** `PolymarketPaperEngine.estimate_blind(...)`
+    persists `BlindEstimate` (`odds_seen=False`) to an append-only, hash-chained,
+    `fsync`ed JSONL log strictly before `on_book(...)` may inspect any market book
+    (`decided_at < snapshot.received_at`). Ambiguous resolution rules are refused;
+    tampering with the blind log raises on reload.
+  - **Unit-clean depth-walked execution cost:** `depth_walked_cost(...)` explicitly
+    sorts `asks` ascending and `bids` descending (working around Polymarket's
+    verified worst-to-best API order), separates dollars (`notional_usd`) from
+    binary contracts (`contracts = notional_usd / vwap`), supports complementary
+    `NO` pricing (`1.0 - bid_price`), visible depth cap (`max_depth_pct=0.20`),
+    linear `fee_bps` and verified quadratic taker fees
+    (`taker_fee_rate * contracts * vwap * (1 - vwap)`), plus `execution_buffer_usd`.
+  - **Conservative edge + fractional binary Kelly:** `authorize_trade(...)` requires
+    positive surplus using conservative lower bound `p_L` after all-in per-contract
+    cost, margin, and amortized `intel_cost_usd`, sizes via fractional binary Kelly
+    (`f* = (p_L - c) / (1 - c)`), enforces `max_market_pct`, `max_cluster_pct`,
+    `min_position_pct`, and never rounds contracts up.
+  - **Append-only SQLite scoring ledger (`PolymarketScoringLedger`):** scores every
+    resolved contract idempotently on Brier score, log-loss, Brier skill vs. market
+    baseline, and net paper PnL (with `MIN_CONTRACTS_FOR_CLAIM = 30`; below 30
+    emits `"insufficient_evidence"`).
+- **Hyperliquid read-only collector, funding arb & maker breakouts (`src/venues/hyperliquid_paper.py`, `SPEC-W6-02`):**
+  - **Pure-stdlib read-only mainnet collector (`HyperliquidReadOnlyCollector`):**
+    uses `urllib.request` strictly allow-listed to `POST https://api.hyperliquid.xyz/info`
+    and `type in {"metaAndAssetCtxs", "l2Book", "fundingHistory"}` (verified live
+    `2026-12-06T09:07:58Z`, zero keys, `$0.00`; zero `hyperliquid-python-sdk`, zero
+    `Exchange` client). Preserves verbatim UTC `exchange_ts`/`received_at` and Wave 3
+    `clock_skew_seconds`/`clock_skew_flagged` semantics.
+  - **Delta-neutral funding-rate arbitrage (`plan_funding_arb`, `simulate_funding_arb`):**
+    Long Spot + Short Perp (`delta == 0` within `1e-9`) with signed entry basis drag,
+    annualized net hurdle vs. round-trip fees + basis convergence, isolated-margin
+    liquidation price + buffer checks, hourly funding accrual, and immediate
+    liquidation termination on breach.
+  - **Maker-limit multi-day breakouts (`plan_maker_breakout`, `simulate_maker_breakout`):**
+    models verified Tier-0 `1.5 bps` maker fees by default and explicit `1.0 bp`
+    target-tier parameterization, multi-day hourly funding cost, refusal of taker
+    fallback unless explicitly enabled and re-checked at `4.5 bps`, and explicit
+    `"touch"` vs. `"trade_through"` adverse-selection fill modes.
+- **Paper-only zero-real-money structural guarantees:** AST, `dir()`, URL allow-list,
+  and repository grep guards verify `src/venues/` and `ops/final_decision.py` contain
+  zero signing libraries, private key loaders, `Exchange` clients, or order/write
+  endpoints (`FINANCEBOT_PAPER=true` stays; flipping it cannot activate a live path
+  because none exists).
+- **Final four-way causal ablation (`src/venues/final_ablation.py`, `SPEC-W6-03`):**
+  wraps Wave 2 `src/ablation.py` + `src/replay.py` so `V0`, `V1`, `V2`, and `V3`
+  run on the identical window, symbol set, ONE shared `CostModel` instance, and
+  `seed=42`. `V3` inspects `V3ComponentGates` honestly: with Wave 5 System 1
+  uncalibrated (`system1_calibrated=False`), `"system1"` is explicitly listed in
+  `excluded_components` (`system1_multiplier=1.0`) — `V3` is never fabricated as
+  "all features on". Emits paired day-blocked bootstrap 95% CIs (`V1_vs_V0`,
+  `V2_vs_V1`, `V3_vs_V2`), separated `SGOV` carry, `ai_spend_usd`, `venue_fees_usd`,
+  `MIN_TRADES_FOR_CLAIM = 100` (`significance="insufficient_evidence"` below 100),
+  deterministic `reproducibility_sha256`, `"what_remains_unproven"`, and full
+  `ops/deploy_gate.py` compatibility.
+- **Pre-registered forward-paper evaluator & pure no-override decision gate (`src/venues/forward_paper.py`, `ops/final_decision.py`, `ops/deploy_gate.py`, `SPEC-W6-04`):**
+  immutable `ForwardPaperPreRegistration` (`pre_reg_sha256`), read-only
+  `AccountingLedger.open_readonly(...).trading_evidence()` integration separating
+  equities alpha, `SGOV` carry, Polymarket paper PnL, and Hyperliquid paper PnL,
+  and pure `evaluate_final_decision(...)` emitting strictly one of `PROMOTE`,
+  `STAY_SOAK`, `KILL_CRITERIA`, or `BLOCKED` (rejecting `--force` with exit code `2`).
+  Committed honest artifacts `artifacts/research/W6-forward-paper.md` and
+  `artifacts/research/W6-decision.md` record **`0 / 100` live forward fills** and
+  **`STAY_SOAK`** (never fabricated fills or profitability claims). `ops/deploy_gate.py`
+  accepts an optional `--decision-record <path>` flag verifying matching `git_commit`,
+  `ablation_report_sha256`, and non-blocking verdict (`PROMOTE` or `STAY_SOAK`).
+
+### Wave 6 inspection & decision commands
+
+```bash
+# Run offline Wave 6 venue, final ablation, and forward-paper/decision test suite
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest tests/venues -q -p no:cacheprovider
+
+# Inspect the pure read-only Wave 6 final decision CLI (--force is rejected with exit 2)
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/final_decision.py --help
+
+# Verify a candidate ablation report together with a Wave 6 decision record (read-only)
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/deploy_gate.py \
+  --report artifacts/ablation/latest/report.json \
+  --decision-record artifacts/research/W6-decision.md
+```
+
+`/opt/financebot` remains untouched on the verified Wave 2 paper build;
+Wave 6 runs in the dev tree until an owner-authorized deploy.
+
 ## Dual-Horizon Engine (additive, opt-in)
 
 A second, additive engine layers a **slow interday Strategist** and a **fast
