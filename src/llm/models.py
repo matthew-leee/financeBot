@@ -91,6 +91,32 @@ class AgyClientError(ProviderError):
     """The antigravity (``agy``) headless CLI failed. Retryable by default
     so ``LLMService`` falls back to OpenRouter on Tier-B routes."""
 
+    def __init__(
+        self,
+        *args: Any,
+        status_code: int | None = None,
+        retryable: bool = True,
+        malformed_model_output: bool = False,
+        raw_content: str = "",
+        usage: Usage | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            *args,
+            status_code=status_code,
+            retryable=retryable,
+            **kwargs,
+        )
+        if not isinstance(malformed_model_output, bool):
+            raise ValueError("malformed_model_output must be bool")
+        if not isinstance(raw_content, str):
+            raise ValueError("raw_content must be str")
+        if usage is not None and not isinstance(usage, Usage):
+            raise ValueError("usage must be a Usage or None")
+        self.malformed_model_output = malformed_model_output
+        self.raw_content = raw_content
+        self.usage = usage
+
 
 class BudgetExceededError(LLMError):
     """OpenRouter returned HTTP 402 / the daily budget is exhausted."""

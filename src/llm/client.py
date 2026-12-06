@@ -213,6 +213,24 @@ class OpenRouterClient:
         self._max_retries = max_retries
         self._timeout_seconds = float(timeout_seconds)
 
+    # -- public surface ----------------------------------------------------
+    @property
+    def max_retries(self) -> int:
+        return self._max_retries
+
+    @property
+    def sleeper(self) -> Callable[[float], None]:
+        return self._sleeper
+
+    def _effective_max_retries(self, max_retries: int | None) -> int:
+        if max_retries is None:
+            return self._max_retries
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int):
+            raise ValueError("max_retries must be an int or None")
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        return max_retries
+
     # -- secret scrubbing -------------------------------------------------
     def _scrub(self, text: str, key: str | None) -> str:
         if key and text:
@@ -503,9 +521,15 @@ class OpenRouterClient:
         req: ChatRequest,
         *,
         allowed_model_aliases: tuple[str, ...] = (),
+        max_retries: int | None = None,
     ) -> ChatResponse:
+        effective_max_retries = self._effective_max_retries(max_retries)
         try:
-            return self._chat_impl(req, allowed_model_aliases=allowed_model_aliases)
+            return self._chat_impl(
+                req,
+                allowed_model_aliases=allowed_model_aliases,
+                max_retries=effective_max_retries,
+            )
         except (BudgetExceededError, ProviderError, OpenRouterError) as _propagate:
             _propagate.__context__ = None  # type: ignore[attr-defined]
             _propagate.__cause__ = None  # type: ignore[attr-defined]
@@ -516,7 +540,9 @@ class OpenRouterClient:
         req: ChatRequest,
         *,
         allowed_model_aliases: tuple[str, ...] = (),
+        max_retries: int | None = None,
     ) -> ChatResponse:
+        effective_max_retries = self._effective_max_retries(max_retries)
         key: str | None = None
         try:
             key = self._resolve_key()
@@ -524,6 +550,7 @@ class OpenRouterClient:
             headers = {
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
+                "Idempotency-Key": req.idempotency_key,
             }
             payload = self._build_payload(req)
             body = json.dumps(payload, ensure_ascii=False)
@@ -546,7 +573,7 @@ class OpenRouterClient:
                     )
                 except _TRANSIENT_EXCEPTIONS as exc:
                     last_error = exc
-                    if attempt >= self._max_retries:
+                    if attempt >= effective_max_retries:
                         raise ProviderError(
                             self._scrub(
                                 f"OpenRouter transient transport error after "
@@ -614,7 +641,7 @@ class OpenRouterClient:
                     )
                 if status == 429 or 500 <= status < 600:
                     retry_after = _parse_retry_after(resp_headers)  # type: ignore[arg-type]
-                    if attempt >= self._max_retries:
+                    if attempt >= effective_max_retries:
                         if status == 429:
                             raise RateLimitedError(
                                 self._scrub("OpenRouter rate limited (HTTP 429)", key),

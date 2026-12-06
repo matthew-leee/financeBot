@@ -26,6 +26,18 @@ logger = logging.getLogger(__name__)
 _ENVELOPE_KEYS = ("result", "response", "content", "text", "output", "data")
 
 
+class _MalformedInnerOutput(Exception):
+    """Outer AGY envelope is valid; only the inner model text is invalid."""
+
+    def __init__(
+        self,
+        raw_content: str,
+        usage_hint: tuple[int, int] | None,
+    ) -> None:
+        self.raw_content = raw_content
+        self.usage_hint = usage_hint
+
+
 def _reject_duplicate_keys(pairs: list) -> dict:
     obj: dict[str, Any] = {}
     for key, val in pairs:
@@ -215,52 +227,87 @@ class AgyClient:
                 raise AgyClientError(
                     f"agy exited with code {returncode}: {detail}", retryable=True
                 )
-            content, raw, usage_hint = self._parse_stdout(stdout)
+            try:
+                content, raw, usage_hint = self._parse_stdout(stdout)
+            except _MalformedInnerOutput as malformed:
+                try:
+                    usage, _ = self._build_usage(
+                        prompt_text,
+                        malformed.raw_content,
+                        malformed.usage_hint,
+                    )
+                except AgyClientError:
+                    usage = Usage(
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        provider_cost_usd=Decimal("0"),
+                    )
+                raise AgyClientError(
+                    "agy result string must be strict JSON",
+                    retryable=True,
+                    malformed_model_output=True,
+                    raw_content=malformed.raw_content,
+                    usage=usage,
+                ) from None
             end = _clock_seconds(self._clock())
             latency_ms = max(0, int((end - start) * 1000))
-            estimated = usage_hint is None
-            if not estimated:
-                prompt_tokens, completion_tokens = usage_hint  # type: ignore[misc]
-                try:
-                    content.encode("utf-8")
-                except UnicodeEncodeError:
-                    raise AgyClientError(
-                        "AGY response contains invalid UTF-8 / lone surrogate",
-                        retryable=True,
-                    ) from None
-            else:
-                try:
-                    prompt_bytes = prompt_text.encode("utf-8")
-                    content_bytes = content.encode("utf-8")
-                except UnicodeEncodeError:
-                    raise AgyClientError(
-                        "AGY response contains invalid UTF-8 / lone surrogate",
-                        retryable=True,
-                    ) from None
-                prompt_tokens = max(1, (len(prompt_bytes) + 3) // 4)
-                completion_tokens = max(1, (len(content_bytes) + 3) // 4)
+            usage, estimated = self._build_usage(
+                prompt_text,
+                content,
+                usage_hint,
+            )
             # Label whether token counts were estimated (never pretend).
             raw_out = dict(raw) if isinstance(raw, dict) else {"value": raw}
             raw_out["usage_estimated"] = estimated
+            return ChatResponse(
+                model_id=req.model_id,
+                requested_model_id=req.model_id,
+                provider="antigravity",
+                content=content,
+                usage=usage,
+                latency_ms=latency_ms,
+                raw=raw_out,
+            )
+
+    @staticmethod
+    def _build_usage(
+        prompt_text: str,
+        content: str,
+        usage_hint: tuple[int, int] | None,
+    ) -> tuple[Usage, bool]:
+        """Build a valid ``Usage`` from the outer hint or a byte estimate."""
+        estimated = usage_hint is None
+        if not estimated:
+            prompt_tokens, completion_tokens = usage_hint  # type: ignore[misc]
             try:
-                usage = Usage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    provider_cost_usd=Decimal("0"),
-                )
-                return ChatResponse(
-                    model_id=req.model_id,
-                    requested_model_id=req.model_id,
-                    provider="antigravity",
-                    content=content,
-                    usage=usage,
-                    latency_ms=latency_ms,
-                    raw=raw_out,
-                )
-            except ValueError as exc:
+                content.encode("utf-8")
+            except UnicodeEncodeError:
                 raise AgyClientError(
-                    f"agy produced invalid usage/response: {exc}", retryable=True
+                    "AGY response contains invalid UTF-8 / lone surrogate",
+                    retryable=True,
                 ) from None
+        else:
+            try:
+                prompt_bytes = prompt_text.encode("utf-8")
+                content_bytes = content.encode("utf-8")
+            except UnicodeEncodeError:
+                raise AgyClientError(
+                    "AGY response contains invalid UTF-8 / lone surrogate",
+                    retryable=True,
+                ) from None
+            prompt_tokens = max(1, (len(prompt_bytes) + 3) // 4)
+            completion_tokens = max(1, (len(content_bytes) + 3) // 4)
+        try:
+            usage = Usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                provider_cost_usd=Decimal("0"),
+            )
+        except ValueError as exc:
+            raise AgyClientError(
+                f"agy produced invalid usage/response: {exc}", retryable=True
+            ) from None
+        return usage, estimated
 
     @staticmethod
     def _parse_stdout(stdout: Any) -> tuple[str, dict, tuple[int, int] | None]:
@@ -284,7 +331,27 @@ class AgyClient:
             raise AgyClientError(
                 "agy produced non-object JSON output", retryable=True
             )
-        _validate_decoded_utf8(parsed)
+        selected_key = next(
+            (key for key in _ENVELOPE_KEYS if key in parsed),
+            None,
+        )
+        for key, value in parsed.items():
+            if not isinstance(key, str):
+                raise AgyClientError(
+                    "agy output keys must be strings", retryable=True
+                )
+            try:
+                key.encode("utf-8")
+            except UnicodeEncodeError:
+                raise AgyClientError(
+                    "AGY response contains invalid UTF-8 / lone surrogate",
+                    retryable=True,
+                ) from None
+            if key == selected_key and isinstance(value, str):
+                # Only the one selected top-level result string is deferred
+                # to strict inner model-output validation.
+                continue
+            _validate_decoded_utf8(value)
         # Error envelope checks.
         error_val = parsed.get("error")
         if error_val not in (None, "", False):
@@ -334,13 +401,15 @@ class AgyClient:
             if key in parsed:
                 val = parsed[key]
                 if isinstance(val, dict):
-                    return _dump_result(val), parsed, usage_hint
+                    try:
+                        dumped = _dump_result(val)
+                    except AgyClientError:
+                        raise _MalformedInnerOutput(repr(val), usage_hint) from None
+                    return dumped, parsed, usage_hint
                 if isinstance(val, str):
                     inner = val.strip()
                     if not inner:
-                        raise AgyClientError(
-                            "agy produced empty result", retryable=True
-                        )
+                        raise _MalformedInnerOutput(val, usage_hint)
                     # Inner string must itself be strict JSON.
                     try:
                         inner_parsed = json.loads(
@@ -349,13 +418,18 @@ class AgyClient:
                             parse_constant=_reject_constant,
                         )
                     except (ValueError, TypeError, OverflowError, RecursionError):
-                        raise AgyClientError(
-                            "agy result string must be strict JSON", retryable=True
-                        ) from None
-                    _validate_decoded_utf8(inner_parsed)
+                        raise _MalformedInnerOutput(val, usage_hint) from None
+                    try:
+                        _validate_decoded_utf8(inner_parsed)
+                    except AgyClientError:
+                        raise _MalformedInnerOutput(val, usage_hint) from None
                     return val, parsed, usage_hint
                 if isinstance(val, (list, int, float, bool)):
-                    return _dump_result(val), parsed, usage_hint
+                    try:
+                        dumped = _dump_result(val)
+                    except AgyClientError:
+                        raise _MalformedInnerOutput(repr(val), usage_hint) from None
+                    return dumped, parsed, usage_hint
                 raise AgyClientError(
                     "agy produced unsupported envelope value", retryable=True
                 )
