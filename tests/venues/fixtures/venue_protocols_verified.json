@@ -1,0 +1,89 @@
+{
+  "schema_version": "1.0.0",
+  "verified_at": "2026-12-06T09:07:58Z",
+  "mode": "read_only_public_no_keys_no_orders",
+  "hyperliquid": {
+    "endpoint": "https://api.hyperliquid.xyz/info",
+    "method": "POST",
+    "allowed_info_types": ["metaAndAssetCtxs", "l2Book", "fundingHistory"],
+    "forbidden_endpoints": ["https://api.hyperliquid.xyz/exchange"],
+    "http_status": 200,
+    "tier0_fee_schedule_verified_2026_12_06": {
+      "maker_bps": 1.5,
+      "taker_bps": 4.5,
+      "target_discounted_maker_bps": 1.0,
+      "basis": "Hyperliquid Tier 0 (<$5M 14d weighted volume) is 0.015% maker / 0.045% taker; 1.0 bp maker requires higher tier or HYPE staking discount"
+    },
+    "meta_and_asset_ctxs_sample": {
+      "BTC": {
+        "funding": "0.0000125",
+        "openInterest": "51791.1958000001",
+        "prevDayPx": "45041.0",
+        "oraclePx": "43853.0",
+        "markPx": "43854.0",
+        "midPx": "43851.0"
+      },
+      "ETH": {
+        "funding": "0.0000125",
+        "openInterest": "755552.6468000001",
+        "prevDayPx": "1406.8",
+        "oraclePx": "1395.1",
+        "markPx": "1394.6",
+        "midPx": "1394.25"
+      }
+    },
+    "l2_book_btc_sample": {
+      "coin": "BTC",
+      "time": 1796548078539,
+      "levels": [
+        [
+          {"px": "43855.0", "sz": "8.19504", "n": 19},
+          {"px": "43854.0", "sz": "0.93472", "n": 3},
+          {"px": "43853.0", "sz": "1.19339", "n": 14}
+        ],
+        [
+          {"px": "43856.0", "sz": "6.80366", "n": 9},
+          {"px": "43857.0", "sz": "0.14315", "n": 1},
+          {"px": "43858.0", "sz": "0.08423", "n": 1}
+        ]
+      ],
+      "note": "bids descending, asks ascending; mid_price should be computed from l2Book (best_bid + best_ask)/2 to guarantee bid <= mid <= ask even when metaAndAssetCtxs snapshot lags by milliseconds"
+    }
+  },
+  "polymarket": {
+    "clob_base_url": "https://clob.polymarket.com",
+    "gamma_base_url": "https://gamma-api.polymarket.com",
+    "allowed_read_paths": ["/book", "/markets", "/prices-history", "/fee-rate", "/tick-size"],
+    "forbidden_path_segments": ["order", "orders", "cancel", "trade", "post-order"],
+    "http_status": 200,
+    "fee_schedule_verified_2026_12_06": {
+      "maker_fee_rate": 0.0,
+      "taker_fee_formula": "rate * contracts * p * (1 - p)",
+      "category_taker_rates": {
+        "geopolitics": 0.0,
+        "economics": 0.01,
+        "politics_non_election": 0.01,
+        "crypto_general": 0.01,
+        "politics_election": 0.05,
+        "finance_tech_other": 0.05,
+        "sports": 0.05
+      },
+      "live_fee_rate_endpoint": "GET https://clob.polymarket.com/fee-rate?token_id={token_id}"
+    },
+    "clob_book_sample": {
+      "market_id": "559651",
+      "tick_size": "0.001",
+      "min_order_size": "5",
+      "book_keys": ["asks", "asset_id", "bids", "hash", "last_trade_price", "market", "min_order_size", "neg_risk", "tick_size", "timestamp"],
+      "bids_raw_first_two": [
+        {"price": "0.001", "size": "285157.12"},
+        {"price": "0.002", "size": "83751.48"}
+      ],
+      "asks_raw_first_two": [
+        {"price": "0.999", "size": "2187670.36"},
+        {"price": "0.998", "size": "381312"}
+      ],
+      "note": "CRITICAL: clob.polymarket.com/book returns bids ASCENDING and asks DESCENDING (worst-to-best). Depth walker MUST explicitly sort asks ascending and bids descending."
+    }
+  }
+}
