@@ -722,3 +722,29 @@ structurally validated. Determinism + fail-closed parsing retained.
 4. **No live API calls:** this decision is implemented 100% offline — the two `z-ai/glm-5.3-flash` bake-off runs are filtered from the committed snapshot and `RD-07`/`RD-05` are re-rendered deterministically from the remaining 28 real captured calls; no new API spend.
 
 **Tradeoffs:** the historical `RD-07`/`RD-05` baseline comparison against `z-ai/glm-5.3-flash` under `D-031` is retired; quality-floor evidence now covers only the non-banned candidates (`deepseek/deepseek-v4.1-flash-1017`, `meta/muse-ember`, `agy/gemini-4-carbon-high`).
+
+---
+
+## D-034 — Lean Wave 5 (`SPEC-W5-01`..`SPEC-W5-05`), Separate `$0.10/day` System 1 Ledger, & Single-Model `~perplexity/pplx-decider-latest` on `/api/alpha/decisions` (2026-12-06)
+
+**Status:** owner-approved; consolidates the original 11-item `specs/WAVE-5-system1-tactical-rubric.md` into 5 lean contracts (`SPEC-W5-01`..`SPEC-W5-05`) and updates the 26 Oct 2026 System 1 planning inputs to the live-verified OpenRouter Decisions protocol (`2026-12-06T03:50:41Z`) while preserving 100% of `Vision.md` (`FBOT-06`, `RD-04`, `RD-06`) event-driven, 3-way rubric, deterministic-separation, calibration-gate, and kill-switch invariants.
+
+**Decision:**
+1. **Separate Budgets & Ledgers (Zero Wave 4 Edits):**
+   - Wave 4 System 2 ledger (`models/llm_budget_ledger.db`, `src/llm/ledger.py`, `src/llm/service.py`) stays **`$0.50/day`** untouched — Wave 5 does not modify Wave 4 code.
+   - Wave 5 System 1 gets a dedicated SQLite ledger (`models/system1_budget_ledger.db`, `src/system1/ledger.py`) with a hard **`$0.10/day`** ceiling (`SYSTEM1_DAILY_BUDGET_USD = Decimal("0.10")`, fail-closed above `$0.10` or `<= 0`) and its own independent halt/kill-switch latch (`models/system1_kill`, `SYSTEM1_HALT`), so a System 1 fault can never trip Wave 4's `HALT_INTEL`.
+   - Combined trading intelligence ceiling becomes **`$0.60/day`** (`$0.50/day` System 2 + `$0.10/day` System 1).
+2. **Single Live-Verified System 1 Model & Endpoint (`2026-12-06T03:50:41Z`):**
+   - Target OpenRouter's live-verified native Decisions endpoint **`POST https://openrouter.ai/api/alpha/decisions`** (superseding the 26 Oct 2026 `/api/v1/systemone` planning URL) with **`~perplexity/pplx-decider-latest`** (resolving on provider `Perplexity` to `perplexity/pplx-decider-v1.2-20261016` at live-verified `$0.020/M` input, `$0.00/M` output; captured in `tests/system1/fixtures/systemone_protocol_verified.json` and `artifacts/research/systemone-protocol.md`).
+   - Drop `typesafe/jev-1.14` escalation and never route chat-completion models into System 1; low-confidence or ambiguous probability distributions (`p_best < DECISION_MIN_PROB` or `p["abstain"] > ABSTAIN_MAX_PROB`) simply emit **`abstain`** and defer cleanly to the deterministic code path.
+   - `D-033` permanent ban (`z-ai/glm-5.3-flash`, `gpt-6.1-terra`) continues to fail closed in System 1 config and client validation.
+3. **Lean 5-Spec Breakdown (`SPEC-W5-01`..`SPEC-W5-05`):**
+   - `SPEC-W5-01`: Native Decisions client (`src/system1/client.py`), dedicated `$0.10/day` SQLite ledger (`src/system1/ledger.py`), kill switch (`src/system1/kill_switch.py`), and `config.py` System 1 constants (consolidating former W5-01, W5-07, W5-08).
+   - `SPEC-W5-02`: Event-driven triggers (`src/system1/triggers.py`), 3-way rubrics + optional `entity_disambiguation` seam (`src/system1/rubrics.py`), and thin default-off `system1_gate=None` hook in `src/tactical_executor.py` (consolidating former W5-02, W5-03, W5-04).
+   - `SPEC-W5-03`: Out-of-sample calibration harness (`src/system1/calibration.py`) and locked `1.0×` entry size modulation gate (`src/system1/sizing_gate.py`) (consolidating former W5-05, W5-06).
+   - `SPEC-W5-04`: Capped (`≤ $0.08`) live System 1 evaluation capture (`ops/run_w5_system1_eval.py`) + offline evaluator (`src/system1/eval_rd04_rd06.py`) and honest `inconclusive` `RD-04` / `RD-06` artifacts (consolidating former W5-09, W5-10).
+   - `SPEC-W5-05`: Docs (`README.md`, `README_SIMPLE.md`, `CHANGELOG.md`, `OPERATIONS.md`), `specs/ACCEPTANCE-COVERAGE.md`, and independent Wave 5 closure gate under `D-032` single-reviewer rules (`Reviewer — Claude Sonnet 5.5`, read-only, 2-fail owner escalation, pragmatic blocking bar).
+4. **Honest `inconclusive` Calibration Posture & Post-Deploy `n >= 200` Milestone:**
+   - Collecting `n >= 200` live out-of-sample labeled trading decisions is explicitly post-deploy (3–10 trading weeks in shadow mode). Wave 5 ships `FINANCEBOT_SYSTEM1_ENABLED=false` and entry size multiplier locked at `1.0×`, marks `RD-04`/`RD-06` honestly as `inconclusive` / `not calibrated (n < 200 live out-of-sample)`, and records the post-deploy `n >= 200` review trigger in `OPERATIONS.md` §7.
+
+**Tradeoffs:** Retires the secondary `typesafe/jev-1.14` tie-breaker in favor of clean `abstain` fallbacks on a single ultra-cheap (`$0.020/M` in, `$0.00` out) native Decisions model, isolates System 1 spend/faults completely from Wave 4 (`$0.50/day` untouched + `$0.10/day` System 1), and avoids modifying already-closed Wave 4 code.

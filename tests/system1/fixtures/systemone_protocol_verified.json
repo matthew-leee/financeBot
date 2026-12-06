@@ -1,0 +1,74 @@
+{
+  "protocol_version": "2026-12-06-verified",
+  "verified_at": "2026-12-06T03:50:41Z",
+  "endpoint": "https://openrouter.ai/api/alpha/decisions",
+  "method": "POST",
+  "requested_model": "~perplexity/pplx-decider-latest",
+  "resolved_model": "perplexity/pplx-decider-v1.2-20261016",
+  "allowed_model_prefix": "perplexity/pplx-decider-",
+  "provider": "Perplexity",
+  "pricing": {
+    "input_per_m_usd": "0.020",
+    "output_per_m_usd": "0.00",
+    "verified_basis": "300 input_tokens billed at $0.000006 (= $0.020/1M), 1 output_token billed at $0.00"
+  },
+  "latency_ms": 460,
+  "http_status": 200,
+  "response_raw_sha256": "c8f970a0c6aab7062192d9c32f0b7947bdb1c55d23b12dbe4cb8973f75305229",
+  "response_canonical_sha256": "2a0ba47cd293556bada8ce618939da4858d5c04a87ff10402d5ca9a6b67b0ad2",
+  "request_sample": {
+    "model": "~perplexity/pplx-decider-latest",
+    "state": [
+      "{\"symbol\": \"NVDA\", \"event_id\": \"sec-8k-probe-2026-12-06\", \"source\": \"sec_edgar_8k\", \"source_url\": \"https://www.sec.gov/Archives/edgar/data/1045810/probe-8k.htm\", \"event_time\": \"2026-12-06T03:00:00Z\", \"available_at\": \"2026-12-06T03:01:00Z\", \"summary\": \"Form 8-K Item 1.01: Material definitive agreement for multi-year data center GPU supply.\"}"
+    ],
+    "questions": {
+      "catalyst_authenticity": {
+        "type": "choice",
+        "instructions": "Is the claimed catalyst a real, material, entity-correct event that is new within its causal horizon?",
+        "criteria": {
+          "authentic": "Verified primary source, correct entity, material economic impact, new within causal horizon.",
+          "not_authentic": "Unverified rumor, wrong entity, immaterial noise, or stale/already-priced event.",
+          "abstain": "Insufficient or contradictory evidence to classify reliably."
+        }
+      }
+    }
+  },
+  "response_sample": {
+    "model": "perplexity/pplx-decider-v1.2-20261016",
+    "answers": {
+      "catalyst_authenticity": {
+        "type": "choice",
+        "choice": "authentic",
+        "probabilities": {
+          "authentic": 0.5259706704107296,
+          "not_authentic": 0.13866867231557947,
+          "abstain": 0.33536065727369085
+        },
+        "confidence": 0.28895600561609447
+      }
+    },
+    "usage": {
+      "input_tokens": 300,
+      "output_tokens": 1,
+      "cost": 0.000006,
+      "is_byok": false,
+      "cost_details": {
+        "upstream_inference_cost": 0.000006,
+        "upstream_inference_prompt_cost": 0.000006,
+        "upstream_inference_completions_cost": 0
+      }
+    },
+    "id": "gen-dec-1796529041-5clETiMWrWlPvSKvYoVs",
+    "provider": "Perplexity"
+  },
+  "superseded_planning_probe": {
+    "verified_at": "2026-12-06T03:45:46Z",
+    "endpoint": "https://openrouter.ai/api/v1/systemone",
+    "requested_model": "perplexity/pplx-decider-latest",
+    "http_status": 400,
+    "error": {
+      "message": "Model perplexity/pplx-decider-latest does not exist",
+      "code": 400
+    }
+  }
+}

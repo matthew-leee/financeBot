@@ -9,10 +9,11 @@
 > and `agy/gemini-4-carbon-high` + `google/gemini-4-carbon` Tier-B, superseding
 > the original 26 Oct 2026 Xiaomi MiMo v2.6 planning input per `Decisions.md`
 > `D-031`), an event-driven calibrated System 1 tactical rubric over OpenRouter's
-> native /api/v1/systemone endpoint (perplexity/pplx-decider-v1.1-27b and
-> typesafe/jev-1.14), idle-cash Treasury yield sweep (SGOV), and parallel
-> evidence-gated paper-trading tracks for Polymarket CLOB and Hyperliquid
-> perpetuals/funding-rate arbitrage.
+> native `/api/alpha/decisions` endpoint (`~perplexity/pplx-decider-latest`,
+> superseding the original 26 Oct 2026 `/api/v1/systemone` + `typesafe/jev-1.14`
+> planning input per `Decisions.md` `D-034`), idle-cash Treasury yield sweep
+> (SGOV), and parallel evidence-gated paper-trading tracks for Polymarket CLOB
+> and Hyperliquid perpetuals/funding-rate arbitrage.
 
 This runbook is the **operating layer for that destination, never a narrower
 one.** Every gate, drill and fail-closed rule below exists so the platform can
