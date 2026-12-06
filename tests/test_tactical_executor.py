@@ -169,6 +169,7 @@ def _executor(
     price_age_seconds: float = 0.0,
     equity_curve_path: str | None = None,
     bar_volume: float | None = None,
+    records: list | None = None,
 ):
     pm = PortfolioManager(
         broker=broker,
@@ -193,7 +194,10 @@ def _executor(
         ),
         portfolio_manager=pm,
         feature_store=_FakeIntradayStore(
-            prices, price_age_seconds=price_age_seconds, bar_volume=bar_volume
+            prices,
+            price_age_seconds=price_age_seconds,
+            bar_volume=bar_volume,
+            records=records,
         ),
         risk_machine=risk,
         broker=broker,

@@ -892,7 +892,21 @@ def evaluate_net_edge(
 
     # -- entry verdict ------------------------------------------------------
     if horizon is not None and math.isfinite(expected_return_bps):
-        minimum_edge = min_edge_per_day * horizon
+        # SPEC-W7-01 item 7: the fixed edge floor is charged ONCE per round
+        # trip; a longer hold instead pays the opportunity carry of capital
+        # being unavailable for redeployment (~3.8%/yr == 1.5 bps/day), floored
+        # by the one-off minimum. The all-in round-trip cost is likewise paid
+        # once. This replaces the old ``MIN_TRADE_EDGE_BPS * horizon_days``
+        # per-day charge (which demanded 100 bps for a 10-day hold).
+        carry_or_min = max(
+            float(min_edge_per_day),
+            float(config.OPPORTUNITY_CARRY_BPS_DAY) * horizon,
+        )
+        minimum_edge = (
+            float(all_in_cost) + carry_or_min
+            if math.isfinite(float(all_in_cost))
+            else carry_or_min
+        )
         if expected_return_bps < minimum_edge:
             reasons.append("below_min_edge")
         if math.isfinite(net_edge) and not net_edge > 0.0:

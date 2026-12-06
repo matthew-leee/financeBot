@@ -2,10 +2,11 @@
 
 Required tests:
 
-* ``::test_one_day_horizon_hurdle_is_max_of_min_and_cost`` -- a 20bps edge over
-  1 day passes (hurdle = ``max(10 * 1, 20) = 20``).
+* ``::test_one_day_horizon_hurdle_is_cost_plus_once_per_trade`` -- the fixed
+  edge floor is charged once per round trip (SPEC-W7-01 item 7), so the static
+  hurdle is ``20 + max(15, 1.5 * days)`` bps.
 * ``::test_multi_day_horizon_scales_min_edge`` -- a 30bps edge over 4 days is
-  blocked (hurdle = ``max(10 * 4, 20) = 40``).
+  blocked (static hurdle = ``20 + max(15, 6) = 35``).
 * ``::test_missing_horizon_fails_closed`` -- no/invalid ``horizon_days`` => no
   entry (never a silent ``horizon_days=1``).
 * ``::test_stale_allocation_as_of_fails_closed`` -- ``as_of`` older than
@@ -223,15 +224,23 @@ def _buy(executor, matrix, *, now: datetime = NOW, symbol: str = "AAA"):
 # Hurdle arithmetic
 # ---------------------------------------------------------------------------
 
-def test_edge_hurdle_is_max_of_per_day_floor_and_round_trip_cost() -> None:
+def test_edge_hurdle_is_once_per_trade_plus_opportunity_carry() -> None:
+    # SPEC-W7-01 item 7: cost + max(15 bps once, 1.5 bps/day carry).
+    one_off = max(
+        config.MIN_TRADE_EDGE_BPS, config.OPPORTUNITY_CARRY_BPS_DAY * 1
+    )
     assert _edge_hurdle_bps(1) == pytest.approx(
-        max(config.MIN_TRADE_EDGE_BPS, config.ESTIMATED_ROUND_TRIP_COST_BPS)
+        config.ESTIMATED_ROUND_TRIP_COST_BPS + one_off
     )
+    # 1.5 * 4 = 6 < 15: the once-per-trade floor still dominates.
     assert _edge_hurdle_bps(4) == pytest.approx(
-        max(config.MIN_TRADE_EDGE_BPS * 4, config.ESTIMATED_ROUND_TRIP_COST_BPS)
+        config.ESTIMATED_ROUND_TRIP_COST_BPS + config.MIN_TRADE_EDGE_BPS
     )
-    # Multi-day horizons that still sit under the cost floor stay at the floor.
-    assert _edge_hurdle_bps(2) == pytest.approx(config.ESTIMATED_ROUND_TRIP_COST_BPS)
+    # 20 days: carry (30) now exceeds the one-off floor.
+    assert _edge_hurdle_bps(20) == pytest.approx(
+        config.ESTIMATED_ROUND_TRIP_COST_BPS
+        + config.OPPORTUNITY_CARRY_BPS_DAY * 20
+    )
 
 
 def test_expected_edge_is_return_in_basis_points() -> None:
@@ -245,9 +254,9 @@ def test_expected_edge_is_return_in_basis_points() -> None:
 # Required: horizon-compatible gate
 # ---------------------------------------------------------------------------
 
-def test_one_day_horizon_hurdle_is_max_of_min_and_cost(tmp_path) -> None:
-    # 20bps over 1 day == hurdle (>= passes, not ">).
-    matrix = _alloc({"AAA": _target(expected_return=0.0020, horizon_days=1)})
+def test_one_day_horizon_hurdle_is_cost_plus_once_per_trade(tmp_path) -> None:
+    # 40 bps over 1 day clears the static 20 + 15 = 35 bps floor.
+    matrix = _alloc({"AAA": _target(expected_return=0.0040, horizon_days=1)})
     executor, _, _ = _executor(tmp_path, _TelemetryBroker(equity=1000.0), matrix, _Store())
 
     intent = _buy(executor, matrix)
@@ -256,7 +265,7 @@ def test_one_day_horizon_hurdle_is_max_of_min_and_cost(tmp_path) -> None:
 
 
 def test_multi_day_horizon_scales_min_edge(tmp_path, capsys) -> None:
-    # 30bps over 4 days: the per-day floor needs 40bps -> blocked.
+    # 30 bps over 4 days: 20 static cost + max(15, 6) = 35 bps -> blocked.
     matrix = _alloc({"AAA": _target(expected_return=0.0030, horizon_days=4)})
     executor, _, _ = _executor(tmp_path, _TelemetryBroker(equity=1000.0), matrix, _Store())
 
@@ -265,7 +274,7 @@ def test_multi_day_horizon_scales_min_edge(tmp_path, capsys) -> None:
     assert intent is None
     out = capsys.readouterr().out
     assert "expected_edge_bps=30.0" in out
-    assert "required_edge_bps=40.0" in out
+    assert "required_edge_bps=35.0" in out
     assert "horizon_days=4" in out
 
 
@@ -377,12 +386,12 @@ def test_edge_gate_telemetry_reports_both_numbers_on_pass(tmp_path, capsys) -> N
     out = capsys.readouterr().out
     assert "edge gate PASS AAA" in out
     assert "expected_edge_bps=500.0" in out
-    assert "required_edge_bps=20.0" in out
+    assert "required_edge_bps=35.0" in out
     assert "horizon_days=2" in out
 
 
 def test_edge_gate_telemetry_reports_both_numbers_on_failure(tmp_path, capsys) -> None:
-    # 25bps over 3 days vs a 30bps per-day floor.
+    # 25 bps over 3 days vs 20 static cost + max(15, 4.5) = 35 bps.
     matrix = _alloc({"AAA": _target(expected_return=0.0025, horizon_days=3)})
     executor, _, _ = _executor(tmp_path, _TelemetryBroker(equity=1000.0), matrix, _Store())
 
@@ -391,7 +400,7 @@ def test_edge_gate_telemetry_reports_both_numbers_on_failure(tmp_path, capsys) -
     out = capsys.readouterr().out
     assert "skip entry AAA" in out
     assert "expected_edge_bps=25.0" in out
-    assert "required_edge_bps=30.0" in out
+    assert "required_edge_bps=35.0" in out
 
 
 # ---------------------------------------------------------------------------
@@ -438,9 +447,9 @@ class _SpreadStore(_Store):
 def test_all_in_cost_widens_the_hurdle_beyond_the_static_estimate(
     tmp_path, capsys
 ) -> None:
-    # 30 bps of edge clears the legacy 20 bps static hurdle, but a 22 bps quoted
-    # spread makes the true round trip 22 + 4 (slippage floor) + 5 (safety) =
-    # 31 bps, so the entry is refused (SPEC-W2-04 I1).
+    # 30 bps of edge clears the static 35 bps? No -- and a 22 bps quoted
+    # spread makes the live requirement 31 all-in + 15 once-per-trade = 46 bps,
+    # so the entry is refused (SPEC-W2-04 I1 / SPEC-W7-01 item 7).
     matrix = _alloc({"AAA": _target(expected_return=0.0030, horizon_days=1)})
     executor, _, _ = _executor(
         tmp_path,
@@ -452,7 +461,7 @@ def test_all_in_cost_widens_the_hurdle_beyond_the_static_estimate(
     assert _buy(executor, matrix) is None
     out = capsys.readouterr().out
     assert "expected_edge_bps=30.0" in out
-    assert "required_edge_bps=31.0" in out
+    assert "required_edge_bps=46.0" in out
     assert "all_in_cost_bps=31.0" in out
     assert "net_edge_bps=-1.0" in out
     breakdown = executor._last_edge_breakdown["AAA"]
@@ -463,7 +472,7 @@ def test_all_in_cost_widens_the_hurdle_beyond_the_static_estimate(
 def test_tight_spread_keeps_the_static_hurdle_and_records_the_breakdown(
     tmp_path,
 ) -> None:
-    matrix = _alloc({"AAA": _target(expected_return=0.0030, horizon_days=1)})
+    matrix = _alloc({"AAA": _target(expected_return=0.0040, horizon_days=1)})
     executor, _, _ = _executor(
         tmp_path,
         _TelemetryBroker(equity=1000.0),
@@ -474,7 +483,7 @@ def test_tight_spread_keeps_the_static_hurdle_and_records_the_breakdown(
     assert _buy(executor, matrix) is not None
     breakdown = executor._last_edge_breakdown["AAA"]
     assert breakdown.all_in_cost_bps == pytest.approx(14.0)
-    assert breakdown.net_edge_bps == pytest.approx(16.0)
+    assert breakdown.net_edge_bps == pytest.approx(26.0)
     assert breakdown.order_style == "limit"
     assert executor._last_price_telemetry["AAA"]["quote_source"] == "quote"
 
@@ -484,8 +493,8 @@ def test_missing_quote_refuses_the_entry_and_never_prices_a_synthetic_book(
 ) -> None:
     # A venue that reports no quote at all must NOT be costed with a synthesized
     # maximum-spread book: the executor refuses the entry with ``missing_quote``
-    # (SPEC-W2-04 I3). The same 30 bps edge still passes on a real 5 bps quote.
-    matrix = _alloc({"AAA": _target(expected_return=0.0030, horizon_days=1)})
+    # (SPEC-W2-04 I3). The same 40 bps edge still passes on a real 5 bps quote.
+    matrix = _alloc({"AAA": _target(expected_return=0.0040, horizon_days=1)})
     executor, _, _ = _executor(
         tmp_path,
         _TelemetryBroker(equity=1000.0),

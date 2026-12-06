@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import config
+from src.data import PointInTimeRecord
 from src.guardrails import RiskLimits, RiskPolicy, RiskState, RiskStateMachine
 from src.strategist import AllocationMatrix
 from src.tactical_executor import TacticalExecutor
@@ -193,6 +194,26 @@ def test_partial_window_limit_is_evaluated_by_risk_machine(tmp_path) -> None:
         limits=RiskLimits.from_config(), state_path=str(tmp_path / "risk.json")
     )
     executor = _executor(tmp_path, curve=curve, risk=risk, broker=broker)
+    # SPEC-W7-01 reviewer B1: an allocation is not market data. The entry gate
+    # needs a fresh EQUITY bar, so this test isolates the partial-window signal
+    # instead of freezing on an empty feature store.
+    executor.feature_store = type(
+        "_FreshEquityStore",
+        (),
+        {
+            "_by_key": {
+                ("alpaca", "AAA", "close", NOW, "rev"): PointInTimeRecord(
+                    event_time=NOW,
+                    available_at=NOW,
+                    source="alpaca",
+                    entity_id="AAA",
+                    field="close",
+                    value=100.0,
+                    revision_id="rev",
+                )
+            }
+        },
+    )()
     executor._allocation = AllocationMatrix(
         as_of=NOW,
         rows={},

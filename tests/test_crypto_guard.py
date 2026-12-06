@@ -364,13 +364,16 @@ def _crypto_executor(tmp_path, broker, symbol="BTC/USD", price=50_000.0):
     return executor, pm, decision, matrix
 
 
-def test_tactical_crypto_entry_is_never_a_market_order(tmp_path) -> None:
+def test_tactical_crypto_entry_is_never_a_market_order(monkeypatch, tmp_path) -> None:
     """SPEC-W2-04 I2 supersedes the crypto-only rule: an entry is ALWAYS a limit.
 
     The signal carries no explicit limit price here, so the executor shapes one
     from the live quote -- the point is that a market-order entry is now
-    impossible for every instrument, not just for crypto.
+    impossible for every instrument, not just for crypto. SPEC-W7-01 item 3
+    additionally gates NEW spot entries on the explicit opt-in flag, so this
+    pre-existing coverage of the entry PATH must arm it.
     """
+    monkeypatch.setattr(config, "CRYPTO_SPOT_EXECUTION_ENABLED", True, raising=False)
     broker = _TelemetryBroker()
     broker.equity = 1000.0
     broker.set_positions([])
@@ -387,6 +390,9 @@ def test_tactical_crypto_entry_is_never_a_market_order(tmp_path) -> None:
 
 
 def test_tactical_crypto_limit_entry_is_allowed(monkeypatch, tmp_path) -> None:
+    # SPEC-W7-01 item 3: spot crypto entries require the explicit opt-in; this
+    # test covers the limit-entry path when the operator has armed it.
+    monkeypatch.setattr(config, "CRYPTO_SPOT_EXECUTION_ENABLED", True, raising=False)
     broker = _TelemetryBroker()
     broker.equity = 1000.0
     broker.set_positions([])

@@ -27,7 +27,7 @@ import os
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import config
 
@@ -100,6 +100,43 @@ def _finite_float(value: object) -> "float | None":
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _env_flag_true(name: str) -> bool:
+    """Strict truthy env flag (1/true/yes/on); anything else is false."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return False
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _paper_live_ledger_path(base: str, *, paper: bool) -> str:
+    """Scope a ledger base path to ``models/account_ledger.{paper|live}.db``.
+
+    ``{mode}`` / ``{account}`` / ``{scope}`` placeholders are expanded through
+    :func:`src.account_sync.namespaced_db_path` (the project's canonical
+    scoping helper). For an un-placeholdered path -- the default
+    ``models/account_ledger.db`` -- the mode is inserted before the suffix so
+    the paper and live books can never share a file.
+    """
+    mode = "paper" if paper else "live"
+    try:
+        from src.account_sync import namespaced_db_path
+
+        if any(token in base for token in ("{mode}", "{account}", "{scope}")):
+            from src.accounting import AccountScope
+
+            return namespaced_db_path(
+                base, AccountScope(mode=mode, account_id=f"{mode}-default")
+            )
+    except Exception:  # noqa: BLE001 -- scoping must never crash the getter
+        pass
+    head, separator, tail = str(base).replace("\\", "/").rpartition("/")
+    prefix = f"{head}/" if separator else ""
+    if "." in tail:
+        stem, _, suffix = tail.rpartition(".")
+        return f"{prefix}{stem}.{mode}.{suffix}"
+    return f"{prefix}{tail}.{mode}"
 
 
 def _resolve_time_in_force(*, symbol: str, post_only: bool, tif: object):
@@ -260,30 +297,65 @@ class Broker:
             print(f"[broker] get_cash failed: {exc}")
             return None
 
+    def _ledger_unsettled_proceeds(self) -> "float | None":
+        """Unsettled cash-account sale proceeds from the fill-truth ledger.
+
+        ``None`` means the ledger is unavailable/unreadable and therefore
+        cannot prove a settlement figure. A real ledger with no unsettled
+        cash-account sales returns ``0.0`` -- that IS the proof the paper/
+        margin relaxation needs.
+        """
+        try:
+            ledger = self.get_accounting_ledger()
+        except Exception:  # noqa: BLE001 -- unavailable ledger is not "zero"
+            return None
+        try:
+            value = ledger.unsettled_proceeds()  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001 -- unprovable -> None
+            print(f"[broker] ledger unsettled_proceeds failed: {exc}")
+            return None
+        number = _finite_float(value)
+        if number is None or number < 0.0:
+            return None
+        return number
+
+    def _account_settlement_kind(self, acct: object) -> "bool | None":
+        """True=cash, False=margin, None=payload does not say."""
+        account_type = str(getattr(acct, "account_type", "") or "").strip().lower()
+        if account_type in ("cash", "margin"):
+            return account_type == "cash"
+        shorting = getattr(acct, "shorting_enabled", None)
+        if shorting is None:
+            return None
+        return not bool(shorting)
+
     def get_withdrawable_cash(self) -> "float | None":
         """
         Provably SETTLED/spendable cash, or None when it cannot be proven.
 
-        Sources, in this order:
+        Live CASH accounts keep the strict SPEC-W2-05 I2 contract:
+
           1. ``cash_withdrawable`` -- explicit withdrawable balance. When the
              payload ALSO reports ``cash`` and any unsettled-proceeds field, the
-             result is CAPPED at ``max(0, cash - unsettled_total)`` so it can
-             never exceed ``cash - unsettled_total``.
+             result is CAPPED at ``max(0, cash - unsettled_total)``.
           2. ``cash`` MINUS the account's unsettled proceeds -- accepted only
-             when the payload actually reports them (``unsettled_proceeds`` /
-             ``unsettled_funds`` / ``unsettled_cash`` / ``cash_unsettled``); a
-             raw ``cash`` balance is NOT assumed settled, because on a T+1 cash
-             account it can include sale proceeds that are not spendable yet
-             (SPEC-W2-05 I2).
+             when the payload (or the fill-truth ledger) proves them; a raw
+             ``cash`` balance is NOT assumed settled, because on a T+1 cash
+             account it can include sale proceeds that are not spendable yet.
 
-        ``non_marginable_buying_power`` is deliberately NOT a settlement source
-        (F5): SPEC-W2-05 allows only settled cash -- *never margin buying
-        power* -- and buying power is not proof that a T+1 sale has settled.
+        Alpaca PAPER / MARGIN accounts have no real T+1 hold on sale proceeds,
+        so an absent ``cash_withdrawable`` is not a reason to deadlock every
+        buy forever (SPEC-W7-01 item 1). On a *provably* paper/margin payload
+        the answer is ``max(0, cash - unsettled_from_ledger)``, falling back to
+        ``non_marginable_buying_power`` when ``cash`` is unreadable. A ledger
+        with zero unsettled cash-account sales contributes ``0.0``. ``None``
+        is returned only when ``cash`` AND ``non_marginable_buying_power`` are
+        both absent/unreadable.
 
-        A cash-only payload with no settlement proof returns None so callers
-        (the treasury sweep, the settled-funds gate) fail closed instead of
-        spending money the account does not yet have. On a T+1 cash account
-        this is THE number buys must respect.
+        An unidentifiable payload (no ``account_type`` / ``shorting_enabled``
+        / account number, no usable ledger) is treated as the stricter live
+        cash case: guessing "it must be paper" is exactly how a live T+1 hold
+        gets spent early.
         """
         self._throttle()
         try:
@@ -315,6 +387,14 @@ class Broker:
                 unsettled_total += unsettled
                 settlement_proven = True
 
+            is_cash_account = self._account_settlement_kind(acct)
+            identifiable = is_cash_account is not None or bool(
+                str(getattr(acct, "account_number", "") or "").strip()
+            )
+            paper_or_margin = is_cash_account is False or (
+                bool(getattr(config, "PAPER", False)) and identifiable
+            )
+
             withdrawable_raw = _attribute("cash_withdrawable")
             if withdrawable_raw is not None:
                 value = _finite_float(withdrawable_raw)
@@ -341,7 +421,30 @@ class Broker:
                 return value
 
             cash = _finite_float(_attribute("cash"))
+            non_marginable = _finite_float(_attribute("non_marginable_buying_power"))
+            if paper_or_margin:
+                # Paper/margin: no real T+1 subscription hold exists. Prefer
+                # the ledger's proven unsettled figure, then a payload figure,
+                # then 0.0 (a valid, provable "no cash-account sales" state).
+                if settlement_proven:
+                    unsettled_from_ledger = unsettled_total
+                else:
+                    ledger_unsettled = self._ledger_unsettled_proceeds()
+                    unsettled_from_ledger = (
+                        0.0 if ledger_unsettled is None else ledger_unsettled
+                    )
+                spendable = cash if cash is not None else non_marginable
+                if spendable is None:
+                    print(
+                        "[broker] get_withdrawable_cash: paper/margin account "
+                        "reports neither cash nor non_marginable_buying_power."
+                    )
+                    return None
+                return max(0.0, spendable - unsettled_from_ledger)
+
             if cash is None:
+                # Strict live cash account: buying power is NOT settlement
+                # proof (F5), so an unreadable cash leg fails closed.
                 print("[broker] get_withdrawable_cash: no usable cash attribute.")
                 return None
             if not settlement_proven:
@@ -355,6 +458,68 @@ class Broker:
             self._note(False, health=True)
             print(f"[broker] get_withdrawable_cash failed: {exc}")
             return None
+
+    def _resolve_accounting_ledger_path(self) -> str | None:
+        """Resolve the ONE scoped ledger path for this process.
+
+        Resolution order (SPEC-W7-01 item 1):
+
+          1. ``FINANCEBOT_ACCOUNT_LEDGER_PATH`` -- explicit operator override.
+          2. ``namespaced_db_path(config.ACCOUNT_LEDGER_PATH, paper=...)`` --
+             i.e. ``models/account_ledger.{paper|live}.db`` so the paper and
+             live books can never be confused.
+          3. ``config.ACCOUNT_LEDGER_PATH`` -- legacy unscoped file, only when
+             it already exists (never silently migrated/overwritten).
+
+        ``config.ACCOUNTING_DB_PATH`` keeps priority when an operator/tests set
+        it explicitly (it is the deployment knob the accounting tests use).
+        """
+        env_path = (os.environ.get("FINANCEBOT_ACCOUNT_LEDGER_PATH") or "").strip()
+        if env_path:
+            return env_path
+
+        explicit = getattr(config, "ACCOUNTING_DB_PATH", None)
+        if explicit:
+            return str(explicit)
+
+        base = getattr(config, "ACCOUNT_LEDGER_PATH", None)
+        if not base:
+            return None
+        namespaced = _paper_live_ledger_path(
+            str(base), paper=bool(getattr(config, "PAPER", True))
+        )
+        auto_init = _env_flag_true("FINANCEBOT_AUTO_INIT_LEDGER") and bool(
+            getattr(config, "PAPER", False)
+        )
+        if os.path.exists(namespaced) or auto_init:
+            return namespaced
+        if os.path.exists(str(base)):
+            return str(base)
+        return namespaced
+
+    def _auto_init_accounting_ledger(self, path: str) -> object:
+        """Bootstrap an EMPTY ledger schema for a paper boot.
+
+        ``FINANCEBOT_AUTO_INIT_LEDGER=true`` is an explicit paper-only operator
+        request: without it a missing ledger deadlocks boot (the sweep can
+        never prove settlement). The bootstrap records a zero opening balance
+        and an explicit scope -- it never invents fills or PnL.
+        """
+        from decimal import Decimal
+
+        from src.accounting import AccountScope, AccountingLedger
+
+        print(
+            f"[broker] FINANCEBOT_AUTO_INIT_LEDGER: bootstrapping empty paper "
+            f"ledger at {path!r} (zero opening cash, no fills)."
+        )
+        return AccountingLedger(
+            path,
+            AccountScope("paper", "paper-auto-init"),
+            Decimal("0"),
+            datetime.now(timezone.utc),
+            empty_start_confirmed=True,
+        )
 
     def get_accounting_ledger(self) -> "object | None":
         """The fill-truth ``AccountingLedger``, or RAISE when it is unusable.
@@ -372,27 +537,34 @@ class Broker:
         uninitialised schema -- therefore raises ``RuntimeError`` so the
         treasury sweep resolves it as ``settled_cash_unavailable`` and holds.
 
-        The path comes from ``config.ACCOUNTING_DB_PATH`` (falling back to the
-        project's existing ``config.ACCOUNT_LEDGER_PATH`` knob) and is only
-        opened when the file actually exists: constructing a ledger against a
-        non-existent path would CREATE an empty database nobody asked for.
+        A non-existent file is NEVER created silently; the only exception is
+        the explicit paper-only ``FINANCEBOT_AUTO_INIT_LEDGER=true`` flag,
+        which bootstraps an empty schema instead of deadlocking boot.
         """
         if self.accounting_ledger is not None:
             return self.accounting_ledger
 
-        path = getattr(config, "ACCOUNTING_DB_PATH", None) or getattr(
-            config, "ACCOUNT_LEDGER_PATH", None
-        )
-        if not path or not os.path.exists(path):
+        path = self._resolve_accounting_ledger_path()
+        if not path:
             raise RuntimeError("accounting ledger unavailable")
 
+        auto_init = _env_flag_true("FINANCEBOT_AUTO_INIT_LEDGER") and bool(
+            getattr(config, "PAPER", False)
+        )
         try:
             # Imported lazily: ``src.accounting`` imports ``src.treasury_sweep``,
             # so a module-level import here would add import cost (and a cycle
             # risk) to every broker user that never touches the ledger.
             from src.accounting import AccountingLedger
 
-            ledger = AccountingLedger(path)
+            if os.path.exists(path):
+                ledger = AccountingLedger(path)
+            elif auto_init:
+                ledger = self._auto_init_accounting_ledger(path)
+            else:
+                raise RuntimeError("accounting ledger unavailable")
+        except RuntimeError:
+            raise
         except Exception as exc:  # noqa: BLE001 -- an unreadable ledger fails closed
             print(f"[broker] get_accounting_ledger unavailable at {path!r}: {exc}")
             raise RuntimeError("accounting ledger unavailable") from exc
@@ -847,21 +1019,91 @@ class Broker:
     # -- open-order management ----------------------------------------------
 
     def list_open_orders(self) -> list:
-        """List currently open orders; empty list on failure.
+        """List ALL currently open orders; empty list on failure.
 
-        The empty list on failure is NOT evidence that the book is empty, so
-        :meth:`last_open_orders_ok` reports whether the read succeeded. A
-        caller that reserves cash against open orders (the treasury sweep)
-        must fail closed when it did not: an unknown commitment is not zero.
+        SPEC-W7-01 item 2: Alpaca's default page is 50 orders, so a busy book
+        silently looked like "only 50 commitments" to the treasury sweep. The
+        read now requests ``limit=500`` and walks the ``after`` cursor
+        (ascending ``submitted_at``) until a short page is returned, de-duping
+        by order id. A full page with no usable/advancing cursor is reported as
+        an INCOMPLETE read (``last_open_orders_ok() is False``) so a caller
+        that reserves cash against the book fails closed instead of under-
+        reserving.
+
+        The empty list on failure is NOT evidence that the book is empty; see
+        :meth:`last_open_orders_ok`.
         """
         self._throttle()
+        page_limit = 500
         try:
             from alpaca.trading.enums import QueryOrderStatus
             from alpaca.trading.requests import GetOrdersRequest
 
-            req = GetOrdersRequest(status=QueryOrderStatus.OPEN)
-            orders = list(self._client.get_orders(filter=req))
-            self._last_open_orders_ok = True
+            orders: list = []
+            seen: set[str] = set()
+            cursor = None
+            previous_page_ts = None
+            complete = True
+            for _page in range(10_000):  # hard stop; no unbounded API loop
+                req = GetOrdersRequest(
+                    status=QueryOrderStatus.OPEN,
+                    limit=page_limit,
+                    after=cursor,
+                    # Ascending + ``after`` makes the cursor move FORWARD; a
+                    # descending read would need ``until`` and can loop on
+                    # duplicate timestamps.
+                    direction="asc",
+                )
+                page = list(self._client.get_orders(filter=req))
+                added = 0
+                page_ids: set[str] = set()
+                for order in page:
+                    order_id = str(getattr(order, "id", "") or "").strip()
+                    if not order_id:
+                        # No id -> cannot de-dupe across pages. Keep the order
+                        # (an unidentifiable commitment is still real) but it
+                        # cannot advance a cursor safely.
+                        orders.append(order)
+                        added += 1
+                        continue
+                    # De-dupe ACROSS pages only. A page is the venue's own
+                    # authoritative list; collapsing duplicate ids inside one
+                    # page would silently hide a commitment.
+                    if order_id in seen:
+                        continue
+                    orders.append(order)
+                    page_ids.add(order_id)
+                    added += 1
+                seen.update(page_ids)
+                if len(page) < page_limit:
+                    break
+                last_ts = _parse_iso(
+                    getattr(page[-1], "submitted_at", None)
+                    or getattr(page[-1], "created_at", None)
+                )
+                if last_ts is None or (
+                    previous_page_ts is not None and last_ts <= previous_page_ts
+                ):
+                    print(
+                        "[broker] list_open_orders: full page without an "
+                        "advancing cursor; the open-order book is INCOMPLETE."
+                    )
+                    complete = False
+                    break
+                if added == 0:
+                    complete = False
+                    break
+                previous_page_ts = last_ts
+                # Step one microsecond BACK from the boundary timestamp: a
+                # burst of orders sharing a whole-second ``submitted_at`` must
+                # not fall through the ``after`` filter. Cross-page id
+                # de-duplication removes the boundary order on the next page,
+                # so this can over-fetch but never skip.
+                cursor = last_ts - timedelta(microseconds=1)
+            else:
+                complete = False
+
+            self._last_open_orders_ok = bool(complete)
             self._note(True, health=True)
             return orders
         except Exception as exc:  # noqa: BLE001

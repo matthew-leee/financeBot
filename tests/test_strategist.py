@@ -48,7 +48,9 @@ def _cov(aaa_var, hdg_var, cov_ah):
     )
 
 
-def test_negative_covariance_inverse_etf_gives_positive_hedge() -> None:
+def test_negative_covariance_inverse_etf_gives_positive_hedge(monkeypatch) -> None:
+    # SPEC-W7-01 item 6: the overlay is gated on the explicit operator flag.
+    monkeypatch.setattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", True, raising=False)
     strat = _strategist(_cfg(hedge_decay_penalty_bps=0.0))
     cov = _cov(0.04, 0.04, -0.03)  # inverse ETF: negative covariance to core
     core = pd.Series({"AAA": 0.2})

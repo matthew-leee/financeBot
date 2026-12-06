@@ -28,6 +28,7 @@ import pytest
 import config
 from src import execution, treasury_sweep
 from src.accounting import AccountScope, AccountingLedger
+from src.data import PointInTimeRecord
 from src.edge import SymbolCostModel, shape_limit_prices_and_costs
 from src.fifo import FIFOInventory
 from src.portfolio_manager import PortfolioManager
@@ -1221,6 +1222,24 @@ def test_sweep_orders_are_limit_only() -> None:
 SWEEP_SESSION_NOW = datetime(2026, 6, 1, 14, 0, tzinfo=timezone.utc)
 
 
+def _fresh_equity_record(at: datetime) -> PointInTimeRecord:
+    """A fresh equity PIT bar for the run_once wiring tests.
+
+    SPEC-W7-01 reviewer B1: only EQUITY bars age the entry gate now. These tests
+    used to warm the allocation instead; an allocation is no longer a
+    substitute for a market-data bar, so the store must carry one.
+    """
+    return PointInTimeRecord(
+        event_time=at,
+        available_at=at,
+        source="alpaca",
+        entity_id="AAA",
+        field="close",
+        value=100.0,
+        revision_id=f"alpaca:AAA:{at.isoformat()}",
+    )
+
+
 class _SweepBroker(_TelemetryBroker):
     """Telemetry-capable broker double + settlement and timestamped-quote APIs."""
 
@@ -1752,11 +1771,10 @@ def test_sweep_runs_after_entries_and_reserves_their_cash(tmp_path) -> None:
         broker,
         matrix,
         {"AAA": 100.0, config.SWEEP_SYMBOL: 100.0},
+        # SPEC-W7-01 reviewer B1: a fresh EQUITY bar (not the allocation) is
+        # what keeps the entry gate open for this pass.
+        records=[_fresh_equity_record(SWEEP_SESSION_NOW)],
     )
-    # Warm the allocation: ``run_once`` ages the allocation inside risk metrics
-    # BEFORE its refresh step, so a cold executor would (correctly) freeze
-    # entries for this pass on data staleness and the ordering test would have
-    # no entry to prove.
     executor.refresh_allocation_if_due(now=SWEEP_SESSION_NOW)
 
     returned = executor.run_once(now=SWEEP_SESSION_NOW)
@@ -1819,6 +1837,7 @@ def test_sweep_holds_instead_of_spending_a_tight_entry_reserve(tmp_path) -> None
         broker,
         matrix,
         {"AAA": 100.0, config.SWEEP_SYMBOL: 100.0},
+        records=[_fresh_equity_record(SWEEP_SESSION_NOW)],
     )
     executor.refresh_allocation_if_due(now=SWEEP_SESSION_NOW)
 
@@ -5051,7 +5070,13 @@ def _run_entry_pass_with_ambiguous_buy(root, *, ambiguous: bool):
         regime="risk_on",
     )
     executor, pm, _risk = _executor(
-        root, broker, matrix, {"AAPL": 100.0}, prime_telemetry=False
+        root,
+        broker,
+        matrix,
+        {"AAPL": 100.0},
+        prime_telemetry=False,
+        # SPEC-W7-01 reviewer B1: the entry gate is aged by the equity bar.
+        records=[_fresh_equity_record(run_now)],
     )
     # A complete 24h window for the REAL pass: anchor exactly 24h before it.
     _write_curve(executor.equity_curve_path, [(run_now - timedelta(hours=24), 1_000.0)])

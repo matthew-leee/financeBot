@@ -675,7 +675,19 @@ SYMBOL_RETRADE_COOLDOWN_SECONDS: float = 900.0
 # A buy-increase is only worth the trip when its modeled expected return
 # clears BOTH a hard floor and the estimated round-trip cost. Reductions and
 # exits are never gated -- de-risking is always free.
-MIN_TRADE_EDGE_BPS: float = 10.0
+#
+# SPEC-W7-01 item 7: the hard floor is charged ONCE PER ROUND TRIP (not per
+# day). Multi-day horizons instead pay the opportunity carry of tying capital
+# up for that long (~3.8%/yr == 1.5 bps/day), floored by the one-off minimum:
+#
+#     required_edge_bps = all_in_rt_cost_bps
+#                       + max(MIN_TRADE_EDGE_BPS, OPPORTUNITY_CARRY_BPS_DAY * days)
+#
+# The old ``MIN_TRADE_EDGE_BPS * horizon_days`` made a 10-day trade demand
+# 100 bps of edge while the same capital could be redeployed many times; it
+# also charged the fixed hurdle on every day instead of once.
+MIN_TRADE_EDGE_BPS: float = 15.0
+OPPORTUNITY_CARRY_BPS_DAY: float = 1.5
 ESTIMATED_ROUND_TRIP_COST_BPS: float = 20.0
 
 # SPEC-W2-04 / FBOT-03(d) -- ALL-IN NET-EDGE HURDLE.
@@ -779,6 +791,12 @@ MAX_DATA_STALENESS_SECONDS: int = 900
 # Persisted point-in-time record file inside FEATURE_STORE_PATH.
 PIT_RECORDS_FILENAME: str = "records.jsonl"
 PIT_NEWS_FILENAME: str = "news.jsonl"
+
+# Optional cross-process quote snapshot (SPEC-W7-01 item 8): the venues service
+# writes the latest live quotes here so the equity engine can read a coalesced
+# snapshot instead of hammering the venue for every symbol. Written atomically
+# under an exclusive lock, exactly like the PIT record file.
+LIVE_MARKET_SNAPSHOT_PATH: str = "models/live_market_snapshot.json"
 
 # --- FRED -------------------------------------------------------------------
 # Series id -> (entity_id in the store, field, publication lag days).

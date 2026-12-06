@@ -59,7 +59,7 @@ import subprocess
 import tempfile
 import zlib
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -1599,9 +1599,31 @@ def build_production_targets(
     max_sgov_weight = float(config.SWEEP_MAX_ALLOCATION_PCT)
     half_spread = float(config.DEFAULT_SPREAD_BPS) / 2.0 / 10_000.0
 
+    # SPEC-W7-01 item 5 / reviewer B4: this arm's OWN VariantSpec declares
+    # ``crypto_spot=False``. ``StrategistConfig.from_config()`` builds
+    # ``CORE_UNIVERSE`` from EQUITY_SYMBOLS + CRYPTO_SYMBOLS, so without this
+    # filter V2 silently traded a spot-crypto sleeve its declared contract has
+    # retired. Filter the crypto pairs out so the arm is truthful; no fixture
+    # price or benchmark input is changed.
+    strategist_config = StrategistConfig.from_config()
+    if not VARIANTS["V2"].crypto_spot or not bool(
+        config.CRYPTO_SPOT_EXECUTION_ENABLED
+    ):
+        from src.execution import is_crypto_asset
+
+        equity_universe = tuple(
+            symbol
+            for symbol in strategist_config.core_universe
+            if not is_crypto_asset(symbol)
+        )
+        if equity_universe != strategist_config.core_universe:
+            strategist_config = replace(
+                strategist_config, core_universe=equity_universe
+            )
+
     with tempfile.TemporaryDirectory(prefix="ablation-strategist-") as state_dir:
         strategist = InterdayStrategist(
-            config=StrategistConfig.from_config(),
+            config=strategist_config,
             feature_store=store,
             model_registry=None,
             state_path=str(Path(state_dir) / "strategist_state.json"),

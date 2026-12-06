@@ -136,6 +136,7 @@ class MacroConnectorBase:
         sleeper: Callable[[float], None] | None = None,
         delay_seconds: float | None = None,
         retrieved_at: datetime | None = None,
+        backfill_mode: bool = False,
     ) -> None:
         self._http_get = http_get or _default_http_get
         self._sleep = sleeper or time.sleep
@@ -143,6 +144,11 @@ class MacroConnectorBase:
             config.API_CALL_DELAY_SECONDS if delay_seconds is None else delay_seconds
         )
         self._retrieved_at = _to_utc(retrieved_at or datetime.now(timezone.utc))
+        # SPEC-W7-01 item 9: historical backfills (ALFRED-style pulls for
+        # research/replay) may stamp the PUBLICATION date instead of today's
+        # retrieval instant. Real-time fetches keep the strict current-vintage
+        # ``max(event + lag, retrieved_at)`` contract (SPEC-W1-03) by default.
+        self._backfill_mode = bool(backfill_mode)
         self.result = ConnectorResult(self.source_name)
 
     def _throttle(self) -> None:
@@ -209,7 +215,11 @@ class FredConnector(MacroConnectorBase):
             if raw is None:
                 continue
             parsed = self._parse_csv(
-                raw, sid=sid, lag_days=lag_days, retrieved_at=self._retrieved_at
+                raw,
+                sid=sid,
+                lag_days=lag_days,
+                retrieved_at=self._retrieved_at,
+                backfill_mode=self._backfill_mode,
             )
             if not parsed:
                 self.result.fail(f"FRED series '{sid}' returned no usable observations")
@@ -224,6 +234,7 @@ class FredConnector(MacroConnectorBase):
         sid: str,
         lag_days: float,
         retrieved_at: datetime | None = None,
+        backfill_mode: bool | None = None,
     ) -> list[PointInTimeRecord]:
         out: list[PointInTimeRecord] = []
         try:
@@ -262,9 +273,21 @@ class FredConnector(MacroConnectorBase):
                     f"observation {event_time.isoformat()} for {sid}; "
                     "enforcing observation + publication lag."
                 )
-            available_at = max(
-                event_time + timedelta(days=float(lag_days)), retrieval
+            lagged_available_at = event_time + timedelta(days=float(lag_days))
+            backfill = (
+                self._backfill_mode if backfill_mode is None else bool(backfill_mode)
             )
+            if backfill and retrieval > lagged_available_at:
+                # Historical observation older than its publication lag AND
+                # fetched later (a backfill): the value was knowable at the
+                # publication date, not at our retrieval instant. ``retrieved_at``
+                # below keeps the later fetch as explicit audit metadata.
+                available_at = lagged_available_at
+            else:
+                # SPEC-W1-03 (unchanged default): a current-vintage CSV returns
+                # the LATEST revised value, so it is not knowable before we
+                # retrieved it. Strict max(event + lag, retrieved_at).
+                available_at = max(lagged_available_at, retrieval)
             out.append(
                 PointInTimeRecord(
                     event_time=event_time,
@@ -282,6 +305,7 @@ class FredConnector(MacroConnectorBase):
                             available_at=available_at, value=value
                         ),
                     ),
+                    retrieved_at=retrieval,
                 )
             )
 

@@ -990,8 +990,20 @@ class InterdayStrategist:
         if features.empty:
             return "risk_on"
 
+        # SPEC-W7-01 item 6: the equity regime is classified from EQUITY rows
+        # only. A crypto symbol (``BTC/USD``) carries 3-5x the equity vol, so
+        # averaging it into ``vol_63``/``drawdown_252`` let a crypto drawdown
+        # falsely trigger the EQUITY ``liquidity_stress``/``crisis`` ladder.
+        equity_features = features
+        if any("/" in str(idx) for idx in features.index):
+            mask = [("/" not in str(idx)) for idx in features.index]
+            if not any(mask):
+                # No equity evidence at all -> no equity crisis can be claimed.
+                return "risk_on"
+            equity_features = features.loc[mask]
+
         def _avg(col: str) -> float:
-            series = features.get(col)
+            series = equity_features.get(col)
             if series is None or series.empty:
                 return float("nan")
             return float(series.mean())
@@ -1034,8 +1046,16 @@ class InterdayStrategist:
         *,
         halflife_days: int,
         shrinkage: float,
+        annualization_factor: float = 252.0,
     ) -> pd.DataFrame:
-        """Estimate an EWMA + shrinkage + PSD-floored covariance matrix."""
+        """Estimate an annualized EWMA + shrinkage + PSD-floored covariance.
+
+        SPEC-W7-01 item 5: ``returns`` are DAILY. The daily covariance is
+        scaled by ``annualization_factor`` ONCE, before shrinkage/PSD so
+        ``sqrt(w' Sigma w)`` and ``TargetAllocation.expected_volatility`` are
+        annualized and directly comparable to ``VOLATILITY_TARGET_ANNUAL``.
+        A 1%-daily-vol asset therefore reports ~15.87% annualized, not 1%.
+        """
         if returns is None or returns.empty:
             return pd.DataFrame()
         returns = returns.sort_index().dropna(how="all").dropna(axis=1, how="all")
@@ -1057,6 +1077,23 @@ class InterdayStrategist:
         mean = np.average(x, axis=0, weights=weights)
         centered = x - mean
         ewma_cov = (centered * weights[:, None]).T @ centered
+
+        # Daily -> annual, exactly once, BEFORE shrinkage/PSD so every
+        # downstream consumer (vol targeting, hedge math, row volatility) sees
+        # the same annualized units as ``volatility_target``.
+        try:
+            factor = float(annualization_factor)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"annualization_factor must be a positive number, got "
+                f"{annualization_factor!r}."
+            ) from exc
+        if not np.isfinite(factor) or factor <= 0.0:
+            raise ValueError(
+                f"annualization_factor must be a positive finite number, got "
+                f"{annualization_factor!r}."
+            )
+        ewma_cov = ewma_cov * factor
 
         diag_cov = np.diag(np.diag(ewma_cov))
         sigma = (1.0 - shrinkage) * ewma_cov + shrinkage * diag_cov
@@ -1090,6 +1127,12 @@ class InterdayStrategist:
         """Compute a minimum-variance multi-instrument hedge overlay."""
         cfg = self.config
         zeros = pd.Series(0.0, index=list(cfg.hedge_universe), dtype="float64")
+        # SPEC-W7-01 item 6 / SPEC-W2-01: the inverse-ETF overlay is RETIRED
+        # behind an explicit operator flag. With it off, the overlay is
+        # unreachable: return a zero overlay before any covariance math, so no
+        # caller can accidentally re-arm daily-reset inverse ETFs.
+        if not bool(getattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", False)):
+            return zeros
         if covariance.empty or core_weights is None or core_weights.empty:
             return zeros
 
@@ -1315,9 +1358,17 @@ class InterdayStrategist:
             weights = weights * (gross_cap / gross)
         net = float(weights.sum())
         if abs(net) > cfg.max_net_exposure and abs(net) > _EPS:
-            # Shift uniformly to pull net back within the cap.
-            adjustment = (abs(net) - cfg.max_net_exposure) * np.sign(net)
-            weights = weights - adjustment / len(weights)
+            if not bool(cfg.allow_core_shorts) and net > 0.0:
+                # SPEC-W7-01 item 6: a long-only book can never need a
+                # NEGATIVE weight to pull net down. Scale the positive weights
+                # PROPORTIONALLY instead of subtracting a constant from every
+                # name (which drove zero/underweight names negative and turned
+                # a long-only book into an unintentional short book).
+                weights = weights * (float(cfg.max_net_exposure) / net)
+            else:
+                # Signed book: shift uniformly to pull net back within the cap.
+                adjustment = (abs(net) - cfg.max_net_exposure) * np.sign(net)
+                weights = weights - adjustment / len(weights)
         return weights
 
     # -- row assembly --------------------------------------------------------

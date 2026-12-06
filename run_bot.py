@@ -36,7 +36,13 @@ def run_dual() -> None:
     # Imported lazily so the legacy path never pays for the new engine''s deps.
     from src.broker import Broker
     from src.data import PointInTimeFeatureStore
-    from src.guardrails import RiskLimits, RiskStateMachine
+    from src.guardrails import (
+        PromotionEvidenceError,
+        RiskLimits,
+        RiskStateMachine,
+        resolve_risk_policy,
+        verify_promotion_evidence,
+    )
     from src.model_io import ModelArtifactError, ModelRegistry
     from src.portfolio_manager import PortfolioManager
     from src.startup_contract import (
@@ -45,6 +51,22 @@ def run_dual() -> None:
     )
     from src.strategist import InterdayStrategist, StrategistConfig
     from src.tactical_executor import TacticalExecutor
+
+    # SPEC-W7-01 item 3: resolve the IMMUTABLE risk policy once, before any
+    # broker exists, and enforce the evidence gate. The dual engine previously
+    # handed raw config defaults ($5 order cap / -$10 daily loss) to the risk
+    # machine even when an offensive/growth profile was selected.
+    policy = resolve_risk_policy()
+    try:
+        verify_promotion_evidence(policy.profile)
+    except PromotionEvidenceError as exc:
+        print(f"[startup] ABORT -- {exc}")
+        raise SystemExit(1)
+    print(
+        f"[startup] Risk profile '{policy.profile}': order cap "
+        f"{policy.max_position_size_abs:.2f}, daily loss "
+        f"-{policy.daily_loss_limit_abs:.2f}, slots {policy.max_open_positions}."
+    )
 
     feature_store = PointInTimeFeatureStore(config.FEATURE_STORE_PATH)
 
@@ -108,13 +130,21 @@ def run_dual() -> None:
     )
 
     broker = Broker()
+    # Boot equity resolves the percentage legs of the policy (e.g.
+    # offensive_micro: min(0.25 * equity, $1,250) per order and a -6% daily
+    # breaker capped at -$600). An unknown equity keeps the ABSOLUTE caps and
+    # the pre-trade exposure gate still refuses risk increases on unknown
+    # equity.
+    boot_equity = broker.get_equity()
     strategist = InterdayStrategist(
         config=StrategistConfig.from_config(),
         feature_store=feature_store,
         model_registry=model_registry,
     )
     portfolio_manager = PortfolioManager(broker=broker)
-    risk_machine = RiskStateMachine(limits=RiskLimits.from_config())
+    risk_machine = RiskStateMachine(
+        limits=RiskLimits.from_policy(policy, equity=boot_equity)
+    )
     executor = TacticalExecutor(
         strategist=strategist,
         portfolio_manager=portfolio_manager,

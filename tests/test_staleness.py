@@ -230,25 +230,28 @@ def test_newest_timestamp_wins(tmp_path) -> None:
     assert executor._data_staleness_seconds(_Snap(), NOW) == pytest.approx(30)
 
 
-def test_clock_skew_never_returns_negative_staleness(tmp_path) -> None:
-    # `now` moved backwards relative to a stamped allocation: age goes negative
-    # and must be clamped to 0, never reported as "fresher than fresh".
-    executor = _executor(tmp_path, store=_Store())
-    executor._allocation = AllocationMatrix(
-        as_of=NOW + timedelta(minutes=5),
-        rows={},
-        covariance_version="v",
-        feature_snapshot_id="s",
-        regime="risk_on",
+def _equity_record(at: datetime) -> PointInTimeRecord:
+    return PointInTimeRecord(
+        event_time=at,
+        available_at=at,
+        source="alpaca",
+        entity_id="AAA",
+        field="close",
+        value=100.0,
+        revision_id=f"alpaca:AAA:{at.isoformat()}",
     )
 
-    assert executor._data_staleness_seconds(_Snap(), NOW) == 0
 
-
-def test_allocation_as_of_is_used_when_fresher(tmp_path) -> None:
-    executor = _executor(tmp_path, store=_Store())
+def test_allocation_age_does_not_drive_market_data_staleness(tmp_path) -> None:
+    # SPEC-W7-01 reviewer B1: only EQUITY bars may age the entry gate. A
+    # 2-hour-old allocation has its own dedicated ALLOCATION_STALE_SECONDS
+    # (26h) gate; aging it here would freeze fresh entries at 45 minutes
+    # (3 * MAX_DATA_STALENESS_SECONDS == 2700s).
+    executor = _executor(
+        tmp_path, store=_Store([_equity_record(NOW - timedelta(seconds=42))])
+    )
     executor._allocation = AllocationMatrix(
-        as_of=NOW - timedelta(seconds=42),
+        as_of=NOW - timedelta(hours=2),
         rows={},
         covariance_version="v",
         feature_snapshot_id="s",
@@ -258,10 +261,14 @@ def test_allocation_as_of_is_used_when_fresher(tmp_path) -> None:
     assert executor._data_staleness_seconds(_Snap(), NOW) == pytest.approx(42)
 
 
-def test_naive_allocation_timestamp_is_treated_as_utc(tmp_path) -> None:
-    executor = _executor(tmp_path, store=_Store())
+def test_future_allocation_never_makes_staleness_negative(tmp_path) -> None:
+    # A skew between the allocation clock and wall clock must not leak into the
+    # market-data metric at all: the fresh equity bar defines the age.
+    executor = _executor(
+        tmp_path, store=_Store([_equity_record(NOW - timedelta(seconds=10))])
+    )
     executor._allocation = AllocationMatrix(
-        as_of=(NOW - timedelta(seconds=10)).replace(tzinfo=None),
+        as_of=NOW + timedelta(minutes=5),
         rows={},
         covariance_version="v",
         feature_snapshot_id="s",
@@ -269,6 +276,42 @@ def test_naive_allocation_timestamp_is_treated_as_utc(tmp_path) -> None:
     )
 
     assert executor._data_staleness_seconds(_Snap(), NOW) == pytest.approx(10)
+
+
+def test_naive_allocation_timestamp_does_not_affect_staleness(tmp_path) -> None:
+    # SPEC-W7-01 reviewer B1: the allocation is no longer parsed by this
+    # metric. It stays covered by the dedicated 26h gate, which coerces its
+    # own timestamp; the entry age here comes from the equity bar.
+    executor = _executor(
+        tmp_path, store=_Store([_equity_record(NOW - timedelta(seconds=10))])
+    )
+    executor._allocation = AllocationMatrix(
+        as_of=(NOW - timedelta(hours=3)).replace(tzinfo=None),
+        rows={},
+        covariance_version="v",
+        feature_snapshot_id="s",
+        regime="risk_on",
+    )
+
+    assert executor._data_staleness_seconds(_Snap(), NOW) == pytest.approx(10)
+
+
+def test_no_equity_bar_is_stale_even_with_a_fresh_allocation(tmp_path) -> None:
+    # SPEC-W7-01 reviewer B1: an allocation is NOT a substitute price source.
+    # Without an equity bar the book fails CLOSED (never "fresh").
+    executor = _executor(tmp_path, store=_Store())
+    executor._allocation = AllocationMatrix(
+        as_of=NOW,
+        rows={},
+        covariance_version="v",
+        feature_snapshot_id="s",
+        regime="risk_on",
+    )
+
+    assert (
+        executor._data_staleness_seconds(_Snap(), NOW)
+        >= int(config.MAX_DATA_STALENESS_SECONDS) + 1
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +537,11 @@ def test_known_telemetry_can_be_normal(tmp_path) -> None:
             + "\n"
         )
     executor = _executor(
-        tmp_path, broker=broker, risk_machine=risk, equity_curve_path=curve_path
+        tmp_path,
+        broker=broker,
+        risk_machine=risk,
+        equity_curve_path=curve_path,
+        store=_Store([_equity_record(NOW)]),
     )
     executor._allocation = AllocationMatrix(
         as_of=NOW,

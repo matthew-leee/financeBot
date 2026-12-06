@@ -1,7 +1,8 @@
 """SPEC-W2-04 -- all-in net-edge hurdle + passive/marketable limit orders.
 
 Every test here is about a decision that would have passed the old static
-``max(MIN_TRADE_EDGE_BPS, ESTIMATED_ROUND_TRIP_COST_BPS)`` hurdle but must not
+``all_in_cost + max(MIN_TRADE_EDGE_BPS, OPPORTUNITY_CARRY_BPS_DAY * days)``
+hurdle but must not
 pass an all-in, quote-aware one -- plus the order-shape contract (entries are
 LIMIT orders with a finite price; only reductions/exits may be market).
 
@@ -680,14 +681,16 @@ def test_spread_above_max_spread_blocked() -> None:
 
 
 def test_multi_day_min_edge_scaling() -> None:
-    # 30 bps over 4 days: the per-day floor needs 10 * 4 = 40 bps.
-    breakdown = _edge(expected_return=0.0030, horizon_days=4)
+    # SPEC-W7-01 item 7: the all-in cost (14 bps here) is paid once, plus
+    # max(MIN_TRADE_EDGE_BPS=15, OPPORTUNITY_CARRY_BPS_DAY*4=6) = 15 bps,
+    # so the required edge is 29 bps over 4 days.
+    breakdown = _edge(expected_return=0.0028, horizon_days=4)
 
     assert breakdown.allowed is False
     assert "below_min_edge" in breakdown.reasons
 
-    # 40 bps over the same horizon is the boundary and passes on edge terms.
-    boundary = _edge(expected_return=0.0040, horizon_days=4)
+    # 30 bps over the same horizon clears the once-per-trade hurdle.
+    boundary = _edge(expected_return=0.0030, horizon_days=4)
     assert boundary.allowed is True
 
 
@@ -1744,8 +1747,8 @@ def test_every_symbol_pays_the_universal_min_trade_edge_floor() -> None:
     assert not hasattr(SymbolCostModel(), "min_edge_bps_per_day")
     assert "min_edge_bps_per_day" not in SymbolCostModel().cost_inputs()
 
-    # 43.15 bps of modelled return over 30 days is 43.15 bps against a
-    # 10 bps/day * 30 days = 300 bps floor -> REFUSED with the floor named.
+    # 43.15 bps of modelled return over 30 days is 43.15 bps against
+    # 11 bps all-in + max(15, 1.5 * 30 = 45) = 56 bps -> REFUSED.
     long_horizon = _edge(
         expected_return=0.00431507,
         horizon_days=30,
@@ -1760,10 +1763,10 @@ def test_every_symbol_pays_the_universal_min_trade_edge_floor() -> None:
     assert "below_min_edge" in long_horizon.reasons
     assert long_horizon.allowed is False
 
-    # The SAME universal floor over a 1-day horizon is 10 bps: a 15 bps claim
-    # clears it AND the ~11 bps all-in cost of a tight 2 bps book.
+    # The SAME universal once-per-trade floor over a 1-day horizon is
+    # 11 bps all-in + 15 bps = 26 bps: a 27 bps claim clears it.
     short_horizon = _edge(
-        expected_return=0.0015,
+        expected_return=0.0027,
         horizon_days=1,
         bid=99.99,
         ask=100.01,
@@ -1773,7 +1776,7 @@ def test_every_symbol_pays_the_universal_min_trade_edge_floor() -> None:
         config.MIN_TRADE_EDGE_BPS
     )
     assert short_horizon.all_in_cost_bps == pytest.approx(11.0)
-    assert short_horizon.net_edge_bps == pytest.approx(4.0)
+    assert short_horizon.net_edge_bps == pytest.approx(16.0)
     assert "below_min_edge" not in short_horizon.reasons
     assert short_horizon.allowed is True
 

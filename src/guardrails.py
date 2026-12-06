@@ -547,6 +547,14 @@ class RiskLimits:
     # keeps working while the dual risk machine still evaluates the same hard
     # daily loss limit the legacy breaker uses (SPEC-W1-10).
     daily_loss_limit: float = config.DAILY_LOSS_LIMIT
+    # SPEC-W7-01: the resolved per-order cap and slot count travel WITH the
+    # risk limits so ``run_dual()`` can construct one object from the policy
+    # instead of re-reading raw config defaults. Defaults preserve every
+    # legacy caller (research: $5 / 3 slots).
+    max_position_size_abs: float = config.MAX_POSITION_SIZE
+    max_position_pct: float | None = None
+    max_open_positions: int = config.MAX_OPEN_POSITIONS
+    drawdown_ladder: DrawdownLadder | None = None
 
     @classmethod
     def from_config(cls) -> "RiskLimits":
@@ -563,6 +571,104 @@ class RiskLimits:
             max_reconciliation_qty_diff=config.MAX_RECONCILIATION_QTY_DIFF,
             cooldown=timedelta(seconds=config.RISK_COOLDOWN_SECONDS),
             daily_loss_limit=config.DAILY_LOSS_LIMIT,
+            max_position_size_abs=config.MAX_POSITION_SIZE,
+            max_position_pct=None,
+            max_open_positions=config.MAX_OPEN_POSITIONS,
+            drawdown_ladder=None,
+        )
+
+    @classmethod
+    def from_policy(
+        cls,
+        policy: "RiskPolicy",
+        *,
+        equity: float | None = None,
+    ) -> "RiskLimits":
+        """Resolve the risk machine's limits from an immutable risk POLICY.
+
+        This is the dual-engine counterpart to :meth:`from_config`: the raw
+        ``$5`` / ``-$10`` research defaults are never silently reused for an
+        offensive/growth profile. ``equity`` (when known at boot) resolves the
+        percentage-based daily-loss threshold; the pre-trade gate still
+        re-checks exposure on live equity.
+        """
+        ladder = getattr(policy, "drawdown_ladder", None)
+        # Per-profile ceilings. A missing percentage keeps the legacy config
+        # value; a present one is authoritative (and was already clamped by
+        # resolve_risk_policy against env escalation).
+        symbol_weight = (
+            float(policy.max_position_pct)
+            if policy.max_position_pct is not None
+            else float(config.MAX_SYMBOL_WEIGHT)
+        )
+        gross = (
+            float(policy.max_gross_exposure_pct)
+            if policy.max_gross_exposure_pct is not None
+            else float(config.MAX_GROSS_EXPOSURE)
+        )
+        if ladder is not None:
+            warn_drawdown = float(ladder.half_kelly_drawdown)
+            reduce_drawdown = float(ladder.directional_cut_drawdown)
+            liquidate_drawdown = float(ladder.directional_cut_drawdown)
+            kill_drawdown = float(ladder.kill_drawdown)
+        else:
+            warn_drawdown = float(config.RISK_WARN_DRAWDOWN)
+            reduce_drawdown = float(config.RISK_REDUCE_DRAWDOWN)
+            liquidate_drawdown = float(config.RISK_LIQUIDATE_DRAWDOWN)
+            kill_drawdown = float(config.RISK_KILL_DRAWDOWN)
+        return cls(
+            max_symbol_weight=symbol_weight,
+            max_gross_exposure=gross,
+            max_net_exposure=float(config.MAX_NET_EXPOSURE),
+            warn_drawdown=warn_drawdown,
+            reduce_drawdown=reduce_drawdown,
+            liquidate_drawdown=liquidate_drawdown,
+            kill_drawdown=kill_drawdown,
+            max_spread_bps=float(config.MAX_SPREAD_BPS),
+            max_data_staleness_seconds=int(config.MAX_DATA_STALENESS_SECONDS),
+            max_reconciliation_qty_diff=float(config.MAX_RECONCILIATION_QTY_DIFF),
+            cooldown=timedelta(seconds=config.RISK_COOLDOWN_SECONDS),
+            daily_loss_limit=resolve_daily_loss_threshold(policy, equity),
+            max_position_size_abs=float(policy.max_position_size_abs),
+            max_position_pct=policy.max_position_pct,
+            max_open_positions=int(policy.max_open_positions),
+            drawdown_ladder=ladder,
+        )
+
+    def position_cap(self, equity: float | None) -> float:
+        """Per-order TOTAL notional cap resolved for this book.
+
+        ``min(max_position_size_abs, equity * max_position_pct)`` exactly as
+        :func:`resolve_position_cap`; an unknown/zero equity falls back to the
+        absolute cap (the pre-trade gate independently blocks exposure
+        increases on unknown equity).
+        """
+        abs_cap = float(self.max_position_size_abs)
+        pct = self.max_position_pct
+        if pct is None:
+            return abs_cap
+        if equity is None:
+            return abs_cap
+        try:
+            value = float(equity)
+        except (TypeError, ValueError):
+            return abs_cap
+        if not math.isfinite(value) or value <= 0.0:
+            return abs_cap
+        return min(abs_cap, value * float(pct))
+
+    def ladder_action(
+        self,
+        *,
+        drawdown: float,
+        trailing_7d_loss_pct: float | None = None,
+    ) -> DrawdownAction:
+        """Return this book's ladder rung (``NONE`` without a ladder)."""
+        ladder = self.drawdown_ladder
+        if ladder is None:
+            return DrawdownAction.NONE
+        return ladder.action(
+            drawdown=drawdown, trailing_7d_loss_pct=trailing_7d_loss_pct
         )
 
 
@@ -591,6 +697,10 @@ class RiskMetrics:
     # A partial window must still be evaluated (deny new entries) instead of
     # being silently treated as a complete, healthy window.
     rolling_window_complete: bool = True
+    # SPEC-W7-01 item 10: trailing 7-day return, when the operator's durable
+    # history makes it knowable. ``None`` = unknown; unknown trailing data
+    # cannot fire the -12% freeze rung (it never suppresses the drawdown rungs).
+    trailing_7d_loss_pct: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -605,14 +715,52 @@ class RiskDecision:
     allow_reduce_exposure: bool
     force_liquidation: bool
     kill_process: bool
+    # SPEC-W7-01 offensive drawdown ladder. Defaults (1.0 / 1.0) leave every
+    # non-offensive profile byte-identical; the executor only ever TIGHTENS
+    # entry size/hurdle from these, never loosens them.
+    kelly_multiplier: float = 1.0
+    edge_hurdle_multiplier: float = 1.0
+    directional_cap_multiplier: float = 1.0
+    carry_arb_only: bool = False
 
 
 def _severity_index(state: RiskState) -> int:
     return _SEVERITY.index(state)
 
 
-# Additive risk-state file schema (SPEC-W1-10 / SPEC-W1-14).
+def _utc_or_none(value: object) -> datetime | None:
+    """Coerce a datetime to timezone-aware UTC; anything else is ``None``.
+
+    Naive datetimes are interpreted as UTC (the same convention the executor
+    uses for persisted telemetry), never as local time. Unlike ``_as_utc``
+    (``None`` means *now* for the legacy rolling-PnL helpers), ``None`` here
+    means "not a timestamp" and callers must fail closed.
+    """
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+# Additive risk-state file schema (SPEC-W1-10 / SPEC-W1-14). The Wave 7
+# equity_history / freeze_until fields are OPTIONAL additive keys, so the
+# version stays 2: older readers ignore them and older files load as "no
+# history yet" (which fails closed under an offensive ladder).
 RISK_STATE_SCHEMA_VERSION = 2
+
+# SPEC-W7-01 item 10 / reviewer B3: bounded durable equity history for the
+# trailing 7-day loss metric.
+#
+# 512 samples over the 14-day retention window preserves the EXACT 7-day peak:
+# bucketing keeps the highest-equity sample in each time bucket, and the
+# maximum over bucket maxima is the true maximum. The metric only needs the
+# peak (plus the current equity, passed separately), so dropping intermediate
+# samples costs no accuracy while keeping risk_state.json small enough to
+# rewrite every loop.
+EQUITY_HISTORY_MAX_SAMPLES = 512
+EQUITY_HISTORY_RETENTION = timedelta(days=14)
+TRAILING_LOSS_WINDOW = timedelta(days=7)
 
 
 class RiskStateFileError(RuntimeError):
@@ -718,6 +866,61 @@ def _validate_risk_state_payload(data: object) -> dict:
         if raw_reason is not None and not isinstance(raw_reason, str):
             raise ValueError(f"breaker.trip_reason must be a string: {raw_reason!r}")
 
+    # SPEC-W7-01 item 10 / reviewer B3: durable rolling equity history + the
+    # 72h trailing-loss freeze latch.
+    #
+    # History corruption is isolated from the rest of the file ON PURPOSE: the
+    # trailing metric is the only consumer, and an unreadable history must map
+    # to "trailing loss unknown" -> FREEZE_NEW_ENTRIES (under an offensive
+    # ladder), never erase a real KILL_PROCESS / LIQUIDATE_ONLY signal. The
+    # corrupt flag is persisted so a routine save cannot silently launder a
+    # partial history into a healthy-looking 0% trailing loss.
+    raw_flag = data.get("equity_history_corrupt")
+    if raw_flag is None:
+        equity_history_corrupt = False
+    elif isinstance(raw_flag, bool):
+        equity_history_corrupt = raw_flag
+    else:
+        # A flag we cannot read is not "clean".
+        equity_history_corrupt = True
+
+    raw_history = data.get("equity_history")
+    equity_history: list[dict] | None = None
+    if raw_history is not None:
+        if not isinstance(raw_history, list):
+            equity_history = []
+            equity_history_corrupt = True
+        else:
+            parsed_history: list[dict] = []
+            for item in raw_history:
+                if not isinstance(item, dict):
+                    equity_history_corrupt = True
+                    continue
+                try:
+                    item_ts = _parse_state_datetime(
+                        item.get("ts"), "equity_history.ts"
+                    )
+                    item_equity = float(item.get("equity"))
+                except (TypeError, ValueError):
+                    equity_history_corrupt = True
+                    continue
+                if not math.isfinite(item_equity) or item_equity <= 0.0:
+                    equity_history_corrupt = True
+                    continue
+                parsed_history.append(
+                    {"ts": item_ts.isoformat(), "equity": item_equity}
+                )
+            equity_history = parsed_history
+
+    raw_freeze = data.get("freeze_until")
+    # A freeze timestamp we cannot parse could silently release a live 72h
+    # freeze, so -- like the breaker timestamps -- it is file corruption.
+    freeze_until = (
+        _parse_state_datetime(raw_freeze, "freeze_until")
+        if raw_freeze is not None
+        else None
+    )
+
     return {
         "state": state,
         "high_watermark_equity": high_watermark,
@@ -725,6 +928,9 @@ def _validate_risk_state_payload(data: object) -> dict:
         "equity_anchor": dict(equity_anchor) if equity_anchor is not None else None,
         "breaker": dict(breaker) if breaker is not None else None,
         "schema_version": data.get("schema_version"),
+        "equity_history": equity_history,
+        "equity_history_corrupt": equity_history_corrupt,
+        "freeze_until": freeze_until,
     }
 
 
@@ -792,8 +998,12 @@ def load_risk_state_file(path: str | os.PathLike[str]) -> dict:
 # `Restart=on-failure` cannot re-arm a bigger profile on the next boot.
 
 BREAKER_STEP_DOWN_PROFILE = "soak"
-# Profiles that must never be honored while a quarantine is active.
-_QUARANTINE_STEP_DOWN_PROFILES: frozenset[str] = frozenset({"growth_live", "small_live"})
+# Profiles that must never be honored while a quarantine is active. The
+# offensive tier steps down to soak exactly like the larger live tiers: a
+# breaker trip may never re-arm a bigger profile on the next boot.
+_QUARANTINE_STEP_DOWN_PROFILES: frozenset[str] = frozenset(
+    {"growth_live", "small_live", "offensive_micro"}
+)
 # Trips at/above this count inside one window need an explicit operator clear.
 BREAKER_OPERATOR_CLEAR_TRIP_COUNT = 3
 # Filesystem timestamps have sub-second granularity; ignore noise-level skew when
@@ -1071,6 +1281,13 @@ class RiskStateMachine:
         # Additive, durable state blocks (SPEC-W1-10 / SPEC-W1-14).
         self.equity_anchor: dict | None = None
         self.breaker: dict | None = None
+        # SPEC-W7-01 item 10 / reviewer B3: durable rolling equity history and
+        # the trailing-loss freeze latch. Both survive restarts via
+        # ``risk_state.json``; the latch deliberately outlives a recovery in
+        # the underlying trailing return.
+        self.equity_history: list[tuple[datetime, float]] = []
+        self.freeze_until: datetime | None = None
+        self._equity_history_corrupt: bool = False
         # When True the on-disk file is known-corrupt: it is never overwritten
         # (forensics preserved) and every evaluation stays KILL_PROCESS.
         self._state_corrupt: bool = False
@@ -1120,6 +1337,9 @@ class RiskStateMachine:
         self._latch_state_on_disk = None
         self.equity_anchor = None
         self.breaker = None
+        self.equity_history = []
+        self._equity_history_corrupt = False
+        self.freeze_until = None
         self.high_watermark_equity = None
         self._last_change_ts = None
         self.state = RiskState.NORMAL
@@ -1133,6 +1353,9 @@ class RiskStateMachine:
 
         # (1) Primary risk state.
         primary_state: RiskState | None = None
+        primary_history: list[dict] | None = None
+        primary_history_corrupt = False
+        primary_freeze: datetime | None = None
         if self.state_path and os.path.exists(self.state_path):
             try:
                 data = load_risk_state_file(self.state_path)
@@ -1146,10 +1369,19 @@ class RiskStateMachine:
                 self._last_change_ts = data["last_change_ts"]
                 self.equity_anchor = data["equity_anchor"]
                 self.breaker = _most_restrictive_breaker(self.breaker, data["breaker"])
+                primary_history = data.get("equity_history")
+                primary_history_corrupt = bool(
+                    data.get("equity_history_corrupt", False)
+                )
+                primary_freeze = data.get("freeze_until")
 
         # (2) Companion latch: an independent copy of the breaker block that
-        # survives a failed/corrupt primary write (SPEC-W1-14).
+        # survives a failed/corrupt primary write (SPEC-W1-14). It also carries
+        # the trailing-loss freeze latch / history when the primary is torn.
         latch_state: RiskState | None = None
+        latch_history: list[dict] | None = None
+        latch_history_corrupt = False
+        latch_freeze: datetime | None = None
         if self.breaker_state_path and os.path.exists(self.breaker_state_path):
             try:
                 latch = load_risk_state_file(self.breaker_state_path)
@@ -1169,6 +1401,37 @@ class RiskStateMachine:
                     self.high_watermark_equity = latch["high_watermark_equity"]
                 if self._last_change_ts is None:
                     self._last_change_ts = latch["last_change_ts"]
+                latch_history = latch.get("equity_history")
+                latch_history_corrupt = bool(
+                    latch.get("equity_history_corrupt", False)
+                )
+                latch_freeze = latch.get("freeze_until")
+
+        raw_history = (
+            primary_history if primary_history is not None else latch_history
+        )
+        for item in raw_history or []:
+            try:
+                stamp = datetime.fromisoformat(str(item["ts"]))
+                value = float(item["equity"])
+            except (TypeError, ValueError, KeyError):
+                self._equity_history_corrupt = True
+                continue
+            if stamp.tzinfo is None or stamp.utcoffset() is None:
+                self._equity_history_corrupt = True
+                continue
+            self.equity_history.append((stamp, value))
+        self._equity_history_corrupt = bool(
+            self._equity_history_corrupt
+            or primary_history_corrupt
+            or latch_history_corrupt
+        )
+        # Two copies may disagree after a partial write: the LATER freeze is
+        # the stricter one, so it wins (same rule as the state severity merge).
+        freeze_candidates = [
+            stamp for stamp in (primary_freeze, latch_freeze) if stamp is not None
+        ]
+        self.freeze_until = max(freeze_candidates) if freeze_candidates else None
 
         if self._corrupt():
             self.state = RiskState.KILL_PROCESS
@@ -1189,6 +1452,18 @@ class RiskStateMachine:
             "schema_version": RISK_STATE_SCHEMA_VERSION,
             "equity_anchor": self.equity_anchor,
             "breaker": self.breaker,
+            # SPEC-W7-01 item 10 / reviewer B3: history + 72h freeze latch.
+            # ``equity_history_corrupt`` is persisted so a routine save cannot
+            # launder a partial history into a healthy-looking 0% trailing loss
+            # on the next restart.
+            "equity_history": [
+                {"ts": stamp.isoformat(), "equity": float(value)}
+                for stamp, value in self.equity_history
+            ],
+            "equity_history_corrupt": bool(self._equity_history_corrupt),
+            "freeze_until": (
+                self.freeze_until.isoformat() if self.freeze_until else None
+            ),
         }
 
     def _save(self) -> bool:
@@ -1236,7 +1511,11 @@ class RiskStateMachine:
         """
         if not self.breaker_state_path:
             return False
-        if payload.get("breaker") is None and not os.path.exists(self.breaker_state_path):
+        if (
+            payload.get("breaker") is None
+            and payload.get("freeze_until") is None
+            and not os.path.exists(self.breaker_state_path)
+        ):
             return False
         if self._latch_corrupt and os.path.exists(self.breaker_state_path):
             self._preserve_corrupt(self.breaker_state_path)
@@ -1840,6 +2119,102 @@ class RiskStateMachine:
             "emergency": self._emergency is not None,
         }
 
+    # -- trailing 7d loss / 72h freeze latch (SPEC-W7-01 item 10) ------------
+
+    def record_equity_snapshot(
+        self, equity: float, *, now: datetime | None = None
+    ) -> bool:
+        """Append one valid equity sample to the durable, bounded history.
+
+        Returns ``False`` for an invalid equity/clock (nothing is appended; the
+        trailing metric then stays unknown and fails closed under a ladder).
+        The history is pruned to :data:`EQUITY_HISTORY_RETENTION` and capped at
+        :data:`EQUITY_HISTORY_MAX_SAMPLES` without losing the window PEAK.
+        """
+        now_utc = _utc_or_none(now if now is not None else datetime.now(timezone.utc))
+        if now_utc is None:
+            return False
+        try:
+            value = float(equity)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(value) or value <= 0.0:
+            return False
+        self.equity_history.append((now_utc, value))
+        self._prune_equity_history(now_utc)
+        return True
+
+    def _prune_equity_history(self, now: datetime) -> None:
+        cutoff = now - EQUITY_HISTORY_RETENTION
+        history = [(stamp, value) for stamp, value in self.equity_history if stamp >= cutoff]
+        if len(history) > EQUITY_HISTORY_MAX_SAMPLES:
+            # Bucket by time and keep each bucket's HIGHEST equity. The maximum
+            # over bucket maxima is the true peak, so trailing-loss accuracy is
+            # unchanged while the persisted file stays bounded.
+            first_stamp = history[0][0]
+            span = max((history[-1][0] - first_stamp).total_seconds(), 1.0)
+            top_bucket = EQUITY_HISTORY_MAX_SAMPLES - 1
+            buckets: dict[int, tuple[datetime, float]] = {}
+            for stamp, value in history:
+                index = min(
+                    top_bucket,
+                    int((stamp - first_stamp).total_seconds() / span * top_bucket),
+                )
+                current = buckets.get(index)
+                if current is None or value > current[1]:
+                    buckets[index] = (stamp, value)
+            history = [buckets[index] for index in sorted(buckets)]
+        self.equity_history = history
+
+    def compute_trailing_7d_loss_pct(
+        self, current_equity: float, *, now: datetime | None = None
+    ) -> float | None:
+        """Trailing 7-day return vs the window peak, or ``None`` if unknown.
+
+        ``(current_equity - peak) / peak`` over valid persisted samples in
+        ``[now - 7d, now]``. ``None`` means the metric CANNOT be evaluated
+        (invalid current equity, no sample in the window, or corrupt/unreadable
+        persisted history) and the offensive ladder must fail closed to
+        ``FREEZE_NEW_ENTRIES``. It is never flattened to ``0.0``.
+        """
+        now_utc = _utc_or_none(now if now is not None else datetime.now(timezone.utc))
+        if now_utc is None:
+            return None
+        try:
+            current = float(current_equity)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(current) or current <= 0.0:
+            return None
+        if self._equity_history_corrupt:
+            return None
+        window_start = now_utc - TRAILING_LOSS_WINDOW
+        samples = [
+            value
+            for stamp, value in self.equity_history
+            if window_start <= stamp <= now_utc
+        ]
+        if not samples:
+            return None
+        peak = max(max(samples), current)
+        if not math.isfinite(peak) or peak <= 0.0:
+            return None
+        return (current - peak) / peak
+
+    def _latch_trailing_freeze(
+        self, now: datetime, ladder: "DrawdownLadder"
+    ) -> None:
+        """Durably latch the 72h entry freeze (never shortens a live latch)."""
+        until = now + timedelta(hours=int(ladder.freeze_hours))
+        if self.freeze_until is None or until > self.freeze_until:
+            self.freeze_until = until
+            print(
+                f"[risk] trailing 7d loss breached "
+                f"{ladder.trailing_freeze_drawdown:.3f}; durable "
+                f"{int(ladder.freeze_hours)}h freeze latched until "
+                f"{until.isoformat()}"
+            )
+
     # -- evaluation ----------------------------------------------------------
 
     def _fail_closed_reason(self, m: RiskMetrics) -> tuple[RiskState, str] | None:
@@ -1929,7 +2304,21 @@ class RiskStateMachine:
 
         fail_closed = self._fail_closed_reason(m)
 
-        # KILL_PROCESS: catastrophic / integrity failures.
+        # SPEC-W7-01 item 4: staleness is parsed ONCE, and an UNKNOWN or
+        # unreadable value is treated exactly like critically stale data. Stale
+        # data is a "stop adding risk" signal, never a "dump the book" signal:
+        # blind LIQUIDATE_ONLY would market-sell every position on a telemetry
+        # glitch. Only a verified catastrophic loss/reconciliation break may
+        # force liquidation.
+        try:
+            staleness_seconds = float(m.data_staleness_seconds)
+        except (TypeError, ValueError):
+            staleness_seconds = float("nan")
+        staleness_unknown = not math.isfinite(staleness_seconds) or staleness_seconds < 0.0
+
+        # KILL_PROCESS: catastrophic / integrity failures (evaluated BEFORE the
+        # softer telemetry failures, so an unknown staleness reading can never
+        # soften a verified kill condition).
         if m.drawdown <= lim.kill_drawdown:
             return RiskState.KILL_PROCESS, f"drawdown {m.drawdown:.3f} <= kill"
         if not m.model_artifacts_valid:
@@ -1937,18 +2326,87 @@ class RiskStateMachine:
         if not m.broker_available and m.positions_open:
             return RiskState.KILL_PROCESS, "broker unavailable while positions open"
 
-        # LIQUIDATE_ONLY.
-        if m.drawdown <= lim.liquidate_drawdown:
+        ladder = getattr(lim, "drawdown_ladder", None)
+
+        # LIQUIDATE_ONLY: VERIFIED catastrophic/integrity failures. These are
+        # evaluated BEFORE the softer telemetry gates on purpose (reviewer B2):
+        # an unknown/unreadable staleness reading is a "stop adding risk"
+        # signal and must never DOWNGRADE a real liquidation rung.
+        if ladder is None and m.drawdown <= lim.liquidate_drawdown:
             return RiskState.LIQUIDATE_ONLY, f"drawdown {m.drawdown:.3f} <= liquidate"
         if m.major_reconciliation_breaks > 0:
             return RiskState.LIQUIDATE_ONLY, "unresolved major reconciliation break"
-        if m.data_staleness_seconds > lim.max_data_staleness_seconds * 3:
-            return RiskState.LIQUIDATE_ONLY, "data critically stale"
         if m.api_error_rate >= 0.5 and m.positions_open:
             return RiskState.LIQUIDATE_ONLY, "api error rate critically high"
 
+        # Telemetry staleness: UNKNOWN is treated exactly like CRITICALLY
+        # stale (never "fresh"). Both freeze NEW entries only -- telemetry
+        # glitches must not market-sell the book.
+        if staleness_unknown:
+            return RiskState.FREEZE_NEW_ENTRIES, "data staleness unknown"
+        if staleness_seconds > lim.max_data_staleness_seconds * 3:
+            return RiskState.FREEZE_NEW_ENTRIES, "data critically stale (freeze entries)"
+
+        if ladder is not None:
+            # The offensive ladder REPLACES the legacy -3/-5/-8/-12 rungs; its
+            # own -10/-12(7d)/-18/-25 thresholds already cover them. A
+            # directional cut / 72h freeze is FREEZE_NEW_ENTRIES: the books are
+            # not dumped, new directional risk is refused, reductions remain.
+            now = _utc_or_none(getattr(m, "as_of", None))
+            if now is None:
+                # Without a trustworthy evaluation instant the latch cannot be
+                # evaluated -> fail closed.
+                return RiskState.FREEZE_NEW_ENTRIES, (
+                    "risk evaluation time unknown; trailing 7d gate cannot run"
+                )
+
+            raw_trailing = getattr(m, "trailing_7d_loss_pct", None)
+            try:
+                trailing = (
+                    None if raw_trailing is None else float(raw_trailing)  # type: ignore[arg-type]
+                )
+            except (TypeError, ValueError):
+                trailing = None
+            if trailing is None or not math.isfinite(trailing):
+                # Incomplete/corrupt durable history. An offensive profile may
+                # not trade blind to its trailing-loss rung.
+                return RiskState.FREEZE_NEW_ENTRIES, (
+                    "trailing 7d loss unknown (incomplete/corrupt history)"
+                )
+
+            if trailing <= float(ladder.trailing_freeze_drawdown):
+                self._latch_trailing_freeze(now, ladder)
+                return RiskState.FREEZE_NEW_ENTRIES, (
+                    f"trailing 7d loss {trailing:.4f} <= "
+                    f"{ladder.trailing_freeze_drawdown:.3f} (freeze "
+                    f"{ladder.freeze_hours}h)"
+                )
+            if self.freeze_until is not None:
+                if now < self.freeze_until:
+                    # The latch outlives a recovery: the trigger may have
+                    # cleared, but the book stays frozen until the 72h expires.
+                    return RiskState.FREEZE_NEW_ENTRIES, (
+                        "trailing 7d freeze latch active until "
+                        f"{self.freeze_until.isoformat()}"
+                    )
+                print(
+                    "[risk] trailing 7d freeze latch expired at "
+                    f"{self.freeze_until.isoformat()}; trigger has cleared."
+                )
+                self.freeze_until = None
+
+            action = ladder.action(
+                drawdown=m.drawdown,
+                trailing_7d_loss_pct=trailing,
+            )
+            if action is DrawdownAction.DIRECTIONAL_CUT:
+                return RiskState.FREEZE_NEW_ENTRIES, (
+                    f"drawdown {m.drawdown:.3f} <= directional cut "
+                    f"{ladder.directional_cut_drawdown:.3f} (carry/arb only)"
+                )
+
         # REDUCE_RISK.
-        if m.drawdown <= lim.reduce_drawdown:
+        if ladder is None and m.drawdown <= lim.reduce_drawdown:
             return RiskState.REDUCE_RISK, f"drawdown {m.drawdown:.3f} <= reduce"
         if m.gross_exposure > lim.max_gross_exposure + _RISK_EPS:
             return RiskState.REDUCE_RISK, "gross exposure over limit"
@@ -1958,9 +2416,9 @@ class RiskStateMachine:
             return RiskState.REDUCE_RISK, "symbol weight over limit"
 
         # FREEZE_NEW_ENTRIES.
-        if m.drawdown <= lim.warn_drawdown:
+        if ladder is None and m.drawdown <= lim.warn_drawdown:
             return RiskState.FREEZE_NEW_ENTRIES, f"drawdown {m.drawdown:.3f} <= warn"
-        if 0 < m.data_staleness_seconds > lim.max_data_staleness_seconds:
+        if staleness_seconds > lim.max_data_staleness_seconds:
             return RiskState.FREEZE_NEW_ENTRIES, "data stale (non-critical)"
 
         if fail_closed is not None:
@@ -2007,7 +2465,41 @@ class RiskStateMachine:
         self._save()
 
         decision = self.permissions_for_state(new_state)
-        return dataclasses.replace(decision, previous_state=previous, reason=reason)
+        # SPEC-W7-01 item 10: publish the ladder's sizing/hurdle multipliers on
+        # the decision. ``evaluate`` is the only production path, so the
+        # executor always sees them; ``permissions_for_state`` keeps the
+        # neutral defaults used by direct/unit callers.
+        kelly_multiplier = 1.0
+        edge_hurdle_multiplier = 1.0
+        directional_cap_multiplier = 1.0
+        carry_arb_only = False
+        ladder = getattr(self.limits, "drawdown_ladder", None)
+        if ladder is not None:
+            action = ladder.action(
+                drawdown=metrics.drawdown,
+                trailing_7d_loss_pct=getattr(metrics, "trailing_7d_loss_pct", None),
+            )
+            if action in (
+                DrawdownAction.HALF_KELLY,
+                DrawdownAction.DIRECTIONAL_CUT,
+                DrawdownAction.KILL_PROCESS,
+            ):
+                kelly_multiplier = float(ladder.kelly_multiplier)
+                edge_hurdle_multiplier = float(ladder.edge_hurdle_multiplier)
+            if action is DrawdownAction.DIRECTIONAL_CUT:
+                directional_cap_multiplier = float(
+                    ladder.directional_cap_multiplier
+                )
+                carry_arb_only = True
+        return dataclasses.replace(
+            decision,
+            previous_state=previous,
+            reason=reason,
+            kelly_multiplier=kelly_multiplier,
+            edge_hurdle_multiplier=edge_hurdle_multiplier,
+            directional_cap_multiplier=directional_cap_multiplier,
+            carry_arb_only=carry_arb_only,
+        )
 
     def permissions_for_state(self, state: RiskState) -> RiskDecision:
         """Return the permission matrix for a state (previous_state == state)."""
@@ -2129,6 +2621,95 @@ class RiskConfigurationError(Exception):
     """Raised when the risk profile/config is unknown, invalid, or loosening."""
 
 
+class DrawdownAction(str, Enum):
+    """The rung of the per-profile drawdown ladder that currently applies."""
+
+    NONE = "NONE"
+    HALF_KELLY = "HALF_KELLY"
+    FREEZE_NEW_ENTRIES = "FREEZE_NEW_ENTRIES"
+    DIRECTIONAL_CUT = "DIRECTIONAL_CUT"
+    KILL_PROCESS = "KILL_PROCESS"
+
+
+@dataclasses.dataclass(frozen=True)
+class DrawdownLadder:
+    """Immutable peak-to-trough / trailing-loss ladder for an offensive tier.
+
+    SPEC-W7-01 item 10. Thresholds are NEGATIVE fractions of equity. The one
+    exception is :attr:`trailing_freeze_drawdown`, which is compared against a
+    TRAILING 7-day return (a different metric from peak-to-trough drawdown), so
+    a calm-but-bleeding week cannot masquerade as a healthy book.
+
+    The ladder is deliberately data, not free-form model logic: AI/model output
+    has no field that can alter, skip or re-order a rung.
+    """
+
+    half_kelly_drawdown: float = -0.10
+    trailing_freeze_drawdown: float = -0.12
+    freeze_hours: int = 72
+    directional_cut_drawdown: float = -0.18
+    directional_cap_multiplier: float = 0.50
+    kill_drawdown: float = -0.25
+    sleeve_demote_drawdown: float = -0.30
+    kelly_multiplier: float = 0.50
+    edge_hurdle_multiplier: float = 1.50
+
+    def __post_init__(self) -> None:
+        thresholds = (
+            self.half_kelly_drawdown,
+            self.trailing_freeze_drawdown,
+            self.directional_cut_drawdown,
+            self.kill_drawdown,
+            self.sleeve_demote_drawdown,
+        )
+        if any(not math.isfinite(float(t)) or float(t) >= 0.0 for t in thresholds):
+            raise ValueError("drawdown ladder thresholds must be finite negatives.")
+        if not (self.kill_drawdown <= self.directional_cut_drawdown <= self.half_kelly_drawdown):
+            raise ValueError("drawdown ladder must escalate monotonically.")
+        if not (0.0 < self.directional_cap_multiplier <= 1.0):
+            raise ValueError("directional_cap_multiplier must be in (0, 1].")
+        if not (0.0 < self.kelly_multiplier <= 1.0):
+            raise ValueError("kelly_multiplier must be in (0, 1].")
+        if self.edge_hurdle_multiplier < 1.0:
+            raise ValueError("edge_hurdle_multiplier must be >= 1.0 (tighten only).")
+        if int(self.freeze_hours) < 1:
+            raise ValueError("freeze_hours must be >= 1.")
+
+    def action(
+        self,
+        *,
+        drawdown: float,
+        trailing_7d_loss_pct: float | None = None,
+    ) -> DrawdownAction:
+        """Return the strictest rung this book state has reached.
+
+        ``drawdown`` is peak-to-trough; ``trailing_7d_loss_pct`` (when known)
+        is the trailing 7-day return. Unknown trailing data simply cannot fire
+        the -12% freeze rung -- it never suppresses the drawdown rungs.
+        """
+        try:
+            dd = float(drawdown)
+        except (TypeError, ValueError):
+            dd = float("nan")
+        if math.isfinite(dd):
+            if dd <= float(self.kill_drawdown):
+                return DrawdownAction.KILL_PROCESS
+            if dd <= float(self.directional_cut_drawdown):
+                return DrawdownAction.DIRECTIONAL_CUT
+        if trailing_7d_loss_pct is not None:
+            try:
+                trailing = float(trailing_7d_loss_pct)
+            except (TypeError, ValueError):
+                trailing = float("nan")
+            if math.isfinite(trailing) and trailing <= float(
+                self.trailing_freeze_drawdown
+            ):
+                return DrawdownAction.FREEZE_NEW_ENTRIES
+        if math.isfinite(dd) and dd <= float(self.half_kelly_drawdown):
+            return DrawdownAction.HALF_KELLY
+        return DrawdownAction.NONE
+
+
 @dataclasses.dataclass(frozen=True)
 class RiskPolicy:
     """Immutable resolved risk policy for a single process lifetime."""
@@ -2140,6 +2721,9 @@ class RiskPolicy:
     max_position_size_abs: float
     daily_loss_limit_abs: float
     max_open_positions: int
+    # Additive per-profile drawdown ladder (SPEC-W7-01). ``None`` keeps the
+    # legacy fixed ladder exactly as it was.
+    drawdown_ladder: DrawdownLadder | None = None
 
 
 # Code-defined profiles. "research" resolves to the exact legacy $5 / -$10 / 3
@@ -2185,6 +2769,21 @@ _RISK_PROFILES: dict[str, RiskPolicy] = {
         max_position_size_abs=5000.00,
         daily_loss_limit_abs=750.00,
         max_open_positions=8,
+    ),
+    # SPEC-W7-01 / D-037: offensive micro-capital tier (~$1k-$5k). The
+    # per-order cap is min(0.25 * equity, $1,250.00), the hard 24h breaker is
+    # -6% (capped at $600 absolute), and the drawdown ladder is explicit data
+    # (never AI/env-overridable). At a $1k book that is a $250 order cap and a
+    # -$60 daily loss; at $5k it is $1,250 and -$300.
+    "offensive_micro": RiskPolicy(
+        profile="offensive_micro",
+        max_position_pct=0.25,
+        max_gross_exposure_pct=1.00,
+        daily_loss_pct=0.06,
+        max_position_size_abs=1250.00,
+        daily_loss_limit_abs=600.00,
+        max_open_positions=6,
+        drawdown_ladder=DrawdownLadder(),
     ),
     # Extended-throughput paper-soak tier: research sizing ($5/order, $10/day)
     # with 12 concurrent slots so the soak accumulates statistically useful
@@ -2367,6 +2966,9 @@ def resolve_risk_policy(
         max_open_positions=_parse_int_override(
             "FINANCEBOT_MAX_OPEN_POSITIONS", base.max_open_positions
         ),
+        # The drawdown ladder is CODE-DEFINED data, never an env/AI field: it
+        # travels with the selected profile verbatim.
+        drawdown_ladder=base.drawdown_ladder,
     )
 
 

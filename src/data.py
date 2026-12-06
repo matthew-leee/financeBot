@@ -452,7 +452,7 @@ def fetch_bars(
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Literal, Protocol
+from typing import Any, Iterable, Literal, Mapping, Protocol
 
 from src.edge import causal_atr_bps
 
@@ -523,6 +523,11 @@ class PointInTimeRecord:
     value: Any
     revision_id: str | None = None
     confidence: float = 1.0
+    # When the provider response was RETRIEVED (explicit audit metadata).
+    # ``None`` for providers/records that do not state it. Historical backfill
+    # keeps this stamp even when ``available_at`` is the publication lag
+    # instead of the (later) retrieval instant.
+    retrieved_at: datetime | None = None
 
 
 # How a requested series resolves daily closes vs. per-bar intraday records.
@@ -649,6 +654,97 @@ def build_news_embedding_state(
     return direction, intensity
 
 
+def _pit_record_payload(rec: PointInTimeRecord) -> dict:
+    """JSON payload for one PIT record (shared by save + reload-merge)."""
+    return {
+        "event_time": rec.event_time.isoformat(),
+        "available_at": rec.available_at.isoformat(),
+        "source": rec.source,
+        "entity_id": rec.entity_id,
+        "field": rec.field,
+        "value": rec.value,
+        "revision_id": rec.revision_id,
+        "confidence": rec.confidence,
+        "retrieved_at": (
+            rec.retrieved_at.isoformat() if rec.retrieved_at is not None else None
+        ),
+    }
+
+
+def _pit_record_from_mapping(raw: dict) -> PointInTimeRecord:
+    """Rebuild a PIT record from its JSON payload (accepts legacy rows)."""
+    retrieved_raw = raw.get("retrieved_at")
+    retrieved_at = (
+        datetime.fromisoformat(str(retrieved_raw)) if retrieved_raw else None
+    )
+    return PointInTimeRecord(
+        event_time=datetime.fromisoformat(raw["event_time"]),
+        available_at=datetime.fromisoformat(raw["available_at"]),
+        source=str(raw["source"]),
+        entity_id=str(raw["entity_id"]),
+        field=str(raw["field"]),
+        value=raw["value"],
+        revision_id=raw.get("revision_id"),
+        confidence=float(raw.get("confidence", 1.0)),
+        retrieved_at=retrieved_at,
+    )
+
+
+def _record_key(rec: PointInTimeRecord) -> tuple:
+    return (rec.source, rec.entity_id, rec.field, rec.event_time, rec.revision_id)
+
+
+def persist_live_market_snapshot(
+    snapshot: Mapping[str, Any],
+    *,
+    path: str | None = None,
+) -> str | None:
+    """Atomically persist a cross-process live-quote snapshot (SPEC-W7-01).
+
+    The venues service and the equity engine are separate processes. This
+    helper writes ``models/live_market_snapshot.json`` under an exclusive
+    ``fcntl.flock`` and replaces it atomically, so a reader never observes a
+    half-written quote map. Returns the path written, or ``None`` on failure
+    (persistence telemetry must never crash a trading loop).
+    """
+    import fcntl
+    import json as _json
+    import os as _os
+    import tempfile
+
+    target = path or getattr(
+        config, "LIVE_MARKET_SNAPSHOT_PATH", "models/live_market_snapshot.json"
+    )
+    tmp_path = None
+    try:
+        directory = _os.path.dirname(str(target)) or "."
+        _os.makedirs(directory, exist_ok=True)
+        with open(f"{target}.lock", "a+", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                tmp_fd, tmp_path = tempfile.mkstemp(
+                    dir=directory, suffix=".tmp", prefix="live_snapshot_"
+                )
+                with _os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                    _json.dump(snapshot, fh, sort_keys=True)
+                    fh.flush()
+                    _os.fsync(fh.fileno())
+                _os.replace(tmp_path, target)
+                tmp_path = None
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        return str(target)
+    except Exception as exc:  # noqa: BLE001 -- persistence is best-effort
+        print(f"[pit] Failed to persist live market snapshot at {target!r}: {exc}")
+        return None
+    finally:
+        if tmp_path and _os.path.exists(tmp_path):
+            try:
+                _os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 class PointInTimeFeatureStore:
     """
     Local point-in-time feature store and anti-lookahead boundary.
@@ -713,6 +809,7 @@ class PointInTimeFeatureStore:
         Returns the number of records written. Failures are logged, never
         raised: persistence problems must not kill a research or live process.
         """
+        import fcntl
         import json as _json
         import os as _os
         import tempfile
@@ -720,33 +817,56 @@ class PointInTimeFeatureStore:
         written = 0
         try:
             _os.makedirs(self.storage_path, exist_ok=True)
-            tmp_fd, tmp_path = tempfile.mkstemp(
-                dir=self.storage_path, suffix=".tmp", prefix="records_"
-            )
-            try:
-                with _os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-                    for rec in self._by_key.values():
-                        fh.write(
-                            _json.dumps(
-                                {
-                                    "event_time": rec.event_time.isoformat(),
-                                    "available_at": rec.available_at.isoformat(),
-                                    "source": rec.source,
-                                    "entity_id": rec.entity_id,
-                                    "field": rec.field,
-                                    "value": rec.value,
-                                    "revision_id": rec.revision_id,
-                                    "confidence": rec.confidence,
-                                }
+            # SPEC-W7-01 item 8: financebot.service, financebot-venues.service
+            # and build_feature_store.py all write this file. A plain
+            # atomic-replace of an in-memory snapshot silently DELETED every
+            # record another process added since our last load. Take an
+            # exclusive lock, RELOAD+MERGE the on-disk rows with ours, then
+            # atomically replace under the same lock.
+            with open(f"{self.records_path}.lock", "a+", encoding="utf-8") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    merged: dict[tuple, PointInTimeRecord] = {}
+                    if _os.path.exists(self.records_path):
+                        try:
+                            with open(self.records_path, "r", encoding="utf-8") as fh:
+                                for line in fh:
+                                    line = line.strip()
+                                    if not line:
+                                        continue
+                                    rec = _pit_record_from_mapping(_json.loads(line))
+                                    merged[_record_key(rec)] = rec
+                        except Exception as exc:  # noqa: BLE001 -- corrupt disk
+                            print(
+                                f"[pit] WARNING: could not merge existing "
+                                f"records at {self.records_path}: {exc}; "
+                                "rewriting from in-memory state."
                             )
-                            + "\n"
-                        )
-                        written += 1
-                _os.replace(tmp_path, self.records_path)
-            except Exception:
-                if _os.path.exists(tmp_path):
-                    _os.unlink(tmp_path)
-                raise
+                            merged = {}
+                    # In-memory records win for an identical vintage key (same
+                    # source/entity/field/event/revision means same fact).
+                    merged.update(self._by_key)
+
+                    tmp_fd, tmp_path = tempfile.mkstemp(
+                        dir=self.storage_path, suffix=".tmp", prefix="records_"
+                    )
+                    try:
+                        with _os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                            for rec in merged.values():
+                                fh.write(_json.dumps(_pit_record_payload(rec)) + "\n")
+                                written += 1
+                            fh.flush()
+                            _os.fsync(fh.fileno())
+                        _os.replace(tmp_path, self.records_path)
+                    except Exception:
+                        if _os.path.exists(tmp_path):
+                            _os.unlink(tmp_path)
+                        raise
+                    # Publish the merged view in memory too, so the caller can
+                    # immediately read records another process just added.
+                    self._by_key = merged
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         except Exception as exc:  # noqa: BLE001 -- persistence must not crash run
             print(f"[pit] Failed to persist records: {exc}")
             return 0
@@ -810,24 +930,8 @@ class PointInTimeFeatureStore:
                         if not line:
                             continue
                         raw = _json.loads(line)
-                        rec = PointInTimeRecord(
-                            event_time=datetime.fromisoformat(raw["event_time"]),
-                            available_at=datetime.fromisoformat(raw["available_at"]),
-                            source=str(raw["source"]),
-                            entity_id=str(raw["entity_id"]),
-                            field=str(raw["field"]),
-                            value=raw["value"],
-                            revision_id=raw.get("revision_id"),
-                            confidence=float(raw.get("confidence", 1.0)),
-                        )
-                        key = (
-                            rec.source,
-                            rec.entity_id,
-                            rec.field,
-                            rec.event_time,
-                            rec.revision_id,
-                        )
-                        records[key] = rec
+                        rec = _pit_record_from_mapping(raw)
+                        records[_record_key(rec)] = rec
                         loaded += 1
             except Exception as exc:  # noqa: BLE001 -- corrupt file -> fail closed
                 print(f"[pit] Discarding corrupt record file {path}: {exc}")
@@ -885,6 +989,11 @@ class PointInTimeFeatureStore:
                 value=rec.value,
                 revision_id=rec.revision_id,
                 confidence=conf,
+                retrieved_at=(
+                    _to_utc(rec.retrieved_at)
+                    if rec.retrieved_at is not None
+                    else None
+                ),
             )
             key = (
                 norm.source,

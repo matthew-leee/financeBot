@@ -194,19 +194,34 @@ def _sigmoid(x: float) -> float:
 
 
 def _edge_hurdle_bps(horizon_days: int) -> float:
-    """Horizon-compatible entry hurdle, in basis points.
+    """Static compatibility floor for the all-in entry hurdle, in bps.
 
-    The FULL round-trip cost is paid once regardless of how long the position is
-    held, so it can never be amortized below ``ESTIMATED_ROUND_TRIP_COST_BPS``.
-    The hard edge floor, however, is a PER-DAY requirement, so a multi-day
-    horizon must clear ``MIN_TRADE_EDGE_BPS * horizon_days``. This makes a
-    5-day expected return comparable to a one-trade cost hurdle instead of
-    comparing them as if both were the same horizon (SPEC-W1-08 P0-A).
+    SPEC-W7-01 item 7: the fixed edge floor is charged ONCE PER ROUND TRIP.
+    Holding capital for ``days`` instead adds the opportunity carry of not
+    redeploying it (``OPPORTUNITY_CARRY_BPS_DAY`` ~ 3.8%/yr), floored by the
+    one-off minimum::
+
+        ESTIMATED_ROUND_TRIP_COST_BPS
+          + max(MIN_TRADE_EDGE_BPS, OPPORTUNITY_CARRY_BPS_DAY * days)
+
+    The executor takes the STRICTER of this static deployment floor and the
+    live all-in cost (``all_in_rt_cost_bps + the same carry/min term``), so a
+    deliberately higher configured cost can never be under-cut by a tight book.
     """
     days = int(horizon_days)
+    carry_or_min = max(
+        float(config.MIN_TRADE_EDGE_BPS),
+        float(config.OPPORTUNITY_CARRY_BPS_DAY) * days,
+    )
+    return float(config.ESTIMATED_ROUND_TRIP_COST_BPS) + carry_or_min
+
+
+def _edge_carry_or_min_bps(horizon_days: int) -> float:
+    """The once-per-trade floor plus the per-day opportunity carry."""
+    days = int(horizon_days)
     return max(
-        float(config.MIN_TRADE_EDGE_BPS) * days,
-        float(config.ESTIMATED_ROUND_TRIP_COST_BPS),
+        float(config.MIN_TRADE_EDGE_BPS),
+        float(config.OPPORTUNITY_CARRY_BPS_DAY) * days,
     )
 
 
@@ -713,6 +728,8 @@ def convert_weight_delta_to_order_intent(
     signal: TacticalSignal,
     edge: EdgeBreakdown | None = None,
     bar_volume: float | None = None,
+    max_position_notional: float | None = None,
+    size_multiplier: float = 1.0,
 ) -> OrderIntent | None:
     """Convert a desired weight change into a hard-capped order intent.
 
@@ -808,13 +825,21 @@ def convert_weight_delta_to_order_intent(
             return None
 
     desired_notional = abs(delta_weight) * equity
-    # MANDATORY: re-apply the hard per-order notional cap. Strategist weights are
-    # model logic and may never override MAX_POSITION_SIZE.
-    capped_notional = min(desired_notional, config.MAX_POSITION_SIZE)
+    # The resolved risk-policy cap (offensive_micro: min(0.25*equity, $1250))
+    # supersedes the raw legacy $5 default; ``None`` keeps the legacy config
+    # value for direct/unit callers.
+    position_cap = (
+        float(config.MAX_POSITION_SIZE)
+        if max_position_notional is None
+        else max(0.0, float(max_position_notional))
+    )
     if reduce_only:
-        # I4: a reduction is never zeroed by participation, and never sells more
-        # than is actually held (which would open a short).
-        quantity = clamp_position_size(capped_notional, price)
+        # SPEC-W7-01 item 3: an EXIT is NEVER clamped by the per-order notional
+        # cap. A position larger than the cap (or than today's policy cap) must
+        # still be closable in full; capping it would trap the remainder.
+        quantity = clamp_position_size(
+            desired_notional, price, max_notional=desired_notional
+        )
         held_qty = _held_position_quantity(snapshot, symbol)
         if held_qty is not None:
             quantity = min(quantity, abs(held_qty))
@@ -824,18 +849,34 @@ def convert_weight_delta_to_order_intent(
         # hard notional cap. A marketable BUY limit can sit above the reference
         # price, and a PASSIVE SHORT (sell) entry limit deliberately sits ABOVE
         # it; sizing a sell off the reference alone let a short's real order
-        # notional exceed ``MAX_POSITION_SIZE``.
+        # notional exceed the cap.
+        try:
+            scale = float(size_multiplier)
+        except (TypeError, ValueError):
+            scale = 0.0
+        # An unreadable ladder multiplier can only SHRINK/refuse an entry.
+        if not math.isfinite(scale) or scale < 0.0:
+            scale = 0.0
+        scale = min(scale, 1.0)
+        capped_notional = min(desired_notional * scale, position_cap)
         sizing_price = (
             max(price, float(limit_price)) if limit_price is not None else price
         )
-        quantity = clamp_position_size(capped_notional, sizing_price)
+        # ``max_notional`` must be the RESOLVED policy cap: omitting it would
+        # silently re-apply the legacy $5 default and defeat the profile wiring.
+        quantity = clamp_position_size(
+            capped_notional, sizing_price, max_notional=position_cap
+        )
         # MANDATORY: never demand more than the market's declared participation
         # cap (entries only -- see I4 above).
         quantity = cap_quantity_by_participation(quantity, bar_volume)
     if quantity <= 0:
         return None
 
-    notional_after = min(quantity * price, config.MAX_POSITION_SIZE)
+    if reduce_only:
+        notional_after = quantity * price
+    else:
+        notional_after = min(quantity * price, position_cap)
     target_weight_after = current_weight + sign * notional_after / equity
     if clamped_to_flat:
         # The INTENT of a clamped reversal is flat: report the de-risk target,
@@ -1298,9 +1339,10 @@ class TacticalExecutor:
             positions=getattr(snapshot, "positions", None),
             open_order_notional=reserve,
             reserved_buy_order_ids=reserved_buy_order_ids,
-            # The dual engine does not fetch a broker clock per pass; the planner
-            # evaluates the XNYS session from ``now`` and fails closed outside it.
-            market_open=None,
+            # SPEC-W7-01 item 4: a real session verdict from the broker clock +
+            # XNYS calendar. ``None`` here made the planner guess session hours;
+            # the sweep planner also re-checks the calendar internally.
+            market_open=self._equity_market_open(now),
         )
         self._last_sweep_plan = execution.plan
         if execution.submitted and execution.intent is not None:
@@ -1329,6 +1371,11 @@ class TacticalExecutor:
         open_orders = self._open_order_count()
         api_error_rate = self._api_error_rate()
         staleness = self._data_staleness_seconds(snapshot, now)
+        # SPEC-W7-01 item 10 / reviewer B3: feed the durable rolling equity
+        # history and publish the trailing 7-day loss. ``None`` (invalid
+        # equity / corrupt history) is deliberate: the offensive ladder fails
+        # closed to FREEZE_NEW_ENTRIES instead of assuming a calm week.
+        trailing_7d = self._trailing_7d_loss_pct(equity, now)
 
         self._last_open_order_count = open_orders
         self._last_rolling_pnl_missing = rolling_pnl is None
@@ -1359,7 +1406,37 @@ class TacticalExecutor:
             broker_available=self._broker_available(snapshot),
             positions_open=bool(getattr(snapshot, "positions", {})),
             rolling_window_complete=window_complete,
+            trailing_7d_loss_pct=trailing_7d,
         )
+
+    def _trailing_7d_loss_pct(
+        self, equity: float, now: datetime
+    ) -> float | None:
+        """Record this tick's equity and return the trailing 7-day loss.
+
+        The risk machine owns the durable history (``risk_state.json``); the
+        executor is only the writer. Any failure to record/read it returns
+        ``None`` -- never ``0.0`` -- so an offensive ladder fails closed.
+        """
+        machine = self.risk_machine
+        record = getattr(machine, "record_equity_snapshot", None)
+        compute = getattr(machine, "compute_trailing_7d_loss_pct", None)
+        if not callable(record) or not callable(compute):
+            return None
+        try:
+            record(equity, now=now)
+            value = compute(equity, now=now)
+        except Exception as exc:  # noqa: BLE001 -- unknown metric, never 0.0
+            print(
+                f"[executor] WARNING: trailing 7d loss unavailable ({exc}); "
+                "treating it as unknown."
+            )
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(float(value)):
+            return None
+        return float(value)
 
     def _high_watermark_equity(self, equity: float) -> float:
         existing = getattr(self.risk_machine, "high_watermark_equity", None)
@@ -1770,41 +1847,155 @@ class TacticalExecutor:
         window_complete = bool(stored_complete or ts <= cutoff)
         return ts, equity, window_complete
 
-    def _data_staleness_seconds(self, snapshot, now: datetime) -> int:
-        candidates: list[datetime] = []
-        if self._allocation is not None:
-            self._append_timestamp(candidates, getattr(self._allocation, "as_of", None))
+    #: Sources that are MACRO/alt-data, never an equity price feed.
+    _NON_EQUITY_SOURCES = frozenset(
+        {"fred", "bls", "sec", "edgar", "gdelt", "gpr", "intel", "treasury", "macro"}
+    )
 
-        latest_data_at = self._latest_feature_store_timestamp(now)
-        self._append_timestamp(candidates, latest_data_at)
-        if not candidates:
-            # Fail CLOSED: a missing timestamp is not "fresh", it is stale (I4).
-            return int(config.MAX_DATA_STALENESS_SECONDS) + 1
-        newest = max(candidates)
-        return max(0, int((self._to_utc(now) - newest).total_seconds()))
+    def _asset_class_for_record(self, record: object) -> str:
+        """Classify a PIT record as ``equity`` / ``crypto`` / ``other``.
 
-    def _latest_feature_store_timestamp(self, now: datetime) -> datetime | None:
-        for name in ("latest_available_at", "max_available_at", "last_updated_at"):
-            attr = getattr(self.feature_store, name, None)
-            try:
-                value = attr() if callable(attr) else attr
-            except Exception:  # noqa: BLE001 -- telemetry must not kill trading loop
-                continue
-            ts = self._coerce_timestamp(value)
-            if ts is not None:
-                return ts
+        The split exists because one fresh crypto tick or FRED print used to
+        mask a stale equity book: the old executor took ``max()`` across the
+        whole store (SPEC-W7-01 item 4).
+        """
+        source = str(getattr(record, "source", "") or "").strip().lower()
+        entity = str(getattr(record, "entity_id", "") or "")
+        if source in self._NON_EQUITY_SOURCES:
+            return "other"
+        if "/" in entity:
+            return "crypto"
+        return "equity"
 
+    def _latest_timestamps_by_class(self, now: datetime) -> dict[str, datetime]:
+        """Newest eligible ``available_at`` per asset class (future data ignored)."""
+        now_utc = self._to_utc(now)
+        latest: dict[str, datetime] = {}
         records = getattr(self.feature_store, "_by_key", None)
         if isinstance(records, dict):
-            eligible: list[datetime] = []
-            now_utc = self._to_utc(now)
             for record in records.values():
-                available_at = self._coerce_timestamp(getattr(record, "available_at", None))
-                if available_at is not None and available_at <= now_utc:
-                    eligible.append(available_at)
-            if eligible:
-                return max(eligible)
+                available_at = self._coerce_timestamp(
+                    getattr(record, "available_at", None)
+                )
+                if available_at is None or available_at > now_utc:
+                    continue
+                klass = self._asset_class_for_record(record)
+                if klass not in latest or available_at > latest[klass]:
+                    latest[klass] = available_at
+        news = getattr(self.feature_store, "_news", None)
+        if isinstance(news, dict):
+            for event in news.values():
+                available_at = self._coerce_timestamp(
+                    getattr(event, "available_at", None)
+                )
+                if available_at is None or available_at > now_utc:
+                    continue
+                if "equity" not in latest or available_at > latest["equity"]:
+                    latest["equity"] = available_at
+        return latest
+
+    def _broker_equity_market_open(self, now: datetime) -> bool | None:
+        """Broker clock verdict, or None when the broker cannot say."""
+        fn = getattr(self.broker, "get_equity_market_open", None)
+        if not callable(fn):
+            return None
+        try:
+            value = fn()
+        except Exception as exc:  # noqa: BLE001 -- clock failure -> calendar
+            print(f"[executor] broker market clock failed ({exc}); using XNYS calendar.")
+            return None
+        return value if isinstance(value, bool) else None
+
+    def _equity_market_open(self, now: datetime) -> bool:
+        """Equity regular-session status from broker clock + XNYS calendar.
+
+        SPEC-W7-01 item 4: callers must never pass ``market_open=None`` and let
+        a downstream planner guess. The broker clock wins when it is readable;
+        otherwise the dependency-free XNYS calendar (holidays + half-days) is
+        authoritative. An unreadable calendar fails CLOSED to ``False`` (the
+        caller then holds/anchors to the prior close).
+        """
+        clock = self._broker_equity_market_open(now)
+        if clock is not None:
+            return clock
+        try:
+            from src.treasury_sweep import is_equity_market_open
+
+            return bool(is_equity_market_open(self._to_utc(now)))
+        except Exception as exc:  # noqa: BLE001 -- fail closed, never guess
+            print(f"[executor] XNYS calendar unavailable ({exc}); treating closed.")
+            return False
+
+    def _prior_regular_session_close(self, now: datetime) -> datetime | None:
+        """The most recent XNYS regular-session close at/before ``now``."""
+        try:
+            from src.treasury_sweep import MARKET_TIMEZONE, market_session
+        except Exception:  # noqa: BLE001
+            return None
+        now_utc = self._to_utc(now)
+        instant = now_utc.astimezone(MARKET_TIMEZONE)
+        for offset in range(0, 15):
+            day = instant.date() - timedelta(days=offset)
+            session = market_session(day)
+            if session is None:
+                continue
+            close = datetime.combine(
+                day, session[1], tzinfo=MARKET_TIMEZONE
+            ).astimezone(timezone.utc)
+            if close <= now_utc:
+                return close
         return None
+
+    def _data_staleness_seconds(self, snapshot, now: datetime) -> int:
+        """Staleness of the market data that drives NEW EQUITY ENTRIES.
+
+        SPEC-W7-01 item 4, corrected by reviewer B1: this metric is EQUITY-bar
+        anchored and must never be inflated by slower-cycle evidence.
+
+        * ONLY the equity class defines this metric. An allocation older than
+          ``ALLOCATION_STALE_SECONDS`` has its own dedicated 26h gate; aging it
+          here would freeze entries after 45 minutes (3x the data bound) even
+          though every price the executor acts on is fresh.
+        * FRED/macro/intel records are inputs to the slow research cycle. They
+          are never actionable prices, so a lagging CPI print must not freeze
+          live equity entries.
+        * Crypto bar age is included ONLY when spot crypto execution is armed
+          (otherwise those bars cannot produce an order at all). It is still
+          combined with -- never substituted for -- the equity age, so a fresh
+          crypto tick can never mask a stale equity book.
+        * Outside the XNYS regular session, equity age is anchored to the prior
+          session close, so an overnight/weekend/holiday gap is not "stale"
+          merely because wall-clock time passed while the exchange was shut.
+        * Missing/only-future equity data fails CLOSED.
+        """
+        now_utc = self._to_utc(now)
+        latest = self._latest_timestamps_by_class(now)
+
+        equity_bar_ts = latest.get("equity")
+        if equity_bar_ts is None:
+            # No equity bar at all is not "fresh"; it is stale. The allocation
+            # timestamp is deliberately NOT a substitute (reviewer B1).
+            return int(config.MAX_DATA_STALENESS_SECONDS) + 1
+
+        if self._equity_market_open(now_utc):
+            equity_reference = now_utc
+        else:
+            # Anchor to the prior close; if the calendar itself is unreadable,
+            # fall back to wall clock (stale-ish, never falsely fresh).
+            equity_reference = self._prior_regular_session_close(now_utc) or now_utc
+        ages = [max(0.0, (equity_reference - equity_bar_ts).total_seconds())]
+
+        if bool(getattr(config, "CRYPTO_SPOT_EXECUTION_ENABLED", False)):
+            crypto_ts = latest.get("crypto")
+            if crypto_ts is not None:
+                ages.append(max(0.0, (now_utc - crypto_ts).total_seconds()))
+
+        return int(max(ages))
+
+    def _latest_feature_store_timestamp(self, now: datetime) -> datetime | None:
+        """Newest eligible timestamp across ALL classes (legacy telemetry hook)."""
+        latest = self._latest_timestamps_by_class(now)
+        return max(latest.values()) if latest else None
 
     def _open_order_count(self) -> int:
         """Open-order count, or ``-1`` when the broker cannot say (I5).
@@ -2124,6 +2315,21 @@ class TacticalExecutor:
             or current_weight * target_weight < -_EPS
         )
 
+        # SPEC-W7-01 item 3 / FBOT-03(b): the retired 1-hour Alpaca spot-crypto
+        # churn stays OFF unless the operator explicitly re-arms it. The flag
+        # gates NEW spot exposure only -- a reduce_only exit (closing a held
+        # position) is always allowed, exactly like every other de-risk.
+        if (
+            increases_exposure
+            and is_crypto_asset(symbol)
+            and not bool(getattr(config, "CRYPTO_SPOT_EXECUTION_ENABLED", False))
+        ):
+            print(
+                f"[executor] skip entry {symbol}: crypto spot execution is "
+                "DISABLED (FBOT-03b); reductions/exits remain allowed."
+            )
+            return None
+
         intraday = self.feature_store.build_intraday_snapshot(
             symbols=[symbol],
             as_of=now,
@@ -2298,6 +2504,9 @@ class TacticalExecutor:
             last_price=latest_price,
             price_age_seconds=price_age,
             urgency=urgency,
+            edge_hurdle_multiplier=float(
+                getattr(risk_decision, "edge_hurdle_multiplier", 1.0)
+            ),
         ):
             # SPEC-W2-04 I4: a side flip (long -> short or short -> long) whose
             # ENTRY leg was refused must still DE-RISK. Returning ``None`` here
@@ -2470,6 +2679,14 @@ class TacticalExecutor:
                 )
             return None
 
+        position_cap = None
+        limits = getattr(self.risk_machine, "limits", None)
+        position_cap_fn = getattr(limits, "position_cap", None)
+        if callable(position_cap_fn):
+            try:
+                position_cap = float(position_cap_fn(getattr(snapshot, "equity", None)))
+            except (TypeError, ValueError):
+                position_cap = None
         intent = convert_weight_delta_to_order_intent(
             symbol=symbol,
             delta_weight=allowed_delta,
@@ -2481,6 +2698,13 @@ class TacticalExecutor:
             # venue reports it) so the participation cap is a real liquidity
             # constraint, not a notional-only guess.
             bar_volume=_feature_float_unless_missing(features, "bar_volume"),
+            max_position_notional=position_cap,
+            # SPEC-W7-01 offensive ladder: half-Kelly / directional-cut only
+            # ever SHRINK an entry; exits ignore it and close in full.
+            size_multiplier=float(
+                getattr(risk_decision, "kelly_multiplier", 1.0)
+            )
+            * float(getattr(risk_decision, "directional_cap_multiplier", 1.0)),
         )
         if intent is None:
             if increases_exposure:
@@ -2744,6 +2968,7 @@ class TacticalExecutor:
         last_price: float | None = None,
         price_age_seconds: float | None = None,
         urgency: float = 0.0,
+        edge_hurdle_multiplier: float = 1.0,
     ) -> bool:
         """Rate-guard + horizon + allocation-freshness + net-edge + telemetry.
 
@@ -2938,9 +3163,17 @@ class TacticalExecutor:
         # decision; log it in full (I5) before deciding.
         self._log_edge_breakdown(symbol, quote_source, breakdown)
 
-        required_edge_bps = max(
-            _edge_hurdle_bps(horizon),
-            float(breakdown.all_in_cost_bps),
+        # SPEC-W7-01 item 7: cost + ONCE-per-trade floor/carry. The static
+        # ESTIMATED_ROUND_TRIP_COST_BPS term remains the deployment floor, so a
+        # tight book cannot under-cut a deliberately higher configured cost.
+        carry_or_min = _edge_carry_or_min_bps(horizon)
+        hurdle_multiplier = max(1.0, float(edge_hurdle_multiplier))
+        required_edge_bps = (
+            max(
+                _edge_hurdle_bps(horizon),
+                float(breakdown.all_in_cost_bps) + carry_or_min,
+            )
+            * hurdle_multiplier
         )
         if (
             not breakdown.allowed
