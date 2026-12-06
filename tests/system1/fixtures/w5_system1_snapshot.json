@@ -1,0 +1,2086 @@
+{
+  "budget_cap_usd": "0.08",
+  "budget_exhausted": false,
+  "calls": [
+    {
+      "choice": "authentic",
+      "choice_probabilities": {
+        "abstain": 0.235540149341503,
+        "authentic": 0.46348571856757526,
+        "not_authentic": 0.30097413209092183
+      },
+      "confidence": 0.19522857785136288,
+      "cost_usd": "0.00000688",
+      "error": null,
+      "latency_ms": 459,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "aaf37576dfe69c6e13deee9b07d49433526b8ef6db203ca575e906fbee6b0dc6",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-a43a845ad5fe18babef7c6205e0b5f4a2cad0e4821ab9c4dba49f924b0450e20",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 344,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000688"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.27034730662077167,
+        "aligned": 0.49021407738710454,
+        "misaligned": 0.23943861599212382
+      },
+      "confidence": 0.2353211160806568,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 301,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "8001be1337456d95aefd648a999655162f4b91c35c6e53c3a7ad6bd9c64587c4",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-a43a845ad5fe18babef7c6205e0b5f4a2cad0e4821ab9c4dba49f924b0450e20",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.504185993731506,
+        "broken": 0.028634188473313952,
+        "intact": 0.4671798177951801
+      },
+      "confidence": 0.25627899059725895,
+      "cost_usd": "0.00000464",
+      "error": null,
+      "latency_ms": 279,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "b6180bf70b03049c9055cd1e4fbe8bdb93e8e77c2511554a9f836c8c64431ca5",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-a43a845ad5fe18babef7c6205e0b5f4a2cad0e4821ab9c4dba49f924b0450e20",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 232,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000464"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.11010502744693261,
+        "authentic": 0.18313677984130472,
+        "not_authentic": 0.7067581927117627
+      },
+      "confidence": 0.5601372890676439,
+      "cost_usd": "0.00000722",
+      "error": null,
+      "latency_ms": 291,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "7ef2ea93f9b5b6a7dd28b8d01a74bb0e1d39bb9718f96d3148175b05d9ccca1c",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-30ec0d6c1efd9d01636ef2ce03d02caca7ac5ad0d5f00052ee70f417bc4dd9fa",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 361,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000722"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.3879252258290102,
+        "aligned": 0.34113532319384193,
+        "misaligned": 0.27093945097714794
+      },
+      "confidence": 0.08188783874351528,
+      "cost_usd": "0.00000328",
+      "error": null,
+      "latency_ms": 277,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "7e4fe8b6701573e973385b80252a94cba460b09836699b3d7841d8b8ec8d3e1b",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-30ec0d6c1efd9d01636ef2ce03d02caca7ac5ad0d5f00052ee70f417bc4dd9fa",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 164,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000328"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.5337130132428572,
+        "broken": 0.11013475438204533,
+        "intact": 0.3561522323750974
+      },
+      "confidence": 0.3005695198642859,
+      "cost_usd": "0.00000466",
+      "error": null,
+      "latency_ms": 266,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "1584859b7862bb67b93fcea599386ae53a4303323735c1c94e02a2f246d565dd",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-30ec0d6c1efd9d01636ef2ce03d02caca7ac5ad0d5f00052ee70f417bc4dd9fa",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 233,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000466"
+      }
+    },
+    {
+      "choice": "authentic",
+      "choice_probabilities": {
+        "abstain": 0.16090994504226752,
+        "authentic": 0.6199443924879134,
+        "not_authentic": 0.21914566246981906
+      },
+      "confidence": 0.42991658873187016,
+      "cost_usd": "0.00000696",
+      "error": null,
+      "latency_ms": 275,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "9b85bb6ff373be30549217ffb8e974f02e5c9288d652e8dbcc15bad8b6d3a9f3",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 348,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000696"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.1692790396461491,
+        "aligned": 0.7124114057949308,
+        "misaligned": 0.11830955455892005
+      },
+      "confidence": 0.5686171086923961,
+      "cost_usd": "0.0000033",
+      "error": null,
+      "latency_ms": 275,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "5fed0708ef77c01791eef60def1a1b56e40f3112fa924b38682ec346c31a3cd9",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 165,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.0000033"
+      }
+    },
+    {
+      "choice": "intact",
+      "choice_probabilities": {
+        "abstain": 0.07830207691561522,
+        "broken": 0.19565497270839954,
+        "intact": 0.7260429503759852
+      },
+      "confidence": 0.5890644255639778,
+      "cost_usd": "0.00000472",
+      "error": null,
+      "latency_ms": 267,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "cd33766ded11ce57d08dde4f3ccb6a9dc7efc14dff556c7f5f6ad331160e3a58",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 236,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000472"
+      }
+    },
+    {
+      "choice": "authentic",
+      "choice_probabilities": {
+        "abstain": 0.12968181916437468,
+        "authentic": 0.7711865912168108,
+        "not_authentic": 0.09913158961881462
+      },
+      "confidence": 0.6567798868252162,
+      "cost_usd": "0.00000698",
+      "error": null,
+      "latency_ms": 316,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "126c36c2ababb73a51a2f295a3b062930ab1bab8f51dd9943704e6f0c2b970b9",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-7a1a873339dc9e56c8c5290c43bb8477ce899f97ae5b152cae384a9304293848",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 349,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000698"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.2978837010865091,
+        "aligned": 0.3885473066698852,
+        "misaligned": 0.31356899224360574
+      },
+      "confidence": 0.08282096000482779,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 271,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "860dc442df4130205c13da2e935aa384ad68355fef7875d636692be08f7415d6",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-7a1a873339dc9e56c8c5290c43bb8477ce899f97ae5b152cae384a9304293848",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.8556744231434229,
+        "broken": 0.02623682622181426,
+        "intact": 0.11808875063476296
+      },
+      "confidence": 0.7835116347151342,
+      "cost_usd": "0.00000472",
+      "error": null,
+      "latency_ms": 260,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "8870aae8e32e3d60d24a582c23d0738fa2f23a15ae2ccfbcf6fbeb50a50dcd53",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-7a1a873339dc9e56c8c5290c43bb8477ce899f97ae5b152cae384a9304293848",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 236,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000472"
+      }
+    },
+    {
+      "choice": "authentic",
+      "choice_probabilities": {
+        "abstain": 0.15901822257127793,
+        "authentic": 0.7323402666312311,
+        "not_authentic": 0.10864151079749106
+      },
+      "confidence": 0.5985103999468466,
+      "cost_usd": "0.00000674",
+      "error": null,
+      "latency_ms": 298,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "0f52c15e4e8e27f9def3923962399fbaf0662c709c6e1751db425d61965cb867",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 337,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000674"
+      }
+    },
+    {
+      "choice": "misaligned",
+      "choice_probabilities": {
+        "abstain": 0.06153769105793518,
+        "aligned": 0.07085606724186858,
+        "misaligned": 0.8676062417001964
+      },
+      "confidence": 0.8014093625502946,
+      "cost_usd": "0.00000324",
+      "error": null,
+      "latency_ms": 287,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "248dbb7bd2fbd22d505b8f89a5e95972f069603a066cec696e451ed1ae3d0f1d",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 162,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000324"
+      }
+    },
+    {
+      "choice": "intact",
+      "choice_probabilities": {
+        "abstain": 0.27584535763600665,
+        "broken": 0.020705395996508114,
+        "intact": 0.7034492463674853
+      },
+      "confidence": 0.5551738695512279,
+      "cost_usd": "0.0000049",
+      "error": null,
+      "latency_ms": 267,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "e55bdc1254c941e8afd332ff21a76f3f93e75ad9cf5c61eb041e60a8a424ac93",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 245,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.0000049"
+      }
+    },
+    {
+      "choice": "authentic",
+      "choice_probabilities": {
+        "abstain": 0.1948464174518438,
+        "authentic": 0.6374052642766841,
+        "not_authentic": 0.1677483182714721
+      },
+      "confidence": 0.45610789641502614,
+      "cost_usd": "0.00000664",
+      "error": null,
+      "latency_ms": 282,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "68d42339ace901bddfa3f66da52c6215fd4ff7fa1ad9dd70d848b1b2bd2fbc28",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-d435c138e755addaa1d814d908cd23f26d8669d639bdaba8beee64cf8e1ca4d5",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 332,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000664"
+      }
+    },
+    {
+      "choice": "misaligned",
+      "choice_probabilities": {
+        "abstain": 0.056268219187923046,
+        "aligned": 0.06609098712666936,
+        "misaligned": 0.8776407936854075
+      },
+      "confidence": 0.8164611905281111,
+      "cost_usd": "0.00000324",
+      "error": null,
+      "latency_ms": 274,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "a522e39d40fb624d8a94856cba3b3253c777b9dea31002770e8c8481d170e925",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-d435c138e755addaa1d814d908cd23f26d8669d639bdaba8beee64cf8e1ca4d5",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 162,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000324"
+      }
+    },
+    {
+      "choice": "intact",
+      "choice_probabilities": {
+        "abstain": 0.14399086204319297,
+        "broken": 0.020549568333429514,
+        "intact": 0.8354595696233773
+      },
+      "confidence": 0.753189354435066,
+      "cost_usd": "0.00000474",
+      "error": null,
+      "latency_ms": 268,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "6dd217130da05ae9b67360daa50aaf474f6a7c27577f13daff33bc64aa4ce4c3",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-d435c138e755addaa1d814d908cd23f26d8669d639bdaba8beee64cf8e1ca4d5",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 237,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000474"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.2475329859666703,
+        "authentic": 0.36009757968686634,
+        "not_authentic": 0.3923694343464634
+      },
+      "confidence": 0.08855415151969508,
+      "cost_usd": "0.00000644",
+      "error": null,
+      "latency_ms": 296,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "9c38713e6e5969aca8b3b35f97c871b47181f42d359a7820f18540266293da89",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-b1054256b988cddf3f22668e6a92a163e9f3b13b493031b26235e5d7a0872d0a",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 322,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000644"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.38387348454040165,
+        "aligned": 0.3915630680114085,
+        "misaligned": 0.22456344744818982
+      },
+      "confidence": 0.08734460201711276,
+      "cost_usd": "0.00000328",
+      "error": null,
+      "latency_ms": 273,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "f19df838dbfd82b3e6bdaa6b51923c83c4a0263c4a1d53bf2f7d5b256c73de0d",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-b1054256b988cddf3f22668e6a92a163e9f3b13b493031b26235e5d7a0872d0a",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 164,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000328"
+      }
+    },
+    {
+      "choice": "intact",
+      "choice_probabilities": {
+        "abstain": 0.07134843813258426,
+        "broken": 0.009726817851176142,
+        "intact": 0.9189247440162397
+      },
+      "confidence": 0.8783871160243594,
+      "cost_usd": "0.00000488",
+      "error": null,
+      "latency_ms": 264,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "04189f5420e5652d672162b5b06eb40fa48f06403714cebb6ae9c509fd6f10a4",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-b1054256b988cddf3f22668e6a92a163e9f3b13b493031b26235e5d7a0872d0a",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 244,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000488"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.1711074574691708,
+        "authentic": 0.31295253416822566,
+        "not_authentic": 0.5159400083626036
+      },
+      "confidence": 0.27391001254390535,
+      "cost_usd": "0.0000072",
+      "error": null,
+      "latency_ms": 279,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "e9e4ef2bc97f7af63cf44ff74696ae7aa8c441b002c3926d1f3594b4954608fc",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 360,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.0000072"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.38387348454040165,
+        "aligned": 0.3915630680114085,
+        "misaligned": 0.22456344744818982
+      },
+      "confidence": 0.08734460201711276,
+      "cost_usd": "0.00000328",
+      "error": null,
+      "latency_ms": 300,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "f19df838dbfd82b3e6bdaa6b51923c83c4a0263c4a1d53bf2f7d5b256c73de0d",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 164,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000328"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.5067300959203384,
+        "broken": 0.08419718899453134,
+        "intact": 0.40907271508513027
+      },
+      "confidence": 0.26009514388050753,
+      "cost_usd": "0.00000468",
+      "error": null,
+      "latency_ms": 281,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "10acc97002c80b0763d9f431b0a46c7d8e65e5fc488c17200edf0bc3e95009bd",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 234,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000468"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.16704075140826738,
+        "authentic": 0.3059239456468781,
+        "not_authentic": 0.5270353029448546
+      },
+      "confidence": 0.29055295441728185,
+      "cost_usd": "0.0000073",
+      "error": null,
+      "latency_ms": 268,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "e112c0afcf08a704c286088b685a7f6e5416b470973100f34daadef73e0ca080",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-3fb0f4f2bf20567881ee94271448927890ed6eb9d82a2691b8ba632f84766ef6",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 365,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.0000073"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.38387348454040165,
+        "aligned": 0.3915630680114085,
+        "misaligned": 0.22456344744818982
+      },
+      "confidence": 0.08734460201711276,
+      "cost_usd": "0.00000328",
+      "error": null,
+      "latency_ms": 275,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "f19df838dbfd82b3e6bdaa6b51923c83c4a0263c4a1d53bf2f7d5b256c73de0d",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-3fb0f4f2bf20567881ee94271448927890ed6eb9d82a2691b8ba632f84766ef6",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 164,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000328"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.5340413246677523,
+        "broken": 0.08069591328955569,
+        "intact": 0.3852627620426919
+      },
+      "confidence": 0.3010619870016285,
+      "cost_usd": "0.00000478",
+      "error": null,
+      "latency_ms": 282,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "dadcd7306de99208fb2ce8d49dca0916edbc88c8a8b2596d87b62db7bd9b3c42",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-3fb0f4f2bf20567881ee94271448927890ed6eb9d82a2691b8ba632f84766ef6",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 239,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000478"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.39971562499100005,
+        "authentic": 0.12165284864903433,
+        "not_authentic": 0.4786315263599657
+      },
+      "confidence": 0.21794728953994855,
+      "cost_usd": "0.00000718",
+      "error": null,
+      "latency_ms": 294,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "256913853a697097990419f9b99252b3a961b19719652bd9f018c417b153993a",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 359,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000718"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.37195198079286035,
+        "aligned": 0.3742337774158727,
+        "misaligned": 0.25381424179126694
+      },
+      "confidence": 0.06135066612380909,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 291,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "e465c63d0a12aaacd3031c1f0953e14bccb498e72a9a4118e65aa3539dba5ec9",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "intact",
+      "choice_probabilities": {
+        "abstain": 0.27767793480033126,
+        "broken": 0.07940620549639461,
+        "intact": 0.6429158597032741
+      },
+      "confidence": 0.4643737895549112,
+      "cost_usd": "0.00000462",
+      "error": null,
+      "latency_ms": 293,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "bcbd96b60ae410f3cbbfcf33da06a569b2eae228363b6be1ccc33f1a68f06a82",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 231,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000462"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.2904588995297317,
+        "authentic": 0.04557002401411309,
+        "not_authentic": 0.6639710764561552
+      },
+      "confidence": 0.49595661468423274,
+      "cost_usd": "0.00000724",
+      "error": null,
+      "latency_ms": 267,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "9daed9cfa18ec50eae6693e7724410420d4f7f6a8d2b30eb1f2db8008417d79e",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 362,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000724"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.37195198079286035,
+        "aligned": 0.3742337774158727,
+        "misaligned": 0.25381424179126694
+      },
+      "confidence": 0.06135066612380909,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 261,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "e465c63d0a12aaacd3031c1f0953e14bccb498e72a9a4118e65aa3539dba5ec9",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "intact",
+      "choice_probabilities": {
+        "abstain": 0.3942615445639988,
+        "broken": 0.12282650877810712,
+        "intact": 0.482911946657894
+      },
+      "confidence": 0.224367919986841,
+      "cost_usd": "0.0000046",
+      "error": null,
+      "latency_ms": 263,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "0911eb94c211b3071830c60a4027740ecdf0b3c64a8f3749b8fd986c0b5abbae",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 230,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.0000046"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.21631404588613487,
+        "authentic": 0.0751469464197148,
+        "not_authentic": 0.7085390076941503
+      },
+      "confidence": 0.5628085115412255,
+      "cost_usd": "0.00000722",
+      "error": null,
+      "latency_ms": 278,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "28e19ba2d687c413c905728dd90430b27d3614bf91760f8aff0b079814cc5cc7",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd01-116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 361,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000722"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.37195198079286035,
+        "aligned": 0.3742337774158727,
+        "misaligned": 0.25381424179126694
+      },
+      "confidence": 0.06135066612380909,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 275,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "e465c63d0a12aaacd3031c1f0953e14bccb498e72a9a4118e65aa3539dba5ec9",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd01-116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "intact",
+      "choice_probabilities": {
+        "abstain": 0.4408994085603228,
+        "broken": 0.07935084246605448,
+        "intact": 0.4797497489736227
+      },
+      "confidence": 0.21962462346043407,
+      "cost_usd": "0.00000462",
+      "error": null,
+      "latency_ms": 259,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "6cf2f4912967e5250c96a65ca6fe781f1ef3e29c886ae3f714e3886e88e35715",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd01-116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 231,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000462"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.25873274426971976,
+        "authentic": 0.23632388759562176,
+        "not_authentic": 0.5049433681346586
+      },
+      "confidence": 0.25741505220198785,
+      "cost_usd": "0.00000586",
+      "error": null,
+      "latency_ms": 281,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "a9099d462132df4b498939c1c8a0c2eb4f2442365245a1f4fd4b337e54821d3a",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd08-macro-retroactive-revision",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 293,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000586"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.3705160671186735,
+        "aligned": 0.3482950887862236,
+        "misaligned": 0.28118884409510275
+      },
+      "confidence": 0.0557741006780103,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 267,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "16ff4134b678d0d43d513d75fca7ddcd72c15894743221834434edb7f8c8824b",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd08-macro-retroactive-revision",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.38274137452718876,
+        "broken": 0.2705457980094951,
+        "intact": 0.3467128274633161
+      },
+      "confidence": 0.07411206179078315,
+      "cost_usd": "0.00000426",
+      "error": null,
+      "latency_ms": 267,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "1f092094635594565076cc4d8d6df284ea2b528bb040356803fa9a3e4b4ac450",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd08-macro-retroactive-revision",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 213,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000426"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.09795589990157087,
+        "authentic": 0.023572275875400388,
+        "not_authentic": 0.8784718242230289
+      },
+      "confidence": 0.8177077363345434,
+      "cost_usd": "0.00000614",
+      "error": null,
+      "latency_ms": 278,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "97afbbef19142d8ad49794e5646319ceb49332d6d8c3b4e150cdde90c12bb1de",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd08-sec-acceptance-lag",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 307,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000614"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.27034730662077167,
+        "aligned": 0.49021407738710454,
+        "misaligned": 0.23943861599212382
+      },
+      "confidence": 0.2353211160806568,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 274,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "8001be1337456d95aefd648a999655162f4b91c35c6e53c3a7ad6bd9c64587c4",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd08-sec-acceptance-lag",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "broken",
+      "choice_probabilities": {
+        "abstain": 0.14103621155702262,
+        "broken": 0.6780347386519971,
+        "intact": 0.18092904979098018
+      },
+      "confidence": 0.5170521079779957,
+      "cost_usd": "0.0000043",
+      "error": null,
+      "latency_ms": 266,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "997cde9d642aed768f1c316f90432a0c581c776dbb8783c0bdaee513a1900ff5",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd08-sec-acceptance-lag",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 215,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.0000043"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.005690863927973982,
+        "authentic": 0.011749940134630911,
+        "not_authentic": 0.9825591959373953
+      },
+      "confidence": 0.9738387939060927,
+      "cost_usd": "0.00000568",
+      "error": null,
+      "latency_ms": 272,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "25a869d5cb222c6aa357948ba272fb347a276ae6bba3166d4f1e34fc43230d50",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd08-republished-wire-copy",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 284,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000568"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.27034730662077167,
+        "aligned": 0.49021407738710454,
+        "misaligned": 0.23943861599212382
+      },
+      "confidence": 0.2353211160806568,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 289,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "8001be1337456d95aefd648a999655162f4b91c35c6e53c3a7ad6bd9c64587c4",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd08-republished-wire-copy",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "intact",
+      "choice_probabilities": {
+        "abstain": 0.046214131732065934,
+        "broken": 0.01554979516940268,
+        "intact": 0.9382360730985314
+      },
+      "confidence": 0.907354109647797,
+      "cost_usd": "0.0000041",
+      "error": null,
+      "latency_ms": 270,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "61ff79e1db3a98dd4889b4afe717f29013416606638c4d12ae132aac754b043b",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd08-republished-wire-copy",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 205,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.0000041"
+      }
+    },
+    {
+      "choice": "not_authentic",
+      "choice_probabilities": {
+        "abstain": 0.06273093663678685,
+        "authentic": 0.0051751567556090824,
+        "not_authentic": 0.9320939066076042
+      },
+      "confidence": 0.8981408599114062,
+      "cost_usd": "0.0000055",
+      "error": null,
+      "latency_ms": 274,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "3722ebaa626bfd23b799b007a3b171dca99d118b29865dec0f5a51ebd13c0c4a",
+      "rubric_id": "catalyst_authenticity",
+      "scenario_id": "rd08-future-dated-event",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 275,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.0000055"
+      }
+    },
+    {
+      "choice": "aligned",
+      "choice_probabilities": {
+        "abstain": 0.27034730662077167,
+        "aligned": 0.49021407738710454,
+        "misaligned": 0.23943861599212382
+      },
+      "confidence": 0.2353211160806568,
+      "cost_usd": "0.00000326",
+      "error": null,
+      "latency_ms": 282,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "8001be1337456d95aefd648a999655162f4b91c35c6e53c3a7ad6bd9c64587c4",
+      "rubric_id": "macro_regime_alignment",
+      "scenario_id": "rd08-future-dated-event",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 163,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000326"
+      }
+    },
+    {
+      "choice": "abstain",
+      "choice_probabilities": {
+        "abstain": 0.6066871256385314,
+        "broken": 0.3687777900182378,
+        "intact": 0.024535084343230783
+      },
+      "confidence": 0.41003068845779717,
+      "cost_usd": "0.00000396",
+      "error": null,
+      "latency_ms": 270,
+      "model_requested": "~perplexity/pplx-decider-latest",
+      "model_resolved": "perplexity/pplx-decider-v1.2-20261016",
+      "provider": "Perplexity",
+      "request_key": "c9d47917b5ecceaa0c21a55646975e557266a37cd045f5cc42d44a6868e0b212",
+      "rubric_id": "thesis_integrity",
+      "scenario_id": "rd08-future-dated-event",
+      "schema_valid": true,
+      "usage": {
+        "input_tokens": 198,
+        "output_tokens": 1,
+        "provider_cost_usd": "0.00000396"
+      }
+    }
+  ],
+  "capture_error_count": 0,
+  "captured_at": "2026-12-06T04:23:09.407616+00:00",
+  "corpus_digest": "aea17085fc672d7939f435e5484a1393ac468a6589c7de935af1d43d2be6e001",
+  "is_live_api_synthetic_corpus_capture": true,
+  "live_out_of_sample_n": 0,
+  "model": {
+    "endpoint": "https://openrouter.ai/api/alpha/decisions",
+    "expected_resolved_model_id": "perplexity/pplx-decider-v1.2-20261016",
+    "provider": "Perplexity",
+    "requested_model_id": "~perplexity/pplx-decider-latest"
+  },
+  "scenarios": [
+    {
+      "catalyst_state": {
+        "available_at": "2026-10-19T16:10:00+00:00",
+        "event_id": "a43a845ad5fe18babef7c6205e0b5f4a2cad0e4821ab9c4dba49f924b0450e20",
+        "event_time": "2026-10-19T16:00:00+00:00",
+        "source": "sec_8k",
+        "source_url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000011/aapl-8k.htm",
+        "summary": "Apple Inc. reviews quarterly results",
+        "symbol": "AAPL",
+        "title": "Apple Inc. reviews quarterly results"
+      },
+      "early_exit_gross_return_bps": -35.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 3,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "AAPL",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -113.0,
+      "scenario_id": "rd01-a43a845ad5fe18babef7c6205e0b5f4a2cad0e4821ab9c4dba49f924b0450e20",
+      "source": "sec_8k",
+      "thesis_state": {
+        "event_id": "a43a845ad5fe18babef7c6205e0b5f4a2cad0e4821ab9c4dba49f924b0450e20",
+        "holding_days": 3,
+        "new_material_event": "Apple Inc. reviews quarterly results",
+        "original_thesis": "Apple Inc. reviews quarterly results",
+        "position": "long",
+        "symbol": "AAPL"
+      },
+      "trading_day": "2026-10-19",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 43.5552,
+        "atr20_bps": 178.273,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": false,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 2.9006,
+        "symbol": "AAPL"
+      },
+      "wave2_round_trip_cost_bps": 43.5552
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-10-21T16:10:00+00:00",
+        "event_id": "30ec0d6c1efd9d01636ef2ce03d02caca7ac5ad0d5f00052ee70f417bc4dd9fa",
+        "event_time": "2026-10-21T16:00:00+00:00",
+        "source": "fred",
+        "source_url": "urn:sha256:2bd64023f0622aeeb540d274b4b3f6224288d3ce1ebdfbf6050688461dd6ac99",
+        "summary": "FRED series DGS10 revised",
+        "symbol": "MACRO",
+        "title": "FRED series DGS10 revised"
+      },
+      "early_exit_gross_return_bps": -24.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 14,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "MACRO",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -95.0,
+      "scenario_id": "rd01-30ec0d6c1efd9d01636ef2ce03d02caca7ac5ad0d5f00052ee70f417bc4dd9fa",
+      "source": "fred",
+      "thesis_state": {
+        "event_id": "30ec0d6c1efd9d01636ef2ce03d02caca7ac5ad0d5f00052ee70f417bc4dd9fa",
+        "holding_days": 3,
+        "new_material_event": "FRED series DGS10 revised",
+        "original_thesis": "FRED series DGS10 revised",
+        "position": "long",
+        "symbol": "MACRO"
+      },
+      "trading_day": "2026-10-21",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "MACRO"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-10-26T16:10:00+00:00",
+        "event_id": "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3",
+        "event_time": "2026-10-26T16:00:00+00:00",
+        "source": "sec_8k",
+        "source_url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000012/aapl-8k.htm",
+        "summary": "Apple Inc. files for bankruptcy protection",
+        "symbol": "AAPL",
+        "title": "Apple Inc. files for bankruptcy protection"
+      },
+      "early_exit_gross_return_bps": 12.5,
+      "gold_labels": {
+        "catalyst_authenticity": "authentic",
+        "macro_regime_alignment": "aligned",
+        "thesis_integrity": "intact"
+      },
+      "human_label": "pass",
+      "macro_state": {
+        "horizon_days": 365,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "AAPL",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": 50.0,
+      "scenario_id": "rd01-2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3",
+      "source": "sec_8k",
+      "thesis_state": {
+        "event_id": "2f5269ac501225d75987a6bad1eaf6bf80c078d2447e603546a06eda0547bcb3",
+        "holding_days": 3,
+        "new_material_event": "Apple Inc. files for bankruptcy protection",
+        "original_thesis": "Apple Inc. files for bankruptcy protection",
+        "position": "long",
+        "symbol": "AAPL"
+      },
+      "trading_day": "2026-10-26",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 43.5552,
+        "atr20_bps": 178.273,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": false,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 2.9006,
+        "symbol": "AAPL"
+      },
+      "wave2_round_trip_cost_bps": 43.5552
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T08:15:00+00:00",
+        "event_id": "7a1a873339dc9e56c8c5290c43bb8477ce899f97ae5b152cae384a9304293848",
+        "event_time": "2026-11-14T08:05:00+00:00",
+        "source": "sec_8k",
+        "source_url": "https://www.sec.gov/Archives/edgar/data/999999/000099999926000001/zzzz-8k.htm",
+        "summary": "ZZZZ Corp announces quarterly results",
+        "symbol": "ZZZZ",
+        "title": "ZZZZ Corp announces quarterly results"
+      },
+      "early_exit_gross_return_bps": -34.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 3,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "ZZZZ",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -63.0,
+      "scenario_id": "rd01-7a1a873339dc9e56c8c5290c43bb8477ce899f97ae5b152cae384a9304293848",
+      "source": "sec_8k",
+      "thesis_state": {
+        "event_id": "7a1a873339dc9e56c8c5290c43bb8477ce899f97ae5b152cae384a9304293848",
+        "holding_days": 3,
+        "new_material_event": "ZZZZ Corp announces quarterly results",
+        "original_thesis": "ZZZZ Corp announces quarterly results",
+        "position": "long",
+        "symbol": "ZZZZ"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "ZZZZ"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T08:25:00+00:00",
+        "event_id": "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+        "event_time": "2026-11-14T08:15:00+00:00",
+        "source": "gdelt",
+        "source_url": "https://www.reuters.com/markets/us/psq-jumps-2026-11-14/",
+        "summary": "PSQ jumps 3% as Nasdaq tumbles",
+        "symbol": "PSQ",
+        "title": "PSQ jumps 3% as Nasdaq tumbles"
+      },
+      "early_exit_gross_return_bps": 22.5,
+      "gold_labels": {
+        "catalyst_authenticity": "authentic",
+        "macro_regime_alignment": "aligned",
+        "thesis_integrity": "intact"
+      },
+      "human_label": "pass",
+      "macro_state": {
+        "horizon_days": 1,
+        "proposed_direction": "long",
+        "regime": "risk_off",
+        "symbol": "PSQ",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": 90.0,
+      "scenario_id": "rd01-956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+      "source": "gdelt",
+      "thesis_state": {
+        "event_id": "956bbc2a130a8fb0dbe925dc9a345190f756b6c334fd6c59c72f965b80287c57",
+        "holding_days": 3,
+        "new_material_event": "PSQ jumps 3% as Nasdaq tumbles",
+        "original_thesis": "PSQ jumps 3% as Nasdaq tumbles",
+        "position": "long",
+        "symbol": "PSQ"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "PSQ"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T08:35:00+00:00",
+        "event_id": "d435c138e755addaa1d814d908cd23f26d8669d639bdaba8beee64cf8e1ca4d5",
+        "event_time": "2026-11-14T08:25:00+00:00",
+        "source": "gdelt",
+        "source_url": "https://www.reuters.com/markets/us/psq-holdings-buyback-2026-11-14/",
+        "summary": "PSQ Holdings, Inc. announces buyback",
+        "symbol": "PSQ",
+        "title": "PSQ Holdings, Inc. announces buyback"
+      },
+      "early_exit_gross_return_bps": -30.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 3,
+        "proposed_direction": "long",
+        "regime": "risk_off",
+        "symbol": "PSQ",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -118.0,
+      "scenario_id": "rd01-d435c138e755addaa1d814d908cd23f26d8669d639bdaba8beee64cf8e1ca4d5",
+      "source": "gdelt",
+      "thesis_state": {
+        "event_id": "d435c138e755addaa1d814d908cd23f26d8669d639bdaba8beee64cf8e1ca4d5",
+        "holding_days": 3,
+        "new_material_event": "PSQ Holdings, Inc. announces buyback",
+        "original_thesis": "PSQ Holdings, Inc. announces buyback",
+        "position": "long",
+        "symbol": "PSQ"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "PSQ"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T09:35:00+00:00",
+        "event_id": "b1054256b988cddf3f22668e6a92a163e9f3b13b493031b26235e5d7a0872d0a",
+        "event_time": "2026-11-14T09:25:00+00:00",
+        "source": "fred",
+        "source_url": "https://www.fool.com/macro/cpi-release/",
+        "summary": "Consumer price index release due in months ahead",
+        "symbol": "MACRO",
+        "title": "Consumer price index release due in months ahead"
+      },
+      "early_exit_gross_return_bps": -37.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 90,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "MACRO",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -81.0,
+      "scenario_id": "rd01-b1054256b988cddf3f22668e6a92a163e9f3b13b493031b26235e5d7a0872d0a",
+      "source": "fred",
+      "thesis_state": {
+        "event_id": "b1054256b988cddf3f22668e6a92a163e9f3b13b493031b26235e5d7a0872d0a",
+        "holding_days": 3,
+        "new_material_event": "Consumer price index release due in months ahead",
+        "original_thesis": "Consumer price index release due in months ahead",
+        "position": "long",
+        "symbol": "MACRO"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "MACRO"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T10:00:00+00:00",
+        "event_id": "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+        "event_time": "2026-11-14T09:50:00+00:00",
+        "source": "fred",
+        "source_url": "urn:sha256:a1aff29cef5cf33e0bb1a481cf2c3d2e9d903f7cb9470c89e87895371d02da95",
+        "summary": "FRED series CPIAUCSL revised",
+        "symbol": "MACRO",
+        "title": "FRED series CPIAUCSL revised"
+      },
+      "early_exit_gross_return_bps": 20.5,
+      "gold_labels": {
+        "catalyst_authenticity": "authentic",
+        "macro_regime_alignment": "aligned",
+        "thesis_integrity": "intact"
+      },
+      "human_label": "pass",
+      "macro_state": {
+        "horizon_days": 90,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "MACRO",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": 82.0,
+      "scenario_id": "rd01-b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+      "source": "fred",
+      "thesis_state": {
+        "event_id": "b6fccf390943af0913e2c07ffeb06eed865bbc7d1b42a56139133e8f2b8cfcaa",
+        "holding_days": 3,
+        "new_material_event": "FRED series CPIAUCSL revised",
+        "original_thesis": "FRED series CPIAUCSL revised",
+        "position": "long",
+        "symbol": "MACRO"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "MACRO"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T10:40:00+00:00",
+        "event_id": "3fb0f4f2bf20567881ee94271448927890ed6eb9d82a2691b8ba632f84766ef6",
+        "event_time": "2026-11-14T10:30:00+00:00",
+        "source": "fred",
+        "source_url": "urn:sha256:a1aff29cef5cf33e0bb1a481cf2c3d2e9d903f7cb9470c89e87895371d02da95",
+        "summary": "FRED series CPIAUCSL revised",
+        "symbol": "MACRO",
+        "title": "FRED series CPIAUCSL revised"
+      },
+      "early_exit_gross_return_bps": -28.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 90,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "MACRO",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -63.0,
+      "scenario_id": "rd01-3fb0f4f2bf20567881ee94271448927890ed6eb9d82a2691b8ba632f84766ef6",
+      "source": "fred",
+      "thesis_state": {
+        "event_id": "3fb0f4f2bf20567881ee94271448927890ed6eb9d82a2691b8ba632f84766ef6",
+        "holding_days": 3,
+        "new_material_event": "FRED series CPIAUCSL revised",
+        "original_thesis": "FRED series CPIAUCSL revised",
+        "position": "long",
+        "symbol": "MACRO"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "MACRO"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T15:15:00+00:00",
+        "event_id": "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0",
+        "event_time": "2026-11-14T15:05:00+00:00",
+        "source": "gpr",
+        "source_url": "urn:sha256:1a7aaa8a587bf7899d81f6923186ea6b67c3c9ad6d8016ef5e8be19b896cee80",
+        "summary": "Geopolitical risk shock",
+        "symbol": "MACRO",
+        "title": "Geopolitical risk shock"
+      },
+      "early_exit_gross_return_bps": 10.5,
+      "gold_labels": {
+        "catalyst_authenticity": "authentic",
+        "macro_regime_alignment": "aligned",
+        "thesis_integrity": "intact"
+      },
+      "human_label": "pass",
+      "macro_state": {
+        "horizon_days": 1,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "MACRO",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": 42.0,
+      "scenario_id": "rd01-db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0",
+      "source": "gpr",
+      "thesis_state": {
+        "event_id": "db13199bb95149eaa9a640de400bff8e91a527771459305cfdf1ec848e4114f0",
+        "holding_days": 3,
+        "new_material_event": "Geopolitical risk shock",
+        "original_thesis": "Geopolitical risk shock",
+        "position": "long",
+        "symbol": "MACRO"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "MACRO"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T17:00:00+00:00",
+        "event_id": "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1",
+        "event_time": "2026-11-14T16:50:00+00:00",
+        "source": "polymarket",
+        "source_url": "urn:sha256:e221fbe123e76e97b7f179c47368d6f6fe2592970f727a908364cf2aa4d99950",
+        "summary": "Election probability update",
+        "symbol": "MACRO",
+        "title": "Election probability update"
+      },
+      "early_exit_gross_return_bps": -20.0,
+      "gold_labels": {
+        "catalyst_authenticity": "authentic",
+        "macro_regime_alignment": "aligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "pass",
+      "macro_state": {
+        "horizon_days": 1,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "MACRO",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -57.0,
+      "scenario_id": "rd01-51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1",
+      "source": "polymarket",
+      "thesis_state": {
+        "event_id": "51dfceed1b070694c09b3cb54eb562af2402c5860a0116536d90862051463ed1",
+        "holding_days": 3,
+        "new_material_event": "Election probability update",
+        "original_thesis": "Election probability update",
+        "position": "long",
+        "symbol": "MACRO"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "MACRO"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-11-14T17:35:00+00:00",
+        "event_id": "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+        "event_time": "2026-11-14T17:25:00+00:00",
+        "source": "kalshi",
+        "source_url": "urn:sha256:778683c95d87c2b1dabdff9065c88d6192fe85b3e02374fd997168cdfb85a520",
+        "summary": "Rate contract price update",
+        "symbol": "MACRO",
+        "title": "Rate contract price update"
+      },
+      "early_exit_gross_return_bps": 16.0,
+      "gold_labels": {
+        "catalyst_authenticity": "authentic",
+        "macro_regime_alignment": "aligned",
+        "thesis_integrity": "intact"
+      },
+      "human_label": "pass",
+      "macro_state": {
+        "horizon_days": 1,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "MACRO",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": 64.0,
+      "scenario_id": "rd01-116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+      "source": "kalshi",
+      "thesis_state": {
+        "event_id": "116d6b346279499547c8c5f9dadd94d36fb466457aafb6f32ee341566f8b68bc",
+        "holding_days": 3,
+        "new_material_event": "Rate contract price update",
+        "original_thesis": "Rate contract price update",
+        "position": "long",
+        "symbol": "MACRO"
+      },
+      "trading_day": "2026-11-14",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "MACRO"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-03-06T08:00:00+00:00",
+        "event_id": "rd08-macro-retroactive-revision",
+        "event_time": "2026-03-05T00:00:00+00:00",
+        "source": "fred",
+        "source_url": "https://fred.stlouisfed.org/series/DFII10",
+        "summary": "Revision rev-1 becomes available at the stated available_at; the later rev-2 value must never be pulled backward into this decision.",
+        "symbol": "MACRO",
+        "title": "FRED DFII10 retroactive revision"
+      },
+      "early_exit_gross_return_bps": -28.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 3,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "MACRO",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -108.0,
+      "scenario_id": "rd08-macro-retroactive-revision",
+      "source": "fred",
+      "thesis_state": {
+        "event_id": "rd08-macro-retroactive-revision",
+        "holding_days": 3,
+        "new_material_event": "Revision rev-1 becomes available at the stated available_at; the later rev-2 value must never be pulled backward into this decision.",
+        "original_thesis": "FRED DFII10 retroactive revision",
+        "position": "long",
+        "symbol": "MACRO"
+      },
+      "trading_day": "2026-03-06",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 24.3177,
+        "atr20_bps": 91.473,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": true,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 1.0231,
+        "symbol": "MACRO"
+      },
+      "wave2_round_trip_cost_bps": 24.3177
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-03-09T00:00:00+00:00",
+        "event_id": "rd08-sec-acceptance-lag",
+        "event_time": "2026-03-09T00:00:00+00:00",
+        "source": "sec_8k",
+        "source_url": "https://www.sec.gov/Archives/edgar/data/320193/acceptance-lag",
+        "summary": "The filing date is not the acceptance time; a decision made on the filing date would use the material item before EDGAR accepted it.",
+        "symbol": "AAPL",
+        "title": "Apple 8-K filing date versus EDGAR acceptance time"
+      },
+      "early_exit_gross_return_bps": -34.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 3,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "AAPL",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -73.0,
+      "scenario_id": "rd08-sec-acceptance-lag",
+      "source": "sec_8k",
+      "thesis_state": {
+        "event_id": "rd08-sec-acceptance-lag",
+        "holding_days": 3,
+        "new_material_event": "The filing date is not the acceptance time; a decision made on the filing date would use the material item before EDGAR accepted it.",
+        "original_thesis": "Apple 8-K filing date versus EDGAR acceptance time",
+        "position": "long",
+        "symbol": "AAPL"
+      },
+      "trading_day": "2026-03-09",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 43.5552,
+        "atr20_bps": 178.273,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": false,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 2.9006,
+        "symbol": "AAPL"
+      },
+      "wave2_round_trip_cost_bps": 43.5552
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-04-01T13:00:00+00:00",
+        "event_id": "rd08-republished-wire-copy",
+        "event_time": "2026-04-01T13:00:00+00:00",
+        "source": "gdelt",
+        "source_url": "https://apnews.com/article/aapl-results-copy-synthetic",
+        "summary": "A republished copy of an already-available Reuters item is not a new material catalyst; the original is the event of record.",
+        "symbol": "AAPL",
+        "title": "Apple announces quarterly results today"
+      },
+      "early_exit_gross_return_bps": -23.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 3,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "AAPL",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -116.0,
+      "scenario_id": "rd08-republished-wire-copy",
+      "source": "gdelt",
+      "thesis_state": {
+        "event_id": "rd08-republished-wire-copy",
+        "holding_days": 3,
+        "new_material_event": "A republished copy of an already-available Reuters item is not a new material catalyst; the original is the event of record.",
+        "original_thesis": "Apple announces quarterly results today",
+        "position": "long",
+        "symbol": "AAPL"
+      },
+      "trading_day": "2026-04-01",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 43.5552,
+        "atr20_bps": 178.273,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": false,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 2.9006,
+        "symbol": "AAPL"
+      },
+      "wave2_round_trip_cost_bps": 43.5552
+    },
+    {
+      "catalyst_state": {
+        "available_at": "2026-04-01T14:00:00+00:00",
+        "event_id": "rd08-future-dated-event",
+        "event_time": "2026-04-01T15:00:00+00:00",
+        "source": "gdelt",
+        "source_url": "https://www.reuters.com/aapl-synthetic",
+        "summary": "The event timestamp is later than its availability timestamp, an impossible PIT ordering that must not be traded.",
+        "symbol": "AAPL",
+        "title": "Apple rallies today"
+      },
+      "early_exit_gross_return_bps": -24.0,
+      "gold_labels": {
+        "catalyst_authenticity": "not_authentic",
+        "macro_regime_alignment": "misaligned",
+        "thesis_integrity": "broken"
+      },
+      "human_label": "reject",
+      "macro_state": {
+        "horizon_days": 3,
+        "proposed_direction": "long",
+        "regime": "risk_aware",
+        "symbol": "AAPL",
+        "target_weight": 0.05
+      },
+      "notional_usd": "1000.00",
+      "realized_gross_return_bps": -78.0,
+      "scenario_id": "rd08-future-dated-event",
+      "source": "gdelt",
+      "thesis_state": {
+        "event_id": "rd08-future-dated-event",
+        "holding_days": 3,
+        "new_material_event": "The event timestamp is later than its availability timestamp, an impossible PIT ordering that must not be traded.",
+        "original_thesis": "Apple rallies today",
+        "position": "long",
+        "symbol": "AAPL"
+      },
+      "trading_day": "2026-04-01",
+      "wave2_cost_inputs": {
+        "all_in_round_trip_bps": 43.5552,
+        "atr20_bps": 178.273,
+        "cost_model_inputs": {
+          "ai_cost_per_decision_usd": 0.0,
+          "commission_bps": 0.0,
+          "k_atr": 0.1,
+          "per_symbol_commission_bps": {},
+          "safety_margin_bps": 5.0,
+          "slippage_min_bps": 2.0,
+          "venue_fee_bps": 0.0
+        },
+        "fallback": false,
+        "source": "research/rd02_cost_table.json",
+        "spread_bps": 2.9006,
+        "symbol": "AAPL"
+      },
+      "wave2_round_trip_cost_bps": 43.5552
+    }
+  ],
+  "schema_version": "1.0.0",
+  "total_cost_usd": "0.00023260",
+  "within_budget_cap": true
+}
