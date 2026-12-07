@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -883,6 +884,83 @@ def test_discover_polymarket_markets_filters_and_strips_odds_before_blind(tmp_pa
 
 
 # ---------------------------------------------------------------------------
+# 11b. SPEC-W7-06f: Gamma page is volume-ranked, wider and still blind
+# ---------------------------------------------------------------------------
+
+
+def test_discover_polymarket_gamma_url_is_volume_ranked_and_wider():
+    valid_iso = (NOW + timedelta(days=10)).isoformat()
+
+    def raw(market_id, volume):
+        return {
+            "id": market_id,
+            "question": f"Will {market_id} resolve yes?",
+            "description": "YES if this market resolves yes.",
+            "endDate": valid_iso,
+            "clobTokenIds": [f"yes-{market_id}", f"no-{market_id}"],
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "category": "economics",
+            "volume24hr": volume,
+            "outcomePrices": ["0.77"],
+            "bestBid": 0.76,
+            "bestAsk": 0.78,
+        }
+
+    # Deliberately unsorted: local ordering must still rank by 24h volume.
+    payload = [
+        raw("gamma-low", 250.0),
+        raw("gamma-high", 50_000.0),
+        raw("gamma-zero", 0.0),
+    ]
+    seen_urls: list[str] = []
+    captured: list[object] = []
+
+    def gamma_transport(url, timeout):
+        assert runner.validate_polymarket_url(url) == url
+        seen_urls.append(url)
+        return {"data": payload}
+
+    def blind_estimator(meta):
+        captured.append(meta)
+        assert "volume24hr" not in vars(meta)
+        assert "outcomePrices" not in vars(meta)
+        assert "bestBid" not in vars(meta)
+        assert "bestAsk" not in vars(meta)
+        return (0.55, 0.05, "volume-ranked-blind-model")
+
+    markets, blinds, _partitions = runner.discover_polymarket_markets(
+        transport=gamma_transport,
+        now=NOW,
+        limit=20,
+        blind_estimator=blind_estimator,
+    )
+    assert [market.market_id for market in markets] == [
+        "gamma-high",
+        "gamma-low",
+        "gamma-zero",
+    ]
+    assert set(blinds) == {"gamma-high", "gamma-low", "gamma-zero"}
+    assert len(captured) == 3
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(seen_urls[0]).query)
+    assert query["order"] == ["volume24hr"]
+    assert query["ascending"] == ["false"]
+    assert int(query["limit"][0]) >= 100
+    assert int(query["limit"][0]) == 100
+
+    # Wider selection caps the page at 200 even when 5x exceeds it.
+    runner.discover_polymarket_markets(
+        transport=gamma_transport,
+        now=NOW,
+        limit=100,
+        blind_estimator=blind_estimator,
+    )
+    capped_query = urllib.parse.parse_qs(urllib.parse.urlsplit(seen_urls[1]).query)
+    assert int(capped_query["limit"][0]) == 200
+
+
+# ---------------------------------------------------------------------------
 # 12. SPEC-W7-06d: NegRisk requires non-augmented exhaustiveness
 # ---------------------------------------------------------------------------
 
@@ -979,18 +1057,21 @@ def test_discover_kalshi_markets_filters_open_within_horizon():
                 "status": "open",
                 "title": "Will alpha happen?",
                 "close_time": soon_iso,
+                "volume_24h": 9900,
             },
             {
                 "ticker": "KEL-2",
                 "status": "active",
                 "title": "Will beta happen?",
                 "expiration_time": mid_iso,
+                "volume_24h": 9800,
             },
             {
                 "ticker": "KEL-3",
                 "status": "open",
                 "rules_primary": "YES if gamma happens.",
                 "close_time": mid_iso,
+                "volume_24h": 9700,
             },
             {
                 "ticker": "KEL-CLOSED",
@@ -1023,6 +1104,7 @@ def test_discover_kalshi_markets_filters_open_within_horizon():
                 "status": "open",
                 "title": f"Extra {index}?",
                 "close_time": mid_iso,
+                "volume_24h": 10_000 - 100 * index,
             }
         )
     seen_urls: list[str] = []
@@ -1046,6 +1128,209 @@ def test_discover_kalshi_markets_filters_open_within_horizon():
         transport=kalshi_transport, now=NOW, max_kalshi_markets=3
     )
     assert capped == ("KEL-1", "KEL-2", "KEL-3")
+
+
+# ---------------------------------------------------------------------------
+# 13b. SPEC-W7-06f: Kalshi dead markets filtered, liquid markets ranked
+# ---------------------------------------------------------------------------
+
+
+def test_discover_kalshi_markets_filters_dead_and_ranks_by_liquidity():
+    close_iso = (NOW + timedelta(days=10)).isoformat()
+
+    def market(ticker, **activity):
+        payload = {
+            "ticker": ticker,
+            "status": "open",
+            "title": f"Will {ticker} happen?",
+            "close_time": close_iso,
+        }
+        payload.update(activity)
+        return payload
+
+    payload = {
+        "markets": [
+            market(
+                "KEL-DEAD",
+                volume_24h=0,
+                volume=0,
+                open_interest=0,
+                liquidity=0,
+            ),
+            market("KEL-NOACTIVITY"),
+            market(
+                "KEL-GARBAGE",
+                volume_24h="bad",
+                open_interest_fp="nan",
+                liquidity_dollars="-5.00",
+            ),
+            market("KEL-LOW", volume_24h=10, open_interest=1),
+            market("KEL-MID", volume_24h=500, open_interest=50),
+            market("KEL-HIGH", volume_24h=5000, open_interest=5),
+            market("KEL-OI", volume_24h=100, open_interest=500),
+            market("KEL-TIE-B", volume_24h=50),
+            market("KEL-TIE-A", volume_24h=50),
+        ]
+    }
+    seen_urls: list[str] = []
+
+    def kalshi_transport(url, timeout):
+        assert runner.validate_kalshi_url(url) == url
+        seen_urls.append(url)
+        return payload
+
+    tickers = runner.discover_kalshi_markets(
+        transport=kalshi_transport, now=NOW, limit=15
+    )
+    assert tickers == (
+        "KEL-HIGH",
+        "KEL-MID",
+        "KEL-OI",
+        "KEL-TIE-A",
+        "KEL-TIE-B",
+        "KEL-LOW",
+    )
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(seen_urls[0]).query)
+    assert query["status"] == ["open"]
+    assert query["mve_filter"] == ["exclude"]
+    assert int(query["min_close_ts"][0]) == int(NOW.timestamp())
+    assert int(query["max_close_ts"][0]) == int(
+        (NOW + timedelta(days=runner.DISCOVERY_MAX_HORIZON_DAYS)).timestamp()
+    )
+    assert int(query["limit"][0]) >= 100
+    assert int(query["limit"][0]) == 100
+
+    # The dead/zero-activity markets never reach the runner in live mode.
+    for dead in ("KEL-DEAD", "KEL-NOACTIVITY", "KEL-GARBAGE"):
+        assert dead not in tickers
+
+    # Explicit opt-out preserves the raw listing (including zero activity).
+    unfiltered = runner.discover_kalshi_markets(
+        transport=kalshi_transport,
+        now=NOW,
+        limit=15,
+        require_liquidity=False,
+    )
+    assert set(unfiltered) == {
+        "KEL-DEAD",
+        "KEL-NOACTIVITY",
+        "KEL-GARBAGE",
+        "KEL-LOW",
+        "KEL-MID",
+        "KEL-HIGH",
+        "KEL-OI",
+        "KEL-TIE-A",
+        "KEL-TIE-B",
+    }
+    assert unfiltered[:3] == ("KEL-HIGH", "KEL-MID", "KEL-OI")
+    assert unfiltered[-3:] == ("KEL-DEAD", "KEL-GARBAGE", "KEL-NOACTIVITY")
+
+
+# ---------------------------------------------------------------------------
+# 13c. SPEC-W7-06f: Kalshi v3 fixed-point strings + discovery window URL
+# ---------------------------------------------------------------------------
+
+
+def test_discover_kalshi_markets_accepts_v3_fixed_point_strings():
+    close_iso = (NOW + timedelta(days=5)).isoformat()
+
+    def market(ticker, **activity):
+        payload = {
+            "ticker": ticker,
+            "status": "open",
+            "title": f"Will {ticker} happen?",
+            "close_time": close_iso,
+        }
+        payload.update(activity)
+        return payload
+
+    # Exact Kalshi v3.39.0 live-schema rows: every metric is a fixed-point
+    # decimal string and legacy integer keys are absent.
+    payload = {
+        "markets": [
+            market(
+                "KEL-V3-HIGH",
+                volume_24h_fp="2646.43",
+                open_interest_fp="1302836.71",
+                volume_fp="5000.00",
+                liquidity_dollars="1200.50",
+            ),
+            market(
+                "KEL-V3-SECOND",
+                volume_24h_fp="2646.43",
+                open_interest_fp="2000.00",
+                volume_fp="9000.00",
+                liquidity_dollars="50.00",
+            ),
+            market(
+                "KEL-V3-MIXED",
+                volume_24h=10,
+                volume_24h_fp="200.00",
+            ),
+            market("KEL-V3-LEGACY", volume_24h=100, open_interest=5, volume=500),
+            market("KEL-V3-OI", volume_24h_fp="0.00", open_interest_fp="7.00"),
+            market(
+                "KEL-V3-DEAD",
+                volume_24h_fp="0.00",
+                open_interest_fp="0.00",
+                volume_fp="0.00",
+                liquidity_dollars="0.00",
+            ),
+            market("KEL-V3-BAD-TEXT", volume_24h_fp="bad"),
+            market("KEL-V3-NAN", open_interest_fp="nan"),
+            market("KEL-V3-INF", volume_fp="inf"),
+            market("KEL-V3-NEGATIVE", volume_fp="-5.00"),
+            market("KEL-V3-BLANK", liquidity_dollars=""),
+            market("KEL-V3-BOOL", volume_24h=True),
+            market("KEL-V3-NONE", open_interest_fp=None),
+        ]
+    }
+    assert runner._market_activity(payload["markets"][0]) == {
+        "volume_24h": 2646.43,
+        "volume": 5000.0,
+        "open_interest": 1302836.71,
+        "liquidity": 1200.5,
+    }
+    seen_urls: list[str] = []
+
+    def kalshi_transport(url, timeout):
+        assert runner.validate_kalshi_url(url) == url
+        seen_urls.append(url)
+        return payload
+
+    tickers = runner.discover_kalshi_markets(
+        transport=kalshi_transport,
+        now=NOW,
+        limit=15,
+        max_horizon_days=7,
+    )
+    assert tickers == (
+        "KEL-V3-HIGH",
+        "KEL-V3-SECOND",
+        "KEL-V3-MIXED",
+        "KEL-V3-LEGACY",
+        "KEL-V3-OI",
+    )
+    for dead in (
+        "KEL-V3-DEAD",
+        "KEL-V3-BAD-TEXT",
+        "KEL-V3-NAN",
+        "KEL-V3-INF",
+        "KEL-V3-NEGATIVE",
+        "KEL-V3-BLANK",
+        "KEL-V3-BOOL",
+        "KEL-V3-NONE",
+    ):
+        assert dead not in tickers
+
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(seen_urls[0]).query)
+    assert query["status"] == ["open"]
+    assert query["mve_filter"] == ["exclude"]
+    assert int(query["min_close_ts"][0]) == int(NOW.timestamp())
+    assert int(query["max_close_ts"][0]) == int(
+        (NOW + timedelta(days=7)).timestamp()
+    )
+    assert query["limit"] == ["100"]
 
 
 # ---------------------------------------------------------------------------
@@ -1095,12 +1380,14 @@ def test_live_mode_run_once_auto_discovers_pm_and_kalshi_without_duplication(tmp
                 "status": "open",
                 "title": "Kalshi A?",
                 "close_time": kalshi_close_iso,
+                "volume_24h": 1000,
             },
             {
                 "ticker": "KEL-B",
                 "status": "active",
                 "title": "Kalshi B?",
                 "expiration_time": kalshi_close_iso,
+                "open_interest": 500,
             },
             {
                 "ticker": "KEL-CLOSED",

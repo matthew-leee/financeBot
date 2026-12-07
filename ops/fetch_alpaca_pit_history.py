@@ -17,6 +17,9 @@ and writes the exact ``--alpaca-data`` JSON contract consumed by
   hard failure (exit code 2), never a synthetic fallback.
 * Hard-banned Treasury/credit ETFs and inverse ETFs can never emit bars or
   events.  The remaining names must pass price / ADV / market-cap screening.
+* ``--catalyst-types`` restricts emitted catalyst families (for example a
+  pure-math ``pead,form4_cluster`` replay); distress 8-K items are always
+  parsed so the 30-day Form 4 veto is never weakened by that filter.
 
 The module has no broker or execution code, no write endpoint and no hardcoded
 secret.  Both network seams (``sec_transport`` and ``bars_fetcher``) are
@@ -72,6 +75,7 @@ __all__ = [
     "SEC_ALLOWED_HOSTS",
     "SEC_MIN_REQUEST_DELAY_SECONDS",
     "SEC_TICKERS_URL",
+    "VALID_CATALYST_TYPES",
     "AlpacaCredentialsError",
     "PitHistoryError",
     "SecSubmissionsResult",
@@ -171,9 +175,12 @@ PEAD_MIN_GAP = 0.04
 PEAD_MIN_RVOL = 2.0
 MATERIAL_8K_ITEMS: frozenset[str] = frozenset({"1.01", "2.01", "5.02"})
 DISTRESS_8K_ITEMS: frozenset[str] = frozenset({"1.03", "3.01", "4.02"})
-ALLOWED_CATALYST_TYPES: frozenset[str] = frozenset(
+VALID_CATALYST_TYPES: frozenset[str] = frozenset(
     {"pead", "form4_cluster", "material_8k"}
 )
+CATALYST_TYPE_ORDER: tuple[str, ...] = ("pead", "form4_cluster", "material_8k")
+#: Backwards-compatible alias used by the high-level event validator.
+ALLOWED_CATALYST_TYPES: frozenset[str] = VALID_CATALYST_TYPES
 
 _US_CLOSE = dt_time(22, 0)  # 17:00/18:00 ET: after the US close in both DST regimes.
 _US_OPEN_UTC = dt_time(13, 30)  # 09:30 ET in summer; conservative for winter.
@@ -278,6 +285,47 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
     raise PitHistoryError(f"cannot serialise {type(value).__name__} to JSON")
+
+
+def _parse_catalyst_types(
+    raw: Sequence[str] | str | None,
+) -> tuple[str, ...]:
+    """Parse a strict catalyst-type subset; unknown/empty names fail closed.
+
+    ``None`` selects all supported families.  A comma-separated string or a
+    sequence is accepted, names are case/whitespace-normalised, duplicates
+    collapse (first occurrence wins) and the original caller order is kept.
+    """
+    if raw is None:
+        return CATALYST_TYPE_ORDER
+    if isinstance(raw, str):
+        parts: Sequence[Any] = raw.split(",")
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        parts = raw
+    else:
+        raise ValueError(
+            "catalyst_types must be a comma-separated string, a sequence of "
+            f"names, or None; got {type(raw).__name__}"
+        )
+    selected: list[str] = []
+    for part in parts:
+        if not isinstance(part, str):
+            raise ValueError(
+                f"catalyst type names must be strings, got {type(part).__name__}"
+            )
+        name = part.strip().lower()
+        if not name:
+            raise ValueError("catalyst type names must not be empty")
+        if name not in VALID_CATALYST_TYPES:
+            raise ValueError(
+                f"unknown catalyst type {part!r}; valid types: "
+                + ", ".join(CATALYST_TYPE_ORDER)
+            )
+        if name not in selected:
+            selected.append(name)
+    if not selected:
+        raise ValueError("at least one catalyst type must be selected")
+    return tuple(selected)
 
 
 # ---------------------------------------------------------------------------
@@ -1064,9 +1112,11 @@ def _candidate_events_for_symbol(
     form4_purchases: Sequence[Any],
     market_cap_usd: float,
     retrieved_at: datetime,
+    catalyst_types: Sequence[str],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     if not bars:
         return [], [f"{symbol}: no bars for catalyst extraction"]
+    selected_types = set(catalyst_types)
     filings, errors = _eight_k_filings(
         symbol=symbol,
         submissions=submissions,
@@ -1093,7 +1143,11 @@ def _candidate_events_for_symbol(
         if decision < available or decision > window_end:
             continue
 
-        if "2.02" in items and not (items & DISTRESS_8K_ITEMS):
+        if (
+            "pead" in selected_types
+            and "2.02" in items
+            and not (items & DISTRESS_8K_ITEMS)
+        ):
             metrics = _pead_metrics(bars, reaction_index)
             if metrics is not None:
                 gap, rvol, gap_z = metrics
@@ -1120,7 +1174,11 @@ def _candidate_events_for_symbol(
                         }
                     )
 
-        if items & MATERIAL_8K_ITEMS and not (items & DISTRESS_8K_ITEMS):
+        if (
+            "material_8k" in selected_types
+            and items & MATERIAL_8K_ITEMS
+            and not (items & DISTRESS_8K_ITEMS)
+        ):
             if not _distress_seen(
                 all_filings, decision_time=decision, lookback_days=DISTRESS_LOOKBACK_DAYS
             ):
@@ -1143,7 +1201,7 @@ def _candidate_events_for_symbol(
                     }
                 )
 
-    if form4_purchases:
+    if "form4_cluster" in selected_types and form4_purchases:
         normalized: list[InsiderPurchase] = []
         for record in form4_purchases:
             purchase = _as_insider_purchase(
@@ -1303,14 +1361,18 @@ def extract_pit_catalyst_events(
     form4_purchases: Sequence[Any] = (),
     market_cap_usd: float = PROXY_MARKET_CAP_USD,
     retrieved_at: datetime | None = None,
+    catalyst_types: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract S1/S2/S3 PIT-safe events for one symbol.
 
     ``submissions`` is the raw SEC submissions JSON (or ``None``).  Bars may be
     mappings or :class:`PitDailyBar` objects.  Every returned event has aware
     ``available_at <= decision_time`` and only uses information known by that
-    session close.
+    session close.  ``catalyst_types`` restricts emission to the selected
+    families; distress 8-K parsing always runs so the 30-day Form 4 veto is
+    never weakened by excluding ``material_8k``.
     """
+    selected_types = _parse_catalyst_types(catalyst_types)
     if not isinstance(symbol, str) or not symbol.strip():
         raise PitHistoryError("symbol must be a non-empty string")
     ticker = symbol.strip().upper()
@@ -1339,6 +1401,7 @@ def extract_pit_catalyst_events(
         form4_purchases=form4_purchases,
         market_cap_usd=cap,
         retrieved_at=retrieved,
+        catalyst_types=selected_types,
     )
     return [_validate_event(event) for event in _dedupe_events(events)]
 
@@ -1642,14 +1705,17 @@ def build_alpaca_pit_dataset(
     sleep_fn: Callable[[float], None] = time.sleep,
     now: datetime | None = None,
     market_caps: Mapping[str, float] | None = None,
+    catalyst_types: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Collect and assemble the real-market Engine 3 replay dataset.
 
     ``bars_fetcher`` is injectable for offline tests and receives
     ``(symbols, start, end)`` with aware UTC datetimes.  Live mode uses
     :func:`fetch_alpaca_daily_bars` and therefore requires both Alpaca env
-    credentials.
+    credentials.  ``catalyst_types`` restricts emitted families (default: all
+    three) and is recorded verbatim in ``source``.
     """
+    selected_types = _parse_catalyst_types(catalyst_types)
     if isinstance(days, bool) or not isinstance(days, int) or days < 30:
         raise PitHistoryError("days must be an integer >= 30")
     requested = _normalize_symbols(symbols)
@@ -1792,6 +1858,7 @@ def build_alpaca_pit_dataset(
             form4_purchases=form4_purchases,
             market_cap_usd=universe[symbol]["market_cap_usd"],
             retrieved_at=sec_result.retrieved_at or end,
+            catalyst_types=selected_types,
         )
         errors.extend(symbol_errors)
         events.extend(symbol_events)
@@ -1844,11 +1911,12 @@ def build_alpaca_pit_dataset(
         "bar_adjustment": "split",
         "quoted_spread_assumption_bps": DEFAULT_QUOTED_SPREAD_BPS,
         "form4_included": bool(include_form4),
+        "catalyst_types": list(selected_types),
         "event_counts": {
             catalyst_type: sum(
                 1 for event in events if event["catalyst_type"] == catalyst_type
             )
-            for catalyst_type in sorted(ALLOWED_CATALYST_TYPES)
+            for catalyst_type in CATALYST_TYPE_ORDER
         },
         "sec_errors": errors[:50],
         "sec_retrieved_at": _iso(sec_result.retrieved_at)
@@ -1923,6 +1991,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also fetch/parse Form 4 XMLs for S1 insider clusters (slower).",
     )
     parser.add_argument(
+        "--catalyst-types",
+        default=None,
+        help=(
+            "Comma-separated catalyst subset of "
+            "pead,form4_cluster,material_8k (default: all three)."
+        ),
+    )
+    parser.add_argument(
         "--run-replay-out-json",
         default=None,
         help="Optional Engine 3 replay report JSON path.",
@@ -1939,10 +2015,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        catalyst_types = _parse_catalyst_types(args.catalyst_types)
+    except ValueError as exc:
+        print(f"[fetch-alpaca-pit] BLOCKED: {exc}", file=sys.stderr)
+        return 2
+    try:
         dataset = build_alpaca_pit_dataset(
             symbols=args.symbols,
             days=args.days,
             include_form4=args.include_form4,
+            catalyst_types=catalyst_types,
         )
     except AlpacaCredentialsError as exc:
         print(f"[fetch-alpaca-pit] BLOCKED: {exc}", file=sys.stderr)

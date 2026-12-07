@@ -912,6 +912,9 @@ def test_dataset_contract_and_engine3_round_trip(tmp_path):
     assert source["symbols_requested"] == 1
     assert source["symbols_included"] == 1
     assert source["screened_out"]["counts"]["banned_symbols"] == 0
+    assert source["form4_included"] is False
+    assert source["catalyst_types"] == ["pead", "form4_cluster", "material_8k"]
+    assert "material_8k" in source["event_counts"]
     assert re.fullmatch(r"[0-9a-f]{64}", source["dataset_sha256"])
     assert fetchpit.compute_dataset_sha256(dataset) == source["dataset_sha256"]
     canonical = json.dumps(
@@ -971,6 +974,7 @@ def test_cli_defaults_match_the_two_year_contract():
     assert args.days == 730
     assert args.symbols is None
     assert args.include_form4 is False
+    assert args.catalyst_types is None
     assert args.run_replay_out_json is None
     assert args.run_replay_out_md is None
 
@@ -1289,6 +1293,195 @@ def test_sec_tickers_failure_is_fail_closed():
             user_agent="financeBot research@financebot.local",
             retrieved_at=datetime(2026, 3, 1, tzinfo=UTC),
         )
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W7-06f: catalyst-type replay filter
+# ---------------------------------------------------------------------------
+
+
+def _catalyst_filter_dataset(*, with_distress: bool):
+    days, bars, sgov = _base_scenario()
+    entries = [
+        {
+            "form": "8-K",
+            "filingDate": "2026-01-05",
+            "accessionNumber": "0000000001-26-000201",
+            "acceptanceDateTime": "2026-01-05T21:00:00.000Z",
+            "items": "2.02",
+            "primaryDocument": "pead.htm",
+        },
+        {
+            "form": "8-K",
+            "filingDate": "2026-01-12",
+            "accessionNumber": "0000000001-26-000202",
+            "acceptanceDateTime": "2026-01-12T21:00:00.000Z",
+            "items": "1.01",
+            "primaryDocument": "material.htm",
+        },
+        {
+            "form": "4",
+            "filingDate": "2026-01-12",
+            "accessionNumber": "0000000001-26-000203",
+            "acceptanceDateTime": "2026-01-12T21:00:00.000Z",
+            "items": "",
+            "primaryDocument": "ownership1.xml",
+        },
+        {
+            "form": "4",
+            "filingDate": "2026-01-12",
+            "accessionNumber": "0000000001-26-000204",
+            "acceptanceDateTime": "2026-01-12T21:00:00.000Z",
+            "items": "",
+            "primaryDocument": "ownership2.xml",
+        },
+    ]
+    if with_distress:
+        entries.insert(
+            2,
+            {
+                "form": "8-K",
+                "filingDate": "2026-01-10",
+                "accessionNumber": "0000000001-26-000205",
+                "acceptanceDateTime": "2026-01-10T15:00:00.000Z",
+                "items": "1.03",
+                "primaryDocument": "distress.htm",
+            },
+        )
+    submissions = _submissions(entries)
+    archive = "https://www.sec.gov/Archives/edgar/data/1234/"
+    form4_by_url = {
+        archive
+        + "000000000126000203/ownership1.xml": _form4_xml(
+            owner_cik="0000000001", name="Jane Officer"
+        ),
+        archive
+        + "000000000126000204/ownership2.xml": _form4_xml(
+            owner_cik="0000000002", name="John Director"
+        ),
+    }
+    transport, _calls = _sec_transport(
+        {"0": {"ticker": "MID1", "cik_str": 1234}},
+        {"0000001234": submissions},
+        form4_by_url=form4_by_url,
+    )
+    fetcher, _bar_calls = _bars_fetcher({"MID1": bars, "SGOV": sgov})
+    return fetchpit.build_alpaca_pit_dataset(
+        symbols=["MID1"],
+        days=400,
+        include_form4=True,
+        catalyst_types=("pead", "form4_cluster"),
+        bars_fetcher=fetcher,
+        sec_transport=transport,
+        now=datetime(2026, 3, 1, tzinfo=UTC),
+        sleep_fn=lambda _seconds: None,
+    )
+
+
+def test_build_alpaca_pit_dataset_catalyst_types_excludes_material_8k():
+    dataset = _catalyst_filter_dataset(with_distress=False)
+    source = dataset["source"]
+    assert source["catalyst_types"] == ["pead", "form4_cluster"]
+    assert source["form4_included"] is True
+    assert source["event_counts"]["material_8k"] == 0
+    types = [event["catalyst_type"] for event in dataset["events"]]
+    assert set(types) == {"pead", "form4_cluster"}
+    assert types.count("material_8k") == 0
+    assert source["event_counts"] == {
+        "pead": 1,
+        "form4_cluster": 1,
+        "material_8k": 0,
+    }
+
+
+def test_catalyst_type_filter_still_applies_distress_8k_veto():
+    clean = _catalyst_filter_dataset(with_distress=False)
+    assert "form4_cluster" in {event["catalyst_type"] for event in clean["events"]}
+    distressed = _catalyst_filter_dataset(with_distress=True)
+    assert {event["catalyst_type"] for event in distressed["events"]} == {"pead"}
+    assert "form4_cluster" not in {
+        event["catalyst_type"] for event in distressed["events"]
+    }
+
+
+def test_parse_catalyst_types_is_strict_and_defaults_to_all():
+    assert fetchpit.VALID_CATALYST_TYPES == frozenset(
+        {"pead", "form4_cluster", "material_8k"}
+    )
+    assert fetchpit._parse_catalyst_types(None) == (
+        "pead",
+        "form4_cluster",
+        "material_8k",
+    )
+    assert fetchpit._parse_catalyst_types("pead, form4_cluster") == (
+        "pead",
+        "form4_cluster",
+    )
+    assert fetchpit._parse_catalyst_types(["MATERIAL_8K", "pead", "pead"]) == (
+        "material_8k",
+        "pead",
+    )
+    for invalid in (
+        "",
+        ",",
+        "pead,",
+        "pead,,form4_cluster",
+        "pead,unknown",
+        ["pead", ""],
+        [""],
+        [1],
+        123,
+    ):
+        with pytest.raises(ValueError):
+            fetchpit._parse_catalyst_types(invalid)
+    with pytest.raises(ValueError):
+        fetchpit.build_alpaca_pit_dataset(
+            symbols=["MID1"],
+            days=400,
+            catalyst_types=("pead", "not_a_catalyst"),
+        )
+
+
+def test_cli_rejects_invalid_catalyst_types_without_writing(
+    tmp_path, monkeypatch, capsys
+):
+    calls: list[dict[str, object]] = []
+    dataset = _build_dataset()
+
+    def fake_build(**kwargs):
+        calls.append(dict(kwargs))
+        return dataset
+
+    monkeypatch.setattr(fetchpit, "build_alpaca_pit_dataset", fake_build)
+    output = tmp_path / "catalyst-filter.json"
+    assert (
+        fetchpit.main(
+            ["--output", str(output), "--catalyst-types", "pead,unknown"]
+        )
+        == 2
+    )
+    assert not output.exists()
+    assert calls == []
+    assert "unknown catalyst type" in capsys.readouterr().err
+
+    assert fetchpit.main(["--output", str(output), "--catalyst-types", ""]) == 2
+    assert not output.exists()
+    assert calls == []
+    capsys.readouterr()
+
+    rc = fetchpit.main(
+        [
+            "--output",
+            str(output),
+            "--catalyst-types",
+            "pead,form4_cluster",
+            "--include-form4",
+        ]
+    )
+    assert rc == 0
+    assert calls[-1]["catalyst_types"] == ("pead", "form4_cluster")
+    assert calls[-1]["include_form4"] is True
+    assert output.is_file()
 
 
 # ---------------------------------------------------------------------------

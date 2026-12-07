@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import signal
 import sqlite3
@@ -128,6 +129,19 @@ DEFAULT_MAX_KALSHI_MARKETS = 15
 DISCOVERY_MAX_HORIZON_DAYS = 30
 DISCOVERY_TIMEOUT_SECONDS = 15.0
 DISCOVERY_RATE_LIMIT_SLEEP_SECONDS = 0.25
+DISCOVERY_FETCH_LIMIT_MIN = 100
+DISCOVERY_FETCH_LIMIT_MAX = 200
+DISCOVERY_FETCH_LIMIT_MULTIPLIER = 5
+#: Kalshi v3.39+ renamed activity metrics to fixed-point decimal strings
+#: (``volume_24h_fp`` / ``open_interest_fp`` / ``volume_fp`` /
+#: ``liquidity_dollars``).  Both schemas are read and the larger valid value
+#: wins so a venue migration can never silently blind the live liquidity gate.
+KALSHI_ACTIVITY_KEYS: dict[str, tuple[str, ...]] = {
+    "volume_24h": ("volume_24h", "volume_24h_fp"),
+    "volume": ("volume", "volume_fp"),
+    "open_interest": ("open_interest", "open_interest_fp"),
+    "liquidity": ("liquidity", "liquidity_dollars"),
+}
 BLIND_PRIOR_MODEL = "blind_prior_v1"
 BLIND_PRIOR_PROBABILITY = 0.50
 BLIND_PRIOR_HALF_WIDTH = 0.10
@@ -541,11 +555,55 @@ def _coerce_positive_float(value: Any, field: str) -> float:
         number = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{field} must be a number") from exc
-    import math as _math
-
-    if not _math.isfinite(number):
+    if not math.isfinite(number):
         raise ValueError(f"{field} must be finite")
     return number
+
+
+def _discovery_fetch_limit(effective_limit: int) -> int:
+    """Wider listing page: 5x the selection cap, floored at 100 and capped at 200."""
+    return min(
+        DISCOVERY_FETCH_LIMIT_MAX,
+        max(
+            DISCOVERY_FETCH_LIMIT_MIN,
+            int(effective_limit) * DISCOVERY_FETCH_LIMIT_MULTIPLIER,
+        ),
+    )
+
+
+def _nonnegative_activity(value: Any) -> float:
+    """Coerce one activity metric, collapsing missing/odd/negative to 0.0.
+
+    Kalshi v3.39+ serialises metrics as fixed-point decimal strings
+    (``"2646.43"``) while older payloads carry JSON numbers; both forms are
+    accepted.  Booleans, blanks, non-numeric text, non-finite values and
+    negatives fail closed to zero.
+    """
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0.0
+        try:
+            number = float(text)
+        except ValueError:
+            return 0.0
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        return 0.0
+    if not math.isfinite(number) or number < 0.0:
+        return 0.0
+    return number
+
+
+def _market_activity(raw: Mapping[str, Any]) -> dict[str, float]:
+    """Read legacy and v3 activity aliases, keeping the larger valid value."""
+    return {
+        key: max(_nonnegative_activity(raw.get(alias)) for alias in aliases)
+        for key, aliases in KALSHI_ACTIVITY_KEYS.items()
+    }
 
 
 def _first_str(raw: Mapping[str, Any], keys: tuple[str, ...]) -> str | None:
@@ -762,14 +820,40 @@ def _group_negrisk_partitions(
     return tuple(partitions)
 
 
-def _polymarket_gamma_url(limit: int) -> str:
-    url = f"https://gamma-api.polymarket.com/markets?active=true&closed=false&limit={int(limit)}"
+def _polymarket_gamma_url(fetch_limit: int) -> str:
+    """Volume-ranked active Gamma page (wider than the final selection cap)."""
+    url = (
+        "https://gamma-api.polymarket.com/markets?"
+        "active=true&closed=false&order=volume24hr&ascending=false"
+        f"&limit={int(fetch_limit)}"
+    )
     validate_polymarket_url(url)
     return url
 
 
-def _kalshi_markets_url(limit: int) -> str:
-    url = f"https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit={int(limit)}"
+def _kalshi_markets_url(
+    fetch_limit: int,
+    *,
+    now: datetime,
+    max_horizon_days: float,
+) -> str:
+    """Open short-horizon Kalshi page, excluding multivariate sports combos.
+
+    The unfiltered ``status=open`` page is dominated by brand-new zero-volume
+    multivariate parlay markets, so the close-time window and
+    ``mve_filter=exclude`` are pushed server-side; liquidity ranking still
+    happens client-side.
+    """
+    moment = _as_utc(now)
+    min_close_ts = int(moment.timestamp())
+    max_close_ts = int((moment + timedelta(days=max_horizon_days)).timestamp())
+    url = (
+        "https://api.elections.kalshi.com/trade-api/v2/markets?"
+        "status=open&mve_filter=exclude"
+        f"&min_close_ts={min_close_ts}"
+        f"&max_close_ts={max_close_ts}"
+        f"&limit={int(fetch_limit)}"
+    )
     validate_kalshi_url(url)
     return url
 
@@ -818,7 +902,10 @@ def discover_polymarket_markets(
 ]:
     """Discover active binary Polymarket markets via read-only Gamma GET.
 
-    Returns ``(markets, blind_estimates, negrisk_partitions)`` where
+    The Gamma request is ordered by 24h volume descending over a wider
+    (100-200 row) active page; only the top ``effective_limit`` markets
+    resolving within the horizon survive.  Returns
+    ``(markets, blind_estimates, negrisk_partitions)`` where
     ``markets`` is a tuple of sanitized :class:`MarketMeta`,
     ``blind_estimates`` maps ``market_id`` to the ``run_pm_cycle``
     parameter shape, and ``negrisk_partitions`` holds verified exhaustive
@@ -852,13 +939,21 @@ def discover_polymarket_markets(
     moment = _as_utc(now) if now is not None else _utc_now()
     if effective_limit <= 0:
         return ((), {}, ())
-    url = _polymarket_gamma_url(effective_limit)
+    url = _polymarket_gamma_url(_discovery_fetch_limit(effective_limit))
     active_transport = effective_transport or _default_gamma_transport
     payload = active_transport(url, timeout_value)
     candidates = _extract_gamma_candidates(payload)
+    # The Gamma page is already volume-sorted; re-sorting locally keeps a
+    # mocked/unsorted payload deterministic without leaking volume into the
+    # blind seam. Missing/non-numeric volume ranks last (stable tie-break).
+    ranked_candidates = sorted(
+        (raw for raw in candidates if isinstance(raw, Mapping)),
+        key=lambda raw: _nonnegative_activity(raw.get("volume24hr")),
+        reverse=True,
+    )
     deadline = moment + timedelta(days=horizon)
     survivors: list[tuple[MarketMeta, Mapping[str, Any]]] = []
-    for raw in candidates:
+    for raw in ranked_candidates:
         if not isinstance(raw, Mapping):
             continue
         if raw.get("active") is not True:
@@ -941,13 +1036,17 @@ def discover_kalshi_markets(
     collector: Any | None = None,
     kalshi_collector: Any | None = None,
     kalshi_transport: Callable[[str, float], Any] | None = None,
+    require_liquidity: bool = True,
     **_extra: Any,
 ) -> tuple[str, ...]:
-    """Discover open Kalshi markets via allow-listed read-only listing.
+    """Discover liquid open Kalshi markets via allow-listed read-only listing.
 
-    Returns a tuple of tickers resolving within ``max_horizon_days``.
+    Returns a tuple of tickers resolving within ``max_horizon_days``, ranked
+    by ``(volume_24h, open_interest, volume, liquidity)`` descending.
     ``transport`` / ``collector`` inject a callable ``(url, timeout)`` or
-    a :class:`KalshiPaperCollector` exposing ``get_json``.
+    a :class:`KalshiPaperCollector` exposing ``get_json``.  With
+    ``require_liquidity`` (the live default), markets whose four activity
+    fields are all zero/missing are dropped fail-closed.
     """
     effective_transport = transport if transport is not None else kalshi_transport
     if effective_transport is None and "kalshi_markets_transport" in _extra:
@@ -972,7 +1071,11 @@ def discover_kalshi_markets(
     moment = _as_utc(now) if now is not None else _utc_now()
     if effective_limit <= 0:
         return ()
-    url = _kalshi_markets_url(effective_limit)
+    url = _kalshi_markets_url(
+        _discovery_fetch_limit(effective_limit),
+        now=moment,
+        max_horizon_days=horizon,
+    )
     validate_kalshi_url(url)
     using_default = active_collector is None and effective_transport is None
     if active_collector is not None:
@@ -988,7 +1091,7 @@ def discover_kalshi_markets(
     payload = active_collector.get_json(url)
     candidates = _extract_kalshi_candidates(payload)
     deadline = moment + timedelta(days=horizon)
-    tickers: list[str] = []
+    ranked: list[tuple[float, float, float, float, str]] = []
     seen: set[str] = set()
     for raw in candidates:
         if not isinstance(raw, Mapping):
@@ -1020,11 +1123,25 @@ def discover_kalshi_markets(
             continue
         if ticker in seen:
             continue
+        activity = _market_activity(raw)
+        if require_liquidity and max(activity.values()) <= 0.0:
+            continue
         seen.add(ticker)
-        tickers.append(ticker)
-        if len(tickers) >= effective_limit:
-            break
-    return tuple(tickers)
+        ranked.append(
+            (
+                activity["volume_24h"],
+                activity["open_interest"],
+                activity["volume"],
+                activity["liquidity"],
+                ticker,
+            )
+        )
+    # Descending 24h volume / OI / total volume / liquidity; ticker ascending
+    # keeps the cap deterministic when all activity values tie.
+    ranked.sort(
+        key=lambda item: (-item[0], -item[1], -item[2], -item[3], item[4])
+    )
+    return tuple(item[4] for item in ranked[:effective_limit])
 
 
 def _enrich_negrisk_partitions(
@@ -2636,12 +2753,14 @@ def run_once(
                         moment,
                         limit=max_kalshi_markets,
                         collector=kalshi_collector,
+                        require_liquidity=True,
                     )
                 else:
                     disc_tickers = discover_kalshi_markets(
                         kalshi_markets_transport,
                         moment,
                         limit=max_kalshi_markets,
+                        require_liquidity=True,
                     )
                 kalshi_tickers = disc_tickers
             except Exception as exc:  # noqa: BLE001 - discovery isolation
