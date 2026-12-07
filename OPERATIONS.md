@@ -128,7 +128,8 @@ disabled banner and the SGOV sweep status.
 | `financebot-sentiment.timer` → `.service` | weekdays ~10:30 UTC (+0–5 min jitter) | daily mood card (`daily_sentiment.json`) via OpenRouter LLM |
 | `financebot-curate.timer` → `.service` | Sundays 22:00 UTC (+0–5 min jitter) | weekly universe curation (`active_universe.json` + `models/universe_rationale.json`) |
 | `financebot-venues.service` *(Wave 7, repo-staged)* | continuous (`ops/offensive_tournament.py --loop`) | 24/7 read-only live-book multi-venue paper tournament scorecard & `[telemetry]` emitter (`FINANCEBOT_PAPER=true`, monitored via `ops/watchdog.py --check-venues`) |
-| `financebot-venues-runner.service` *(Wave 7A `SPEC-W7-06b`, repo-staged)* | continuous (`ops/venues_paper_runner.py --loop`) | 24/7 paper-only public venue collector/runner populating `hl_paper.db`, `polymarket_positions.db`, `scoring.db`, and atomic `models/graduation_inputs.json` (`FINANCEBOT_PAPER=true`, zero signing/write endpoints) |
+| `financebot-venues-runner.service` *(Wave 7A `SPEC-W7-06b`/`06d`/`06f`)* | continuous (`ops/venues_paper_runner.py --loop`) | 24/7 paper-only public venue collector/runner (Hyperliquid + volume-sorted Polymarket + Kalshi v3 liquid books) populating `hl_paper.db`, `polymarket_positions.db`, `scoring.db`, and atomic `models/graduation_inputs.json` (`FINANCEBOT_PAPER=true`, zero signing/write endpoints) |
+| `financebot-dashboard.service` *(Wave 7A `SPEC-W7-06g`)* | continuous (`streamlit run dashboard_v16.py`, port `8501`) | strictly read-only (`?mode=ro`, `ProtectSystem=strict`) interactive Wave 7 V16 Multi-Venue Command Center UI |
 
 The three `SPEC-W1-13` units and the journald drop-in are **installed and
 enabled on this host** (2026-10-26) — see “Live host installation verification”

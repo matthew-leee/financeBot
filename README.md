@@ -916,6 +916,9 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/graduation_gate.py --help
 
 # Run watchdog with opt-in financebot-venues.service liveness monitoring
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/watchdog.py --once --check-venues
+
+# Launch strictly read-only Wave 7 V16 Interactive Command Center (port 8501, SPEC-W7-06g)
+.venv/bin/streamlit run dashboard_v16.py --server.port 8501 --server.headless true
 ```
 
 `/opt/financebot` remains paused and untouched post `D-036`; Wave 7 is closed **6/6 PASS** @ `1bb1b60`
