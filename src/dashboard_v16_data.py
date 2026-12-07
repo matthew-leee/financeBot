@@ -1124,9 +1124,15 @@ def _load_replays(base_dir: Path, replays_dir: Any) -> dict[str, Any]:
         for engine_id in ("2B", "3"):
             section = _find_replay_section(document, engine_id)
             if section is not None:
-                summaries[engine_id] = _normalize_replay_summary(
+                candidate_summary = _normalize_replay_summary(
                     engine_id, section, document, candidate
                 )
+                existing = summaries.get(engine_id)
+                if existing is None or (
+                    candidate_summary["real_market_verified"] is True
+                    or existing.get("real_market_verified") is not True
+                ):
+                    summaries[engine_id] = candidate_summary
     if not parsed_ok:
         return {
             "status": "corrupt",

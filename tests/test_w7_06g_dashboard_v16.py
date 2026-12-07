@@ -610,6 +610,48 @@ def test_snapshot_replays_verified_coercion_regression(
     assert snapshot.replays["3"]["real_market_verified"] is False
 
 
+def test_snapshot_replays_verified_not_overwritten_by_synthetic(tmp_path: Path) -> None:
+    replays_dir = tmp_path / "replays"
+    replays_dir.mkdir()
+    # Alphabetically earlier file has real verified Engine 3.
+    alpaca_real = {
+        "alpaca_catalyst": {
+            "data_provenance": "real_market_history",
+            "real_market_verified": True,
+            "replay_events": 41,
+            "trading_net_pnl_usd": -1334.72,
+            "sgov_carry_usd": 5.06,
+        }
+    }
+    # Alphabetically later file has real verified 2B + synthetic placeholder for 3.
+    hl_with_synth_3 = {
+        "hl_tsmom": {
+            "data_provenance": "real_market_history",
+            "real_market_verified": True,
+            "trade_count": 29,
+            "net_expectancy_usd": 96.39,
+        },
+        "alpaca_catalyst": {
+            "data_provenance": "synthetic_fixture",
+            "real_market_verified": False,
+            "replay_events": 96,
+            "trading_net_pnl_usd": -112.11,
+        },
+    }
+    (replays_dir / "W7-replays-alpaca-3-pead-live.json").write_text(
+        json.dumps(alpaca_real), encoding="utf-8"
+    )
+    (replays_dir / "W7-replays-hl-2b-live.json").write_text(
+        json.dumps(hl_with_synth_3), encoding="utf-8"
+    )
+    snapshot = load_v16_dashboard_snapshot(tmp_path, replays_dir=replays_dir)
+    assert snapshot.replays["2B"]["real_market_verified"] is True
+    assert snapshot.replays["2B"]["trade_count"] == 29
+    assert snapshot.replays["3"]["real_market_verified"] is True
+    assert snapshot.replays["3"]["data_provenance"] == "real_market_history"
+    assert snapshot.replays["3"]["replay_events"] == 41
+
+
 def test_snapshot_replays_default_research_dir_and_glob(tmp_path: Path) -> None:
     research = tmp_path / "artifacts" / "research"
     research.mkdir(parents=True)
