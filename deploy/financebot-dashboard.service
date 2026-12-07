@@ -1,0 +1,41 @@
+# financeBot V16 read-only interactive dashboard (SPEC-W7-06g).
+#
+# Install:
+#   sudo cp deploy/financebot-dashboard.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now financebot-dashboard
+#
+# Runs the Streamlit command center in strictly read-only headless mode.
+# ProtectSystem=strict cannot mutate /opt/financebot/models/.
+
+[Unit]
+Description=financeBot V16 read-only interactive dashboard (Streamlit)
+After=network-online.target
+Wants=network-online.target
+OnFailure=financebot-alert@%n.service
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=financebot
+Group=financebot
+WorkingDirectory=/opt/financebot
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/tmp
+Environment=FINANCEBOT_DASHBOARD_DIR=/opt/financebot
+Environment=STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+ExecStart=/opt/financebot/.venv/bin/streamlit run /opt/financebot/dashboard_v16.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+Restart=on-failure
+RestartSec=10
+MemoryMax=512M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=financebot-dashboard
+
+[Install]
+WantedBy=multi-user.target
