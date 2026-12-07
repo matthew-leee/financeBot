@@ -471,3 +471,38 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
   - `ops/venues_paper_runner.py` tracks `last_cycle_venue_errors` (resets per cycle) and `last_venue_error_at` while preserving cumulative `venue_errors`.
   - `src/dashboard_v16_data.py` accurately classifies oneshot systemd units (`inactive`+`success` → `"ok"`, `failed` → `"failed"`), computes `market_data_age_seconds` / `market_data_fresh` from `live_market_snapshot.json` and `records.jsonl` fallback (failing closed on missing/stale/corrupt files), exposes `last_cycle_venue_errors`, and passes the strict read-only AST guard.
 - **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06i_curator_and_dashboard_health.py tests/llm/test_router_and_clients.py tests/llm/test_budget_and_service.py tests/test_universe_curator.py tests/test_w7_06b_venues_runner.py tests/test_w7_06g_dashboard_v16.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06j` — V16 Dashboard & Tournament Scorecard Full Data-Accuracy Audit Fixes
+
+**Covers:** `FBOT-02`, `FBOT-05`, `FBOT-07`, `FBOT-10`, `FBOT-14`.
+
+#### Exact File Targets & Contracts
+1. **Accurate Read-Only Ledger Discovery & Daily AI Budget Extraction (`ops/offensive_tournament.py`):**
+   - Update `discover_ledgers()` to resolve:
+     - `llm_budget`: prefer `llm_budget_ledger.db` when present, else fall back to legacy `llm_budget.db`.
+     - `system1_budget`: prefer `system1_budget_ledger.db` when present, else fall back to legacy `system1_budget.db`.
+     - `account_ledger_paper`: when `account_ledger.paper.db` is missing or empty (0 rows in `activities` and `transactions`) and one or more scoped `account_ledger.paper-*.db` files exist, select the populated scoped file deterministically (falling back to `account_ledger.paper.db` when none match).
+   - Update `collect_ledger()` so `budget_days` parsing also records deterministic `latest_budget_day`, `latest_day_spent_usd`, and `daily_limit_usd` (from the latest row) in `extra` without wall-clock calls (keeping `scorecard_sha256` 100% deterministic), while preserving cumulative `c_intel_usd`; `load_v16_dashboard_snapshot()` computes `c_intel_today_usd` by matching `latest_budget_day` against today's UTC date.
+2. **Data-Layer Accuracy Fixes (`src/dashboard_v16_data.py`):**
+   - Strictly read-only (AST guard preserved: zero writes, zero network calls, zero order/secret paths).
+   - Expose `c_intel_today_usd`, `c_intel_daily_cap_usd` (from ledger `daily_limit_usd`, fallback `0.50`), and `pm_market_questions: Mapping[str, str]` (full read-only scan of `polymarket_blind_log.jsonl` so every open PM position maps to its real question even when total open positions exceed the 50-row diary tail).
+   - In `_summarize_portfolio()`, filter out closed/sub-dust FIFO positions (`abs(total_qty) <= 1e-4`) and sort open positions by symbol so Tab 4 never displays closed `0.00` rows.
+   - In `_load_market_data_freshness()`: compute true elapsed quote age `effective_age = snap_age + freshest` (fixing `max()` under-reporting); when `market_open is False`, treat live polling as fresh while `snap_age <= MARKET_DATA_FRESH_MAX_SECONDS` (preventing overnight/weekend false alarms while still alerting immediately if the bot stops updating the snapshot).
+3. **UI Precision & Transparency Fixes (`dashboard_v16.py`):**
+   - Add `_format_usd_precise()` (4 decimals for `0 < abs(x) < 1.0`, 2 decimals otherwise) and `_format_qty()` (4 decimals for fractional stock shares) so sub-cent AI spend (`$0.0077`) and Hyperliquid funding accruals (`$0.0108`) never round to `$0.00`.
+   - Use `snapshot.c_intel_today_usd` vs `snapshot.c_intel_daily_cap_usd` (showing lifetime spend in tooltip/subtext) instead of hardcoded `$0.15`.
+   - Use `snapshot.pm_market_questions` (merged with tail fallback) so 100% of open Polymarket positions show their human-readable question.
+   - Add `FUNDING` and `FEES` columns to the Hyperliquid positions table on Tab 3.
+   - Show 24h equity change vs `equity_anchor` in the top `ALPACA PAPER EQUITY` KPI card; update Tab 5 `05C // DAEMONS` copy to accurately reflect oneshot `systemctl show` checks; show a plain-English note on Tab 1 when replay artifacts exist on Tab 4 while `graduation_inputs.json` has `replays_json: null`.
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06j`)
+- New `tests/test_w7_06j_dashboard_audit_fixes.py` testing:
+  - `discover_ledgers()` resolves `llm_budget_ledger.db`, `system1_budget_ledger.db`, and populated scoped `account_ledger.paper-*.db` over empty `account_ledger.paper.db` while keeping legacy `llm_budget.db` / `account_ledger.paper.db` fallback working.
+  - `collect_ledger()` extracts `c_intel_today_usd` and `daily_limit_usd` accurately (and `0.0` today when only yesterday's row exists).
+  - `_summarize_portfolio()` excludes `0.0` and `<= 1e-4` dust lots while preserving real open holdings.
+  - `load_v16_dashboard_snapshot()` resolves PM questions from entries older than the 50-line `blind_log_tail` cap (`pm_market_questions`).
+  - `_load_market_data_freshness()` sums `snap_age + freshest` (rejecting `800s + 800s = 1600s > 900s` as stale) and avoids false alarms when `market_open=False` and `snap_age <= 900s` (while still alerting when `snap_age > 900s`).
+  - `_format_usd_precise()` formats `$0.0077` without rounding to `$0.01`/`$0.00`, and strict read-only AST guard stays green.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06j_dashboard_audit_fixes.py tests/test_w7_06g_dashboard_v16.py tests/test_w7_06i_curator_and_dashboard_health.py tests/test_w7_06_tournament_and_router.py -p no:cacheprovider -q`

@@ -430,6 +430,8 @@ class V16DashboardSnapshot:
     scorecard: Any = None
     ledgers: tuple[Any, ...] = ()
     c_intel_usd: float = 0.0
+    c_intel_today_usd: float = 0.0
+    c_intel_daily_cap_usd: float = 0.50
     scorecard_sha256: str = ""
     graduation_status: str = "missing"
     graduation_error: str | None = None
@@ -453,6 +455,7 @@ class V16DashboardSnapshot:
     blind_log_status: str = "missing"
     blind_log_error: str | None = None
     blind_log_tail: tuple[dict[str, Any], ...] = ()
+    pm_market_questions: Mapping[str, str] = field(default_factory=dict)
     venues_runner_status: str = "missing"
     venues_runner_error: str | None = None
     venues_runner_state: Mapping[str, Any] = field(default_factory=dict)
@@ -526,6 +529,9 @@ class V16DashboardSnapshot:
             self, "scoring_summary", MappingProxyType(dict(self.scoring_summary))
         )
         object.__setattr__(self, "blind_log_tail", tuple(self.blind_log_tail))
+        object.__setattr__(
+            self, "pm_market_questions", MappingProxyType(dict(self.pm_market_questions))
+        )
         object.__setattr__(
             self, "venues_runner_state", MappingProxyType(dict(self.venues_runner_state))
         )
@@ -601,6 +607,8 @@ class V16DashboardSnapshot:
             "models_dir": str(self.models_dir),
             "generated_at": self.generated_at,
             "c_intel_usd": self.c_intel_usd,
+            "c_intel_today_usd": self.c_intel_today_usd,
+            "c_intel_daily_cap_usd": self.c_intel_daily_cap_usd,
             "scorecard_sha256": self.scorecard_sha256,
             "graduation_status": self.graduation_status,
             "receipt_sha256": self.receipt_sha256,
@@ -782,17 +790,27 @@ def _load_market_data_freshness(
             }
         snap_age = max(0.0, (now - updated).total_seconds())
         freshest = _finite_or_none(snap_raw.get("freshest_age_seconds"))
-        effective_age = max(snap_age, freshest) if freshest is not None else snap_age
+        # SPEC-W7-06j: true elapsed age is snapshot age PLUS freshest quote age
+        # at write time (never under-reported with max()). When US equities are
+        # closed (market_open=False), active polling (snap_age <= 900s) is fresh.
+        effective_age = (
+            snap_age + max(0.0, freshest) if freshest is not None else snap_age
+        )
         fresh_count = _as_int(snap_raw.get("fresh_count"), 0)
         symbol_count = _as_int(snap_raw.get("symbol_count"), 0)
         market_open = snap_raw.get("market_open")
-        fresh = (effective_age <= MARKET_DATA_FRESH_MAX_SECONDS) and (
-            fresh_count > 0 or market_open is False
-        )
+        if market_open is False:
+            fresh = snap_age <= MARKET_DATA_FRESH_MAX_SECONDS
+            reported_age = snap_age
+        else:
+            fresh = (effective_age <= MARKET_DATA_FRESH_MAX_SECONDS) and (
+                fresh_count > 0
+            )
+            reported_age = effective_age
         return {
             "status": "ok",
             "source": "live_market_snapshot.json",
-            "age_seconds": round(effective_age, 1),
+            "age_seconds": round(reported_age, 1),
             "fresh": bool(fresh),
             "fresh_count": fresh_count,
             "symbol_count": symbol_count,
@@ -1159,7 +1177,7 @@ def _load_scoring(path: Path) -> dict[str, Any]:
 
 def _load_jsonl_tail(path: Path, limit: int = 50) -> dict[str, Any]:
     if not path.is_file():
-        return {"status": "missing", "error": None, "rows": ()}
+        return {"status": "missing", "error": None, "rows": (), "questions": {}}
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -1167,14 +1185,17 @@ def _load_jsonl_tail(path: Path, limit: int = 50) -> dict[str, Any]:
             "status": "corrupt",
             "error": f"{type(exc).__name__}: {exc}",
             "rows": (),
+            "questions": {},
         }
     except Exception as exc:  # noqa: BLE001 -- defensive
         return {
             "status": "corrupt",
             "error": f"{type(exc).__name__}: {exc}",
             "rows": (),
+            "questions": {},
         }
     entries: list[dict[str, Any]] = []
+    questions: dict[str, str] = {}
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -1185,9 +1206,15 @@ def _load_jsonl_tail(path: Path, limit: int = 50) -> dict[str, Any]:
             continue
         if isinstance(parsed, dict):
             entries.append(dict(parsed))
+            market = parsed.get("market")
+            if isinstance(market, dict):
+                mid = str(market.get("market_id", "")).strip()
+                q = str(market.get("question", "")).strip()
+                if mid and q:
+                    questions[mid] = q
     if limit > 0:
         entries = entries[-limit:]
-    return {"status": "ok", "error": None, "rows": tuple(entries)}
+    return {"status": "ok", "error": None, "rows": tuple(entries), "questions": questions}
 
 
 def _load_equity_curve(path: Path) -> dict[str, Any]:
@@ -1253,6 +1280,10 @@ def _summarize_portfolio(document: Mapping[str, Any]) -> tuple[tuple[dict[str, A
                         total_qty += qty
                         weighted += qty * price
             avg_price = weighted / total_qty if total_qty > 0 else 0.0
+            # SPEC-W7-06j: exclude closed/sub-dust FIFO lots (<= 1e-4 shares) so
+            # Tab 4 only displays real open US stock holdings.
+            if abs(total_qty) <= 1e-4:
+                continue
             positions.append(
                 {
                     "symbol": str(symbol),
@@ -1262,6 +1293,7 @@ def _summarize_portfolio(document: Mapping[str, Any]) -> tuple[tuple[dict[str, A
                     "lots": lot_rows,
                 }
             )
+    positions.sort(key=lambda row: str(row.get("symbol", "")))
     raw_positions = document.get("positions")
     if isinstance(raw_positions, list):
         for item in raw_positions:
@@ -1685,8 +1717,26 @@ def load_v16_dashboard_snapshot(
     if check_systemd:
         systemd = get_systemd_statuses(DEFAULT_SYSTEMD_UNITS)
 
+    now_utc = datetime.now(timezone.utc)
+    today_str = now_utc.date().isoformat()
+    c_intel_today = 0.0
+    c_intel_daily_cap: float | None = None
+    for led in ledgers:
+        extra = getattr(led, "extra", None) or {}
+        if not isinstance(extra, Mapping):
+            continue
+        if extra.get("latest_budget_day") == today_str:
+            day_spent = _finite_or_none(extra.get("latest_day_spent_usd"))
+            if day_spent is not None:
+                c_intel_today += day_spent
+        lim = _finite_or_none(extra.get("daily_limit_usd"))
+        if lim is not None and lim > 0.0:
+            c_intel_daily_cap = (c_intel_daily_cap or 0.0) + lim
+    if c_intel_daily_cap is None:
+        c_intel_daily_cap = 0.50
+
     market_data = _load_market_data_freshness(
-        base, models_dir, now=datetime.now(timezone.utc)
+        base, models_dir, now=now_utc
     )
     operational_alerts = build_operational_alerts(
         systemd_statuses=systemd,
@@ -1703,6 +1753,8 @@ def load_v16_dashboard_snapshot(
         scorecard=scorecard,
         ledgers=ledgers,
         c_intel_usd=c_intel,
+        c_intel_today_usd=c_intel_today,
+        c_intel_daily_cap_usd=c_intel_daily_cap,
         scorecard_sha256=scorecard_sha,
         graduation_status=graduation_status,
         graduation_error=graduation_error,
@@ -1726,6 +1778,7 @@ def load_v16_dashboard_snapshot(
         blind_log_status=str(blind["status"]),
         blind_log_error=blind["error"],
         blind_log_tail=tuple(blind["rows"]),
+        pm_market_questions=dict(blind.get("questions") or {}),
         venues_runner_status=runner_status,
         venues_runner_error=runner_error,
         venues_runner_state=dict(runner_state),

@@ -125,12 +125,65 @@ class LedgerStatus:
         }
 
 
+def _has_ledger_rows(path: Path) -> bool:
+    """Read-only check whether an account ledger has any activities/transactions."""
+    if not path.is_file():
+        return False
+    try:
+        conn = _readonly_connect(path)
+    except sqlite3.Error:
+        return False
+    try:
+        for table in ("transactions", "activities"):
+            try:
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM {_quote_ident(table)}"
+                ).fetchone()
+                if row is not None and int(row[0]) > 0:
+                    return True
+            except sqlite3.Error:
+                continue
+        return False
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
 def discover_ledgers(
     models_dir: Path | str = DEFAULT_MODELS_DIR,
 ) -> list[tuple[str, Path]]:
-    """Map ledger keys to candidate paths (stable order)."""
+    """Map ledger keys to candidate paths (stable order, SPEC-W7-06j).
+
+    Prefers live canonical filenames (`llm_budget_ledger.db`,
+    `system1_budget_ledger.db`, populated scoped `account_ledger.paper-*.db`)
+    while preserving legacy filename fallbacks (`llm_budget.db`,
+    `system1_budget.db`, `account_ledger.paper.db`) for existing fixtures.
+    """
     models = Path(models_dir)
-    return [(key, models / filename) for key, filename, _ in _LEDGER_SPECS]
+    resolved: list[tuple[str, Path]] = []
+    for key, filename, _ in _LEDGER_SPECS:
+        default_path = models / filename
+        chosen = default_path
+        if key == "llm_budget":
+            preferred = models / "llm_budget_ledger.db"
+            if preferred.is_file():
+                chosen = preferred
+        elif key == "system1_budget":
+            preferred = models / "system1_budget_ledger.db"
+            if preferred.is_file():
+                chosen = preferred
+        elif key == "account_ledger_paper":
+            if not _has_ledger_rows(default_path):
+                scoped = sorted(models.glob("account_ledger.paper-*.db"))
+                populated = [p for p in scoped if _has_ledger_rows(p)]
+                if populated:
+                    chosen = populated[-1]
+                elif not default_path.is_file() and scoped:
+                    chosen = scoped[-1]
+        resolved.append((key, chosen))
+    return resolved
 
 
 def collect_ledger(key: str, path: Path | str) -> LedgerStatus:
@@ -260,15 +313,34 @@ def collect_ledger(key: str, path: Path | str) -> LedgerStatus:
                     cols = []
                 if "spent_usd" in cols:
                     try:
-                        rows = connection.execute(
-                            "SELECT spent_usd FROM budget_days"
-                        ).fetchall()
-                        for (amount,) in rows:
-                            try:
-                                c_intel += float(str(amount))
-                                c_intel_known = True
-                            except (TypeError, ValueError):
-                                pass
+                        if "day" in cols and "limit_usd" in cols:
+                            rows = connection.execute(
+                                "SELECT day, spent_usd, limit_usd FROM budget_days ORDER BY day ASC"
+                            ).fetchall()
+                            for day_val, amount, limit_val in rows:
+                                try:
+                                    amt = float(str(amount))
+                                    c_intel += amt
+                                    c_intel_known = True
+                                    extra["latest_budget_day"] = str(day_val)
+                                    extra["latest_day_spent_usd"] = amt
+                                except (TypeError, ValueError):
+                                    pass
+                                try:
+                                    if limit_val is not None:
+                                        extra["daily_limit_usd"] = float(str(limit_val))
+                                except (TypeError, ValueError):
+                                    pass
+                        else:
+                            rows = connection.execute(
+                                "SELECT spent_usd FROM budget_days"
+                            ).fetchall()
+                            for (amount,) in rows:
+                                try:
+                                    c_intel += float(str(amount))
+                                    c_intel_known = True
+                                except (TypeError, ValueError):
+                                    pass
                     except sqlite3.Error:
                         pass
                 if "cost_usd" in cols:

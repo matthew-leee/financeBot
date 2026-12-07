@@ -912,6 +912,14 @@ Alpaca, and staging the Wave 7B dual-latch live-adapter contract:
     counters, read-only oneshot `systemctl show` verdicts for `financebot-watchdog.service`, `financebot-curate.service`,
     and `financebot-sentiment.service`, live stock price freshness tracking, and a top-of-page plain-English Operational
     Health Alert Banner.
+- **V16 Dashboard & Scorecard Data-Accuracy Audit Fixes (`SPEC-W7-06j`):**
+  - `ops/offensive_tournament.py`: resolves canonical `llm_budget_ledger.db`, `system1_budget_ledger.db`, and populated
+    scoped `account_ledger.paper-*.db` (with legacy fallbacks), plus deterministic `latest_budget_day` /
+    `latest_day_spent_usd` / `daily_limit_usd` extraction.
+  - `src/dashboard_v16_data.py` & `dashboard_v16.py`: real daily AI spend vs. ledger cap with 4-decimal sub-dollar
+    formatting, closed/dust (`<= 1e-4`) stock position filtering, full-file Polymarket question lookup beyond the 50-row
+    diary tail, Hyperliquid position `FUNDING`/`FEES` columns, 24h equity delta, and exact `snap_age + freshest`
+    freshness math with closed-market support.
 
 ### Wave 7 inspection & tournament commands
 

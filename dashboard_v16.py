@@ -339,6 +339,36 @@ def _format_usd(value: object) -> str:
         return "unknown"
 
 
+def _format_usd_precise(value: object) -> str:
+    """Format sub-dollar non-zero amounts to 4 decimals so $0.0077 never rounds to $0.00."""
+    try:
+        if value is None or isinstance(value, bool):
+            return "unknown"
+        number = float(value)  # type: ignore[arg-type]
+        if 0.0 < abs(number) < 1.0:
+            if number < 0:
+                return f"-${abs(number):,.4f}"
+            return f"${number:,.4f}"
+        if number < 0:
+            return f"-${abs(number):,.2f}"
+        return f"${number:,.2f}"
+    except (TypeError, ValueError):
+        return "unknown"
+
+
+def _format_qty(value: object) -> str:
+    """Format fractional stock share quantities cleanly (up to 4 decimals)."""
+    try:
+        if value is None or isinstance(value, bool):
+            return "unknown"
+        number = float(value)  # type: ignore[arg-type]
+        if number == int(number):
+            return f"{int(number):,}"
+        return f"{number:,.4f}"
+    except (TypeError, ValueError):
+        return "unknown"
+
+
 def _format_pct(value: object) -> str:
     try:
         if value is None or isinstance(value, bool):
@@ -1820,8 +1850,16 @@ def render() -> None:
     # ------------------------------------------------------------------
     equity = _equity_from_snapshot(snapshot)
     risk_name = snapshot.risk_state_name or "unknown"
-    daily_cap = 0.15
-    spend_pct = snapshot.c_intel_usd / daily_cap if daily_cap > 0 else 0.0
+    daily_cap = float(getattr(snapshot, "c_intel_daily_cap_usd", 0.50) or 0.50)
+    today_spend = float(getattr(snapshot, "c_intel_today_usd", snapshot.c_intel_usd) or 0.0)
+    spend_pct = today_spend / daily_cap if daily_cap > 0 else 0.0
+    equity_sub = "simulated US stocks"
+    if equity is not None and isinstance(snapshot.equity_anchor, dict):
+        anchor_eq = snapshot.equity_anchor.get("equity")
+        if isinstance(anchor_eq, (int, float)) and anchor_eq > 0:
+            delta_24h = equity - float(anchor_eq)
+            sign = "+" if delta_24h >= 0 else "-"
+            equity_sub = f"24h: {sign}${abs(delta_24h):,.2f}"
     graduated_count = sum(
         1 for v in dict(snapshot.verdicts).values() if v == "GRADUATE_LIVE"
     )
@@ -2002,7 +2040,7 @@ def render() -> None:
                 (
                     "ALPACA PAPER EQUITY",
                     _format_usd(equity) if equity is not None else "unknown",
-                    "simulated US stocks",
+                    equity_sub,
                     PALETTE["cream"],
                     "Latest simulated US-stock account value from Alpaca paper mode (equity_curve.jsonl / high-watermark).",
                 ),
@@ -2028,11 +2066,11 @@ def render() -> None:
                     "Currently open paper prediction-market bets logged in polymarket_positions.db.",
                 ),
                 (
-                    "AI SPEND (C_INTEL)",
-                    f"{_format_usd(snapshot.c_intel_usd)} / ${daily_cap:.2f}",
-                    f"{spend_pct * 100.0:.1f}% of daily cap",
+                    "AI SPEND TODAY (C_INTEL)",
+                    f"{_format_usd_precise(today_spend)} / ${daily_cap:.2f}",
+                    f"{spend_pct * 100.0:.1f}% of cap · total {_format_usd_precise(snapshot.c_intel_usd)}",
                     PALETTE["green"] if spend_pct < 0.8 else PALETTE["red"],
-                    "Daily AI/LLM intelligence spend (C_intel). Hard-capped at $0.15/day.",
+                    "Today's real OpenRouter/LLM spend from llm_budget_ledger.db vs the daily spending cap.",
                 ),
             ]
         ),
@@ -2074,6 +2112,21 @@ def render() -> None:
     with tab1:
         gate_color = _status_color(snapshot.graduation_status)
         gate_err = f" — {snapshot.graduation_error}" if snapshot.graduation_error else ""
+        replay_note_html = ""
+        if snapshot.replays:
+            has_replays_in_gate = False
+            for ep in snapshot.engine_progress:
+                if ep.engine_id in ("2B", "3"):
+                    for m in ep.metrics:
+                        if m.metric in ("replay_completed", "replay_events") and (m.current or 0) > 0:
+                            has_replays_in_gate = True
+            if not has_replays_in_gate:
+                replay_note_html = (
+                    '<div style="font-family:\'IBM Plex Mono\',monospace;font-size:11px;'
+                    'color:#F2C200;margin:-8px 0 12px 2px;">'
+                    "NOTE: Historical replay reports for Engines 2B &amp; 3 are available on Tab 04; "
+                    "graduation_inputs.json has not been wired with --replays-json yet.</div>"
+                )
         st.markdown(
             _section_band_html(
                 "01 // DYNO",
@@ -2083,7 +2136,8 @@ def render() -> None:
             )
             + f'<div style="font-family:\'IBM Plex Mono\',monospace;font-size:11px;color:#B8B19C;margin:-6px 0 14px 2px;">'
             f'SOURCE: models/graduation_inputs.json → <strong style="color:{gate_color};">'
-            f"{html.escape(snapshot.graduation_status.upper())}</strong>{html.escape(gate_err)}</div>",
+            f"{html.escape(snapshot.graduation_status.upper())}</strong>{html.escape(gate_err)}</div>"
+            + replay_note_html,
             unsafe_allow_html=True,
         )
 
@@ -2550,7 +2604,6 @@ def render() -> None:
             st.markdown('<div class="vhs-empty">HL EQUITY CURVE EMPTY — WAITING FOR RUNNER SNAPSHOTS.</div>', unsafe_allow_html=True)
 
         if snapshot.hl_positions:
-            pos_cols = ["sleeve", "coin", "side", "status", "notional_usd", "entry_price", "net_pnl_usd", "entry_ts"]
             hl_pos_rows = [
                 [
                     str(r.get("sleeve", "")),
@@ -2559,16 +2612,18 @@ def render() -> None:
                     str(r.get("status", "")),
                     _format_usd(r.get("notional_usd")),
                     _format_usd(r.get("entry_price")),
-                    _format_usd(r.get("net_pnl_usd")),
+                    _format_usd_precise(r.get("funding_usd")),
+                    _format_usd_precise(r.get("fee_usd")),
+                    _format_usd_precise(r.get("net_pnl_usd")),
                     _format_timestamp(r.get("entry_ts")),
                 ]
                 for r in snapshot.hl_positions
             ]
             st.markdown(
                 _table_html(
-                    [c.upper() for c in pos_cols],
+                    ["SLEEVE", "COIN", "SIDE", "STATUS", "NOTIONAL", "ENTRY", "FUNDING", "FEES", "NET PNL", "OPENED"],
                     hl_pos_rows,
-                    right_cols={4, 5, 6},
+                    right_cols={4, 5, 6, 7, 8},
                 ),
                 unsafe_allow_html=True,
             )
@@ -2626,7 +2681,8 @@ def render() -> None:
             unsafe_allow_html=True,
         )
 
-        market_questions = _extract_market_questions(snapshot.blind_log_tail)
+        market_questions = dict(getattr(snapshot, "pm_market_questions", {}) or {})
+        market_questions.update(_extract_market_questions(snapshot.blind_log_tail))
 
         st.markdown(
             '<div style="font-family:\'IBM Plex Mono\',monospace;font-size:11.5px;font-weight:700;color:#F3EED9;margin:8px 0 4px 0;">'
@@ -2887,7 +2943,7 @@ def render() -> None:
             p_rows = [
                 [
                     str(p.get("symbol", "")),
-                    _format_number(p.get("quantity")),
+                    _format_qty(p.get("quantity")),
                     _format_usd(p.get("avg_price")),
                 ]
                 for p in snapshot.portfolio_positions
@@ -3139,8 +3195,8 @@ def render() -> None:
         st.markdown(
             _section_band_html(
                 "05C // DAEMONS",
-                "BACKGROUND SERVICES (SYSTEMD)",
-                "Read-only systemctl is-active snapshot for core trading and paper-runner daemons.",
+                "BACKGROUND SERVICES & SCHEDULED JOBS (SYSTEMD)",
+                "Read-only status for always-on daemons (is-active) and scheduled oneshot jobs (actual pass/fail result via systemctl show).",
                 accent=PALETTE["red"],
             ),
             unsafe_allow_html=True,
