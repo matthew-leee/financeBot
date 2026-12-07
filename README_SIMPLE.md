@@ -718,6 +718,7 @@ there:
 | Bank statement (ledger) | The store's own list of what it really sold us -- the only thing that can approve a bigger allowance |
 | Order ACK | "The store heard my order". Not a purchase, and it never gets a profit number written next to it |
 | Fresh price tag | A price young enough to shop with today, refreshed from the live store on every loop instead of relying on yesterday's close |
+| Post-cutoff backtest | Testing our AI helpers ONLY on real prediction markets created *after* the AI was released, blindfolded from the crowd's odds, so it cannot cheat from memory (`ops/fetch_polymarket_pit_history.py`, `ops/run_pm_post_cutoff_backtest.py`) |
 
 ---
 

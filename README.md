@@ -2656,6 +2656,16 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
   path (which still cannot bypass a corrupt/KILL state or quarantine).
 - `tests/test_risk_profiles.py` + growth_live exact formulas at $10k/$25k
   anchors, tighten-only overrides, and gated-profile set contract.
+- `tests/test_w7_06k_pm_post_cutoff_backtest.py` — leakage-proof post-cutoff
+  Polymarket forecaster backtest (`ops/fetch_polymarket_pit_history.py` +
+  `ops/run_pm_post_cutoff_backtest.py`), pinning OpenRouter release-date floors
+  for `deepseek/deepseek-v4.1-flash-1017` (`2026-10-18T00:00:00Z`) and
+  `meta/muse-ember` (`2026-11-10T00:00:00Z`), blind-before-odds prompt
+  sanitization (`odds_seen=False`), strict PIT GDELT filtering, isolated
+  `BacktestBudgetLedger` spend ceiling (`--max-spend-usd 1.00`), conservative
+  `+200 bps` spread haircut + quadratic taker fees + exact `intel_cost`
+  scoring, paired day-blocked bootstrap 95% CIs, 10-bin ECE, and AST
+  zero-real-money guard.
 
 ## Notes / Next Steps
 

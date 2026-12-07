@@ -506,3 +506,30 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
   - `_load_market_data_freshness()` sums `snap_age + freshest` (rejecting `800s + 800s = 1600s > 900s` as stale) and avoids false alarms when `market_open=False` and `snap_age <= 900s` (while still alerting when `snap_age > 900s`).
   - `_format_usd_precise()` formats `$0.0077` without rounding to `$0.01`/`$0.00`, and strict read-only AST guard stays green.
 - **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06j_dashboard_audit_fixes.py tests/test_w7_06g_dashboard_v16.py tests/test_w7_06i_curator_and_dashboard_health.py tests/test_w7_06_tournament_and_router.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06k` — Leakage-Proof Post-Cutoff Polymarket Forecaster Backtest (DeepSeek V4.1 Flash vs. Muse Ember)
+
+**Covers:** `FBOT-05`, `FBOT-07`, `FBOT-11`, `FBOT-14`, `RD-07`.
+
+#### Exact File Targets & Contracts
+1. **Read-Only Post-Cutoff Polymarket Historical PIT Fetcher (`NEW ops/fetch_polymarket_pit_history.py`):**
+   - Pins verified hard release-date leakage floors (never trusting self-reported model cutoffs):
+     - `deepseek/deepseek-v4.1-flash-1017`: `2026-10-18T00:00:00+00:00` (OpenRouter release `2026-10-17T08:27:04Z`).
+     - `meta/muse-ember`: `2026-11-10T00:00:00+00:00` (OpenRouter release `2026-11-09T18:07:28Z`).
+   - Queries Polymarket Gamma API (`closed=true`, paginated, all URLs validated via `src/venues/polymarket_paper.py::validate_polymarket_url`) for clean binary YES/NO resolved markets with `created_at >= cutoff_floor`, `resolved_at > created_at`, and `volume_usd >= min_volume`.
+   - Fetches real hourly historical YES price series via `https://clob.polymarket.com/prices-history?market=<yes_token_id>&interval=max&fidelity=60` (validated via `validate_polymarket_url`, rate-limited), screening out markets with `< min_history_points` (default `6`) or already-decided prices outside `[min_price, max_price]` (default `[0.05, 0.95]`) at the selected pre-resolution `decision_time` (`created_at <= decision_time < resolved_at`).
+   - Optional strictly PIT-dated historical headlines (`--include-gdelt`) via `src/intel/connectors/gdelt.py::fetch_events` with `end = decision_time`, strictly rejecting any article with `published_at > decision_time` (zero future leak).
+   - Classifies each market into deterministic topic buckets (`macro_politics_tech`, `crypto`, `sports_esports`, `other`) and writes canonical JSON carrying `data_provenance="real_market_history"`, `real_market_verified=True`, `cutoff_floor_utc`, screened-out counts, and `dataset_sha256`.
+   - Injectable `gamma_transport`, `clob_transport`, and `gdelt_fetcher` so 100% of unit tests run offline with zero network calls.
+2. **Leakage-Proof Blind Post-Cutoff Replay & Paired Evaluator (`NEW ops/run_pm_post_cutoff_backtest.py`):**
+   - Strictly read-only / paper-simulation evaluator (zero signing libraries, zero private keys, zero live order/write endpoints, zero mutation of live `/opt/financebot/models/`; enforced by AST guard).
+   - **Fail-Closed Anti-Leakage Gate:** refuses to score any market for a model where `created_at < MODEL_HARD_CUTOFF_UTC[model_id]`, `decision_time < MODEL_HARD_CUTOFF_UTC[model_id]`, or `decision_time >= resolved_at`.
+   - **Strict Blind-Before-Odds Sanitization (`odds_seen=False`):** strips all forbidden fields (`outcome`, `outcomePrices`, `market_prob_at_decision`, `price_history`, `resolved_at`, `volume_usd`) before building prompts. Supports both `blind_prior` (question + rules + `decision_time` only) and `pit_news` (same + strictly `published_at <= decision_time` headlines). Forces `temperature=0.0`, strict JSON schema `{"probability": float, "lower_bound": float, "rationale": str}`, and zero online/web-search plugins.
+   - **Isolated Spend Ceiling:** uses a throwaway temp SQLite `BacktestBudgetLedger` (delegating exact `Decimal` cost math to `src/llm/ledger.py::compute_actual_cost_usd` / `estimate_max_cost_usd` without relaxing live `BudgetLedger`'s `$0.50/day` ceiling; max safety ceiling `$5.00`) reservation-capped at `--max-spend-usd` (default `1.00`, with any unexpected provider overrun bounded to one call), halting cleanly upon cap exhaustion without touching live `models/llm_budget_ledger.db`.
+   - **Conservative Cost & Scoring Parity:** evaluates each model alongside `naive_50pct` and `market_crowd` baselines using `src/venues/pm_velocity_engine.py::fractional_kelly` (`lam=0.25`, `$20` cap/market), explicit conservative adverse spread/slippage haircut (`--spread-haircut-bps`, default `200 bps` / 2¢), `compute_venue_taker_fee_usd()`, exact per-call `intel_cost`, `src/venues/scoring.py::score_contract()`, and `aggregate_scores(bootstrap=2000, seed=42)`. Computes paired day-blocked bootstrap 95% CI comparing `deepseek/deepseek-v4.1-flash-1017` vs. `meta/muse-ember`, 10-bin calibration ECE, per-topic breakdowns, `reproducibility_sha256`, and explicit `what_remains_unproven` (`book_depth_reconstructed=False`, not a bypass for live `graduation_gate.py`).
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06k`)
+- New `tests/test_w7_06k_pm_post_cutoff_backtest.py` testing: hard release-date anti-leakage rejection (`created_at < cutoff` / `decision_time >= resolved_at`), blind-before-odds prompt sanitization (proving zero market odds or outcome ever reach the prompt), GDELT PIT `published_at <= decision_time` filtering, pre-resolution `decision_time` selection & already-decided price screening, conservative `+200 bps` spread haircut + taker fee + exact `intel_cost` scoring via `score_contract`/`aggregate_scores`, paired DeepSeek-vs-Muse bootstrap CI + topic breakdown + ECE, `--max-spend-usd` budget cap enforcement & zero mutation of live ledger, and AST zero-real-money/zero-write guard across both `ops/` files.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06k_pm_post_cutoff_backtest.py tests/venues/test_polymarket_paper_and_safety.py tests/venues/test_w7_02_pm_velocity.py tests/test_w7_06c_replays.py -p no:cacheprovider -q`
