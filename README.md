@@ -912,8 +912,9 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/graduation_gate.py --help
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/watchdog.py --once --check-venues
 ```
 
-`/opt/financebot` remains paused and untouched post `D-036`; Wave 7 runs in paper-pure mode in the
-dev tree pending the independent 6/6 Wave 7 Closure Gate and explicit owner deploy authorization.
+`/opt/financebot` remains paused and untouched post `D-036`; Wave 7 is closed **6/6 PASS** @ `1bb1b60`
+(`2,724/2,724` offline tests green) in paper-pure mode and runs in the dev tree until an explicit owner
+deploy authorization.
 
 ## Dual-Horizon Engine (additive, opt-in)
 

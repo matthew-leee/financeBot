@@ -1614,9 +1614,10 @@ Operational notes:
     rebuild, or `BLOCKED`). Keep `FINANCEBOT_PAPER=true` and `/opt/financebot`
     untouched on the verified Wave 2 paper build until explicitly authorized.
 12. **Offensive Wave 7 24/7 Live-Paper Tournament & Independent Per-Engine
-    Graduation Gate (`SPEC-W7-01`..`SPEC-W7-06`, `D-037`)** — **Code complete
-    & per-item independently audited `PASS` on `master` (pending 6/6 Wave 7
-    Closure Gate; `/opt/financebot` paused post `D-036`, untouched).**
+    Graduation Gate (`SPEC-W7-01`..`SPEC-W7-06`, `D-037`)** — **Closed 6/6 PASS
+    @ `1bb1b60` (`Reviewer — Claude Sonnet 5.5`, 2,724/2,724 full offline suite
+    green; `/opt/financebot` paused post `D-036`, untouched — awaiting explicit
+    owner deploy authorization).**
     - **Recorded per-item commit anchors:** `SPEC-W7-01` @ `9e13614`,
       `SPEC-W7-02` @ `c53ce1e`, `SPEC-W7-03` @ `d2f2c68`, `SPEC-W7-04` @
       `453c1e5`, `SPEC-W7-05` @ `dd72392`, `SPEC-W7-06` code @ `2af95af`.
