@@ -128,6 +128,7 @@ disabled banner and the SGOV sweep status.
 | `financebot-sentiment.timer` → `.service` | weekdays ~10:30 UTC (+0–5 min jitter) | daily mood card (`daily_sentiment.json`) via OpenRouter LLM |
 | `financebot-curate.timer` → `.service` | Sundays 22:00 UTC (+0–5 min jitter) | weekly universe curation (`active_universe.json` + `models/universe_rationale.json`) |
 | `financebot-venues.service` *(Wave 7, repo-staged)* | continuous (`ops/offensive_tournament.py --loop`) | 24/7 read-only live-book multi-venue paper tournament scorecard & `[telemetry]` emitter (`FINANCEBOT_PAPER=true`, monitored via `ops/watchdog.py --check-venues`) |
+| `financebot-venues-runner.service` *(Wave 7A `SPEC-W7-06b`, repo-staged)* | continuous (`ops/venues_paper_runner.py --loop`) | 24/7 paper-only public venue collector/runner populating `hl_paper.db`, `polymarket_positions.db`, `scoring.db`, and atomic `models/graduation_inputs.json` (`FINANCEBOT_PAPER=true`, zero signing/write endpoints) |
 
 The three `SPEC-W1-13` units and the journald drop-in are **installed and
 enabled on this host** (2026-10-26) — see “Live host installation verification”
@@ -1641,13 +1642,21 @@ Operational notes:
       `models/live_arm/<engine>.json` referencing a verified `GRADUATE_LIVE`
       receipt SHA-256 from `ops/graduation_gate.py` pass `verify_live_arm()`.
     - **Multi-venue service unit & watchdog (`deploy/financebot-venues.service`,
-      `ops/watchdog.py`):** `deploy/financebot-venues.service` (`systemd-analyze
-      verify` clean; `FINANCEBOT_PAPER=true`, `OnFailure=financebot-alert@%n.service`,
-      `Restart=on-failure`, `MemoryMax=1G`) is staged in-repo and monitored via
-      `ops/watchdog.py --check-venues` (opt-in, stdlib-only, fail-closed on
-      unknown/inactive unit or stale `[telemetry]`). Do not install or start on
-      `/opt/financebot` until the 6/6 Wave 7 Closure Gate passes and an explicit
-      owner deploy decision is issued.
+      `deploy/financebot-venues-runner.service`, `ops/watchdog.py`):**
+      `deploy/financebot-venues.service` (read-only scorecard) and
+      `deploy/financebot-venues-runner.service` (paper-only collector/runner,
+      `SPEC-W7-06b` @ `226e320`) are both `systemd-analyze verify` clean and
+      staged in-repo (`FINANCEBOT_PAPER=true`, `OnFailure=financebot-alert@%n.service`,
+      `Restart=on-failure`, `MemoryMax=1G`). Monitored via
+      `ops/watchdog.py --check-venues` (opt-in, stdlib-only, fail-closed).
+    - **Historical causal replay CLI (`ops/run_w7_replays.py`, `SPEC-W7-06c` @ `ad99ae7`):**
+      deterministic causal replays for Engine `2B` (1-yr HL TSMOM) & Engine `3`
+      (2-yr Alpaca PIT catalysts). First manual read-only 1-yr Hyperliquid `2B`
+      backfill (`2025-12-07`→`2026-12-07`, `BTC/ETH/SOL/HYPE`, `$0.00`, zero keys)
+      recorded `29` trades, `+$96.39/trade` net expectancy, `+27.95%` return,
+      Sharpe `1.11`, max DD `17.08%`, 95% CI `[-$62.66, +$269.33]`
+      (`not_significant`, `CONTINUE_PAPER`). Do not install or start units on
+      `/opt/financebot` until an explicit owner deploy decision is issued.
 
 **Pre-registered kill criteria:** if net-of-cost expectancy is ≤ 0 over ≥100
 additional fills at small size (6–8 weeks), declare the *price-model thesis*

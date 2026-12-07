@@ -902,6 +902,12 @@ Alpaca, and staging the Wave 7B dual-latch live-adapter contract:
 ### Wave 7 inspection & tournament commands
 
 ```bash
+# Run paper-only multi-venue collector/runner once on deterministic offline fixtures (SPEC-W7-06b)
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/venues_paper_runner.py --once --dry-run-fixtures
+
+# Run causal historical replays for Engine 2B (HL TSMOM) & Engine 3 (Alpaca Catalysts) (SPEC-W7-06c)
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/run_w7_replays.py --synthetic-fixture
+
 # Run read-only multi-venue tournament scorecard once (never creates/mutates *.db)
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/offensive_tournament.py --once
 

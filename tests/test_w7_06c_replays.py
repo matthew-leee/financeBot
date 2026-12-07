@@ -1302,3 +1302,171 @@ def test_json_loader_round_trips_a_synthetic_dataset(tmp_path, synthetic_hl):
     assert reloaded.trade_count == direct.trade_count
     assert reloaded.net_expectancy_usd == pytest.approx(direct.net_expectancy_usd)
     assert reloaded.reproducibility_sha256() == direct.reproducibility_sha256()
+
+
+def test_fetch_hl_live_history_handles_duplicate_in_progress_final_candle(monkeypatch):
+    """Hyperliquid echoes the in-progress daily bar when cursor > bar open."""
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    end = start + timedelta(days=1, hours=3)
+    day0_ms = int(start.timestamp() * 1000)
+    day1_ms = int((start + timedelta(days=1)).timestamp() * 1000)
+    candle_calls = 0
+
+    def fake_transport(url, payload, timeout):
+        nonlocal candle_calls
+        if payload["type"] == "candleSnapshot":
+            candle_calls += 1
+            if candle_calls == 1:
+                return [
+                    {"t": day0_ms, "o": "100", "h": "102", "l": "99", "c": "101"},
+                    {"t": day1_ms, "o": "101", "h": "103", "l": "100", "c": "102"},
+                ]
+            # Page 2 echoes the same in-progress day1 candle (t < cursor)
+            return [{"t": day1_ms, "o": "101", "h": "103", "l": "100", "c": "102"}]
+        if payload["startTime"] <= day0_ms:
+            return [{"coin": "BTC", "time": day0_ms, "fundingRate": "0.00001"}]
+        return []
+
+    def _no_network(*_args, **_kwargs):
+        raise AssertionError("pytest must never open a network socket")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _no_network)
+    dataset = replays.fetch_hl_live_history(
+        coins=("BTC",), start=start, end=end, transport=fake_transport
+    )
+    assert len(dataset.coins["BTC"]) == 2
+    assert candle_calls == 2
+
+
+def test_default_hl_transport_backs_off_on_http_429(monkeypatch):
+    """HTTP 429 retries with bounded backoff and rate-limit sleeps."""
+    import io
+    import urllib.error
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def fake_urlopen(req, timeout=30.0):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"")
+            )
+        return _FakeResp(b'[{"ok": true}]')
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    out = replays._default_hl_transport(
+        replays.HL_INFO_URL,
+        {"type": "fundingHistory", "coin": "BTC", "startTime": 1, "endTime": 2},
+        timeout=5.0,
+        sleep_fn=sleeps.append,
+    )
+    assert out == [{"ok": True}]
+    assert attempts == 3
+    assert sleeps == [0.45, 1.0, 0.45, 2.0, 0.45]
+
+
+def test_default_hl_transport_exhausts_429_retries_and_reraises(monkeypatch):
+    """429 retries are strictly bounded and re-raise HTTPError on exhaustion."""
+    import io
+    import urllib.error
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    def always_429(req, timeout=30.0):
+        nonlocal attempts
+        attempts += 1
+        raise urllib.error.HTTPError(
+            req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", always_429)
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        replays._default_hl_transport(
+            replays.HL_INFO_URL,
+            {"type": "fundingHistory", "coin": "BTC", "startTime": 1, "endTime": 2},
+            timeout=5.0,
+            sleep_fn=sleeps.append,
+        )
+    assert exc_info.value.code == 429
+    assert attempts == replays._HL_MAX_429_RETRIES + 1
+    assert sleeps == [0.45, 1.0, 0.45, 2.0, 0.45, 4.0, 0.45, 8.0, 0.45, 16.0, 0.45]
+
+
+def test_fetch_hl_live_history_rejects_mid_range_duplicate_truncation(monkeypatch):
+    """A duplicate page before end_ms - interval_ms must raise, never truncate."""
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    end = start + timedelta(days=300)
+    day_ms = 86_400_000
+    start_ms = int(start.timestamp() * 1000)
+    calls = 0
+
+    def truncated_transport(url, payload, timeout):
+        nonlocal calls
+        if payload["type"] == "candleSnapshot":
+            calls += 1
+            if calls == 1:
+                return [
+                    {
+                        "t": start_ms + i * day_ms,
+                        "o": "100",
+                        "h": "102",
+                        "l": "99",
+                        "c": "101",
+                    }
+                    for i in range(100)
+                ]
+            # Echoes bar 99 (200 days short of end_ms)
+            return [
+                {
+                    "t": start_ms + 99 * day_ms,
+                    "o": "100",
+                    "h": "102",
+                    "l": "99",
+                    "c": "101",
+                }
+            ]
+        return []
+
+    def _no_network(*_args, **_kwargs):
+        raise AssertionError("pytest must never open a network socket")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _no_network)
+    with pytest.raises(replays.ReplayDataError, match="did not advance"):
+        replays.fetch_hl_live_history(
+            coins=("BTC",), start=start, end=end, transport=truncated_transport
+        )
+
+
+def test_fetch_hl_live_history_rejects_page0_stall(monkeypatch):
+    """A page-0 response whose max_stamp < start_ms must fail closed."""
+    start = datetime(2025, 1, 10, tzinfo=UTC)
+    end = start + timedelta(days=5)
+    stale_ms = int((start - timedelta(days=2)).timestamp() * 1000)
+
+    def stale_transport(url, payload, timeout):
+        return [{"t": stale_ms, "o": "100", "h": "102", "l": "99", "c": "101"}]
+
+    def _no_network(*_args, **_kwargs):
+        raise AssertionError("pytest must never open a network socket")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _no_network)
+    with pytest.raises(replays.ReplayDataError, match="did not advance"):
+        replays.fetch_hl_live_history(
+            coins=("BTC",), start=start, end=end, transport=stale_transport
+        )

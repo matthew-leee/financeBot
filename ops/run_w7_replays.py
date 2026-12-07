@@ -55,6 +55,8 @@ import hashlib
 import json
 import math
 import sys
+import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -2333,20 +2335,39 @@ def render_markdown(report: W7ReplaysReport) -> str:
 # ---------------------------------------------------------------------------
 
 
+_HL_RATE_LIMIT_SLEEP_S = 0.45
+_HL_MAX_429_RETRIES = 5
+
+
 def _default_hl_transport(
-    url: str, payload: Mapping[str, Any], timeout: float
+    url: str,
+    payload: Mapping[str, Any],
+    timeout: float,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Any:
     """Stdlib POST to the single read-only information endpoint (manual CLI)."""
     body = json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-        raw = response.read()
-    return json.loads(raw.decode("utf-8"))
+    for attempt in range(_HL_MAX_429_RETRIES + 1):
+        if _HL_RATE_LIMIT_SLEEP_S > 0:
+            sleep_fn(_HL_RATE_LIMIT_SLEEP_S)
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+                raw = response.read()
+            return json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < _HL_MAX_429_RETRIES:
+                backoff = min(16.0, float(2**attempt))
+                sleep_fn(backoff)
+                continue
+            raise
+    raise ReplayDataError("Hyperliquid transport exhausted 429 retries")
 
 
 def validate_hl_info_request(
@@ -2576,10 +2597,26 @@ def _fetch_hl_pages(
         if not response:
             break
         max_stamp = 0
+        new_records = 0
         for record in response:
             stamp = _hl_record_stamp(record, request_type)
-            merged.setdefault(stamp, dict(record))
+            if stamp not in merged:
+                merged[stamp] = dict(record)
+                new_records += 1
             max_stamp = max(max_stamp, stamp)
+        if new_records == 0:
+            # Hyperliquid can echo the current in-progress bar (whose open
+            # timestamp precedes ``cursor``) once pagination has already
+            # reached the final interval before ``end_ms``; reject any
+            # mid-range stall so history is never silently truncated.
+            interval_ms = (
+                86_400_000 if request_type == "candleSnapshot" else 3_600_000
+            )
+            if _page > 0 and merged and (end_ms - max_stamp) <= interval_ms:
+                break
+            raise ReplayDataError(
+                f"{request_type} pagination did not advance for {coin}"
+            )
         if max_stamp < cursor:
             raise ReplayDataError(
                 f"{request_type} pagination did not advance for {coin}"
