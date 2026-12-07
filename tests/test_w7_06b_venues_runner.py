@@ -677,3 +677,586 @@ def test_maker_fill_integrity_pending_and_strictly_later(tmp_path):
         assert grad2["1A"]["fill_integrity"] == pytest.approx(expected)
         if label == "fill":
             assert grad2["1A"]["fill_integrity"] > 0
+
+
+# ---------------------------------------------------------------------------
+# 11. SPEC-W7-06d: Gamma discovery filters + strips odds before blind
+# ---------------------------------------------------------------------------
+
+
+def test_discover_polymarket_markets_filters_and_strips_odds_before_blind(tmp_path):
+    valid_iso = (NOW + timedelta(days=10)).isoformat()
+    far_iso = (NOW + timedelta(days=45)).isoformat()
+    past_iso = (NOW - timedelta(days=1)).isoformat()
+    gamma_payload = [
+        {
+            "id": "gamma-m1",
+            "question": "Will alpha resolve yes?",
+            "description": "YES if alpha resolves yes by deadline.",
+            "endDate": valid_iso,
+            "clobTokenIds": '["yes-g1", "no-g1"]',
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "outcomePrices": ["0.99"],
+            "bestBid": 0.99,
+            "bestAsk": 0.99,
+            "lastTradePrice": 0.99,
+            "spread": 0.02,
+            "oneDayPriceChange": 0.11,
+            "category": "economics",
+        },
+        {
+            "id": "gamma-m2",
+            "question": "Will beta resolve yes?",
+            "resolutionSource": "YES if beta resolves yes by deadline.",
+            "endDate": valid_iso,
+            "clobTokenIds": ["yes-g2", "no-g2"],
+            "active": True,
+            "closed": False,
+            "enable_order_book": True,
+            "outcomePrices": ["0.98"],
+            "bestBid": 0.98,
+            "bestAsk": 0.98,
+            "category": "economics",
+        },
+        {
+            "id": "gamma-closed",
+            "question": "Closed market?",
+            "description": "YES if closed resolves yes.",
+            "endDate": valid_iso,
+            "clobTokenIds": ["yes-c", "no-c"],
+            "active": True,
+            "closed": True,
+            "enableOrderBook": True,
+            "category": "economics",
+        },
+        {
+            "id": "gamma-far",
+            "question": "Far market?",
+            "description": "YES if far resolves yes.",
+            "endDate": far_iso,
+            "clobTokenIds": ["yes-f", "no-f"],
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "category": "economics",
+        },
+        {
+            "id": "gamma-nobook",
+            "question": "No book market?",
+            "description": "YES if nobook resolves yes.",
+            "endDate": valid_iso,
+            "clobTokenIds": ["yes-n", "no-n"],
+            "active": True,
+            "closed": False,
+            "enableOrderBook": False,
+            "category": "economics",
+        },
+        {
+            "id": "gamma-badtoken",
+            "question": "Bad token market?",
+            "description": "YES if badtoken resolves yes.",
+            "endDate": valid_iso,
+            "clobTokenIds": '["only-one"]',
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "category": "economics",
+        },
+        {
+            "id": "gamma-past",
+            "question": "Past market?",
+            "description": "YES if past resolves yes.",
+            "endDate": past_iso,
+            "clobTokenIds": ["yes-p", "no-p"],
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "category": "economics",
+        },
+        {
+            "id": "gamma-archived",
+            "question": "Archived market?",
+            "description": "YES if archived resolves yes.",
+            "endDate": valid_iso,
+            "clobTokenIds": ["yes-a", "no-a"],
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "archived": True,
+            "category": "economics",
+        },
+    ]
+    seen_urls: list[str] = []
+
+    def gamma_transport(url, timeout):
+        assert url.startswith("https://gamma-api.polymarket.com/markets?")
+        assert "active=true" in url and "closed=false" in url and "limit=" in url
+        assert runner.validate_polymarket_url(url) == url
+        seen_urls.append(url)
+        return {"data": gamma_payload}
+
+    captured: list[object] = []
+
+    def blind_estimator(meta):
+        captured.append(meta)
+        assert not hasattr(meta, "outcomePrices")
+        assert not hasattr(meta, "bestBid")
+        assert not hasattr(meta, "bestAsk")
+        allowed_attrs = {
+            "market_id",
+            "question",
+            "resolution_rules",
+            "close_time",
+            "cluster_id",
+            "yes_token_id",
+            "no_token_id",
+            "category",
+            "ambiguous_rules",
+        }
+        assert set(vars(meta).keys()) <= allowed_attrs
+        assert "0.99" not in str(vars(meta))
+        assert "0.98" not in str(vars(meta))
+        return (0.90, 0.10, "test-blind-model")
+
+    markets, blinds, partitions = runner.discover_polymarket_markets(
+        transport=gamma_transport,
+        now=NOW,
+        limit=20,
+        blind_estimator=blind_estimator,
+    )
+    assert len(seen_urls) == 1
+    market_ids = {market.market_id for market in markets}
+    assert market_ids == {"gamma-m1", "gamma-m2"}
+    by_id = {market.market_id: market for market in markets}
+    assert by_id["gamma-m1"].yes_token_id == "yes-g1"
+    assert by_id["gamma-m1"].no_token_id == "no-g1"
+    assert by_id["gamma-m2"].yes_token_id == "yes-g2"
+    assert len(captured) == 2
+    assert {meta.market_id for meta in captured} == {"gamma-m1", "gamma-m2"}
+    assert set(blinds) == {"gamma-m1", "gamma-m2"}
+    for entry in blinds.values():
+        assert entry["probability"] == pytest.approx(0.90)
+        assert entry["lower_bound"] == pytest.approx(0.80)
+        assert entry["model_or_rule"] == "test-blind-model"
+    assert partitions == ()
+
+    # BlindEstimate is persisted strictly before any CLOB /book fetch.
+    models = tmp_path / "models-then-book"
+    book_seen: list[str] = []
+
+    def pm_fetcher(market):
+        blind_path = models / "polymarket_blind_log.jsonl"
+        assert blind_path.is_file()
+        lines = blind_path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) >= 1
+        book_seen.append(market.market_id)
+        return runner.BookSnapshot(
+            venue="polymarket",
+            market_id=market.market_id,
+            exchange_ts=NOW,
+            received_at=NOW,
+            bids=((0.35, 1000.0),),
+            asks=((0.40, 1000.0),),
+            checksum=f"gamma:{market.market_id}",
+            raw_hash=f"gamma:{market.market_id}",
+        )
+
+    runner.run_pm_cycle(
+        models_dir=models,
+        now=NOW,
+        pm_markets=markets,
+        pm_blind_estimates=blinds,
+        pm_fetcher=pm_fetcher,
+    )
+    assert set(book_seen) == {"gamma-m1", "gamma-m2"}
+    blind_entries = [
+        json.loads(line)
+        for line in (models / "polymarket_blind_log.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+    ]
+    assert len(blind_entries) == 2
+    for entry in blind_entries:
+        assert entry["estimate"]["odds_seen"] is False
+
+
+# ---------------------------------------------------------------------------
+# 12. SPEC-W7-06d: NegRisk requires non-augmented exhaustiveness
+# ---------------------------------------------------------------------------
+
+
+def test_discover_polymarket_negrisk_requires_non_augmented_exhaustiveness():
+    valid_iso = (NOW + timedelta(days=10)).isoformat()
+
+    def raw(market_id, **extra):
+        base = {
+            "id": market_id,
+            "question": f"Will {market_id} resolve yes?",
+            "description": "YES if this outcome resolves yes.",
+            "endDate": valid_iso,
+            "clobTokenIds": [f"yes-{market_id}", f"no-{market_id}"],
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "category": "economics",
+        }
+        base.update(extra)
+        return base
+
+    payload = [
+        raw("neg-a", negRiskMarketID="neg-group-1", negRisk=True, negRiskAugmented=False),
+        raw("neg-b", negRiskMarketID="neg-group-1", negRisk=True, negRiskAugmented=False),
+        raw("evt-a", event_id="event-exhaustive", negRisk=True, negRiskAugmented=False),
+        raw("evt-b", event_id="event-exhaustive", negRisk=True, negRiskAugmented=False),
+        raw(
+            "title-a",
+            groupItemTitle="title-group-1",
+            negRisk=True,
+            negRiskAugmented=False,
+        ),
+        raw(
+            "title-b",
+            groupItemTitle="title-group-1",
+            negRisk=True,
+            negRiskAugmented=False,
+        ),
+        raw("aug-a", negRiskMarketID="neg-group-aug", negRisk=True, negRiskAugmented=True),
+        raw("aug-b", negRiskMarketID="neg-group-aug", negRisk=True, negRiskAugmented=True),
+        raw("single-a", negRiskMarketID="neg-group-single", negRisk=True, negRiskAugmented=False),
+        raw("plain-a", event_id="event-plain", negRisk=False, negRiskAugmented=False),
+        raw("plain-b", event_id="event-plain", negRisk=False, negRiskAugmented=False),
+        raw("missing-a", negRiskMarketID="neg-group-missing", negRisk=True),
+        raw("missing-b", negRiskMarketID="neg-group-missing", negRisk=True),
+    ]
+
+    def gamma_transport(url, timeout):
+        assert runner.validate_polymarket_url(url) == url
+        return payload
+
+    markets, _blinds, partitions = runner.discover_polymarket_markets(
+        transport=gamma_transport, now=NOW, limit=50
+    )
+    assert {m.market_id for m in markets} == {item["id"] for item in payload}
+    assert len(partitions) == 3
+    partition_sets = {frozenset(p["market_ids"]) for p in partitions}
+    assert frozenset({"neg-a", "neg-b"}) in partition_sets
+    assert frozenset({"evt-a", "evt-b"}) in partition_sets
+    assert frozenset({"title-a", "title-b"}) in partition_sets
+    grouped_ids = set()
+    for partition in partitions:
+        assert partition["is_exhaustive"] is True
+        assert len(partition["legs"]) >= 2
+        assert len(partition["market_ids"]) >= 2
+        grouped_ids.update(partition["market_ids"])
+    for forbidden in (
+        "aug-a",
+        "aug-b",
+        "single-a",
+        "plain-a",
+        "plain-b",
+        "missing-a",
+        "missing-b",
+    ):
+        assert forbidden not in grouped_ids
+
+
+# ---------------------------------------------------------------------------
+# 13. SPEC-W7-06d: Kalshi discovery filters open within horizon + caps
+# ---------------------------------------------------------------------------
+
+
+def test_discover_kalshi_markets_filters_open_within_horizon():
+    soon_iso = (NOW + timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    mid_iso = (NOW + timedelta(days=5)).isoformat()
+    far_iso = (NOW + timedelta(days=45)).isoformat()
+    past_iso = (NOW - timedelta(days=1)).isoformat()
+    payload = {
+        "markets": [
+            {
+                "ticker": "KEL-1",
+                "status": "open",
+                "title": "Will alpha happen?",
+                "close_time": soon_iso,
+            },
+            {
+                "ticker": "KEL-2",
+                "status": "active",
+                "title": "Will beta happen?",
+                "expiration_time": mid_iso,
+            },
+            {
+                "ticker": "KEL-3",
+                "status": "open",
+                "rules_primary": "YES if gamma happens.",
+                "close_time": mid_iso,
+            },
+            {
+                "ticker": "KEL-CLOSED",
+                "status": "closed",
+                "title": "Closed market?",
+                "close_time": mid_iso,
+            },
+            {
+                "ticker": "KEL-FAR",
+                "status": "open",
+                "title": "Far market?",
+                "close_time": far_iso,
+            },
+            {
+                "ticker": "KEL-PAST",
+                "status": "open",
+                "title": "Past market?",
+                "close_time": past_iso,
+            },
+            {"ticker": "", "status": "open", "title": "No ticker?", "close_time": mid_iso},
+            {"ticker": "KEL-NOTITLE", "status": "open", "title": "", "close_time": mid_iso},
+            {"ticker": "KEL-NOCLOSE", "status": "open", "title": "No close?"},
+        ]
+    }
+    # Add extra valid markets to exercise the cap.
+    for index in range(4, 12):
+        payload["markets"].append(
+            {
+                "ticker": f"KEL-{index}",
+                "status": "open",
+                "title": f"Extra {index}?",
+                "close_time": mid_iso,
+            }
+        )
+    seen_urls: list[str] = []
+
+    def kalshi_transport(url, timeout):
+        assert url.startswith("https://api.elections.kalshi.com/trade-api/v2/markets?")
+        assert runner.validate_kalshi_url(url) == url
+        seen_urls.append(url)
+        return payload
+
+    tickers = runner.discover_kalshi_markets(
+        transport=kalshi_transport, now=NOW, limit=20
+    )
+    assert len(seen_urls) == 1
+    assert "KEL-1" in tickers and "KEL-2" in tickers and "KEL-3" in tickers
+    for forbidden in ("KEL-CLOSED", "KEL-FAR", "KEL-PAST", "KEL-NOTITLE", "KEL-NOCLOSE"):
+        assert forbidden not in tickers
+    assert "" not in tickers
+    assert len(tickers) == 11
+    capped = runner.discover_kalshi_markets(
+        transport=kalshi_transport, now=NOW, max_kalshi_markets=3
+    )
+    assert capped == ("KEL-1", "KEL-2", "KEL-3")
+
+
+# ---------------------------------------------------------------------------
+# 14. SPEC-W7-06d: live-mode run_once auto-discovers without duplication
+# ---------------------------------------------------------------------------
+
+
+def test_live_mode_run_once_auto_discovers_pm_and_kalshi_without_duplication(tmp_path):
+    models = tmp_path / "models"
+    later = NOW + timedelta(hours=1)
+    valid_iso = (NOW + timedelta(days=10)).isoformat()
+    kalshi_close_iso = (NOW + timedelta(days=7)).isoformat()
+    gamma_payload = [
+        {
+            "id": "live-m1",
+            "question": "Will live one resolve yes?",
+            "description": "YES if live one resolves yes.",
+            "endDate": valid_iso,
+            "clobTokenIds": '["yes-live-1", "no-live-1"]',
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "outcomePrices": ["0.99"],
+            "bestBid": 0.99,
+            "bestAsk": 0.99,
+            "category": "economics",
+        },
+        {
+            "id": "live-m2",
+            "question": "Will live two resolve yes?",
+            "resolutionSource": "YES if live two resolves yes.",
+            "endDate": valid_iso,
+            "clobTokenIds": ["yes-live-2", "no-live-2"],
+            "active": True,
+            "closed": False,
+            "enableOrderBook": True,
+            "outcomePrices": ["0.98"],
+            "bestBid": 0.98,
+            "bestAsk": 0.98,
+            "category": "economics",
+        },
+    ]
+    kalshi_payload = {
+        "markets": [
+            {
+                "ticker": "KEL-A",
+                "status": "open",
+                "title": "Kalshi A?",
+                "close_time": kalshi_close_iso,
+            },
+            {
+                "ticker": "KEL-B",
+                "status": "active",
+                "title": "Kalshi B?",
+                "expiration_time": kalshi_close_iso,
+            },
+            {
+                "ticker": "KEL-CLOSED",
+                "status": "closed",
+                "title": "Kalshi closed?",
+                "close_time": kalshi_close_iso,
+            },
+        ]
+    }
+    current = {"at": NOW}
+    gamma_calls: list[str] = []
+    kalshi_calls: list[str] = []
+
+    def gamma_transport(url, timeout):
+        assert runner.validate_polymarket_url(url) == url
+        gamma_calls.append(url)
+        return {"data": gamma_payload}
+
+    def kalshi_transport(url, timeout):
+        assert runner.validate_kalshi_url(url) == url
+        kalshi_calls.append(url)
+        return kalshi_payload
+
+    def pm_fetcher(market):
+        at = current["at"]
+        if at == NOW:
+            bid, ask = 0.35, 0.40
+        else:
+            bid, ask = 0.30, 0.35
+        return runner.BookSnapshot(
+            venue="polymarket",
+            market_id=market.market_id,
+            exchange_ts=at,
+            received_at=at,
+            bids=((bid, 1000.0),),
+            asks=((ask, 1000.0),),
+            checksum=f"live:{market.market_id}:{at.isoformat()}",
+            raw_hash=f"live:{market.market_id}:{at.isoformat()}",
+        )
+
+    def kalshi_fetcher(ticker):
+        at = current["at"]
+        return runner.BookSnapshot(
+            venue="kalshi",
+            market_id=ticker,
+            exchange_ts=at,
+            received_at=at,
+            bids=((0.40, 500.0),),
+            asks=((0.45, 500.0),),
+            checksum=f"live-k:{ticker}:{at.isoformat()}",
+            raw_hash=f"live-k:{ticker}:{at.isoformat()}",
+        )
+
+    def blind_estimator(meta):
+        allowed_attrs = {
+            "market_id",
+            "question",
+            "resolution_rules",
+            "close_time",
+            "cluster_id",
+            "yes_token_id",
+            "no_token_id",
+            "category",
+            "ambiguous_rules",
+        }
+        assert set(vars(meta).keys()) <= allowed_attrs
+        assert not hasattr(meta, "outcomePrices")
+        return (0.90, 0.10, "live-test-model")
+
+    flat = _FlatHlCollector(NOW)
+    summary1 = runner.run_once(
+        models_dir=models,
+        dry_run_fixtures=False,
+        now=NOW,
+        hl_collector=flat,
+        gamma_transport=gamma_transport,
+        kalshi_markets_transport=kalshi_transport,
+        pm_fetcher=pm_fetcher,
+        kalshi_fetcher=kalshi_fetcher,
+        blind_estimator=blind_estimator,
+        max_pm_markets=20,
+        max_kalshi_markets=15,
+    )
+    assert summary1["hl"]["status"] == "ok"
+    assert summary1["pm"]["status"] == "ok"
+    assert summary1["pm"]["pm_snapshots"] == 2
+    assert summary1["pm"]["kalshi_snapshots"] == 2
+    assert summary1["pm"]["positions_opened"] == 2
+    assert len(gamma_calls) == 1 and len(kalshi_calls) == 1
+    state1 = json.loads((models / "venues_runner_state.json").read_text(encoding="utf-8"))
+    assert state1["pm"]["maker_fills_checked"] == 0
+    assert set(state1["pm"]["pending_maker_orders"]) == {"live-m1", "live-m2"}
+    grad1 = json.loads((models / "graduation_inputs.json").read_text(encoding="utf-8"))[
+        "engines"
+    ]
+    assert grad1["1A"]["fill_integrity"] is None
+    conn = sqlite3.connect(str(models / "polymarket_positions.db"))
+    pos1 = conn.execute("SELECT COUNT(*) FROM _positions").fetchone()[0]
+    conn.close()
+    assert pos1 == 2
+    blind1 = len(
+        (models / "polymarket_blind_log.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    assert blind1 == 2
+
+    current["at"] = later
+    summary2 = runner.run_once(
+        models_dir=models,
+        dry_run_fixtures=False,
+        now=later,
+        hl_collector=flat,
+        gamma_transport=gamma_transport,
+        kalshi_markets_transport=kalshi_transport,
+        pm_fetcher=pm_fetcher,
+        kalshi_fetcher=kalshi_fetcher,
+        blind_estimator=blind_estimator,
+        max_pm_markets=20,
+        max_kalshi_markets=15,
+    )
+    assert summary2["pm"]["blind_estimates"] == 0
+    assert summary2["pm"]["positions_opened"] == 0
+    assert summary2["pm"]["pm_snapshots"] == 2
+    assert len(gamma_calls) == 2 and len(kalshi_calls) == 2
+    state2 = json.loads((models / "venues_runner_state.json").read_text(encoding="utf-8"))
+    assert state2["pm"]["maker_fills_checked"] == 2
+    grad2 = json.loads((models / "graduation_inputs.json").read_text(encoding="utf-8"))[
+        "engines"
+    ]
+    assert grad2["1A"]["fill_integrity"] == pytest.approx(1.0)
+    conn2 = sqlite3.connect(str(models / "polymarket_positions.db"))
+    pos2 = conn2.execute("SELECT COUNT(*) FROM _positions").fetchone()[0]
+    conn2.close()
+    assert pos2 == pos1
+    blind2 = len(
+        (models / "polymarket_blind_log.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    assert blind2 == blind1
+
+    def failing_gamma(url, timeout):
+        raise RuntimeError("gamma discovery down")
+
+    current["at"] = later + timedelta(hours=1)
+    summary3 = runner.run_once(
+        models_dir=models,
+        dry_run_fixtures=False,
+        now=current["at"],
+        hl_collector=flat,
+        gamma_transport=failing_gamma,
+        kalshi_markets_transport=kalshi_transport,
+        pm_fetcher=pm_fetcher,
+        kalshi_fetcher=kalshi_fetcher,
+        blind_estimator=blind_estimator,
+        max_pm_markets=20,
+        max_kalshi_markets=15,
+    )
+    assert summary3["hl"]["status"] == "ok"
+    state3 = json.loads((models / "venues_runner_state.json").read_text(encoding="utf-8"))
+    assert state3["venue_errors"]["polymarket_discovery"] >= 1
+    assert (models / "graduation_inputs.json").is_file()

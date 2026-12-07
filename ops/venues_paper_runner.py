@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 # Bootstrap repo root (same discipline as ops/offensive_tournament.py).
 if __package__ in (None, ""):
@@ -92,7 +92,10 @@ from src.venues.polymarket_paper import (  # noqa: E402
 
 __all__ = [
     "PolymarketReadOnlyBookFetcher",
+    "_sanitize_blind_market_payload",
     "build_parser",
+    "discover_kalshi_markets",
+    "discover_polymarket_markets",
     "export_graduation_inputs",
     "load_runner_state",
     "main",
@@ -120,6 +123,14 @@ FUNDING_FETCH_HOURS = 80
 PM_ARB_T_DAYS = 5.0
 KALSHI_CONTRACTS = 100.0
 ARB_KEYS_CAP = 5000
+DEFAULT_MAX_PM_MARKETS = 20
+DEFAULT_MAX_KALSHI_MARKETS = 15
+DISCOVERY_MAX_HORIZON_DAYS = 30
+DISCOVERY_TIMEOUT_SECONDS = 15.0
+DISCOVERY_RATE_LIMIT_SLEEP_SECONDS = 0.25
+BLIND_PRIOR_MODEL = "blind_prior_v1"
+BLIND_PRIOR_PROBABILITY = 0.50
+BLIND_PRIOR_HALF_WIDTH = 0.10
 
 _FIXTURE_CLOSE_TIME = datetime(2027, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -301,8 +312,11 @@ def _best_bid(snapshot: BookSnapshot) -> float | None:
 def _parse_iso_dt(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
+    text = value.strip()
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -486,6 +500,605 @@ class PolymarketReadOnlyBookFetcher:
             token_id=token_id,
             received_at=received_at,
         )
+
+
+# ---------------------------------------------------------------------------
+# Live market discovery (SPEC-W7-06d) — read-only Gamma + Kalshi listing
+# ---------------------------------------------------------------------------
+#
+# Discovery is strictly metadata (question / resolution rules / end date /
+# category / token ids).  Prices are never copied into the blind seam: the
+# allow-list sanitizer below constructs MarketMeta from whitelisted fields
+# only, so market prices cannot leak into the blind estimator.
+
+
+def _as_utc(value: datetime) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError("now must be a datetime")
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _coerce_limit(value: Any, default: int) -> int:
+    if value is None:
+        return int(default)
+    if isinstance(value, bool):
+        raise ValueError("limit must be an integer")
+    try:
+        number = int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("limit must be an integer") from exc
+    if number < 0:
+        raise ValueError("limit must be non-negative")
+    return number
+
+
+def _coerce_positive_float(value: Any, field: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{field} must be a number")
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a number") from exc
+    import math as _math
+
+    if not _math.isfinite(number):
+        raise ValueError(f"{field} must be finite")
+    return number
+
+
+def _first_str(raw: Mapping[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        if key in raw:
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _first_id(raw: Mapping[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        if key in raw:
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                text = str(value).strip()
+                if text:
+                    return text
+    return None
+
+
+def _parse_clob_token_ids(value: Any) -> tuple[str, str] | None:
+    """Return (yes, no) token ids from JSON-string or list input, else None."""
+    if value is None:
+        return None
+    candidates: Any = value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            candidates = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+    if isinstance(value, (bytes, bytearray)):
+        return None
+    if not isinstance(candidates, (list, tuple)):
+        return None
+    if len(candidates) < 2:
+        return None
+    cleaned: list[str] = []
+    for item in candidates[:2]:
+        if not isinstance(item, str) or not item.strip():
+            return None
+        cleaned.append(item.strip())
+    if len(cleaned) != 2:
+        return None
+    return (cleaned[0], cleaned[1])
+
+
+def _sanitize_blind_market_payload(raw: Any) -> MarketMeta:
+    """Build blind metadata from an allow-list of fields only.
+
+    Only ``market_id``, ``question``, ``resolution_rules``, ``category``,
+    ``end_date`` and ``yes_token_id`` (plus the structural ``cluster_id`` /
+    ``no_token_id`` derived from the same listing payload) are read from
+    ``raw``.  Market prices and order-book fields are intentionally never
+    read here, so they cannot reach the blind estimator.
+    """
+    if not isinstance(raw, Mapping):
+        raise ValueError("raw market must be a mapping")
+    market_id = _first_id(
+        raw, ("id", "market_id", "marketId", "conditionId", "condition_id", "slug")
+    )
+    if market_id is None:
+        raise ValueError("market_id is missing")
+    question = _first_str(raw, ("question", "title"))
+    if question is None:
+        raise ValueError("question is missing")
+    resolution_rules = _first_str(
+        raw,
+        (
+            "description",
+            "resolutionSource",
+            "resolution_source",
+            "rules",
+            "resolutionRules",
+            "resolution_rules",
+        ),
+    )
+    if resolution_rules is None:
+        raise ValueError("resolution rules are missing")
+    category = _first_str(raw, ("category", "market_category", "tag")) or "other"
+    end_text = _first_str(
+        raw,
+        (
+            "endDate",
+            "end_date",
+            "end_date_iso",
+            "endDateIso",
+            "close_time",
+            "closeTime",
+            "expiry",
+            "expiration_time",
+        ),
+    )
+    end_date = _parse_iso_dt(end_text) if end_text is not None else None
+    if end_date is None:
+        raise ValueError("end date is missing or unparseable")
+    token_value: Any = None
+    for key in ("clobTokenIds", "clob_token_ids", "clobTokenIDs"):
+        if key in raw:
+            token_value = raw.get(key)
+            break
+    tokens = _parse_clob_token_ids(token_value)
+    if tokens is None:
+        raise ValueError("clobTokenIds is missing or invalid")
+    yes_token_id, no_token_id = tokens
+    cluster_id = (
+        _first_str(
+            raw,
+            (
+                "negRiskMarketID",
+                "neg_risk_market_id",
+                "event_id",
+                "eventId",
+                "groupItemTitle",
+                "group_item_title",
+                "cluster_id",
+                "clusterId",
+            ),
+        )
+        or "polymarket-gamma"
+    )
+    ambiguous = raw.get("ambiguous_rules", raw.get("ambiguousRules", False)) is True
+    return MarketMeta(
+        market_id=market_id,
+        question=question,
+        resolution_rules=resolution_rules,
+        close_time=end_date,
+        cluster_id=cluster_id,
+        yes_token_id=yes_token_id,
+        no_token_id=no_token_id,
+        category=category,
+        ambiguous_rules=ambiguous,
+    )
+
+
+def _neg_risk_group_key(raw: Mapping[str, Any]) -> str | None:
+    return _first_str(
+        raw,
+        (
+            "negRiskMarketID",
+            "neg_risk_market_id",
+            "negRiskMarketId",
+            "event_id",
+            "eventId",
+            "eventID",
+            "groupItemTitle",
+            "group_item_title",
+        ),
+    )
+
+
+def _is_exhaustive_negrisk(raw: Mapping[str, Any]) -> bool:
+    is_negrisk: Any = None
+    for key in ("negRisk", "neg_risk", "isNegRisk"):
+        if key in raw:
+            is_negrisk = raw.get(key)
+            break
+    if is_negrisk is not True:
+        return False
+    augmented: Any = None
+    found = False
+    for key in ("negRiskAugmented", "neg_risk_augmented"):
+        if key in raw:
+            augmented = raw.get(key)
+            found = True
+            break
+    if not found:
+        return False
+    return augmented is False
+
+
+def _group_negrisk_partitions(
+    survivors: list[tuple[MarketMeta, Mapping[str, Any]]],
+) -> tuple[dict[str, Any], ...]:
+    grouped: dict[str, list[MarketMeta]] = {}
+    order: list[str] = []
+    for market, raw in survivors:
+        if not _is_exhaustive_negrisk(raw):
+            continue
+        key = _neg_risk_group_key(raw)
+        if key is None:
+            continue
+        if key not in grouped:
+            order.append(key)
+        grouped.setdefault(key, []).append(market)
+    partitions: list[dict[str, Any]] = []
+    for key in order:
+        members = grouped[key]
+        if len(members) < 2:
+            continue
+        legs = tuple(
+            {
+                "market_id": member.market_id,
+                "is_other": member.market_id.strip().lower() == "other",
+            }
+            for member in members
+        )
+        partitions.append(
+            {
+                "legs": legs,
+                "is_exhaustive": True,
+                "exhaustive": True,
+                "neg_risk_market_id": key,
+                "group_key": key,
+                "market_ids": tuple(member.market_id for member in members),
+            }
+        )
+    return tuple(partitions)
+
+
+def _polymarket_gamma_url(limit: int) -> str:
+    url = f"https://gamma-api.polymarket.com/markets?active=true&closed=false&limit={int(limit)}"
+    validate_polymarket_url(url)
+    return url
+
+
+def _kalshi_markets_url(limit: int) -> str:
+    url = f"https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit={int(limit)}"
+    validate_kalshi_url(url)
+    return url
+
+
+def _default_gamma_transport(url: str, timeout: float) -> Any:
+    """Polite default Gamma GET: validated, rate-limited, stdlib only."""
+    validate_polymarket_url(url)
+    time.sleep(DISCOVERY_RATE_LIMIT_SLEEP_SECONDS)
+    return _default_pm_transport(url, timeout)
+
+
+def _extract_gamma_candidates(payload: Any) -> list[Any]:
+    if isinstance(payload, (list, tuple)):
+        return list(payload)
+    if isinstance(payload, Mapping):
+        for key in ("data", "markets", "results"):
+            if key in payload and isinstance(payload.get(key), (list, tuple)):
+                return list(payload.get(key))  # type: ignore[arg-type]
+    raise ValueError("gamma payload must be a list or mapping with data/markets")
+
+
+def _extract_kalshi_candidates(payload: Any) -> list[Any]:
+    if isinstance(payload, (list, tuple)):
+        return list(payload)
+    if isinstance(payload, Mapping):
+        for key in ("markets", "data", "results"):
+            if key in payload and isinstance(payload.get(key), (list, tuple)):
+                return list(payload.get(key))  # type: ignore[arg-type]
+    raise ValueError("kalshi markets payload must be a list or mapping with markets")
+
+
+def discover_polymarket_markets(
+    transport: Callable[[str, float], Any] | None = None,
+    now: datetime | None = None,
+    *,
+    limit: int = DEFAULT_MAX_PM_MARKETS,
+    max_pm_markets: int | None = None,
+    max_markets: int | None = None,
+    max_horizon_days: float = DISCOVERY_MAX_HORIZON_DAYS,
+    blind_estimator: Callable[[MarketMeta], tuple[float, float, str]] | None = None,
+    timeout: float = DISCOVERY_TIMEOUT_SECONDS,
+    gamma_transport: Callable[[str, float], Any] | None = None,
+    **_extra: Any,
+) -> tuple[
+    tuple[MarketMeta, ...], dict[str, dict[str, Any]], tuple[dict[str, Any], ...]
+]:
+    """Discover active binary Polymarket markets via read-only Gamma GET.
+
+    Returns ``(markets, blind_estimates, negrisk_partitions)`` where
+    ``markets`` is a tuple of sanitized :class:`MarketMeta`,
+    ``blind_estimates`` maps ``market_id`` to the ``run_pm_cycle``
+    parameter shape, and ``negrisk_partitions`` holds verified exhaustive
+    NegRisk groups (``is_exhaustive=True``) only.  ``transport`` has the
+    shape ``(url, timeout) -> decoded JSON``; the default performs a
+    polite stdlib GET.  ``blind_estimator`` receives only sanitized
+    :class:`MarketMeta` and returns ``(p, half_width, model)``; ``None``
+    uses the deterministic ``blind_prior_v1`` prior.
+    """
+    effective_transport = transport if transport is not None else gamma_transport
+    if effective_transport is None and "pm_transport" in _extra:
+        candidate = _extra.get("pm_transport")
+        if candidate is not None:
+            effective_transport = candidate  # type: ignore[assignment]
+    if effective_transport is not None and not callable(effective_transport):
+        raise TypeError("transport must be callable or None")
+    if blind_estimator is not None and not callable(blind_estimator):
+        raise TypeError("blind_estimator must be callable or None")
+    if max_pm_markets is not None:
+        effective_limit = _coerce_limit(max_pm_markets, limit)
+    elif max_markets is not None:
+        effective_limit = _coerce_limit(max_markets, limit)
+    else:
+        effective_limit = _coerce_limit(limit, DEFAULT_MAX_PM_MARKETS)
+    horizon = _coerce_positive_float(max_horizon_days, "max_horizon_days")
+    if horizon <= 0.0:
+        raise ValueError("max_horizon_days must be greater than zero")
+    timeout_value = _coerce_positive_float(timeout, "timeout")
+    if timeout_value <= 0.0:
+        raise ValueError("timeout must be greater than zero")
+    moment = _as_utc(now) if now is not None else _utc_now()
+    if effective_limit <= 0:
+        return ((), {}, ())
+    url = _polymarket_gamma_url(effective_limit)
+    active_transport = effective_transport or _default_gamma_transport
+    payload = active_transport(url, timeout_value)
+    candidates = _extract_gamma_candidates(payload)
+    deadline = moment + timedelta(days=horizon)
+    survivors: list[tuple[MarketMeta, Mapping[str, Any]]] = []
+    for raw in candidates:
+        if not isinstance(raw, Mapping):
+            continue
+        if raw.get("active") is not True:
+            continue
+        if raw.get("closed") is True:
+            continue
+        archived = any(raw.get(key) is True for key in ("archived", "isArchived", "is_archived"))
+        if archived:
+            continue
+        has_order_book = any(
+            raw.get(key) is True
+            for key in ("enableOrderBook", "enable_order_book", "enableOrderbook")
+        )
+        if not has_order_book:
+            continue
+        try:
+            market = _sanitize_blind_market_payload(raw)
+        except (ValueError, TypeError):
+            continue
+        if not (moment < market.close_time <= deadline):
+            continue
+        survivors.append((market, raw))
+        if len(survivors) >= effective_limit:
+            break
+    markets = tuple(market for market, _raw in survivors)
+    blind_map: dict[str, dict[str, Any]] = {}
+    for market in markets:
+        try:
+            if blind_estimator is None:
+                prob = BLIND_PRIOR_PROBABILITY
+                half_width = BLIND_PRIOR_HALF_WIDTH
+                model = BLIND_PRIOR_MODEL
+                rationale = "blind prior (uncalibrated deterministic prior)"
+            else:
+                result = blind_estimator(market)
+                if not isinstance(result, (tuple, list)) or len(result) != 3:
+                    raise ValueError("blind_estimator must return (p, half_width, model)")
+                prob_raw, half_raw, model_raw = result
+                if isinstance(prob_raw, bool) or not isinstance(prob_raw, (int, float)):
+                    raise ValueError("blind probability must be a number")
+                prob = float(prob_raw)
+                import math as _math
+
+                if not _math.isfinite(prob) or not 0.0 <= prob <= 1.0:
+                    raise ValueError("blind probability must be in [0, 1]")
+                if isinstance(half_raw, bool) or not isinstance(half_raw, (int, float)):
+                    raise ValueError("blind half_width must be a number")
+                half_width = float(half_raw)
+                if not _math.isfinite(half_width) or half_width < 0.0:
+                    raise ValueError("blind half_width must be non-negative finite")
+                if not isinstance(model_raw, str) or not model_raw.strip():
+                    raise ValueError("blind model must be a non-empty string")
+                model = model_raw.strip()
+                rationale = f"blind estimate via {model}"
+            lower_bound = max(0.0, float(prob) - float(half_width))
+            if lower_bound > float(prob):
+                lower_bound = float(prob)
+            blind_map[market.market_id] = {
+                "probability": float(prob),
+                "lower_bound": float(lower_bound),
+                "rationale": rationale,
+                "evidence_event_ids": [],
+                "model_or_rule": model,
+            }
+        except Exception:  # noqa: BLE001 - per-market fail-closed
+            continue
+    partitions = _group_negrisk_partitions(survivors)
+    return (markets, blind_map, partitions)
+
+
+def discover_kalshi_markets(
+    transport: Callable[[str, float], Any] | None = None,
+    now: datetime | None = None,
+    *,
+    limit: int = DEFAULT_MAX_KALSHI_MARKETS,
+    max_kalshi_markets: int | None = None,
+    max_markets: int | None = None,
+    max_horizon_days: float = DISCOVERY_MAX_HORIZON_DAYS,
+    timeout: float = DISCOVERY_TIMEOUT_SECONDS,
+    collector: Any | None = None,
+    kalshi_collector: Any | None = None,
+    kalshi_transport: Callable[[str, float], Any] | None = None,
+    **_extra: Any,
+) -> tuple[str, ...]:
+    """Discover open Kalshi markets via allow-listed read-only listing.
+
+    Returns a tuple of tickers resolving within ``max_horizon_days``.
+    ``transport`` / ``collector`` inject a callable ``(url, timeout)`` or
+    a :class:`KalshiPaperCollector` exposing ``get_json``.
+    """
+    effective_transport = transport if transport is not None else kalshi_transport
+    if effective_transport is None and "kalshi_markets_transport" in _extra:
+        candidate = _extra.get("kalshi_markets_transport")
+        if candidate is not None:
+            effective_transport = candidate  # type: ignore[assignment]
+    if effective_transport is not None and not callable(effective_transport):
+        raise TypeError("transport must be callable or None")
+    active_collector = collector if collector is not None else kalshi_collector
+    if max_kalshi_markets is not None:
+        effective_limit = _coerce_limit(max_kalshi_markets, limit)
+    elif max_markets is not None:
+        effective_limit = _coerce_limit(max_markets, limit)
+    else:
+        effective_limit = _coerce_limit(limit, DEFAULT_MAX_KALSHI_MARKETS)
+    horizon = _coerce_positive_float(max_horizon_days, "max_horizon_days")
+    if horizon <= 0.0:
+        raise ValueError("max_horizon_days must be greater than zero")
+    timeout_value = _coerce_positive_float(timeout, "timeout")
+    if timeout_value <= 0.0:
+        raise ValueError("timeout must be greater than zero")
+    moment = _as_utc(now) if now is not None else _utc_now()
+    if effective_limit <= 0:
+        return ()
+    url = _kalshi_markets_url(effective_limit)
+    validate_kalshi_url(url)
+    using_default = active_collector is None and effective_transport is None
+    if active_collector is not None:
+        getter = getattr(active_collector, "get_json", None)
+        if not callable(getter):
+            raise ValueError("kalshi collector must provide get_json")
+    else:
+        active_collector = KalshiPaperCollector(
+            transport=effective_transport, timeout=timeout_value
+        )
+    if using_default:
+        time.sleep(DISCOVERY_RATE_LIMIT_SLEEP_SECONDS)
+    payload = active_collector.get_json(url)
+    candidates = _extract_kalshi_candidates(payload)
+    deadline = moment + timedelta(days=horizon)
+    tickers: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        if not isinstance(raw, Mapping):
+            continue
+        status = raw.get("status")
+        if not isinstance(status, str) or status.strip().lower() not in ("open", "active"):
+            continue
+        ticker = _first_str(raw, ("ticker",))
+        if ticker is None:
+            continue
+        title = _first_str(raw, ("title", "rules_primary", "rules", "name"))
+        if title is None:
+            continue
+        close_text = _first_str(
+            raw,
+            (
+                "close_time",
+                "expiration_time",
+                "closeTime",
+                "expirationTime",
+                "expiry",
+                "close_at",
+            ),
+        )
+        close_time = _parse_iso_dt(close_text) if close_text is not None else None
+        if close_time is None:
+            continue
+        if not (moment < close_time <= deadline):
+            continue
+        if ticker in seen:
+            continue
+        seen.add(ticker)
+        tickers.append(ticker)
+        if len(tickers) >= effective_limit:
+            break
+    return tuple(tickers)
+
+
+def _enrich_negrisk_partitions(
+    partitions: Any | None, books: Mapping[str, BookSnapshot]
+) -> list[Any]:
+    """Enrich market-id-only discovered partitions with real book asks.
+
+    Partitions that already carry venue asks are returned unchanged.
+    Market-id-only partitions (from discovery, which runs before books)
+    are hydrated from ``books`` best asks; any missing book fails closed
+    (the partition is dropped, never fabricated).
+    """
+    if partitions is None:
+        return []
+    if isinstance(partitions, Mapping):
+        candidates: list[Any] = [partitions]
+    elif isinstance(partitions, (list, tuple)):
+        candidates = list(partitions)
+    else:
+        return []
+    enriched: list[Any] = []
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            enriched.append(candidate)
+            continue
+        legs_raw = candidate.get("legs")
+        needs_enrich = False
+        market_ids: list[str] = []
+        if isinstance(legs_raw, (list, tuple)) and legs_raw:
+            for leg in legs_raw:
+                if isinstance(leg, Mapping):
+                    market_id = leg.get("market_id", leg.get("id"))
+                    market_ids.append(str(market_id) if market_id is not None else "")
+                    if not any(key in leg for key in ("vwap_ask", "vwap", "ask")):
+                        needs_enrich = True
+                elif isinstance(leg, PartitionLeg):
+                    market_ids.append(leg.market_id)
+                else:
+                    market_ids.append("")
+        elif isinstance(candidate.get("market_ids"), (list, tuple)):
+            needs_enrich = True
+            market_ids = [str(item) for item in candidate.get("market_ids")]  # type: ignore[union-attr]
+        else:
+            enriched.append(candidate)
+            continue
+        if not needs_enrich:
+            enriched.append(candidate)
+            continue
+        legs: list[dict[str, Any]] = []
+        ok = True
+        for member_id in market_ids:
+            if not member_id.strip():
+                ok = False
+                break
+            snapshot = books.get(member_id)
+            if snapshot is None:
+                ok = False
+                break
+            ask = _best_ask(snapshot)
+            if ask is None or not 0.0 < float(ask) < 1.0:
+                ok = False
+                break
+            legs.append(
+                {
+                    "market_id": member_id,
+                    "vwap_ask": float(ask),
+                    "is_other": member_id.strip().lower() == "other",
+                }
+            )
+        if not ok or len(legs) < 2:
+            continue
+        flag = candidate.get("is_exhaustive") is True or candidate.get("exhaustive") is True
+        enriched.append({"legs": tuple(legs), "is_exhaustive": flag, "exhaustive": flag})
+    return enriched
 
 
 # ---------------------------------------------------------------------------
@@ -1334,7 +1947,9 @@ def run_pm_cycle(
         # Phase 5: deterministic arb scans (fail-closed, never raising).
         # NegRisk is scanned ONLY for caller-supplied verified exhaustive
         # partitions; arbitrary fetched books are never treated as a partition.
-        for partition in _coerce_negrisk_partitions(negrisk_partitions):
+        for partition in _coerce_negrisk_partitions(
+            _enrich_negrisk_partitions(negrisk_partitions, books)
+        ):
             legs, exhaustive = partition
             if not exhaustive:
                 continue
@@ -1956,6 +2571,13 @@ def run_once(
     pm_monotonicity_pairs: Any | None = None,
     pm_receipt: Any | None = None,
     negrisk_partitions: Any | None = None,
+    max_pm_markets: int = DEFAULT_MAX_PM_MARKETS,
+    max_kalshi_markets: int = DEFAULT_MAX_KALSHI_MARKETS,
+    disable_discovery: bool = False,
+    gamma_transport: Any | None = None,
+    kalshi_markets_transport: Any | None = None,
+    blind_estimator: Any | None = None,
+    **_run_extra: Any,
 ) -> dict[str, Any]:
     """Run one HL cycle, one PM/Kalshi cycle, then export graduation inputs."""
     moment = now or _utc_now()
@@ -1964,6 +2586,13 @@ def run_once(
     fixture_inputs: dict[str, Any] = {}
     if dry_run_fixtures:
         fixture_inputs = _fixture_pm_inputs(moment)
+    # SPEC-W7-06d: live discovery aliases.
+    if gamma_transport is None:
+        gamma_transport = _run_extra.get("pm_discovery_transport", _run_extra.get("pm_gamma_transport"))
+    if kalshi_markets_transport is None:
+        kalshi_markets_transport = _run_extra.get("kalshi_discovery_transport")
+    if blind_estimator is None and "blind_estimator" in _run_extra:
+        blind_estimator = _run_extra.get("blind_estimator")
 
     def pick(name: str, explicit: Any) -> Any:
         return explicit if explicit is not None else fixture_inputs.get(name)
@@ -1973,6 +2602,51 @@ def run_once(
         state["first_cycle_at"] = _iso(moment)
     state["last_cycle_at"] = _iso(moment)
     state["last_cycle_mode"] = "dry_run_fixtures" if dry_run_fixtures else "live"
+
+    # SPEC-W7-06d: live Gamma + Kalshi discovery (fail-closed, isolated).
+    if not dry_run_fixtures and not disable_discovery:
+        if pm_markets is None:
+            try:
+                disc_markets, disc_blinds, disc_partitions = discover_polymarket_markets(
+                    gamma_transport,
+                    moment,
+                    limit=max_pm_markets,
+                    blind_estimator=blind_estimator,  # type: ignore[arg-type]
+                )
+                pm_markets = disc_markets
+                if pm_blind_estimates is None:
+                    pm_blind_estimates = disc_blinds
+                if negrisk_partitions is None:
+                    negrisk_partitions = disc_partitions
+                if pm_token_ids is None:
+                    pm_token_ids = {
+                        market.market_id: market.yes_token_id
+                        for market in disc_markets
+                    }
+            except Exception as exc:  # noqa: BLE001 - discovery isolation
+                _venue_error(state, "polymarket_discovery", exc)
+                pm_markets = ()
+        if kalshi_tickers is None:
+            try:
+                if kalshi_collector is not None and callable(
+                    getattr(kalshi_collector, "get_json", None)
+                ):
+                    disc_tickers = discover_kalshi_markets(
+                        None,
+                        moment,
+                        limit=max_kalshi_markets,
+                        collector=kalshi_collector,
+                    )
+                else:
+                    disc_tickers = discover_kalshi_markets(
+                        kalshi_markets_transport,
+                        moment,
+                        limit=max_kalshi_markets,
+                    )
+                kalshi_tickers = disc_tickers
+            except Exception as exc:  # noqa: BLE001 - discovery isolation
+                _venue_error(state, "kalshi_discovery", exc)
+                kalshi_tickers = ()
 
     effective_hl_collector = hl_collector
     if effective_hl_collector is None and dry_run_fixtures:
@@ -2061,6 +2735,16 @@ def run_loop(
     interval_seconds: float = 300.0,
     replays_json: str | Path | None = None,
     dry_run_fixtures: bool = False,
+    max_pm_markets: int = DEFAULT_MAX_PM_MARKETS,
+    max_kalshi_markets: int = DEFAULT_MAX_KALSHI_MARKETS,
+    disable_discovery: bool = False,
+    gamma_transport: Any | None = None,
+    kalshi_markets_transport: Any | None = None,
+    blind_estimator: Any | None = None,
+    hl_collector: Any | None = None,
+    pm_fetcher: Any | None = None,
+    kalshi_collector: Any | None = None,
+    **_loop_extra: Any,
 ) -> int:
     """Loop until SIGTERM/SIGINT; returns 0."""
     interval = max(0.05, float(interval_seconds))
@@ -2080,6 +2764,15 @@ def run_loop(
                     models_dir=models_dir,
                     replays_json=replays_json,
                     dry_run_fixtures=dry_run_fixtures,
+                    max_pm_markets=max_pm_markets,
+                    max_kalshi_markets=max_kalshi_markets,
+                    disable_discovery=disable_discovery,
+                    gamma_transport=gamma_transport,
+                    kalshi_markets_transport=kalshi_markets_transport,
+                    blind_estimator=blind_estimator,
+                    hl_collector=hl_collector,
+                    pm_fetcher=pm_fetcher,
+                    kalshi_collector=kalshi_collector,
                 )
             except Exception as exc:  # noqa: BLE001 - loop stays alive
                 print(
@@ -2118,6 +2811,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Deterministic offline smoke fixtures (zero network calls).",
     )
+    parser.add_argument(
+        "--max-pm-markets",
+        type=int,
+        default=DEFAULT_MAX_PM_MARKETS,
+        help="Max discovered Polymarket markets per cycle (default 20).",
+    )
+    parser.add_argument(
+        "--max-kalshi-markets",
+        type=int,
+        default=DEFAULT_MAX_KALSHI_MARKETS,
+        help="Max discovered Kalshi markets per cycle (default 15).",
+    )
+    parser.add_argument(
+        "--disable-discovery",
+        action="store_true",
+        help="Opt out of live Gamma/Kalshi discovery (no explicit markets).",
+    )
     return parser
 
 
@@ -2129,6 +2839,9 @@ def main(
     kalshi_collector: Any | None = None,
     pm_markets: Any | None = None,
     pm_blind_estimates: Any | None = None,
+    gamma_transport: Any | None = None,
+    kalshi_markets_transport: Any | None = None,
+    blind_estimator: Any | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     if args.loop:
@@ -2137,6 +2850,15 @@ def main(
             interval_seconds=args.interval_seconds,
             replays_json=args.replays_json,
             dry_run_fixtures=args.dry_run_fixtures,
+            max_pm_markets=args.max_pm_markets,
+            max_kalshi_markets=args.max_kalshi_markets,
+            disable_discovery=args.disable_discovery,
+            gamma_transport=gamma_transport,
+            kalshi_markets_transport=kalshi_markets_transport,
+            blind_estimator=blind_estimator,
+            hl_collector=hl_collector,
+            pm_fetcher=pm_fetcher,
+            kalshi_collector=kalshi_collector,
         )
     run_once(
         models_dir=args.models_dir,
@@ -2147,6 +2869,12 @@ def main(
         kalshi_collector=kalshi_collector,
         pm_markets=pm_markets,
         pm_blind_estimates=pm_blind_estimates,
+        max_pm_markets=args.max_pm_markets,
+        max_kalshi_markets=args.max_kalshi_markets,
+        disable_discovery=args.disable_discovery,
+        gamma_transport=gamma_transport,
+        kalshi_markets_transport=kalshi_markets_transport,
+        blind_estimator=blind_estimator,
     )
     return 0
 
