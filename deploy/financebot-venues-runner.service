@@ -1,0 +1,45 @@
+# financeBot 24/7 paper-only multi-venue collector & runner unit (SPEC-W7-06b).
+#
+# Install:
+#   sudo cp deploy/financebot-venues-runner.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now financebot-venues-runner
+#
+# Runs the strictly read-only multi-venue paper runner loop. It never places
+# orders, never uses credentials, and only writes paper SQLite ledgers under
+# /opt/financebot/models; the watchdog monitors its
+# `[telemetry] venues_runner` liveness lines.
+
+[Unit]
+Description=financeBot 24/7 paper-only multi-venue collector & runner
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+OnFailure=financebot-alert@%n.service
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=financebot
+Group=financebot
+WorkingDirectory=/opt/financebot
+EnvironmentFile=/etc/financebot.env
+Environment=PYTHONUNBUFFERED=1
+Environment=FINANCEBOT_PAPER=true
+ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/ops/venues_paper_runner.py --loop
+Restart=on-failure
+RestartSec=15
+
+# Hardening: keep blast radius small.
+MemoryMax=1G
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=financebot-venues-runner
+
+[Install]
+WantedBy=multi-user.target

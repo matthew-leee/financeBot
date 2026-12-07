@@ -1,0 +1,2155 @@
+"""24/7 paper-only multi-venue runner loop & live-book collector (SPEC-W7-06b).
+
+Strictly read-only public venue ingestion: Hyperliquid via the allow-listed
+public information collector, Polymarket and Kalshi via validated public GET
+book endpoints.  There is no order placement, no signing and no credential
+handling in this module; every fill below is a local paper simulation driven
+by observed books or by explicit dry-run fixtures.
+
+Per-venue exception isolation: one venue raising during a cycle is logged as
+``[venues_runner] venue_error=<venue> error=<msg>``, counted in runner state,
+and never stops the other venues.  Missing data is never replaced with
+fabricated zero prices or synthetic fills.
+
+Graduation export writes ``<models_dir>/graduation_inputs.json`` atomically
+(temp file + fsync + ``os.replace``) from the real paper ledgers read through
+``ops.offensive_tournament.build_scorecard`` plus this runner's state and an
+optional ``--replays-json`` report (SPEC-W7-06c).  Synthetic or unverified
+replay data is never promoted to graduation proof.
+
+CLI::
+
+    python ops/venues_paper_runner.py --once --dry-run-fixtures
+    python ops/venues_paper_runner.py --loop --interval-seconds 300
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import signal
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+# Bootstrap repo root (same discipline as ops/offensive_tournament.py).
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ops.offensive_tournament import build_scorecard  # noqa: E402
+from src.intel.recorder import BookSnapshot  # noqa: E402
+from src.venues.hl_offensive_engine import (  # noqa: E402
+    SLEEVE_2A,
+    SLEEVE_2A_ENTRY_FUNDING_APR,
+    SLEEVE_2A_EXIT_EMA_HOURS,
+    SLEEVE_2A_EXIT_FUNDING_APR,
+    SLEEVE_2A_EXIT_NEGATIVE_FUNDING_HOURS,
+    SLEEVE_2B,
+    HlOffensivePaperEngine,
+    simulate_spot_perp_carry,
+    simulate_tsmom,
+)
+from src.venues.hyperliquid_paper import (  # noqa: E402
+    HYPERLIQUID_PERP_MAKER_FEE_BPS,
+    HYPERLIQUID_PERP_TAKER_FEE_BPS,
+    HYPERLIQUID_SPOT_MAKER_FEE_BPS,
+    HYPERLIQUID_SPOT_TAKER_FEE_BPS,
+    FundingHistoryPoint,
+    HlMarketSnapshot,
+    HyperliquidReadOnlyCollector,
+    funding_ema_24h_apr,
+    funding_ema_72h_apr,
+)
+from src.venues.kalshi_paper import (  # noqa: E402
+    KalshiPaperCollector,
+    compute_kalshi_taker_fee_usd,
+    validate_kalshi_url,
+)
+from src.venues.pm_arb_scanner import (  # noqa: E402
+    DominatingPair,
+    PartitionLeg,
+    RuleEquivalenceReceipt,
+    evaluate_cross_venue_parity,
+    scan_monotonicity_arb,
+    scan_negrisk_partition,
+)
+from src.venues.polymarket_paper import (  # noqa: E402
+    MarketMeta,
+    PolymarketPaperEngine,
+    PositionCaps,
+    polymarket_taker_rate_for_category,
+    simulate_maker_fill,
+    validate_polymarket_url,
+)
+
+__all__ = [
+    "PolymarketReadOnlyBookFetcher",
+    "build_parser",
+    "export_graduation_inputs",
+    "load_runner_state",
+    "main",
+    "run_hl_cycle",
+    "run_loop",
+    "run_once",
+    "run_pm_cycle",
+    "save_runner_state",
+]
+
+RUNNER_VERSION = "1.0.0"
+RUNNER_STATE_FILENAME = "venues_runner_state.json"
+GRADUATION_FILENAME = "graduation_inputs.json"
+HL_DB_FILENAME = "hl_paper.db"
+PM_POSITIONS_DB_FILENAME = "polymarket_positions.db"
+SCORING_DB_FILENAME = "scoring.db"
+PM_BLIND_LOG_FILENAME = "polymarket_blind_log.jsonl"
+
+DEFAULT_COINS: tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE")
+HL_CAPITAL_USD = 1000.0
+PM_EQUITY_USD = 10000.0
+PM_REQUESTED_NOTIONAL_USD = 20.0
+CARRY_NOTIONAL_USD = 200.0
+FUNDING_FETCH_HOURS = 80
+PM_ARB_T_DAYS = 5.0
+KALSHI_CONTRACTS = 100.0
+ARB_KEYS_CAP = 5000
+
+_FIXTURE_CLOSE_TIME = datetime(2027, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _atomic_write_json(path: str | Path, document: Mapping[str, Any]) -> Path:
+    """Atomically replace ``path`` with ``document`` (temp + fsync + replace)."""
+    location = Path(path)
+    location.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(dict(document), indent=2, sort_keys=True) + "\n"
+    tmp_name: str | None = None
+    try:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(location.parent),
+            prefix=location.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_name = handle.name
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, location)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return location
+
+
+def _fresh_state() -> dict[str, Any]:
+    return {
+        "schema_version": RUNNER_VERSION,
+        "cycles": 0,
+        "first_cycle_at": None,
+        "last_cycle_at": None,
+        "last_cycle_mode": "live",
+        "venue_errors": {"hyperliquid": 0, "polymarket": 0, "kalshi": 0},
+        "hl": {
+            "cycles": 0,
+            "errors": 0,
+            "snapshots": 0,
+            "funding_points": 0,
+            "carry_entries": 0,
+            "carry_collateral_checks": 0,
+            "tsmom_entries": 0,
+            "tsmom_checked": 0,
+            "last_funding_time_ms_by_coin": {},
+            "open_carry_by_coin": {},
+            "tsmom_seen_by_coin": {},
+        },
+        "pm": {
+            "cycles": 0,
+            "errors": 0,
+            "snapshots": 0,
+            "blind_estimates": 0,
+            "markets_skipped_no_blind": 0,
+            "positions_opened": 0,
+            "scores_recorded": 0,
+            "maker_fills_checked": 0,
+            "maker_fills_trade_through": 0,
+            "unrecovered_leg_failures": 0,
+            "resolved_market_ids": [],
+            "pending_maker_orders": {},
+            "arb": {
+                "negrisk": 0,
+                "cross_venue": 0,
+                "monotonicity": 0,
+                "verified_total": 0,
+                "keys": [],
+            },
+        },
+        "kalshi": {
+            "cycles": 0,
+            "errors": 0,
+            "snapshots": 0,
+            "last_best_asks": {},
+        },
+    }
+
+
+def _ensure_state_shape(state: dict[str, Any]) -> dict[str, Any]:
+    fresh = _fresh_state()
+    for key, value in fresh.items():
+        if key not in state:
+            state[key] = value
+        elif isinstance(value, dict) and isinstance(state[key], dict):
+            for sub_key, sub_value in value.items():
+                state[key].setdefault(sub_key, sub_value)
+    # Deeper tables added by the stateful-carry / pending-maker fixes.
+    hl = state.get("hl")
+    if isinstance(hl, dict):
+        hl.setdefault("last_funding_time_ms_by_coin", {})
+        hl.setdefault("open_carry_by_coin", {})
+        hl.setdefault("tsmom_seen_by_coin", {})
+    pm = state.get("pm")
+    if isinstance(pm, dict):
+        pm.setdefault("pending_maker_orders", {})
+        arb = pm.setdefault(
+            "arb",
+            {"negrisk": 0, "cross_venue": 0, "monotonicity": 0, "verified_total": 0, "keys": []},
+        )
+        if isinstance(arb, dict):
+            arb.setdefault("negrisk", 0)
+            arb.setdefault("cross_venue", 0)
+            arb.setdefault("monotonicity", 0)
+            arb.setdefault("verified_total", 0)
+            arb.setdefault("keys", [])
+    return state
+
+
+def load_runner_state(models_dir: str | Path) -> dict[str, Any]:
+    """Load durable runner state; a missing/corrupt file starts fresh."""
+    location = Path(models_dir) / RUNNER_STATE_FILENAME
+    if not location.is_file():
+        return _fresh_state()
+    try:
+        document = json.loads(location.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return _fresh_state()
+    if not isinstance(document, dict):
+        return _fresh_state()
+    return _ensure_state_shape(document)
+
+
+def save_runner_state(models_dir: str | Path, state: Mapping[str, Any]) -> Path:
+    return _atomic_write_json(Path(models_dir) / RUNNER_STATE_FILENAME, state)
+
+
+def _venue_error(state: dict[str, Any], venue: str, exc: BaseException) -> None:
+    """Log + count a venue failure; never fabricate a price or a fill."""
+    errors = state.get("venue_errors")
+    if isinstance(errors, dict):
+        try:
+            errors[venue] = int(errors.get(venue, 0)) + 1
+        except (TypeError, ValueError):
+            errors[venue] = 1
+    section = state.get(venue)
+    if isinstance(section, dict) and "errors" in section:
+        try:
+            section["errors"] = int(section.get("errors", 0)) + 1
+        except (TypeError, ValueError):
+            section["errors"] = 1
+    print(
+        f"[venues_runner] venue_error={venue} "
+        f"error={type(exc).__name__}: {exc}",
+        flush=True,
+    )
+
+
+def _best_ask(snapshot: BookSnapshot) -> float | None:
+    asks = [float(price) for price, _size in snapshot.asks]
+    return min(asks) if asks else None
+
+
+def _sha_key(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _best_bid(snapshot: BookSnapshot) -> float | None:
+    bids = [float(price) for price, _size in snapshot.bids]
+    return max(bids) if bids else None
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _tsmom_fingerprint(coin: str, mark_price: float, context: Mapping[str, Any]) -> str:
+    # mark_price is accepted for call-site clarity but deliberately excluded:
+    # the same bar series must never record a second position for the coin.
+    canonical = json.dumps(
+        {
+            "coin": coin,
+            "spread_bps": float(context.get("spread_bps", 2.0)),
+            "atr_bps": context.get("atr_bps"),
+            "r_20": context.get("r_20"),
+            "r_60": context.get("r_60"),
+            "sigma_ann": context.get("sigma_ann"),
+            "oi_zscore_14d": context.get("oi_zscore_14d"),
+            "gpr_shock_z": context.get("gpr_shock_z"),
+            "bars": [dict(bar) for bar in (context.get("bars") or ())],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=str,
+    )
+    return _sha_key(canonical)
+
+
+def _open_carry_accrued_net(open_record: Mapping[str, Any]) -> float:
+    """Conservative round-trip net if an open 2A carry closed at its last mark."""
+    try:
+        accrued = float(open_record.get("accrued_funding_usd") or 0.0)
+        spot_price = float(open_record["spot_price"])
+        perp_price = float(open_record["perp_price"])
+        spot_qty = float(open_record["spot_qty"])
+        perp_qty = float(open_record["perp_qty"])
+        notional = float(open_record["notional_usd"])
+        last_mark = float(open_record.get("last_mark_price") or perp_price)
+        spot_maker = float(open_record.get("spot_maker_fee_bps", HYPERLIQUID_SPOT_MAKER_FEE_BPS))
+        perp_maker = float(open_record.get("perp_maker_fee_bps", HYPERLIQUID_PERP_MAKER_FEE_BPS))
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+    gross = spot_qty * (last_mark - spot_price) + perp_qty * (last_mark - perp_price)
+    maker_round_trip = notional * (spot_maker + perp_maker) * 2.0 / 1e4
+    return gross + accrued - maker_round_trip
+
+
+def _parse_pm_levels(raw: Any, field: str) -> tuple[tuple[float, float], ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise ValueError(f"polymarket book {field} must be a list")
+    levels: list[tuple[float, float]] = []
+    for index, item in enumerate(raw):
+        if isinstance(item, Mapping):
+            price_raw = item.get("price", item.get("px"))
+            size_raw = item.get("size", item.get("quantity", item.get("qty")))
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            price_raw, size_raw = item
+        else:
+            raise ValueError(f"polymarket book {field}[{index}] is malformed")
+        try:
+            price = float(price_raw)  # type: ignore[arg-type]
+            size = float(size_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"polymarket book {field}[{index}] has a non-numeric level"
+            ) from exc
+        if not (0.0 < price < 1.0) or size <= 0.0:
+            raise ValueError(f"polymarket book {field}[{index}] is out of range")
+        levels.append((price, size))
+    return tuple(levels)
+
+
+def _default_pm_transport(url: str, timeout: float) -> Any:
+    """Standard-library GET for a validated public Polymarket URL."""
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "financebot-venues-runner/1.0"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read()
+    if isinstance(body, (bytes, bytearray)):
+        text = bytes(body).decode("utf-8")
+    else:
+        text = str(body)
+    return json.loads(text)
+
+
+class PolymarketReadOnlyBookFetcher:
+    """Read-only public Polymarket book fetcher (GET only, URL-validated).
+
+    ``transport`` has the shape ``(url, timeout_seconds) -> decoded JSON``.
+    The default transport performs a standard-library GET against the
+    allow-listed CLOB book endpoint.  Token ids are supplied per market; a
+    market without a token id fails closed rather than guessing an endpoint.
+    """
+
+    def __init__(
+        self,
+        transport: Any | None = None,
+        *,
+        token_ids: Mapping[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        if transport is not None and not callable(transport):
+            raise TypeError("transport must be callable or None")
+        self._transport = transport or _default_pm_transport
+        self._token_ids = dict(token_ids or {})
+        self._timeout = float(timeout)
+
+    def fetch_book(
+        self,
+        *,
+        market_id: str,
+        token_id: str,
+        received_at: datetime,
+        exchange_ts: datetime | None = None,
+    ) -> BookSnapshot:
+        if not isinstance(token_id, str) or not token_id.strip():
+            raise ValueError("token_id must be a non-empty string")
+        url = (
+            "https://clob.polymarket.com/book?token_id="
+            + urllib.parse.quote(token_id.strip(), safe="")
+        )
+        validate_polymarket_url(url)
+        payload = self._transport(url, self._timeout)
+        if not isinstance(payload, Mapping):
+            raise ValueError("polymarket book payload must be an object")
+        bids = sorted(
+            _parse_pm_levels(payload.get("bids"), "bids"),
+            key=lambda level: level[0],
+            reverse=True,
+        )
+        asks = sorted(
+            _parse_pm_levels(payload.get("asks"), "asks"),
+            key=lambda level: level[0],
+        )
+        if not bids and not asks:
+            raise ValueError("polymarket book payload has no visible depth")
+        if bids and asks and not bids[0][0] < asks[0][0]:
+            raise ValueError("polymarket book is crossed")
+        seen_bids: dict[float, float] = {}
+        for price, size in bids:
+            seen_bids.setdefault(price, size)
+        seen_asks: dict[float, float] = {}
+        for price, size in asks:
+            seen_asks.setdefault(price, size)
+        bids = tuple(sorted(seen_bids.items(), key=lambda kv: kv[0], reverse=True))
+        asks = tuple(sorted(seen_asks.items(), key=lambda kv: kv[0]))
+        exch = exchange_ts
+        if exch is None:
+            stamp = payload.get("timestamp", payload.get("time"))
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                seconds = float(stamp)
+                if seconds > 1e12:
+                    seconds = seconds / 1000.0
+                exch = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        return BookSnapshot(
+            venue="polymarket",
+            market_id=market_id,
+            exchange_ts=exch,
+            received_at=received_at,
+            bids=bids,
+            asks=asks,
+            checksum=f"polymarket:{market_id}:{_iso(received_at)}",
+            raw_hash=f"polymarket:{market_id}:{_iso(received_at)}",
+        )
+
+    def __call__(self, market: MarketMeta, *, received_at: datetime) -> BookSnapshot:
+        token_id = self._token_ids.get(market.market_id)
+        if token_id is None:
+            raise ValueError(
+                f"no read-only token id configured for market {market.market_id!r}"
+            )
+        return self.fetch_book(
+            market_id=market.market_id,
+            token_id=token_id,
+            received_at=received_at,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Hyperliquid cycle (2A carry + 2B TSMOM)
+# ---------------------------------------------------------------------------
+
+
+def _refresh_hl_sleeve_aggregates(engine: HlOffensivePaperEngine, moment: datetime) -> None:
+    positions = engine.store.load_positions()
+    capitals = {
+        SLEEVE_2A: engine.sleeve_2a_capital_usd,
+        SLEEVE_2B: engine.sleeve_2b_capital_usd,
+    }
+    for sleeve, capital in capitals.items():
+        closed = [row for row in positions if row.get("sleeve") == sleeve and row.get("status") == "CLOSED"]
+        realized = sum(float(row.get("net_pnl_usd") or 0.0) for row in closed)
+        fees = sum(float(row.get("fee_usd") or 0.0) for row in closed)
+        funding = sum(float(row.get("funding_usd") or 0.0) for row in closed)
+        equity = capital + realized
+        drawdown = max(0.0, -realized / capital) if capital > 0 else 0.0
+        engine.store.record_sleeve_state(
+            sleeve=sleeve,
+            capital_usd=capital,
+            live_eligible=True,
+            live_weight=0.5,
+            realized_pnl_usd=realized,
+            unrealized_pnl_usd=0.0,
+            fees_usd=max(0.0, fees),
+            funding_usd=funding,
+            max_drawdown_pct=drawdown,
+            round_trips=len(closed),
+            updated_at=moment,
+        )
+        engine.store.record_equity_point(
+            sleeve=sleeve,
+            equity_usd=max(0.0, equity),
+            ts=moment,
+            realized_pnl_usd=realized,
+            unrealized_pnl_usd=0.0,
+            drawdown_pct=drawdown,
+        )
+
+
+def run_hl_cycle(
+    *,
+    models_dir: str | Path,
+    state: dict[str, Any] | None = None,
+    collector: Any | None = None,
+    now: datetime | None = None,
+    coins: tuple[str, ...] = DEFAULT_COINS,
+    hl_capital_usd: float = HL_CAPITAL_USD,
+    carry_notional_usd: float = CARRY_NOTIONAL_USD,
+    tsmom_contexts: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run one Hyperliquid paper cycle; venue errors are isolated, not raised."""
+    moment = now or _utc_now()
+    models = Path(models_dir)
+    models.mkdir(parents=True, exist_ok=True)
+    runner_state = state if state is not None else load_runner_state(models)
+    summary: dict[str, Any] = {
+        "venue": "hyperliquid",
+        "status": "ok",
+        "snapshots": 0,
+        "funding_points": 0,
+        "carry_entries": 0,
+        "tsmom_entries": 0,
+        "tsmom_checked": 0,
+    }
+    active_collector = collector or HyperliquidReadOnlyCollector()
+    try:
+        snapshots = active_collector.fetch_snapshots(symbols=tuple(coins))
+    except Exception as exc:  # noqa: BLE001 - isolation is the contract
+        _venue_error(runner_state, "hyperliquid", exc)
+        summary["status"] = "error"
+        summary["error"] = f"{type(exc).__name__}: {exc}"
+        return summary
+    if not snapshots:
+        exc = ValueError("hyperliquid collector returned no snapshots")
+        _venue_error(runner_state, "hyperliquid", exc)
+        summary["status"] = "error"
+        summary["error"] = str(exc)
+        return summary
+
+    engine = HlOffensivePaperEngine(
+        state_path=models / HL_DB_FILENAME,
+        hl_capital_usd=hl_capital_usd,
+        clock=lambda: moment,
+    )
+    try:
+        end_ms = int(moment.timestamp() * 1000)
+        start_ms = end_ms - FUNDING_FETCH_HOURS * 3_600_000
+        for snapshot in snapshots:
+            coin = str(snapshot.symbol).upper()
+            summary["snapshots"] += 1
+            runner_state["hl"]["snapshots"] += 1
+            try:
+                points = active_collector.fetch_funding_history(
+                    coin=coin, start_ms=start_ms, end_ms=end_ms
+                )
+            except Exception as exc:  # noqa: BLE001 - per-coin isolation
+                _venue_error(runner_state, "hyperliquid", exc)
+                continue
+            ema_72h = funding_ema_72h_apr(points)
+            ema_24h = funding_ema_24h_apr(points)
+            # Distinct-hour accounting: only funding points strictly newer
+            # than the highest time_ms already seen for this coin count as
+            # new hourly_ticks and are eligible for carry accrual. Repeating
+            # a cycle with the same funding history adds zero ticks / zero PnL.
+            last_seen_map = runner_state["hl"].setdefault(
+                "last_funding_time_ms_by_coin", {}
+            )
+            last_seen_raw = last_seen_map.get(coin)
+            try:
+                last_seen_ms = (
+                    int(last_seen_raw) if last_seen_raw is not None else None
+                )
+            except (TypeError, ValueError):
+                last_seen_ms = None
+            ordered_points = sorted(points, key=lambda point: point.time_ms)
+            if last_seen_ms is None:
+                new_points = list(ordered_points)
+            else:
+                new_points = [
+                    point
+                    for point in ordered_points
+                    if point.time_ms > last_seen_ms
+                ]
+            if ordered_points:
+                last_seen_map[coin] = int(ordered_points[-1].time_ms)
+            summary["funding_points"] += len(new_points)
+            runner_state["hl"]["funding_points"] += len(new_points)
+            mark = float(snapshot.mark_price)
+            engine.store.record_telemetry(
+                sleeve=SLEEVE_2A,
+                metric="mark_price",
+                value=mark,
+                ts=moment,
+                meta={"coin": coin},
+            )
+            engine.store.record_telemetry(
+                sleeve=SLEEVE_2A,
+                metric="funding_apr",
+                value=float(snapshot.funding_apr),
+                ts=moment,
+                meta={"coin": coin, "funding_points": len(new_points)},
+            )
+            if ema_72h is not None:
+                engine.store.record_telemetry(
+                    sleeve=SLEEVE_2A,
+                    metric="funding_ema_72h_apr",
+                    value=float(ema_72h),
+                    ts=moment,
+                    meta={"coin": coin},
+                )
+            if ema_24h is not None:
+                engine.store.record_telemetry(
+                    sleeve=SLEEVE_2A,
+                    metric="funding_ema_24h_apr",
+                    value=float(ema_24h),
+                    ts=moment,
+                    meta={"coin": coin},
+                )
+            # --- Sleeve 2A: stateful spot+perp carry ------------------------
+            # Entry once per coin only while no position is open; funding is
+            # accrued incrementally from strictly newer funding timestamps;
+            # exits happen only on liquidation or exit hysteresis. Repeating
+            # a cycle with the same funding history adds zero ticks/PnL.
+            open_map = runner_state["hl"].setdefault("open_carry_by_coin", {})
+            open_record = open_map.get(coin)
+            if open_record is not None:
+                # Accrue only strictly newer funding points into the open leg.
+                try:
+                    spot_qty = float(open_record.get("spot_qty") or 0.0)
+                    perp_qty = float(open_record.get("perp_qty") or 0.0)
+                except (TypeError, ValueError):
+                    spot_qty = 0.0
+                    perp_qty = 0.0
+                accrual = 0.0
+                for point in new_points:
+                    accrual += -perp_qty * mark * float(point.funding_rate)
+                    if float(point.funding_rate) < 0.0:
+                        open_record["negative_hours"] = float(
+                            open_record.get("negative_hours") or 0.0
+                        ) + 1.0
+                    else:
+                        open_record["negative_hours"] = 0.0
+                open_record["accrued_funding_usd"] = float(
+                    open_record.get("accrued_funding_usd") or 0.0
+                ) + accrual
+                open_record["accrued_hours"] = int(
+                    open_record.get("accrued_hours") or 0
+                ) + len(new_points)
+                open_record["last_mark_price"] = mark
+                if ema_24h is not None:
+                    if float(ema_24h) < SLEEVE_2A_EXIT_FUNDING_APR:
+                        open_record["low_ema_hours"] = float(
+                            open_record.get("low_ema_hours") or 0.0
+                        ) + len(new_points)
+                    else:
+                        open_record["low_ema_hours"] = 0.0
+                # Collateral health check against the persisted entry plan.
+                try:
+                    rebuild_plan = engine.plan_carry_entry(
+                        coin=coin,
+                        spot_pair=f"{coin}/USDC",
+                        spot_price=float(open_record["spot_price"]),
+                        perp_price=float(open_record["perp_price"]),
+                        funding_ema_72h_apr=float(
+                            open_record.get("funding_ema_72h_apr") or 0.0
+                        ),
+                        notional_usd=float(open_record["notional_usd"]),
+                        leverage=float(open_record.get("leverage") or 2.0),
+                        margin_mode=str(
+                            open_record.get("margin_mode") or "isolated"
+                        ),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    rebuild_plan = None
+                close_reason: str | None = None
+                liquidated = False
+                try:
+                    liquidation_price = float(open_record["liquidation_price"])
+                except (KeyError, TypeError, ValueError):
+                    liquidation_price = float("inf")
+                if mark >= liquidation_price:
+                    close_reason = "liquidation"
+                    liquidated = True
+                elif rebuild_plan is not None:
+                    check = engine.auto_rebalance_carry_collateral(
+                        rebuild_plan,
+                        mark_price=mark,
+                        current_margin_usd=float(
+                            open_record.get("margin_required_usd")
+                            or rebuild_plan.margin_required_usd
+                        ),
+                        available_cash_usd=engine.sleeve_2a_capital_usd,
+                    )
+                    runner_state["hl"]["carry_collateral_checks"] += 1
+                    engine.store.record_telemetry(
+                        sleeve=SLEEVE_2A,
+                        metric="carry_collateral_buffer_pct",
+                        value=float(check.current_buffer_pct),
+                        ts=moment,
+                        meta={"coin": coin, "action": check.action},
+                    )
+                    if check.action == "top_up":
+                        open_record["margin_required_usd"] = float(
+                            check.new_margin_usd
+                        )
+                    elif check.action == "close":
+                        close_reason = str(
+                            check.reasons[0]
+                            if check.reasons
+                            else "liquidation"
+                        )
+                        liquidated = "liquidation" in close_reason
+                if close_reason is None:
+                    if float(open_record.get("low_ema_hours") or 0.0) >= float(
+                        SLEEVE_2A_EXIT_EMA_HOURS
+                    ):
+                        close_reason = "funding_ema_below_5pct_24h"
+                    elif float(
+                        open_record.get("negative_hours") or 0.0
+                    ) >= float(SLEEVE_2A_EXIT_NEGATIVE_FUNDING_HOURS):
+                        close_reason = "six_consecutive_negative_funding_hours"
+                if close_reason is not None:
+                    spot_price = float(open_record["spot_price"])
+                    perp_price = float(open_record["perp_price"])
+                    entry_fee = float(open_record.get("entry_fee_usd") or 0.0)
+                    notional = float(open_record["notional_usd"])
+                    exit_spot = mark
+                    exit_perp = (
+                        liquidation_price if liquidated else mark
+                    )
+                    gross = spot_qty * (exit_spot - spot_price) + perp_qty * (
+                        exit_perp - perp_price
+                    )
+                    if liquidated:
+                        exit_fee = (
+                            abs(spot_qty) * exit_spot * HYPERLIQUID_SPOT_TAKER_FEE_BPS
+                            + abs(perp_qty)
+                            * exit_perp
+                            * HYPERLIQUID_PERP_TAKER_FEE_BPS
+                        ) / 1e4
+                        exit_fee_bps = (
+                            HYPERLIQUID_SPOT_TAKER_FEE_BPS
+                            + HYPERLIQUID_PERP_TAKER_FEE_BPS
+                        )
+                    else:
+                        exit_fee = (
+                            abs(spot_qty) * exit_spot * float(open_record.get("spot_maker_fee_bps", HYPERLIQUID_SPOT_MAKER_FEE_BPS))
+                            + abs(perp_qty) * exit_perp * float(open_record.get("perp_maker_fee_bps", HYPERLIQUID_PERP_MAKER_FEE_BPS))
+                        ) / 1e4
+                        exit_fee_bps = float(
+                            open_record.get("spot_maker_fee_bps", HYPERLIQUID_SPOT_MAKER_FEE_BPS)
+                        ) + float(
+                            open_record.get("perp_maker_fee_bps", HYPERLIQUID_PERP_MAKER_FEE_BPS)
+                        )
+                    total_fees = entry_fee + exit_fee
+                    funding_total = float(
+                        open_record.get("accrued_funding_usd") or 0.0
+                    )
+                    net = gross + funding_total - total_fees
+                    entry_ts = _parse_iso_dt(open_record.get("entry_ts")) or moment
+                    engine.store.record_position(
+                        position_id=str(open_record["position_id"]),
+                        sleeve=SLEEVE_2A,
+                        coin=coin,
+                        side="LONG",
+                        status="CLOSED",
+                        live_eligible=True,
+                        entry_ts=entry_ts,
+                        exit_ts=moment,
+                        entry_price=spot_price,
+                        exit_price=exit_spot,
+                        quantity=spot_qty,
+                        notional_usd=notional,
+                        leverage=float(open_record.get("leverage") or 2.0),
+                        margin_mode=str(
+                            open_record.get("margin_mode") or "isolated"
+                        ),
+                        entry_fee_bps=float(
+                            open_record.get("spot_maker_fee_bps", HYPERLIQUID_SPOT_MAKER_FEE_BPS)
+                        )
+                        + float(
+                            open_record.get("perp_maker_fee_bps", HYPERLIQUID_PERP_MAKER_FEE_BPS)
+                        ),
+                        exit_fee_bps=exit_fee_bps,
+                        fee_usd=max(0.0, total_fees),
+                        funding_usd=funding_total,
+                        gross_pnl_usd=gross,
+                        net_pnl_usd=net,
+                        exit_reason=close_reason,
+                        meta={
+                            "perp_qty": perp_qty,
+                            "accrued_hours": int(
+                                open_record.get("accrued_hours") or 0
+                            ),
+                        },
+                    )
+                    open_map.pop(coin, None)
+                else:
+                    # Keep the open ledger row's accrued funding observable.
+                    entry_ts_open = _parse_iso_dt(
+                        open_record.get("entry_ts")
+                    ) or moment
+                    engine.store.record_position(
+                        position_id=str(open_record["position_id"]),
+                        sleeve=SLEEVE_2A,
+                        coin=coin,
+                        side="LONG",
+                        status="OPEN",
+                        live_eligible=True,
+                        entry_ts=entry_ts_open,
+                        entry_price=float(open_record["spot_price"]),
+                        quantity=spot_qty,
+                        notional_usd=float(open_record["notional_usd"]),
+                        leverage=float(open_record.get("leverage") or 2.0),
+                        margin_mode=str(
+                            open_record.get("margin_mode") or "isolated"
+                        ),
+                        entry_fee_bps=float(
+                            open_record.get("spot_maker_fee_bps", HYPERLIQUID_SPOT_MAKER_FEE_BPS)
+                        )
+                        + float(
+                            open_record.get("perp_maker_fee_bps", HYPERLIQUID_PERP_MAKER_FEE_BPS)
+                        ),
+                        fee_usd=float(open_record.get("entry_fee_usd") or 0.0),
+                        funding_usd=float(
+                            open_record.get("accrued_funding_usd") or 0.0
+                        ),
+                        gross_pnl_usd=0.0,
+                        net_pnl_usd=0.0,
+                        exit_reason=None,
+                        meta={
+                            "perp_qty": perp_qty,
+                            "accrued_hours": int(
+                                open_record.get("accrued_hours") or 0
+                            ),
+                        },
+                    )
+            elif ema_72h is not None and float(
+                ema_72h
+            ) >= float(SLEEVE_2A_ENTRY_FUNDING_APR):
+                plan = engine.plan_carry_entry(
+                    coin=coin,
+                    spot_pair=f"{coin}/USDC",
+                    spot_price=mark,
+                    perp_price=mark,
+                    funding_ema_72h_apr=float(ema_72h),
+                    notional_usd=carry_notional_usd,
+                    leverage=2.0,
+                    margin_mode="isolated",
+                )
+                engine.store.record_telemetry(
+                    sleeve=SLEEVE_2A,
+                    metric="carry_authorized",
+                    value=1.0 if plan.authorized else 0.0,
+                    ts=moment,
+                    meta={"coin": coin, "reasons": list(plan.reasons)},
+                )
+                if plan.authorized:
+                    check = engine.auto_rebalance_carry_collateral(
+                        plan,
+                        mark_price=mark,
+                        current_margin_usd=plan.margin_required_usd,
+                        available_cash_usd=engine.sleeve_2a_capital_usd,
+                    )
+                    runner_state["hl"]["carry_collateral_checks"] += 1
+                    engine.store.record_telemetry(
+                        sleeve=SLEEVE_2A,
+                        metric="carry_collateral_buffer_pct",
+                        value=float(check.current_buffer_pct),
+                        ts=moment,
+                        meta={"coin": coin, "action": check.action},
+                    )
+                    # Open one durable position; this cycle's funding window
+                    # is an observation, not retroactive income (accrual
+                    # starts with strictly newer funding on later cycles).
+                    entry_fee = (
+                        plan.notional_usd
+                        * (plan.spot_maker_fee_bps + plan.perp_maker_fee_bps)
+                        / 1e4
+                    )
+                    stamp = moment.strftime("%Y%m%dT%H%M%SZ")
+                    position_id = f"hl-carry-{coin}-{stamp}"
+                    engine.store.record_position(
+                        position_id=position_id,
+                        sleeve=SLEEVE_2A,
+                        coin=coin,
+                        side="LONG",
+                        status="OPEN",
+                        live_eligible=True,
+                        entry_ts=moment,
+                        entry_price=plan.spot_price,
+                        quantity=plan.spot_qty,
+                        notional_usd=plan.notional_usd,
+                        leverage=plan.leverage,
+                        margin_mode=plan.margin_mode,
+                        entry_fee_bps=(
+                            plan.spot_maker_fee_bps + plan.perp_maker_fee_bps
+                        ),
+                        fee_usd=entry_fee,
+                        funding_usd=0.0,
+                        gross_pnl_usd=0.0,
+                        net_pnl_usd=0.0,
+                        exit_reason=None,
+                        meta={
+                            "perp_qty": plan.perp_qty,
+                            "funding_ema_72h_apr": plan.funding_ema_72h_apr,
+                        },
+                    )
+                    open_map[coin] = {
+                        "position_id": position_id,
+                        "entry_ts": _iso(moment),
+                        "spot_price": float(plan.spot_price),
+                        "perp_price": float(plan.perp_price),
+                        "spot_qty": float(plan.spot_qty),
+                        "perp_qty": float(plan.perp_qty),
+                        "notional_usd": float(plan.notional_usd),
+                        "leverage": float(plan.leverage),
+                        "margin_mode": str(plan.margin_mode),
+                        "maintenance_margin_rate": float(
+                            plan.maintenance_margin_rate
+                        ),
+                        "margin_required_usd": float(plan.margin_required_usd),
+                        "liquidation_price": float(plan.liquidation_price),
+                        "funding_ema_72h_apr": float(plan.funding_ema_72h_apr),
+                        "spot_maker_fee_bps": float(plan.spot_maker_fee_bps),
+                        "perp_maker_fee_bps": float(plan.perp_maker_fee_bps),
+                        "entry_fee_usd": float(entry_fee),
+                        "accrued_funding_usd": 0.0,
+                        "accrued_hours": 0,
+                        "low_ema_hours": 0.0,
+                        "negative_hours": 0.0,
+                        "last_mark_price": mark,
+                    }
+                    summary["carry_entries"] += 1
+                    runner_state["hl"]["carry_entries"] += 1
+            # --- Sleeve 2B: carry-aligned TSMOM (deduplicated) -------------
+            context = (tsmom_contexts or {}).get(coin)
+            if context is not None:
+                summary["tsmom_checked"] += 1
+                runner_state["hl"]["tsmom_checked"] += 1
+                fingerprint = _tsmom_fingerprint(coin, mark, context)
+                seen_map = runner_state["hl"].setdefault(
+                    "tsmom_seen_by_coin", {}
+                )
+                if seen_map.get(coin) == fingerprint:
+                    continue
+                seen_map[coin] = fingerprint
+                plan_2b = engine.plan_tsmom_entry(
+                    coin=coin,
+                    reference_price=mark,
+                    spread_bps=float(context.get("spread_bps", 2.0)),
+                    atr_bps=float(context["atr_bps"]),
+                    r_20=context.get("r_20"),
+                    r_60=context.get("r_60"),
+                    sigma_ann=context.get("sigma_ann"),
+                    funding_apr=float(snapshot.funding_apr),
+                    oi_zscore_14d=context.get("oi_zscore_14d"),
+                    gpr_shock_z=context.get("gpr_shock_z"),
+                )
+                engine.store.record_telemetry(
+                    sleeve=SLEEVE_2B,
+                    metric="tsmom_authorized",
+                    value=1.0 if plan_2b.authorized else 0.0,
+                    ts=moment,
+                    meta={"coin": coin, "reasons": list(plan_2b.reasons)},
+                )
+                if plan_2b.authorized:
+                    result_2b = simulate_tsmom(
+                        plan_2b,
+                        bars=list(context["bars"]),
+                        equity_usd=engine.sleeve_2b_capital_usd,
+                    )
+                    if result_2b.entered:
+                        stamp = moment.strftime("%Y%m%dT%H%M%SZ")
+                        engine.record_tsmom_result(
+                            position_id=f"hl-tsmom-{coin}-{stamp}",
+                            plan=plan_2b,
+                            result=result_2b,
+                            entry_ts=moment,
+                            exit_ts=moment + timedelta(hours=max(1, result_2b.bars_held)),
+                        )
+                        summary["tsmom_entries"] += 1
+                        runner_state["hl"]["tsmom_entries"] += 1
+        _refresh_hl_sleeve_aggregates(engine, moment)
+    finally:
+        engine.close()
+    runner_state["hl"]["cycles"] += 1
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Polymarket + Kalshi cycle (1A arb + 1B blind-Kelly)
+# ---------------------------------------------------------------------------
+
+
+def _fetch_kalshi_snapshot(
+    *,
+    kalshi_fetcher: Any | None,
+    kalshi_collector: Any | None,
+    ticker: str,
+    received_at: datetime,
+) -> BookSnapshot:
+    url = (
+        "https://api.elections.kalshi.com/trade-api/v2/markets/"
+        + urllib.parse.quote(ticker, safe="")
+        + "/orderbook"
+    )
+    validate_kalshi_url(url)
+    if kalshi_fetcher is not None:
+        return kalshi_fetcher(ticker)
+    collector = kalshi_collector or KalshiPaperCollector()
+    return collector.fetch_orderbook_snapshot(ticker, received_at=received_at)
+
+
+def _record_arb_key(state: dict[str, Any], kind: str, key_text: str) -> None:
+    arb = state["pm"]["arb"]
+    arb[kind] = int(arb.get(kind, 0)) + 1
+    keys = arb.setdefault("keys", [])
+    digest = _sha_key(f"{kind}:{key_text}")
+    if digest not in keys:
+        keys.append(digest)
+        arb["verified_total"] = int(arb.get("verified_total", 0) or 0) + 1
+    # Rolling window: state must never grow unbounded.
+    if len(keys) > ARB_KEYS_CAP:
+        remaining = keys[-ARB_KEYS_CAP:]
+        keys[:] = remaining
+
+
+def _coerce_negrisk_partitions(
+    partitions: Any | None,
+) -> list[tuple[tuple[PartitionLeg, ...], bool]]:
+    """Normalize explicit NegRisk partitions, failing closed (empty) on junk."""
+    if partitions is None:
+        return []
+    candidates: list[Any]
+    if isinstance(partitions, Mapping):
+        candidates = [partitions]
+    elif isinstance(partitions, (list, tuple)):
+        candidates = list(partitions)
+    else:
+        return []
+    normalized: list[tuple[tuple[PartitionLeg, ...], bool]] = []
+    for candidate in candidates:
+        legs_value: Any = None
+        exhaustive = False
+        if isinstance(candidate, Mapping):
+            legs_value = candidate.get("legs")
+            exhaustive = candidate.get("is_exhaustive") is True
+            if "exhaustive" in candidate and "is_exhaustive" not in candidate:
+                exhaustive = candidate.get("exhaustive") is True
+        elif isinstance(candidate, (list, tuple)) and len(candidate) == 2:
+            legs_value, exhaustive_value = candidate
+            exhaustive = exhaustive_value is True
+        else:
+            continue
+        if not isinstance(legs_value, (list, tuple)):
+            continue
+        legs: list[PartitionLeg] = []
+        valid = True
+        for item in legs_value:
+            if isinstance(item, PartitionLeg):
+                legs.append(item)
+            elif isinstance(item, Mapping):
+                market_id = item.get("market_id") or item.get("id")
+                ask = item.get("vwap_ask", item.get("ask", item.get("vwap")))
+                is_other = bool(item.get("is_other", market_id == "Other"))
+                try:
+                    if not isinstance(market_id, str) or not market_id.strip():
+                        raise ValueError("market_id")
+                    leg = PartitionLeg(
+                        market_id=market_id.strip(),
+                        vwap_ask=float(ask),  # type: ignore[arg-type]
+                        is_other=is_other,
+                    )
+                except (TypeError, ValueError):
+                    valid = False
+                    break
+                legs.append(leg)
+            else:
+                valid = False
+                break
+        if not valid or len(legs) < 2:
+            continue
+        normalized.append((tuple(legs), exhaustive))
+    return normalized
+
+
+def run_pm_cycle(
+    *,
+    models_dir: str | Path,
+    state: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    pm_markets: tuple[MarketMeta, ...] | list[MarketMeta] = (),
+    pm_blind_estimates: Mapping[str, Mapping[str, Any]] | None = None,
+    pm_fetcher: Any | None = None,
+    pm_token_ids: Mapping[str, str] | None = None,
+    kalshi_tickers: tuple[str, ...] | list[str] = (),
+    kalshi_fetcher: Any | None = None,
+    kalshi_collector: Any | None = None,
+    resolve_outcomes: Mapping[str, int] | None = None,
+    pm_equity_usd: float = PM_EQUITY_USD,
+    pm_requested_notional_usd: float = PM_REQUESTED_NOTIONAL_USD,
+    pm_other_ask: float | None = None,
+    pm_monotonicity_pairs: tuple[DominatingPair, ...] | list[DominatingPair] = (),
+    pm_receipt: RuleEquivalenceReceipt | None = None,
+    pm_t_days: float = PM_ARB_T_DAYS,
+    negrisk_partitions: Any | None = None,
+) -> dict[str, Any]:
+    """Run one Polymarket + Kalshi paper cycle with per-venue isolation."""
+    moment = now or _utc_now()
+    models = Path(models_dir)
+    models.mkdir(parents=True, exist_ok=True)
+    runner_state = state if state is not None else load_runner_state(models)
+    summary: dict[str, Any] = {
+        "venue": "polymarket+kalshi",
+        "status": "ok",
+        "pm_snapshots": 0,
+        "kalshi_snapshots": 0,
+        "blind_estimates": 0,
+        "positions_opened": 0,
+        "scores_recorded": 0,
+        "arb_negrisk": 0,
+        "arb_cross_venue": 0,
+        "arb_monotonicity": 0,
+    }
+    engine = PolymarketPaperEngine(
+        blind_log_path=models / PM_BLIND_LOG_FILENAME,
+        scoring_db_path=models / SCORING_DB_FILENAME,
+        positions_db_path=models / PM_POSITIONS_DB_FILENAME,
+    )
+    try:
+        books: dict[str, BookSnapshot] = {}
+        decided: set[str] = set()
+        resolved_early = set(runner_state["pm"].get("resolved_market_ids") or [])
+        # Phase 1: blind estimates are persisted BEFORE any odds are seen.
+        # At most one estimate per (market_id, model_version) is ever written;
+        # repeat cycles with the same markets reuse the persisted estimate.
+        for market in pm_markets:
+            if market.market_id in resolved_early:
+                continue
+            params = (pm_blind_estimates or {}).get(market.market_id)
+            if params is None:
+                runner_state["pm"]["markets_skipped_no_blind"] += 1
+                continue
+            desired_model = str(
+                params.get("model_or_rule", params.get("model", "venues-runner"))
+            )
+            existing = engine.blind_estimates_for(market.market_id)
+            if any(
+                getattr(est, "model_or_rule", None) == desired_model
+                for est in existing
+            ):
+                decided.add(market.market_id)
+                continue
+            try:
+                engine.estimate_blind(
+                    market,
+                    probability=float(params["probability"]),
+                    lower_bound=float(params["lower_bound"]),
+                    rationale=str(params.get("rationale", "runner blind estimate")),
+                    evidence_event_ids=list(
+                        params.get("evidence_event_ids", params.get("evidence", []))
+                    ),
+                    model_or_rule=desired_model,
+                    decided_at=moment - timedelta(hours=1),
+                )
+            except Exception as exc:  # noqa: BLE001 - per-market isolation
+                _venue_error(runner_state, "polymarket", exc)
+                continue
+            decided.add(market.market_id)
+            summary["blind_estimates"] += 1
+            runner_state["pm"]["blind_estimates"] += 1
+        # Phase 2: fetch books, evaluate pending maker orders strictly
+        # trade-through on strictly later snapshots only, then book (once).
+        default_fetcher: PolymarketReadOnlyBookFetcher | None = None
+        pending_orders = runner_state["pm"].setdefault(
+            "pending_maker_orders", {}
+        )
+        for _resolved_mid in resolved_early:
+            pending_orders.pop(_resolved_mid, None)
+        for market in pm_markets:
+            if market.market_id not in decided:
+                continue
+            try:
+                if pm_fetcher is not None:
+                    snapshot = pm_fetcher(market)
+                else:
+                    if default_fetcher is None:
+                        default_fetcher = PolymarketReadOnlyBookFetcher(
+                            token_ids=pm_token_ids or {}
+                        )
+                    snapshot = default_fetcher(market, received_at=moment)
+            except Exception as exc:  # noqa: BLE001 - per-market isolation
+                _venue_error(runner_state, "polymarket", exc)
+                continue
+            books[market.market_id] = snapshot
+            summary["pm_snapshots"] += 1
+            runner_state["pm"]["snapshots"] += 1
+            # Maker fill integrity: evaluate only a strictly later book.
+            pending = pending_orders.get(market.market_id)
+            evaluated = False
+            if isinstance(pending, dict):
+                posted_ts = _parse_iso_dt(pending.get("posted_snapshot_ts"))
+                order_price_raw = pending.get("order_price")
+                try:
+                    order_price = float(order_price_raw)
+                except (TypeError, ValueError):
+                    order_price = None
+                if (
+                    posted_ts is not None
+                    and order_price is not None
+                    and 0.0 < order_price < 1.0
+                    and snapshot.received_at > posted_ts
+                ):
+                    maker = simulate_maker_fill(
+                        order_price=order_price,
+                        next_book=snapshot,
+                        side="buy",
+                    )
+                    runner_state["pm"]["maker_fills_checked"] += 1
+                    if maker.filled:
+                        runner_state["pm"]["maker_fills_trade_through"] += 1
+                    pending_orders.pop(market.market_id, None)
+                    evaluated = True
+                elif (
+                    posted_ts is None
+                    or order_price is None
+                    or not (0.0 < order_price < 1.0)
+                ):
+                    pending_orders.pop(market.market_id, None)
+                    pending = None
+            # Post (or refresh after evaluation) a passive order at best bid.
+            if evaluated or pending is None or not isinstance(pending, dict):
+                passive = _best_bid(snapshot)
+                ask_now = _best_ask(snapshot)
+                if passive is not None and ask_now is not None and passive < ask_now:
+                    pending_orders[market.market_id] = {
+                        "market_id": market.market_id,
+                        "side": "buy",
+                        "order_price": float(passive),
+                        "posted_snapshot_ts": _iso(snapshot.received_at),
+                    }
+            open_market = any(
+                position.market_id == market.market_id
+                for position in engine.open_positions
+            )
+            if open_market:
+                continue
+            positions = engine.on_book(
+                snapshot,
+                now=moment,
+                equity_usd=pm_equity_usd,
+                requested_notional_usd=pm_requested_notional_usd,
+                intel_cost_usd=0.0,
+                fee_bps=0.0,
+                taker_fee_rate=0.0,
+                buffer_bps=0.0,
+                caps=PositionCaps(),
+            )
+            summary["positions_opened"] += len(positions)
+            runner_state["pm"]["positions_opened"] += len(positions)
+        # Phase 3: resolutions for markets with open positions (once each).
+        resolved_ids = set(runner_state["pm"].get("resolved_market_ids") or [])
+        open_market_ids = {position.market_id for position in engine.open_positions}
+        for market_id, outcome in (resolve_outcomes or {}).items():
+            if market_id in resolved_ids or market_id not in open_market_ids:
+                continue
+            try:
+                scores = engine.on_resolution(
+                    market_id, int(outcome), resolved_at=moment
+                )
+            except Exception as exc:  # noqa: BLE001 - per-market isolation
+                _venue_error(runner_state, "polymarket", exc)
+                continue
+            resolved_ids.add(market_id)
+            summary["scores_recorded"] += len(scores)
+            runner_state["pm"]["scores_recorded"] += len(scores)
+        runner_state["pm"]["resolved_market_ids"] = sorted(resolved_ids)
+        # Phase 4: Kalshi read-only books (isolated from Polymarket).
+        kalshi_books: dict[str, BookSnapshot] = {}
+        for ticker in kalshi_tickers:
+            try:
+                snapshot = _fetch_kalshi_snapshot(
+                    kalshi_fetcher=kalshi_fetcher,
+                    kalshi_collector=kalshi_collector,
+                    ticker=ticker,
+                    received_at=moment,
+                )
+            except Exception as exc:  # noqa: BLE001 - per-ticker isolation
+                _venue_error(runner_state, "kalshi", exc)
+                continue
+            kalshi_books[ticker] = snapshot
+            summary["kalshi_snapshots"] += 1
+            runner_state["kalshi"]["snapshots"] += 1
+            best_ask = _best_ask(snapshot)
+            if best_ask is not None:
+                runner_state["kalshi"]["last_best_asks"][ticker] = float(best_ask)
+                compute_kalshi_taker_fee_usd(
+                    contracts=KALSHI_CONTRACTS, price=float(best_ask)
+                )
+        runner_state["kalshi"]["cycles"] += 1
+        # Phase 5: deterministic arb scans (fail-closed, never raising).
+        # NegRisk is scanned ONLY for caller-supplied verified exhaustive
+        # partitions; arbitrary fetched books are never treated as a partition.
+        for partition in _coerce_negrisk_partitions(negrisk_partitions):
+            legs, exhaustive = partition
+            if not exhaustive:
+                continue
+            try:
+                negrisk = (
+                    scan_negrisk_partition(legs, t_days=float(pm_t_days))
+                    if len(legs) >= 2
+                    else None
+                )
+            except ValueError:
+                negrisk = None
+            if negrisk is not None:
+                _record_arb_key(
+                    runner_state,
+                    "negrisk",
+                    ",".join(f"{leg.market_id}@{leg.vwap_ask}" for leg in negrisk.legs),
+                )
+                summary["arb_negrisk"] += 1
+        try:
+            monotonic = scan_monotonicity_arb(list(pm_monotonicity_pairs))
+        except ValueError:
+            monotonic = ()
+        for opportunity in monotonic:
+            pair = opportunity.pair
+            _record_arb_key(
+                runner_state,
+                "monotonicity",
+                f"{pair.subset_id}<={pair.superset_id}",
+            )
+            summary["arb_monotonicity"] += 1
+        if pm_receipt is not None and books and kalshi_books:
+            pm_market_id, pm_snapshot = next(iter(sorted(books.items())))
+            kalshi_ticker, kalshi_snapshot = next(iter(sorted(kalshi_books.items())))
+            pm_ask = _best_ask(pm_snapshot)
+            kalshi_ask = _best_ask(kalshi_snapshot)
+            if pm_ask is not None and kalshi_ask is not None:
+                market = next(
+                    (m for m in pm_markets if m.market_id == pm_market_id), None
+                )
+                category = market.category if market is not None else "economics"
+                try:
+                    rate = polymarket_taker_rate_for_category(category)
+                except ValueError:
+                    rate = 0.0
+                fee_a = rate * KALSHI_CONTRACTS * float(pm_ask) * (1.0 - float(pm_ask))
+                fee_b = compute_kalshi_taker_fee_usd(
+                    contracts=KALSHI_CONTRACTS, price=float(kalshi_ask)
+                )
+                try:
+                    cross = evaluate_cross_venue_parity(
+                        vwap_a=float(pm_ask),
+                        fee_a=float(fee_a),
+                        vwap_b=float(kalshi_ask),
+                        fee_b=float(fee_b),
+                        contracts=KALSHI_CONTRACTS,
+                        t_days=float(pm_t_days),
+                        receipt=pm_receipt,
+                        market_a_id=pm_market_id,
+                        market_b_id=kalshi_ticker,
+                    )
+                except ValueError:
+                    cross = None
+                if cross is not None:
+                    _record_arb_key(
+                        runner_state,
+                        "cross_venue",
+                        f"{pm_market_id}~{kalshi_ticker}",
+                    )
+                    summary["arb_cross_venue"] += 1
+    finally:
+        engine.close()
+    runner_state["pm"]["cycles"] += 1
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Graduation metrics export (fail closed)
+# ---------------------------------------------------------------------------
+
+
+def _readonly_hl_detail(models_dir: Path) -> dict[str, Any]:
+    """Read HL detail aggregates read-only; missing/corrupt yields defaults."""
+    detail: dict[str, Any] = {
+        "liquidations": 0,
+        "closed_2a": 0,
+        "closed_2b": 0,
+        "pnl_2a": 0.0,
+        "pnl_2b": 0.0,
+        "mean_pnl_2b": 0.0,
+        "max_drawdown_2a": 0.0,
+        "max_drawdown_2b": 0.0,
+    }
+    location = models_dir / HL_DB_FILENAME
+    if not location.is_file():
+        return detail
+    quoted = str(location.resolve()).replace('"', '""')
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5.0)
+        connection.row_factory = sqlite3.Row
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "hl_positions" in tables:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM hl_positions "
+                "WHERE status='CLOSED' AND exit_reason='liquidation'"
+            ).fetchone()
+            detail["liquidations"] = int(row[0]) if row is not None else 0
+            for sleeve, key in ((SLEEVE_2A, "closed_2a"), (SLEEVE_2B, "closed_2b")):
+                row = connection.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(net_pnl_usd),0.0) "
+                    "FROM hl_positions WHERE sleeve=? AND status='CLOSED'",
+                    (sleeve,),
+                ).fetchone()
+                if row is not None:
+                    detail[key] = int(row[0])
+            for sleeve, key in ((SLEEVE_2A, "pnl_2a"), (SLEEVE_2B, "pnl_2b")):
+                row = connection.execute(
+                    "SELECT COALESCE(SUM(net_pnl_usd),0.0) FROM hl_positions "
+                    "WHERE sleeve=? AND status='CLOSED'",
+                    (sleeve,),
+                ).fetchone()
+                if row is not None:
+                    detail[key] = float(row[0])
+            if detail["closed_2b"] > 0:
+                detail["mean_pnl_2b"] = float(detail["pnl_2b"]) / detail["closed_2b"]
+        if "hl_equity_curve" in tables:
+            for sleeve, key in (
+                (SLEEVE_2A, "max_drawdown_2a"),
+                (SLEEVE_2B, "max_drawdown_2b"),
+            ):
+                row = connection.execute(
+                    "SELECT COALESCE(MAX(drawdown_pct),0.0) FROM hl_equity_curve "
+                    "WHERE sleeve=?",
+                    (sleeve,),
+                ).fetchone()
+                if row is not None:
+                    detail[key] = float(row[0])
+    except sqlite3.Error:
+        return {
+            "liquidations": 0,
+            "closed_2a": 0,
+            "closed_2b": 0,
+            "pnl_2a": 0.0,
+            "pnl_2b": 0.0,
+            "mean_pnl_2b": 0.0,
+            "max_drawdown_2a": 0.0,
+            "max_drawdown_2b": 0.0,
+        }
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+    return detail
+
+
+def _days_observed(state: Mapping[str, Any]) -> float:
+    first = state.get("first_cycle_at")
+    last = state.get("last_cycle_at")
+    if not isinstance(first, str) or not isinstance(last, str):
+        return 0.0
+    try:
+        start = datetime.fromisoformat(first)
+        end = datetime.fromisoformat(last)
+    except ValueError:
+        return 0.0
+    seconds = (end - start).total_seconds()
+    return max(0.0, seconds) / 86400.0
+
+
+def _replay_section(document: Any, engine_id: str) -> Mapping[str, Any] | None:
+    if not isinstance(document, Mapping):
+        return None
+    candidates: list[Any] = []
+    engines = document.get("engines")
+    if isinstance(engines, Mapping):
+        candidates.append(engines.get(engine_id))
+    candidates.append(document.get(engine_id))
+    candidates.append(document.get(f"replay_{engine_id.lower()}"))
+    candidates.append(document.get(f"engine_{engine_id.lower()}"))
+    reports = document.get("reports")
+    if isinstance(reports, (list, tuple)):
+        for report in reports:
+            if isinstance(report, Mapping) and (
+                str(report.get("engine_id", report.get("engine", ""))) == engine_id
+            ):
+                candidates.append(report)
+    for candidate in candidates:
+        if isinstance(candidate, Mapping):
+            return candidate
+    return None
+
+
+def _replay_fields(section: Mapping[str, Any]) -> dict[str, Any]:
+    fields = dict(section)
+    nested = section.get("graduation_replay_fields")
+    if isinstance(nested, Mapping):
+        fields.update(dict(nested))
+    return fields
+
+
+def _replay_is_verified(section: Mapping[str, Any], document: Any) -> bool:
+    provenance = section.get(
+        "data_provenance",
+        document.get("data_provenance") if isinstance(document, Mapping) else None,
+    )
+    verified = section.get(
+        "real_market_verified",
+        document.get("real_market_verified") if isinstance(document, Mapping) else None,
+    )
+    return provenance == "real_market_history" and verified is True
+
+
+def _finite_or_none(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    import math
+
+    return number if math.isfinite(number) else None
+
+
+def export_graduation_inputs(
+    *,
+    models_dir: str | Path,
+    replays_json: str | Path | None = None,
+    state: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Export honest graduation metrics from the real paper ledgers.
+
+    Missing or incomplete evidence exports ``0`` / ``None`` / ``False`` so
+    the graduation gate stays on ``CONTINUE_PAPER``.  A replay document is
+    only propagated when it carries ``data_provenance ==
+    "real_market_history"`` and ``real_market_verified is True``; anything
+    else is recorded as an explicit rejection note.
+    """
+    moment = now or _utc_now()
+    models = Path(models_dir)
+    models.mkdir(parents=True, exist_ok=True)
+    runner_state = state if state is not None else load_runner_state(models)
+    scorecard = build_scorecard(models)
+    by_key = {ledger.key: ledger for ledger in scorecard.ledgers}
+    notes: list[str] = []
+
+    scoring = by_key.get("scoring")
+    scores_count = int(scoring.extra.get("scores_count", 0)) if scoring is not None else 0
+    scores_pnl = float(scoring.extra.get("scores_sum_pnl", 0.0)) if scoring is not None else 0.0
+    bss_value = (
+        _finite_or_none(scoring.extra.get("scores_avg_brier_skill"))
+        if scoring is not None and scores_count > 0
+        else None
+    )
+
+    days_observed = _days_observed(runner_state)
+    hl_section = runner_state.get("hl") if isinstance(runner_state.get("hl"), dict) else {}
+    hourly_ticks = int(hl_section.get("funding_points", 0) or 0)
+    pm_section = runner_state.get("pm") if isinstance(runner_state.get("pm"), dict) else {}
+    arb_section = pm_section.get("arb") if isinstance(pm_section.get("arb"), dict) else {}
+    verified_opportunities = int(arb_section.get("verified_total", 0) or 0)
+    maker_checked = int(pm_section.get("maker_fills_checked", 0) or 0)
+    maker_through = int(pm_section.get("maker_fills_trade_through", 0) or 0)
+    fill_integrity = (maker_through / maker_checked) if maker_checked > 0 else None
+    unrecovered = int(pm_section.get("unrecovered_leg_failures", 0) or 0)
+
+    hl_detail = _readonly_hl_detail(models)
+    capital_2a = HL_CAPITAL_USD / 2.0
+    open_carry = hl_section.get("open_carry_by_coin")
+    accrued_open_net = 0.0
+    if isinstance(open_carry, Mapping):
+        for record in open_carry.values():
+            if isinstance(record, Mapping):
+                accrued_open_net += _open_carry_accrued_net(record)
+    total_carry_net = float(hl_detail["pnl_2a"]) + accrued_open_net
+    if days_observed > 0:
+        annualized_yield = total_carry_net / capital_2a * (365.0 / days_observed)
+    else:
+        annualized_yield = 0.0
+
+    replay_document: Any = None
+    if replays_json is not None:
+        replay_path = Path(replays_json)
+        if replay_path.is_file():
+            try:
+                replay_document = json.loads(replay_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                notes.append(f"replays_json unreadable; replay metrics withheld: {exc}")
+                replay_document = None
+        else:
+            notes.append("replays_json missing; replay metrics withheld")
+
+    def replay_values(engine_id: str) -> tuple[float | None, bool, int]:
+        """Return (replay_ci_low, replay_completed, replay_events), fail-closed."""
+        if replay_document is None:
+            return None, False, 0
+        section = _replay_section(replay_document, engine_id)
+        if section is None:
+            notes.append(f"replay for engine {engine_id} not found; replay metrics withheld")
+            return None, False, 0
+        if not _replay_is_verified(section, replay_document):
+            notes.append(
+                f"replay for engine {engine_id} rejected "
+                "(requires data_provenance=real_market_history and "
+                "real_market_verified=true); replay metrics withheld"
+            )
+            return None, False, 0
+        fields = _replay_fields(section)
+        ci_low = _finite_or_none(fields.get("replay_ci_low"))
+        completed = fields.get("replay_completed") is True
+        events_raw = _finite_or_none(fields.get("replay_events"))
+        events = int(events_raw) if events_raw is not None else 0
+        return ci_low, completed, events
+
+    replay_2b_ci, replay_2b_completed, _replay_2b_events = replay_values("2B")
+    replay_3_ci, _replay_3_completed, replay_3_events = replay_values("3")
+
+    if runner_state.get("last_cycle_mode") == "dry_run_fixtures":
+        notes.append(
+            "dry_run_fixtures: paper rows are deterministic smoke-fixture "
+            "observations, not market proof; graduation also requires verified "
+            "real-market replay evidence."
+        )
+
+    engines: dict[str, Any] = {
+        "1A": {
+            "verified_opportunities": verified_opportunities,
+            "days_observed": days_observed,
+            "unrecovered_leg_failures": unrecovered,
+            "fill_integrity": fill_integrity,
+            "net_pnl_usd": 0.0,
+        },
+        "1B": {
+            "resolved_contracts": scores_count,
+            "bss": bss_value,
+            "net_pnl_usd": scores_pnl,
+        },
+        "2A": {
+            "days_observed": days_observed,
+            "hourly_ticks": hourly_ticks,
+            "net_annualized_yield": annualized_yield,
+            "liquidations": int(hl_detail["liquidations"]),
+            "max_drawdown": float(hl_detail["max_drawdown_2a"]),
+        },
+        "2B": {
+            "replay_ci_low": replay_2b_ci,
+            "replay_completed": replay_2b_completed,
+            "live_paper_round_trips": int(hl_detail["closed_2b"]),
+            "net_expectancy": float(hl_detail["mean_pnl_2b"]),
+            "max_drawdown": float(hl_detail["max_drawdown_2b"]),
+        },
+        "3": {
+            "replay_events": int(replay_3_events),
+            "replay_ci_low": replay_3_ci,
+            "live_paper_round_trips": 0,
+            "days_observed": days_observed,
+            "slippage_bps": None,
+            "net_pnl_usd": 0.0,
+        },
+    }
+    document: dict[str, Any] = {
+        "engines": engines,
+        "generated_at": _iso(moment),
+        "notes": notes,
+        "source": {
+            "venues_runner_state": RUNNER_STATE_FILENAME,
+            "scorecard_sha256": scorecard.scorecard_sha256,
+            "replays_json": str(replays_json) if replays_json is not None else None,
+        },
+    }
+    _atomic_write_json(models / GRADUATION_FILENAME, document)
+    return document
+
+
+# ---------------------------------------------------------------------------
+# Dry-run fixtures (zero network calls, deterministic smoke data)
+# ---------------------------------------------------------------------------
+
+
+class _FixtureHlCollector:
+    """Deterministic offline Hyperliquid collector for smoke verification."""
+
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+
+    def fetch_snapshots(
+        self, symbols: tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE")
+    ) -> tuple[HlMarketSnapshot, ...]:
+        snapshots: list[HlMarketSnapshot] = []
+        for index, symbol in enumerate(symbols):
+            book = BookSnapshot(
+                venue="hyperliquid",
+                market_id=symbol,
+                exchange_ts=self._now,
+                received_at=self._now,
+                bids=((99.0, 1000.0),),
+                asks=((101.0, 1000.0),),
+                checksum=f"fixture:{symbol}",
+                raw_hash=f"fixture:{symbol}",
+            )
+            snapshots.append(
+                HlMarketSnapshot(
+                    symbol=symbol,
+                    exchange_ts=self._now,
+                    received_at=self._now,
+                    clock_skew_seconds=0.0,
+                    clock_skew_flagged=False,
+                    mark_price=100.0 + index,
+                    mid_price=100.0,
+                    bid=99.0,
+                    ask=101.0,
+                    funding_hourly=0.25 / 8760.0,
+                    funding_apr=0.25,
+                    open_interest=100000.0,
+                    book=book,
+                )
+            )
+        return tuple(snapshots)
+
+    def fetch_funding_history(
+        self, coin: str, start_ms: int, end_ms: int
+    ) -> tuple[FundingHistoryPoint, ...]:
+        return tuple(
+            FundingHistoryPoint(
+                coin=coin,
+                time_ms=end_ms - (79 - index) * 3_600_000,
+                funding_rate=0.25 / 8760.0,
+            )
+            for index in range(80)
+        )
+
+
+class _FixturePmFetcher:
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+        self._books = {
+            "fixture-m1": (((0.35, 1000.0),), ((0.40, 1000.0),)),
+            "fixture-m2": (((0.25, 1000.0),), ((0.30, 1000.0),)),
+        }
+
+    def __call__(self, market: MarketMeta) -> BookSnapshot:
+        bids, asks = self._books[market.market_id]
+        return BookSnapshot(
+            venue="polymarket",
+            market_id=market.market_id,
+            exchange_ts=self._now,
+            received_at=self._now,
+            bids=bids,
+            asks=asks,
+            checksum=f"fixture:{market.market_id}",
+            raw_hash=f"fixture:{market.market_id}",
+        )
+
+
+class _FixtureKalshiCollector:
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+
+    def fetch_orderbook_snapshot(
+        self, ticker: str, *, received_at: datetime
+    ) -> BookSnapshot:
+        return BookSnapshot(
+            venue="kalshi",
+            market_id=ticker,
+            exchange_ts=self._now,
+            received_at=received_at,
+            bids=((0.40, 500.0),),
+            asks=((0.45, 500.0),),
+            checksum=f"fixture:{ticker}",
+            raw_hash=f"fixture:{ticker}",
+        )
+
+
+def _fixture_tsmom_contexts() -> dict[str, dict[str, Any]]:
+    contexts: dict[str, dict[str, Any]] = {}
+    for index, coin in enumerate(DEFAULT_COINS):
+        base = 100.0 + index
+        bars = [
+            {
+                "high": close + 0.5,
+                "low": close - 0.5,
+                "close": close,
+            }
+            for close in (base, base + 0.2, base + 0.5, base + 1.0, base + 1.5)
+        ]
+        contexts[coin] = {
+            "spread_bps": 2.0,
+            "atr_bps": 50.0,
+            "r_20": 0.06,
+            "r_60": 0.09,
+            "sigma_ann": 0.45,
+            "bars": bars,
+        }
+    return contexts
+
+
+def _fixture_pm_inputs(now: datetime) -> dict[str, Any]:
+    markets = (
+        MarketMeta(
+            market_id="fixture-m1",
+            question="Fixture market 1?",
+            resolution_rules="YES if the fixture resolves yes.",
+            close_time=_FIXTURE_CLOSE_TIME,
+            cluster_id="fixture-cluster",
+            yes_token_id="yes-fixture-1",
+            no_token_id="no-fixture-1",
+            category="economics",
+        ),
+        MarketMeta(
+            market_id="fixture-m2",
+            question="Fixture market 2?",
+            resolution_rules="YES if the fixture resolves yes.",
+            close_time=_FIXTURE_CLOSE_TIME,
+            cluster_id="fixture-cluster",
+            yes_token_id="yes-fixture-2",
+            no_token_id="no-fixture-2",
+            category="economics",
+        ),
+    )
+    blind = {
+        "fixture-m1": {
+            "probability": 0.90,
+            "lower_bound": 0.80,
+            "rationale": "fixture blind estimate",
+            "evidence_event_ids": ["fixture-e1"],
+            "model_or_rule": "fixture-model",
+        },
+        "fixture-m2": {
+            "probability": 0.85,
+            "lower_bound": 0.75,
+            "rationale": "fixture blind estimate",
+            "evidence_event_ids": ["fixture-e2"],
+            "model_or_rule": "fixture-model",
+        },
+    }
+    pairs = (
+        DominatingPair(
+            subset_id="fixture-m2",
+            superset_id="fixture-m1",
+            subset_outcomes=frozenset({"a"}),
+            superset_outcomes=frozenset({"a", "b"}),
+            ask_superset=0.40,
+            ask_not_subset=0.10,
+            fees_per_contract=0.0,
+            delta_leg=0.01,
+        ),
+    )
+    receipt = RuleEquivalenceReceipt(
+        market_a_id="fixture-m1",
+        market_b_id="FIXTURE-K1",
+        source_a="fixture-source",
+        source_b="fixture-source",
+        deadline_a="fixture-deadline",
+        deadline_b="fixture-deadline",
+        threshold_a="fixture-threshold",
+        threshold_b="fixture-threshold",
+        auditor_match=False,
+        resolution_equivalence="same",
+    )
+    return {
+        "pm_markets": markets,
+        "pm_blind_estimates": blind,
+        "pm_fetcher": _FixturePmFetcher(now),
+        "kalshi_tickers": ("FIXTURE-K1",),
+        "kalshi_collector": _FixtureKalshiCollector(now),
+        "resolve_outcomes": {"fixture-m1": 1},
+        "pm_other_ask": 0.10,
+        "pm_monotonicity_pairs": pairs,
+        "pm_receipt": receipt,
+        "negrisk_partitions": (
+            {
+                "legs": (
+                    {"market_id": "fixture-m1", "vwap_ask": 0.40},
+                    {"market_id": "fixture-m2", "vwap_ask": 0.30},
+                    {"market_id": "Other", "vwap_ask": 0.10, "is_other": True},
+                ),
+                "is_exhaustive": True,
+            },
+        ),
+        "tsmom_contexts": _fixture_tsmom_contexts(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Orchestration + CLI
+# ---------------------------------------------------------------------------
+
+
+def run_once(
+    *,
+    models_dir: str | Path,
+    replays_json: str | Path | None = None,
+    dry_run_fixtures: bool = False,
+    now: datetime | None = None,
+    hl_collector: Any | None = None,
+    pm_fetcher: Any | None = None,
+    pm_markets: Any | None = None,
+    pm_blind_estimates: Any | None = None,
+    pm_token_ids: Any | None = None,
+    kalshi_collector: Any | None = None,
+    kalshi_fetcher: Any | None = None,
+    kalshi_tickers: Any | None = None,
+    resolve_outcomes: Any | None = None,
+    tsmom_contexts: Any | None = None,
+    pm_other_ask: Any | None = None,
+    pm_monotonicity_pairs: Any | None = None,
+    pm_receipt: Any | None = None,
+    negrisk_partitions: Any | None = None,
+) -> dict[str, Any]:
+    """Run one HL cycle, one PM/Kalshi cycle, then export graduation inputs."""
+    moment = now or _utc_now()
+    models = Path(models_dir)
+    models.mkdir(parents=True, exist_ok=True)
+    fixture_inputs: dict[str, Any] = {}
+    if dry_run_fixtures:
+        fixture_inputs = _fixture_pm_inputs(moment)
+
+    def pick(name: str, explicit: Any) -> Any:
+        return explicit if explicit is not None else fixture_inputs.get(name)
+
+    state = load_runner_state(models)
+    if state.get("first_cycle_at") is None:
+        state["first_cycle_at"] = _iso(moment)
+    state["last_cycle_at"] = _iso(moment)
+    state["last_cycle_mode"] = "dry_run_fixtures" if dry_run_fixtures else "live"
+
+    effective_hl_collector = hl_collector
+    if effective_hl_collector is None and dry_run_fixtures:
+        effective_hl_collector = _FixtureHlCollector(moment)
+    try:
+        hl_summary = run_hl_cycle(
+            models_dir=models,
+            state=state,
+            collector=effective_hl_collector,
+            now=moment,
+            tsmom_contexts=pick("tsmom_contexts", tsmom_contexts),
+        )
+    except Exception as exc:  # noqa: BLE001 - venue isolation at orchestration
+        _venue_error(state, "hyperliquid", exc)
+        hl_summary = {
+            "venue": "hyperliquid",
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    try:
+        pm_summary = run_pm_cycle(
+            models_dir=models,
+            state=state,
+            now=moment,
+            pm_markets=pick("pm_markets", pm_markets) or (),
+            pm_blind_estimates=pick("pm_blind_estimates", pm_blind_estimates),
+            pm_fetcher=pick("pm_fetcher", pm_fetcher),
+            pm_token_ids=pm_token_ids,
+            kalshi_tickers=pick("kalshi_tickers", kalshi_tickers) or (),
+            kalshi_fetcher=pick("kalshi_fetcher", kalshi_fetcher),
+            kalshi_collector=pick("kalshi_collector", kalshi_collector),
+            resolve_outcomes=pick("resolve_outcomes", resolve_outcomes),
+            pm_other_ask=pick("pm_other_ask", pm_other_ask),
+            pm_monotonicity_pairs=pick("pm_monotonicity_pairs", pm_monotonicity_pairs) or (),
+            pm_receipt=pick("pm_receipt", pm_receipt),
+            negrisk_partitions=pick("negrisk_partitions", negrisk_partitions),
+        )
+    except Exception as exc:  # noqa: BLE001 - venue isolation at orchestration
+        _venue_error(state, "polymarket", exc)
+        pm_summary = {
+            "venue": "polymarket+kalshi",
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    state["cycles"] = int(state.get("cycles", 0) or 0) + 1
+    save_runner_state(models, state)
+    graduation = export_graduation_inputs(
+        models_dir=models,
+        replays_json=replays_json,
+        state=state,
+        now=moment,
+    )
+    total_errors = sum(
+        int(value or 0)
+        for value in (state.get("venue_errors") or {}).values()
+        if isinstance(value, (int, float))
+    )
+    arb = state["pm"]["arb"] if isinstance(state.get("pm"), dict) else {}
+    print(
+        "[telemetry] venues_runner "
+        f"cycles={state['cycles']} "
+        f"hl_snapshots={hl_summary.get('snapshots', 0)} "
+        f"hl_carry_entries={hl_summary.get('carry_entries', 0)} "
+        f"hl_tsmom_entries={hl_summary.get('tsmom_entries', 0)} "
+        f"pm_snapshots={pm_summary.get('pm_snapshots', 0)} "
+        f"kalshi_snapshots={pm_summary.get('kalshi_snapshots', 0)} "
+        f"pm_positions_opened={pm_summary.get('positions_opened', 0)} "
+        f"arb_verified={arb.get('verified_total', 0) if isinstance(arb, dict) else 0} "
+        f"venue_errors={total_errors} "
+        f"graduation_inputs={models / GRADUATION_FILENAME}",
+        flush=True,
+    )
+    return {
+        "models_dir": str(models),
+        "cycles": state["cycles"],
+        "hl": hl_summary,
+        "pm": pm_summary,
+        "graduation_inputs": str(models / GRADUATION_FILENAME),
+        "graduation": graduation,
+    }
+
+
+def run_loop(
+    *,
+    models_dir: str | Path,
+    interval_seconds: float = 300.0,
+    replays_json: str | Path | None = None,
+    dry_run_fixtures: bool = False,
+) -> int:
+    """Loop until SIGTERM/SIGINT; returns 0."""
+    interval = max(0.05, float(interval_seconds))
+    stop = {"requested": False}
+
+    def _request_stop(_signum: int, _frame: Any) -> None:
+        stop["requested"] = True
+
+    previous_term = signal.getsignal(signal.SIGTERM)
+    previous_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+    try:
+        while not stop["requested"]:
+            try:
+                run_once(
+                    models_dir=models_dir,
+                    replays_json=replays_json,
+                    dry_run_fixtures=dry_run_fixtures,
+                )
+            except Exception as exc:  # noqa: BLE001 - loop stays alive
+                print(
+                    f"[venues_runner] venue_error=runner "
+                    f"error={type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+            deadline = time.monotonic() + interval
+            while not stop["requested"] and time.monotonic() < deadline:
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "24/7 paper-only multi-venue runner loop & live-book collector "
+            "(SPEC-W7-06b). Strictly read-only public venue ingestion."
+        )
+    )
+    parser.add_argument("--once", action="store_true", help="Run one cycle.")
+    parser.add_argument("--loop", action="store_true", help="Run until SIGTERM/SIGINT.")
+    parser.add_argument(
+        "--interval-seconds",
+        type=float,
+        default=300.0,
+        help="Loop interval in seconds (default 300).",
+    )
+    parser.add_argument("--models-dir", default="models")
+    parser.add_argument("--replays-json", default=None)
+    parser.add_argument(
+        "--dry-run-fixtures",
+        action="store_true",
+        help="Deterministic offline smoke fixtures (zero network calls).",
+    )
+    return parser
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    hl_collector: Any | None = None,
+    pm_fetcher: Any | None = None,
+    kalshi_collector: Any | None = None,
+    pm_markets: Any | None = None,
+    pm_blind_estimates: Any | None = None,
+) -> int:
+    args = build_parser().parse_args(argv)
+    if args.loop:
+        return run_loop(
+            models_dir=args.models_dir,
+            interval_seconds=args.interval_seconds,
+            replays_json=args.replays_json,
+            dry_run_fixtures=args.dry_run_fixtures,
+        )
+    run_once(
+        models_dir=args.models_dir,
+        replays_json=args.replays_json,
+        dry_run_fixtures=args.dry_run_fixtures,
+        hl_collector=hl_collector,
+        pm_fetcher=pm_fetcher,
+        kalshi_collector=kalshi_collector,
+        pm_markets=pm_markets,
+        pm_blind_estimates=pm_blind_estimates,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
