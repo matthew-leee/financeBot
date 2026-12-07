@@ -260,3 +260,52 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 ### Required Offline Tests & PASS Evidence (`SPEC-W7-06`)
 - New `tests/test_w7_06_tournament_and_router.py` covering: tier splits across `$1k / $3k / $10k / $25k`, `exp(2·ĝ)` tilt + regime multiplier + venue caps + `-30%` sleeve demotion, `LiveArmReceipt` fail-closed verification (missing env or missing/tampered file refuses), per-engine `GRADUATE_LIVE` / `CONTINUE_PAPER` / `KILL_AND_REBUILD` verdicts with zero `--force` flag, AST zero-signing check across `src/venues/`, and `deploy/financebot-venues.service` directive checks.
 - **PASS Command:** `.venv/bin/python -m pytest tests/test_w7_06_tournament_and_router.py tests/test_watchdog.py -q` and full suite `.venv/bin/python -m pytest -q`.
+
+---
+
+## Wave 7A Operational Completion Addendum (`SPEC-W7-06b` & `SPEC-W7-06c`)
+
+*(Paper-pure operational wiring enabling the Weeks 2–4 live-paper tournament and immediate historical replays before Wave 7B `SPEC-W7-07+` live adapters.)*
+
+### `SPEC-W7-06b` — 24/7 Paper-Only Multi-Venue Runner Loop & Live-Book Collector
+
+**Covers:** `FBOT-11`, `FBOT-12`, `FBOT-14`, `RD-09`, `RD-10`.
+
+#### Exact File Targets & Contracts
+1. **Paper-Only Multi-Venue Runner (`NEW ops/venues_paper_runner.py`):**
+   - Strictly read-only public venue ingestion (zero signing libs, zero private keys, zero mainnet order/write endpoints — verified by AST guard covering `ops/venues_paper_runner.py` alongside `src/venues/**/*.py`).
+   - Polls public venue feeds via injectable transports/collectors (zero real network calls in unit tests):
+     - **Hyperliquid (`2A` Carry + `2B` TSMOM + `2C` Shadow):** uses `HyperliquidReadOnlyCollector` (`fetch_snapshots`, `fetch_funding_history`) to feed `HlOffensivePaperEngine` (`models/hl_paper.db`), updating `hl_sleeve_state`, `hl_positions`, `hl_equity_curve`, and `hl_sleeve_telemetry` on every cycle while honoring isolated-margin liquidation buffer rebalance (`< 15%`), `funding_ema_72h_apr >= 14%` entry / `< 5%` exit hysteresis, and TSMOM anti-crowding (`> 30% APR` skip) + taker-costed stops.
+     - **Polymarket + Kalshi (`1A` Arb + `1B` Lag/Blind Kelly):** uses read-only public Polymarket CLOB/Gamma GET + `KalshiPaperCollector` GET (strictly allow-listed read-only URLs via `validate_polymarket_url` / `validate_kalshi_url`) to feed `PMArbScanner` (`scan_negrisk_partition`, `evaluate_cross_venue_parity`, `scan_monotonicity_arb`) and `PolymarketPaperEngine` (`models/polymarket_positions.db`, `models/scoring.db`, `models/polymarket_blind_log.jsonl`), preserving strict blind-before-odds ordering and `trade_through` maker fill realism.
+   - **Graduation Metrics Export:** writes a deterministic, fail-closed `models/graduation_inputs.json` snapshot (atomic temp-file + `os.replace`) derived from the paper SQLite ledgers + optional replay artifact (`--replays-json`), directly consumable by `ops/graduation_gate.py --inputs models/graduation_inputs.json`.
+   - **Resilience & CLI:** supports `--once`, `--loop --interval-seconds <N>` (default `300`), `--models-dir`, `--replays-json`, `--dry-run-fixtures` (offline smoke mode), clean `SIGTERM`/`SIGINT` shutdown, per-venue exception isolation (one venue HTTP timeout/error logs `[venues_runner] venue_error=...` and increments error counters without crashing other venues or fabricating zero prices!), and emits `[telemetry] venues_runner ...` lines on stdout.
+2. **Hardened Systemd Unit (`NEW deploy/financebot-venues-runner.service`):**
+   - Separate from read-only `deploy/financebot-venues.service` (leaving `SPEC-W7-06` untouched!).
+   - Matches `deploy/financebot.service` / `deploy/financebot-venues.service` hardening: `FINANCEBOT_PAPER=true`, `OnFailure=financebot-alert@%n.service`, `StartLimitIntervalSec=1800`, `StartLimitBurst=5`, `User=financebot`, `Group=financebot`, `WorkingDirectory=/opt/financebot`, `EnvironmentFile=/etc/financebot.env`, `Environment=PYTHONUNBUFFERED=1`, `ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/ops/venues_paper_runner.py --loop`, `Restart=on-failure`, `RestartSec=15`, `NoNewPrivileges=true`, `ProtectSystem=full`, `ProtectHome=read-only`, `PrivateTmp=true`, `MemoryMax=1G`, `SyslogIdentifier=financebot-venues-runner`. Verified clean with `systemd-analyze verify`.
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06b`)
+- New `tests/test_w7_06b_venues_runner.py` testing: one full mocked cycle populating `hl_paper.db`, `polymarket_positions.db`, `scoring.db`, and `graduation_inputs.json`; verifying `ops/offensive_tournament.py::build_scorecard()` reads the populated DBs with `status="ok"` and non-zero observations; verifying `ops/graduation_gate.py::evaluate_graduation_gate()` consumes `graduation_inputs.json` cleanly; per-venue error isolation (HL error does not crash PM or fabricate prices); AST zero-signing / zero-write guard on `ops/venues_paper_runner.py`; and `deploy/financebot-venues-runner.service` directive checks + `systemd-analyze verify`.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06b_venues_runner.py tests/test_w7_06_tournament_and_router.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06c` — Historical Causal Replay CLI for Engine 2B (1-Yr HL TSMOM) & Engine 3 (2-Yr Alpaca Catalysts)
+
+**Covers:** `FBOT-07`, `FBOT-12`, `FBOT-13`, `RD-10`.
+
+#### Exact File Targets & Contracts
+1. **Deterministic Causal Replay Engine & CLI (`NEW ops/run_w7_replays.py`):**
+   - **Engine 2B — 1-Yr Hyperliquid Carry-Aligned TSMOM Replay (`run_hl_tsmom_replay`):**
+     - Replays historical daily OHLCV + funding series across `BTC, ETH, SOL, HYPE` strictly causally (decision at bar `t` using history `<= t`, entry fill strictly at `t + 1` via `trade_through` maker limit `1.5 bps`, anti-crowding filter skipping entries paying `> 30% APR` funding, and all `3.0× ATR_14` hard stops modeled strictly as taker `4.5 bps` + full spread + ATR slippage via `src/venues/hl_offensive_engine.py`).
+     - Computes net expectancy, total trades, max drawdown, annualized Sharpe, day-blocked bootstrap 95% CI (`seed=42`, emitting `replay_ci_low`, `replay_ci_high`), `replay_completed` boolean, and honest `significance` (`"insufficient_evidence"` when `< 25` trades).
+   - **Engine 3 — 2-Yr Alpaca Concentrated Catalyst PIT Replay (`run_alpaca_catalyst_replay`):**
+     - Replays historical PIT catalyst events (`S1` Form 4 clusters, `S2` PEAD `8-K 2.02`, `S3` material `8-K 1.01/2.01/5.02`) + daily OHLCV strictly enforcing `available_at <= decision_time` (any future-dated event is rejected and counted in `pit_violations_blocked`, NEVER leaked into returns!), next-bar `t + 1` open/marketable-limit entry (`ask + 5 bps` / spread + slippage), `TLT/IEF/LQD/HYG` & inverse ETF hard exclusion, `src/strategist.py::allocate_offensive_catalysts()` slot/weight/correlation rules, `SGOV` residual-only carry separated cleanly from trading alpha, and `reduce_only=True` exits (ATR trailing stop, `-12%` hard stop, time stop).
+     - Computes `replay_events`, net PnL, mean slippage bps, max drawdown, day-blocked bootstrap 95% CI (`seed=42`, emitting `replay_ci_low`, `replay_ci_high`), separated `sgov_carry_usd`, and honest `significance` (`"insufficient_evidence"` when `< 100` events).
+   - **Provenance & Graduation-Gate Compatibility:**
+     - Every replay report carries explicit `data_provenance: Literal["real_market_history", "synthetic_fixture"]`, `reproducibility_sha256` (canonical JSON excluding volatile `generated_at`), `"what_remains_unproven"`, and `graduation_replay_fields` matching `ops/graduation_gate.py` keys (`2B`: `replay_ci_low`, `replay_completed`; `3`: `replay_events`, `replay_ci_low`).
+     - **Critical honesty guard:** Synthetic fixtures (`data_provenance == "synthetic_fixture"`) MUST stamp `real_market_verified = False` and NEVER represent themselves as live-market graduation proof (while real historical data fetched manually via `--fetch-hl-live` or supplied via `--hl-data` / `--alpaca-data` carries `data_provenance = "real_market_history"` + source timestamps/checksums).
+     - Optional manual-only `--fetch-hl-live` flag uses a strictly allow-listed read-only `POST https://api.hyperliquid.xyz/info` fetcher inside `ops/run_w7_replays.py` (`type in {"candleSnapshot", "fundingHistory"}` only, zero signing/exchange endpoints, zero keys, `$0.00`, leaving `src/venues/hyperliquid_paper.py` untouched) to run a real 1-year Hyperliquid 2B replay on demand from CLI (NEVER invoked inside `pytest`!).
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06c`)
+- New `tests/test_w7_06c_replays.py` testing: causal next-bar execution (same-bar lookahead rejected), strict PIT `available_at > decision_time` event rejection, taker-costed `3× ATR` stops & anti-crowding `> 30%` funding skip in 2B replay, `TLT/IEF/LQD/HYG` hard ban & separated `SGOV` carry in Engine 3 replay, deterministic `seed=42` bootstrap CI + `reproducibility_sha256`, `synthetic_fixture` provenance honesty guard, direct output compatibility with `ops/graduation_gate.py`, and zero network calls during `pytest`.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06c_replays.py tests/test_w7_06_tournament_and_router.py -p no:cacheprovider -q`
