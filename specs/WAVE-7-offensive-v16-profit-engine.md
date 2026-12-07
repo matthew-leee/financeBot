@@ -309,3 +309,50 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 #### Required Offline Tests & PASS Evidence (`SPEC-W7-06c`)
 - New `tests/test_w7_06c_replays.py` testing: causal next-bar execution (same-bar lookahead rejected), strict PIT `available_at > decision_time` event rejection, taker-costed `3× ATR` stops & anti-crowding `> 30%` funding skip in 2B replay, `TLT/IEF/LQD/HYG` hard ban & separated `SGOV` carry in Engine 3 replay, deterministic `seed=42` bootstrap CI + `reproducibility_sha256`, `synthetic_fixture` provenance honesty guard, direct output compatibility with `ops/graduation_gate.py`, and zero network calls during `pytest`.
 - **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06c_replays.py tests/test_w7_06_tournament_and_router.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06d` — Live Polymarket Gamma + Kalshi Market Discovery in Paper Runner
+
+**Covers:** `FBOT-11`, `FBOT-14`, `RD-09`.
+
+#### Exact File Targets & Contracts
+1. **Live Read-Only Market Discovery (`ops/venues_paper_runner.py`):**
+   - **Polymarket Gamma Discovery (`discover_polymarket_markets`):**
+     - Polls strictly allow-listed `https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=<N>` (validated via `validate_polymarket_url`, injectable transport for 100% offline unit tests, polite rate-limit sleep).
+     - Filters deterministically to active, non-closed binary CLOB markets resolving within `<= 30 days` (`enableOrderBook=true`, valid `clobTokenIds`, non-empty `question`/`description`, valid `endDate`).
+     - Groups multi-outcome NegRisk events (`negRisk=true` + shared `negRiskMarketID` / event ID with `>= 2` outcomes AND explicit `negRiskAugmented=false` / exhaustive confirmation metadata) into verified exhaustive `negrisk_partitions` ONLY when exhaustiveness is explicitly confirmed (never blindly assuming arbitrary markets form a partition!).
+     - **Strict Blind-Before-Odds Discipline:** Discovers market metadata (`question`, `resolution_rules`, `end_date`, `category`) ONLY — strips/ignores Gamma `outcomePrices`/`bestBid`/`bestAsk` completely before passing metadata to the blind estimator seam (default deterministic uncalibrated prior / optional injected estimator; never peeking at odds!), persists `estimate_blind(...)` BEFORE fetching CLOB `/book` snapshots, and keeps `1B` blind log idempotent per `(market_id, model_version)`!
+   - **Kalshi Public Discovery (`discover_kalshi_markets`):**
+     - Polls strictly allow-listed `https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit=<N>` via `KalshiPaperCollector` (`validate_kalshi_url`, injectable transport, polite rate-limit sleep), selecting open markets resolving within `<= 30 days` with non-empty ticker and rules so `run_pm_cycle` fetches real Kalshi orderbooks in live `--loop` mode.
+   - **Wired into `run_once` / `run_loop`:**
+     - When `dry_run_fixtures=False` and no manual `pm_markets` / `kalshi_tickers` override is passed, `run_once` automatically discovers live Polymarket & Kalshi markets (with per-venue error isolation and bounded market count e.g. `--max-pm-markets 20`, `--max-kalshi-markets 15` so cycle time and API traffic stay bounded!), fetches live L2 books, scans verified NegRisk partitions, tracks passive maker `fill_integrity` across consecutive cycles (`None` on cycle 1, strictly-later `received_at > posted_ts` evaluation on cycle 2+), and keeps ALL `SPEC-W7-06b` repeat-cycle anti-inflation invariants intact!
+     - Zero signing libraries, zero private keys, zero write endpoints (AST guard intact!).
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06d`)
+- Extend `tests/test_w7_06b_venues_runner.py` with offline mocked tests proving: Gamma discovery strips `outcomePrices`/`bestBid`/`bestAsk` before blind estimation (proving zero odds leak!), filters out `>30d` / closed / non-CLOB markets, groups only confirmed exhaustive NegRisk partitions (rejecting non-exhaustive multi-market lists), Kalshi discovery populates open tickers & fetches books via `validate_kalshi_url`, live-mode `run_once` (non-fixture, mocked transport) populates `polymarket_positions.db` + `venues_runner_state.json` + `graduation_inputs.json` cleanly with zero repeat-cycle duplication, and AST zero-real-money guard stays green.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06b_venues_runner.py tests/test_w7_06_tournament_and_router.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06e` — Real 2-Yr Alpaca + SEC EDGAR PIT Historical Fetcher for Engine 3 Replay
+
+**Covers:** `FBOT-04`, `FBOT-07`, `FBOT-13`.
+
+#### Exact File Targets & Contracts
+1. **Read-Only Alpaca + SEC EDGAR PIT Historical Fetcher (`NEW ops/fetch_alpaca_pit_history.py`):**
+   - Produces the exact `--alpaca-data` JSON contract consumed by `ops/run_w7_replays.py::load_alpaca_dataset()` (`data_provenance="real_market_history"`, non-empty `source` block with venue/timestamps/SHA-256 checksum, `events`, `bars`, `sgov`, `universe`).
+   - **SEC EDGAR PIT Event Collector (strictly read-only, rate-limited `>= 0.15s`/req with compliant `User-Agent`):**
+     - Fetches `company_tickers.json` + per-CIK `https://data.sec.gov/submissions/CIK{cik10}.json` (reusing `src/intel/connectors/sec_edgar.py::parse_8k_events` & `parse_form4_xml` / `insider_purchase_clusters` where applicable, with strict `acceptanceDateTime` UTC parsing or conservative `+3d` fallback when missing — NEVER raw `filingDate` as same-day available!).
+     - Extracts PIT-safe `S2` PEAD (`8-K Item 2.02` + realized overnight/earnings-day gap `>= +4%` + `RVOL >= 2.0x` computed strictly from daily OHLCV bars up to `decision_time`!), `S1` Form 4 open-market code `P` non-10b5-1 clusters (`>= 2` distinct officers/directors, `>= $100k`, zero distress `1.03/3.01/4.02`, `close > SMA_20`), and `S3` material `8-K` (`1.01/2.01/5.02`) events over a configurable 2-year window (`--days 730`).
+     - Enforces hard-ban on `TLT, IEF, LQD, HYG` and inverse ETFs (`PSQ, SH, DOG, RWM, SETH, BITI, SARK, SQQQ, SPXU, ...`) and `$300M–$10B` / `price >= $5` / `ADV >= $2M` universe filtering cleanly (explicitly recording screened-out counts!).
+   - **Alpaca Historical Daily Bars Collector (read-only `StockHistoricalDataClient` / Alpaca market-data REST using `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` from env only — NEVER hardcoded secrets, NEVER order submission!):**
+     - Fetches 2-year split-adjusted daily OHLCV bars for every selected catalyst symbol + `SGOV` (for separate idle-cash carry), with polite rate-limit sleeps and bounded retry on HTTP 429.
+     - Injectable `sec_transport` and `bars_fetcher` so 100% of unit tests run completely offline with ZERO network calls!
+   - **Fail-Closed & Zero-Real-Money Discipline:**
+     - AST guard proves zero `TradingClient`, zero `submit_order`, zero order/trade endpoints, zero hardcoded secrets.
+     - Missing `APCA_API_KEY_ID`/`APCA_API_SECRET_KEY` in live mode exits non-zero cleanly (never fabricates bars or falls back to synthetic data!).
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06e`)
+- New `tests/test_w7_06e_alpaca_pit_history.py` testing: SEC EDGAR `8-K Item 2.02` PEAD + `1.01/2.01/5.02` extraction with true `acceptanceDateTime` PIT timestamps (rejecting lookahead / future timestamps), Form 4 cluster extraction, banned ETF (`TLT/IEF/LQD/HYG`/inverse) exclusion, real-market provenance + SHA-256 checksum emission, direct round-trip into `ops/run_w7_replays.py::load_alpaca_dataset()` + `run_alpaca_catalyst_replay()` (`data_provenance == "real_market_history"`, `real_market_verified is True`, `pit_violations_blocked == 0`), missing-credential fail-closed exit, AST zero-order/zero-secret guard, and zero network calls during `pytest`.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06e_alpaca_pit_history.py tests/test_w7_06c_replays.py -p no:cacheprovider -q`
