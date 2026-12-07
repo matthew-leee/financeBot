@@ -913,3 +913,55 @@ def test_ast_zero_real_money_guards_across_all_four_modules():
     # No *.db artifacts were left in the repository tree by these tests.
     repo = Path(__file__).resolve().parents[2]
     assert not list(repo.glob("*.db"))
+
+
+def test_kalshi_parse_orderbook_v3_orderbook_fp_fixed_point_strings():
+    """Kalshi v3.39.0 live schema uses orderbook_fp with yes_dollars/no_dollars strings."""
+    payload = {
+        "orderbook_fp": {
+            "yes_dollars": [["0.1500", "250.00"], ["0.2000", "100.50"]],
+            "no_dollars": [["0.6500", "400.00"], ["0.7500", "1200.00"]],
+        }
+    }
+    snap = kalshi_paper.parse_kalshi_orderbook(
+        payload, ticker="KXHORMUZAVG-27JAN01-A70", received_at=T1
+    )
+    assert snap.bids == ((0.2, 100.5), (0.15, 250.0))
+    # NO bids at 0.75 / 0.65 convert to YES asks at 0.25 / 0.35.
+    assert snap.asks[0][0] == pytest.approx(0.25)
+    assert snap.asks[0][1] == pytest.approx(1200.0)
+    assert snap.asks[1][0] == pytest.approx(0.35)
+    assert snap.asks[1][1] == pytest.approx(400.0)
+    # Legacy cents orderbook continues to parse cleanly.
+    legacy = kalshi_paper.parse_kalshi_orderbook(
+        {"orderbook": {"yes": [[15, 250]], "no": [[75, 1200]]}},
+        ticker="KXLEGACY",
+        received_at=T1,
+    )
+    assert legacy.bids == ((0.15, 250.0),)
+    assert legacy.asks[0][0] == pytest.approx(0.25)
+    assert legacy.asks[0][1] == pytest.approx(1200.0)
+
+    # Dollar-denominated v3 strings and *_dollars fields NEVER divide by 100 and fail closed.
+    bad_levels = [
+        ["nan", "10.00"],
+        ["inf", "10.00"],
+        ["", "10.00"],
+        [True, "10.00"],
+        ["0", "10.00"],
+        ["1.0000", "10.00"],
+        ["1.5", "10.00"],
+        ["5", "10.00"],
+        [1.5, "10.00"],
+        ["0.50", "bad"],
+        ["0.50", "0"],
+        ["0.50", "-5.00"],
+        ["0.50", False],
+    ]
+    for bad_pair in bad_levels:
+        with pytest.raises(ValueError):
+            kalshi_paper.parse_kalshi_orderbook(
+                {"orderbook_fp": {"yes_dollars": [bad_pair]}},
+                ticker="KXBAD",
+                received_at=T1,
+            )

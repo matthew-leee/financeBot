@@ -376,10 +376,30 @@ def depth_walked_cost(
     )
 
 
-def _price_from_payload(raw: Any) -> float:
-    value = _finite_number(raw, "price")
+def _payload_number(raw: Any, field: str) -> float:
+    """Parse finite real numbers and Kalshi v3 fixed-point decimal strings."""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"{field} must be a number")
+        try:
+            value = float(text)
+        except ValueError as exc:
+            raise ValueError(f"{field} must be a number") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{field} must be finite")
+        return value
+    return _finite_number(raw, field)
+
+
+def _price_from_payload(raw: Any, *, dollars_only: bool = False) -> float:
+    value = _payload_number(raw, "price")
+    if dollars_only or isinstance(raw, str):
+        if not 0.0 < value < 1.0:
+            raise ValueError("dollar price out of range")
+        return value
     if value > 1.0:
-        # Kalshi payloads quote prices in cents (0-100).
+        # Legacy Kalshi payloads quote numeric prices in cents (0-100).
         if value > 100.0:
             raise ValueError("price out of range")
         return value / 100.0
@@ -400,11 +420,15 @@ def parse_kalshi_orderbook(
     exch = None if exchange_ts is None else ensure_utc(exchange_ts, "exchange_ts")
     if not isinstance(payload, Mapping):
         raise ValueError("payload must be a mapping")
-    book = payload.get("orderbook", payload)
+    book = payload.get("orderbook")
+    if book is None:
+        book = payload.get("orderbook_fp", payload)
     if not isinstance(book, Mapping):
         raise ValueError("orderbook payload must be a mapping")
 
-    def _levels(value: Any, field: str) -> list[tuple[float, float]]:
+    def _levels(
+        value: Any, field: str, *, dollars_only: bool = False
+    ) -> list[tuple[float, float]]:
         if value is None:
             return []
         if isinstance(value, (str, bytes)):
@@ -420,34 +444,42 @@ def parse_kalshi_orderbook(
                 size_raw = item.get("size", item.get("quantity", item.get("qty")))
                 if price_raw is None or size_raw is None:
                     raise ValueError(f"{field} entry missing price/size")
-                price = _price_from_payload(price_raw)
-                size = _finite_number(size_raw, f"{field} size")
+                price = _price_from_payload(price_raw, dollars_only=dollars_only)
+                size = _payload_number(size_raw, f"{field} size")
             else:
                 pair = tuple(item)  # type: ignore[arg-type]
                 if len(pair) != 2:
                     raise ValueError(f"{field} entry must be a pair")
-                price = _price_from_payload(pair[0])
-                size = _finite_number(pair[1], f"{field} size")
+                price = _price_from_payload(pair[0], dollars_only=dollars_only)
+                size = _payload_number(pair[1], f"{field} size")
             if not 0.0 < price < 1.0 or size <= 0.0:
                 raise ValueError(f"{field} entry out of range")
             out.append((price, size))
         return out
 
+    yes_bids_dollars_only = False
     yes_bids_raw = book.get("yes_bids")
     if yes_bids_raw is None:
-        # Canonical Kalshi orderbook carries YES bids under "yes".
+        # Canonical Kalshi v2 carries YES bids under "yes"; v3 carries "yes_dollars".
         yes_bids_raw = book.get("yes")
+    if yes_bids_raw is None and book.get("yes_dollars") is not None:
+        yes_bids_raw = book.get("yes_dollars")
+        yes_bids_dollars_only = True
     if yes_bids_raw is None:
         yes_bids_raw = book.get("bids")
     yes_asks_raw = book.get("yes_asks")
     if yes_asks_raw is None:
         yes_asks_raw = book.get("asks")
+    no_bids_dollars_only = False
     no_bids_raw = book.get("no_bids")
     if no_bids_raw is None:
         no_bids_raw = book.get("no")
-    yes_bids = _levels(yes_bids_raw, "bids")
+    if no_bids_raw is None and book.get("no_dollars") is not None:
+        no_bids_raw = book.get("no_dollars")
+        no_bids_dollars_only = True
+    yes_bids = _levels(yes_bids_raw, "bids", dollars_only=yes_bids_dollars_only)
     yes_asks = _levels(yes_asks_raw, "asks")
-    no_bids = _levels(no_bids_raw, "no_bids")
+    no_bids = _levels(no_bids_raw, "no_bids", dollars_only=no_bids_dollars_only)
     if not yes_asks and no_bids:
         yes_asks = sorted(((1.0 - p, s) for p, s in no_bids), key=lambda x: x[0])
     # "no" bids convert to YES asks only; YES bids stay as YES bids so
