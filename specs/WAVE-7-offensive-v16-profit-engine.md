@@ -356,3 +356,55 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 #### Required Offline Tests & PASS Evidence (`SPEC-W7-06e`)
 - New `tests/test_w7_06e_alpaca_pit_history.py` testing: SEC EDGAR `8-K Item 2.02` PEAD + `1.01/2.01/5.02` extraction with true `acceptanceDateTime` PIT timestamps (rejecting lookahead / future timestamps), Form 4 cluster extraction, banned ETF (`TLT/IEF/LQD/HYG`/inverse) exclusion, real-market provenance + SHA-256 checksum emission, direct round-trip into `ops/run_w7_replays.py::load_alpaca_dataset()` + `run_alpaca_catalyst_replay()` (`data_provenance == "real_market_history"`, `real_market_verified is True`, `pit_violations_blocked == 0`), missing-credential fail-closed exit, AST zero-order/zero-secret guard, and zero network calls during `pytest`.
 - **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06e_alpaca_pit_history.py tests/test_w7_06c_replays.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06f` — Liquidity-Ranked Polymarket/Kalshi Discovery & Catalyst-Type Replay Filter
+
+**Covers:** `FBOT-11`, `FBOT-13`, `FBOT-14`, `RD-09`.
+
+#### Exact File Targets & Contracts
+1. **Polymarket 24h-Volume-Sorted Discovery (`ops/venues_paper_runner.py`):**
+   - Update `discover_polymarket_markets()` Gamma query to fetch a wider active page (`limit=max(100, limit * 5)` capped at `200`) ordered by 24h volume descending (`order=volume24hr&ascending=false`, still strictly validated via `validate_polymarket_url`!) so the top `max_pm_markets` (default `20`) active CLOB markets resolving within `<= 30 days` are selected instead of 1 unsorted market.
+   - Preserve strict blind-before-odds sanitization (`_sanitize_blind_market_payload` still strips `outcomePrices`, `bestBid`, `bestAsk`, `volume24hr` etc. before `blind_estimator` ever sees `MarketMeta`!).
+2. **Kalshi Liquid-Market Discovery (`ops/venues_paper_runner.py`):**
+   - Update `discover_kalshi_markets()` to fetch a wider open page (`limit=max(100, limit * 5)` capped at `200`, strictly validated via `validate_kalshi_url`), filter out zero-liquidity / dead combo markets by requiring positive activity (`volume_24h > 0` or `volume > 0` or `open_interest > 0` or `liquidity > 0`, falling back cleanly to markets with non-zero activity metadata; when all markets in a mocked fixture lack volume keys, preserve backward compatibility cleanly when `require_liquidity=False`, default `require_liquidity=True` in live mode!), and sort descending by `(volume_24h, open_interest, volume)` before capping at `max_kalshi_markets`.
+3. **Catalyst-Type Replay Filter (`ops/fetch_alpaca_pit_history.py`):**
+   - Add `--catalyst-types` CLI flag (comma-separated subset of `pead,form4_cluster,material_8k`, default all three) and `catalyst_types` parameter on `extract_pit_catalyst_events()` / `build_alpaca_pit_dataset()` so operators can run pure-math directional replays (`--catalyst-types pead,form4_cluster --include-form4`) cleanly excluding blind unread `S3` `material_8k` filings. Record `catalyst_types` in `source` metadata and fail closed on unknown catalyst type names!
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06f`)
+- Extend `tests/test_w7_06b_venues_runner.py` and `tests/test_w7_06e_alpaca_pit_history.py` verifying: Gamma URL carries `order=volume24hr&ascending=false` & wider fetch limit while still stripping all price/volume fields before blind estimation; Kalshi discovery filters out zero-volume/zero-OI dead markets and ranks by 24h volume descending; `build_alpaca_pit_dataset(catalyst_types=("pead", "form4_cluster"))` excludes `material_8k` cleanly and rejects invalid catalyst type names.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06b_venues_runner.py tests/test_w7_06e_alpaca_pit_history.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06g` — Interactive Read-Only Wave 7 V16 Multi-Venue Command Center Dashboard
+
+**Covers:** `FBOT-02`, `FBOT-07`, `FBOT-10`, `FBOT-14`.
+
+#### Exact File Targets & Contracts
+1. **Pure Read-Only Data Layer (`NEW src/dashboard_v16_data.py`):**
+   - Strictly **read-only** (`sqlite3.connect("file:...?mode=ro", uri=True)`, zero file creation, zero DB writes, zero broker/HTTP network calls, zero secret reads — enforced by AST guard!).
+   - Loads & normalizes all Wave 7 live-paper artifacts from a configurable `base_dir` (default `/opt/financebot` when `models/graduation_inputs.json` exists there, else `.` or `FINANCEBOT_DASHBOARD_DIR`):
+     - `models/graduation_inputs.json` → live `ops/graduation_gate.py::evaluate_graduation_gate()` verdicts + per-engine threshold progress ratios (`1A`, `1B`, `2A`, `2B`, `3`).
+     - `ops/offensive_tournament.py::build_scorecard()` ledger health (`ok`/`missing`/`corrupt`), `c_intel_usd`, `scorecard_sha256`.
+     - `models/hl_paper.db` → `hl_sleeve_state`, `hl_positions`, `hl_equity_curve`, `hl_sleeve_telemetry`.
+     - `models/polymarket_positions.db`, `models/scoring.db`, `models/polymarket_blind_log.jsonl`, `models/venues_runner_state.json` → open PM positions, blind log tail, maker `fill_integrity`, arb telemetry, error counts.
+     - `models/risk_state.json`, `models/portfolio_state.json`, `models/equity_curve.jsonl` → Alpaca risk state, high-watermark equity, rolling equity curve, positions summary.
+     - Optional replay JSON artifacts (e.g. `artifacts/research/W7-replays*.json` or `--replays-dir`) → Engine `2B` & Engine `3` real historical replay metrics with explicit `data_provenance` / `real_market_verified` badge.
+     - Dual-latch safety status via `src/venues/live/__init__.py::verify_live_arm()` showing every engine's arm status (`DISARMED` in Wave 7).
+     - Optional read-only `systemctl is-active` snapshot (bounded 2s timeout, fails gracefully to `"unknown"` when systemd unavailable / in offline tests).
+2. **Interactive Streamlit + Plotly UI (`NEW dashboard_v16.py`):**
+   - Lazy UI imports inside `render()` (importable cleanly without starting Streamlit; leaves legacy `dashboard.py` & `tests/test_dashboard.py` 100% untouched!).
+   - Sleek dark-theme Command Center styling (custom CSS cards, metric badges, status pills, responsive layout, manual refresh + optional auto-refresh) with 5 interactive tabs:
+     1. **V16 Graduation Dyno (`1A / 1B / 2A / 2B / 3`)** — Plotly progress gauges & threshold tables + receipt hash.
+     2. **Interactive Capital Router Simulator** — live sliders (`equity_usd`, `regime_throttle`, `alpaca_graduated`, per-sleeve `g_hat_28d` & drawdowns) wired to `src/capital_router.py::allocate_capital()` with Plotly Sunburst/Bar allocation charts & hard-cap indicators.
+     3. **Live Venues Telemetry (Hyperliquid + Polymarket + Kalshi)** — HL equity curve & positions, PM open positions & blind-before-odds diary, Kalshi/PM discovery & error metrics.
+     4. **Alpaca Dual-Horizon & Real Historical Replays** — Alpaca equity curve, risk state, and Engine `2B` / `3` replay comparison cards with explicit provenance labels.
+     5. **Safety, Ledgers & Dual-Latch Audit** — `verify_live_arm()` disarmed badges, ledger health table, systemd service status pills.
+3. **Hardened Systemd Unit (`NEW deploy/financebot-dashboard.service`):**
+   - Runs read-only Streamlit headless on port `8501` (`--server.address 0.0.0.0 --server.port 8501 --server.headless true`), `User=financebot`, `Group=financebot`, `WorkingDirectory=/opt/financebot`, `Environment=FINANCEBOT_DASHBOARD_DIR=/opt/financebot`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=true`, `MemoryMax=512M` (read-only filesystem hardening — cannot mutate `/opt/financebot/models/`!). Verified clean with `systemd-analyze verify`.
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06g`)
+- New `tests/test_w7_06g_dashboard_v16.py` testing: `load_v16_dashboard_snapshot(tmp_path)` against empty dir, populated SQLite DBs (`hl_paper.db`, `polymarket_positions.db`, `scoring.db`) + JSON files proving strictly read-only reads (zero DB mutation, zero DB creation on missing files), corrupt SQLite handling (never crashes, reports `corrupt`), interactive router simulation wrapper calling `allocate_capital`, graduation progress calculation, AST guard proving zero write/order/network/secret paths in `src/dashboard_v16_data.py` & `dashboard_v16.py`, and `deploy/financebot-dashboard.service` directive checks (`ProtectSystem=strict`, `NoNewPrivileges=true`, `MemoryMax=512M`, `ExecStart`).
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06g_dashboard_v16.py tests/test_dashboard.py tests/test_account_dashboard.py -p no:cacheprovider -q`
