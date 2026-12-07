@@ -835,7 +835,7 @@ def test_service_directives() -> None:
         "Environment=HOME=/tmp",
         "Environment=FINANCEBOT_DASHBOARD_DIR=/opt/financebot",
         "Environment=STREAMLIT_BROWSER_GATHER_USAGE_STATS=false",
-        "--server.address 0.0.0.0",
+        "--server.address 127.0.0.1",
         "--server.port 8501",
         "--server.headless true",
         "Restart=on-failure",

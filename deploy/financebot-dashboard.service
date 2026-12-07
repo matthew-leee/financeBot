@@ -25,7 +25,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
 Environment=FINANCEBOT_DASHBOARD_DIR=/opt/financebot
 Environment=STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
-ExecStart=/opt/financebot/.venv/bin/streamlit run /opt/financebot/dashboard_v16.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+ExecStart=/opt/financebot/.venv/bin/streamlit run /opt/financebot/dashboard_v16.py --server.address 127.0.0.1 --server.port 8501 --server.headless true
 Restart=on-failure
 RestartSec=10
 MemoryMax=512M
