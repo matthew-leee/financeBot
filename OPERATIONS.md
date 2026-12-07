@@ -127,6 +127,7 @@ disabled banner and the SGOV sweep status.
 | `financebot-alert@.service` | `OnFailure=` hook, or a manual drill start | alert target: journal `[ALERT]` line (+ optional bounded webhook) |
 | `financebot-sentiment.timer` → `.service` | weekdays ~10:30 UTC (+0–5 min jitter) | daily mood card (`daily_sentiment.json`) via OpenRouter LLM |
 | `financebot-curate.timer` → `.service` | Sundays 22:00 UTC (+0–5 min jitter) | weekly universe curation (`active_universe.json` + `models/universe_rationale.json`) |
+| `financebot-venues.service` *(Wave 7, repo-staged)* | continuous (`ops/offensive_tournament.py --loop`) | 24/7 read-only live-book multi-venue paper tournament scorecard & `[telemetry]` emitter (`FINANCEBOT_PAPER=true`, monitored via `ops/watchdog.py --check-venues`) |
 
 The three `SPEC-W1-13` units and the journald drop-in are **installed and
 enabled on this host** (2026-10-26) — see “Live host installation verification”
@@ -1612,6 +1613,40 @@ Operational notes:
     verdict (`PROMOTE` eligibility only, `STAY_SOAK`, `KILL_CRITERIA` → signal
     rebuild, or `BLOCKED`). Keep `FINANCEBOT_PAPER=true` and `/opt/financebot`
     untouched on the verified Wave 2 paper build until explicitly authorized.
+12. **Offensive Wave 7 24/7 Live-Paper Tournament & Independent Per-Engine
+    Graduation Gate (`SPEC-W7-01`..`SPEC-W7-06`, `D-037`)** — **Code complete
+    & per-item independently audited `PASS` on `master` (pending 6/6 Wave 7
+    Closure Gate; `/opt/financebot` paused post `D-036`, untouched).**
+    - **Recorded per-item commit anchors:** `SPEC-W7-01` @ `9e13614`,
+      `SPEC-W7-02` @ `c53ce1e`, `SPEC-W7-03` @ `d2f2c68`, `SPEC-W7-04` @
+      `453c1e5`, `SPEC-W7-05` @ `dd72392`, `SPEC-W7-06` code @ `2af95af`.
+    - **Wave 2 `ops/deploy_gate.py` note (`W7-01` covariance annualization):**
+      `ops/deploy_gate.py:548-549` was intentionally left untouched in
+      `SPEC-W7-01`. After `src/strategist.py::estimate_covariance()` was fixed
+      to annualize daily covariance by `* 252.0`, Wave 2's synthetic `V2_vs_V1`
+      CI gate truthfully straddles zero on the legacy synthetic fixture — do
+      **not** relax or bypass `ops/deploy_gate.py`. Wave 7 evaluates each of
+      the 5 offensive sleeves (`1A` PM Structural Arb, `1B` PM Lag + Blind
+      Kelly, `2A` HL Spot+Perp Carry, `2B` HL Carry-Aligned TSMOM, `3` Alpaca
+      Concentrated Catalysts) independently via `ops/offensive_tournament.py`
+      (read-only `?mode=ro` SQLite scorecard) and `ops/graduation_gate.py`
+      (`GRADUATE_LIVE` / `CONTINUE_PAPER` / `KILL_AND_REBUILD`, zero `--force`
+      or `--override` bypass; exit `2` on override attempts).
+    - **Wave 7B live-adapter dual-latch contract (`src/venues/live/__init__.py`):**
+      all `src/venues/` modules remain strictly AST-pure and paper-only
+      (`FINANCEBOT_PAPER=true`) during Wave 7. Future Wave 7B live adapters
+      (`SPEC-W7-07+`) unlock per winning engine ONLY when BOTH
+      `FINANCEBOT_LIVE_<VENUE>_ARMED=true` AND an owner-written
+      `models/live_arm/<engine>.json` referencing a verified `GRADUATE_LIVE`
+      receipt SHA-256 from `ops/graduation_gate.py` pass `verify_live_arm()`.
+    - **Multi-venue service unit & watchdog (`deploy/financebot-venues.service`,
+      `ops/watchdog.py`):** `deploy/financebot-venues.service` (`systemd-analyze
+      verify` clean; `FINANCEBOT_PAPER=true`, `OnFailure=financebot-alert@%n.service`,
+      `Restart=on-failure`, `MemoryMax=1G`) is staged in-repo and monitored via
+      `ops/watchdog.py --check-venues` (opt-in, stdlib-only, fail-closed on
+      unknown/inactive unit or stale `[telemetry]`). Do not install or start on
+      `/opt/financebot` until the 6/6 Wave 7 Closure Gate passes and an explicit
+      owner deploy decision is issued.
 
 **Pre-registered kill criteria:** if net-of-cost expectancy is ≤ 0 over ≥100
 additional fills at small size (6–8 weeks), declare the *price-model thesis*

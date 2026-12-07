@@ -520,6 +520,46 @@ costs, plus a final four-way report card and go/no-go gate — still with
 
 ---
 
+## Going offensive with small money — still in paper-practice first (Wave 7)
+
+Wave 7 gets the robot ready to trade small real savings (`$1,000 – $5,000`) across
+**four different markets** — **Polymarket, Kalshi, Hyperliquid, and Alpaca stocks** —
+while keeping **every safety belt and paper-only lock bolted shut** until each
+individual engine proves itself in practice:
+
+- **Fixed ten real-world plumbing leaks:** the robot now reads paper/margin cash
+  cleanly, counts *all* open orders instead of stopping at 50, lets emergency sells
+  close the whole position without getting chopped down, stops panicking on closed
+  weekend stock markets (freezing new buys instead of blind-dumping everything),
+  scales risk math properly to yearly numbers, and adds a bounded `offensive_micro`
+  budget with a 6-step loss ladder.
+- **Four focused practice engines instead of scattered bets:**
+  1. **Prediction-market speed engines (Polymarket + Kalshi):** hunts pure math
+     mispricings and slow-to-update odds after official news, always checking fees,
+     real order-book depth, and matching settlement rules before pretending to fill.
+  2. **Crypto carry & trend engines (Hyperliquid):** pairs long spot with short
+     perpetuals to earn funding fees, plus trend trades that refuse overcrowded bets
+     and always pay full emergency exit costs on stop-losses.
+  3. **Concentrated stock catalyst engine (Alpaca):** focuses on 4–8 high-conviction
+     stocks with real insider buying clusters, post-earnings drift, or material SEC
+     8-K filings — hard-banning bond and inverse ETFs and rejecting any model that
+     lost money out-of-sample.
+  4. **Smarter, budget-capped helpers:** upgrades the fast AI bouncer and free
+     reasoning helpers inside a strict `$0.15/day` runtime allowance that shrinks
+     with account size and auto-demotes AI spend if it costs more than 10% of
+     gross profits.
+- **Fair tournament & two-key real-money lock:** a read-only referee
+  (`ops/offensive_tournament.py` + `ops/graduation_gate.py`, with zero `--force`
+  cheat button!) grades each of the five engines separately (`GRADUATE_LIVE`,
+  `CONTINUE_PAPER`, or `KILL_AND_REBUILD`). A capital router (`src/capital_router.py`)
+  steers money toward winning engines within strict per-market caps and benches any
+  engine that drops `-30%`. Even when an engine eventually graduates in Wave 7B, real
+  money still requires **two separate keys** — an environment switch AND a signed
+  owner receipt matching the graduation hash — and right now **zero live signing
+  code exists** anywhere in the venue modules.
+
+---
+
 ## The rulebook, the phonebook, and the checked name book
 
 **The rulebook** ([`specs/ACCEPTANCE-PROTOCOL.md`](specs/ACCEPTANCE-PROTOCOL.md))

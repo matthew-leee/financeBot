@@ -841,6 +841,80 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/deploy_gate.py \
 `/opt/financebot` remains untouched on the verified Wave 2 paper build;
 Wave 6 runs in the dev tree until an owner-authorized deploy.
 
+## Offensive Wave 7 — Small-Capital Multi-Venue Velocity Engine (`$1k–$5k`, `FBOT-10..14`, `RD-09..10`)
+
+Offensive Wave 7 (`specs/WAVE-7-offensive-v16-profit-engine.md`, `SPEC-W7-01`..`SPEC-W7-06`,
+owner-approved `D-037`) keeps **`FINANCEBOT_PAPER=true`** and AST zero-real-money guards
+100% intact across all `src/venues/` modules while unblocking verified live-execution bugs,
+activating the full multi-venue paper tournament across Polymarket, Kalshi, Hyperliquid, and
+Alpaca, and staging the Wave 7B dual-latch live-adapter contract:
+
+- **Plumbing Unblocks & `offensive_micro` Profile (`SPEC-W7-01`, `9e13614`):** fixes margin/paper
+  withdrawable cash & scoped `models/account_ledger.{paper|live}.db` paths (`src/broker.py`),
+  500-order `GetOrdersRequest` pagination, `run_dual()` `resolve_risk_policy()` wiring, unclamped
+  `reduce_only=True` exits, `CRYPTO_SPOT_EXECUTION_ENABLED=False` enforcement, XNYS calendar
+  session-hours staleness (`stale -> FREEZE_NEW_ENTRIES`, never blind `LIQUIDATE_ONLY`),
+  `estimate_covariance()` `* 252.0` annualization, proportional long-only `_apply_exposure_caps()`,
+  `MACRO_HEDGE_OVERLAY_ENABLED` gate, equity-only `_classify_regime()`, once-per-trade net-edge
+  hurdle (`15 bps + 1.5 bps/day`), `fcntl.flock` PIT `records.jsonl` persistence, historical FRED
+  `backfill_mode`, and `offensive_micro` hard caps (`min(0.25 * equity, $1,250)` + `-6%`/`-10%`/
+  `-12%`/`-18%`/`-25%` drawdown ladder).
+- **Polymarket + Kalshi Velocity Printer (`SPEC-W7-02`, `c53ce1e`):** durable SQLite `_positions`,
+  `FINANCEBOT_POLYMARKET_VENUE_PROFILE` (`polymarket_global` vs `polymarket_us`), strict
+  `trade_through` maker fills (`src/venues/polymarket_paper.py`), read-only `src/venues/kalshi_paper.py`
+  (`ceil_cent` quadratic fees), NegRisk / monotonicity / 3-way equivalence-gated Poly↔Kalshi parity
+  arb (`src/venues/pm_arb_scanner.py`), and resolution-lag sniper (`E3`), blind-Kelly (`E4`), and
+  shadow-only maker quoting (`E5`) (`src/venues/pm_velocity_engine.py`).
+- **Hyperliquid Spot+Perp Carry & Carry-Aligned TSMOM (`SPEC-W7-03`, `d2f2c68`):** `fundingHistory`
+  24h/72h EMA & 14d OI z-score + native HL spot-perp universe selector (`src/venues/hyperliquid_paper.py`),
+  delta-neutral Spot+Perp Carry (`2A`), anti-crowding vol-targeted TSMOM with taker-costed `3× ATR_14`
+  stops (`2B`), and strictly `0%` live-eligible shadow-only alt carry/squeeze (`2C`) (`src/venues/hl_offensive_engine.py`).
+- **Alpaca Concentrated Catalyst Engine & Validation Floor (`SPEC-W7-04`, `453c1e5`):** deterministic
+  `load_sec_cik_ontology()` (`src/intel/ontology.py`, preserving `PSQ`/`PSQH` & `AMBIGUOUS_TICKERS`),
+  PIT-strict `src/catalyst_scanner.py` (`$300M–$10B`, hard-ban `TLT/IEF/LQD/HYG` & inverse ETFs,
+  S1 Form 4 clusters, S2 PEAD + fractional `day` marketable limit `ask + 5 bps`, S3 material 8-K
+  `1.01/2.01/5.02`, `reduce_only=True` exits), signed Intel v2 + System 1 features (`src/intel/service.py`),
+  concentrated offensive catalyst allocation (`src/strategist.py`, `4–5`/`6–8` slots, `0.25` max weight &
+  vol target, `SGOV` residual-only), and rule **G8** positive-expectancy OOS floor in
+  `src/validation.py::assert_validation_gate()` (`allow_negative_oos=False` default).
+- **Active AI Offense Stack (`SPEC-W7-05`, `dd72392`):** Wave 3 `IntelEvent` `_gate_passed()` fix,
+  signed System 1 rubrics (`catalyst_direction`, `pm_resolution_signal`, `crypto_crowding_regime`,
+  `resolution_equivalence`) + `signed_conviction_score()` + Bayesian unlock (`n >= 60` paper / `n >= 100`
+  live), refreshed router catalog with 7-day expiry warning + `$0` AGY Carbon `pm_forecaster` /
+  `pm_rule_auditor` (`30/day`), signed `DigestBrief` with `>= 1024`-token cacheable prefix, and
+  `$0.15/day` runtime default + equity-scaled soft governor + Day-60 `> 10%` ROI demotion.
+- **Cross-Venue Capital Router, Wave 7B Contract, Tournament & Graduation Gate (`SPEC-W7-06`, `2af95af`):**
+  - `src/capital_router.py`: equity-tier splits (`$1k` / `$2.5k` / `$5k` / `$15k+`, `SGOV` buffer at
+    `>= $25k`), `clip(exp(2*g_hat_28d), 0.5, 1.5)` tilt, 14d fillable-depth capacity clip, `[0.7, 1.2]`
+    Dual-Horizon regime throttle, hard venue caps (`PM <= 60%`, `HL <= 45%`, `Alpaca <= 50%`), and
+    `-30%` single-sleeve shadow demotion.
+  - `src/venues/live/__init__.py`: AST-pure abstract `BaseLiveAdapter` + mandatory fail-closed dual-latch
+    `verify_live_arm()` requiring BOTH `FINANCEBOT_LIVE_<VENUE>_ARMED=true` AND owner-written
+    `models/live_arm/<engine>.json` matching a verified `GRADUATE_LIVE` receipt hash from
+    `ops/graduation_gate.py`.
+  - `ops/offensive_tournament.py` & `ops/graduation_gate.py`: read-only `?mode=ro` SQLite tournament
+    scorecard CLI (`--once` / `--loop`) and independent 5-engine graduation gate (`1A`, `1B`, `2A`, `2B`,
+    `3` → `GRADUATE_LIVE` / `CONTINUE_PAPER` / `KILL_AND_REBUILD`, `--force` refused with exit `2`).
+  - `deploy/financebot-venues.service` & `ops/watchdog.py`: 24/7 read-only tournament unit (`systemd-analyze
+    verify` clean) with opt-in stdlib-only watchdog monitoring (`--check-venues` /
+    `FINANCEBOT_WATCHDOG_CHECK_VENUES=true`).
+
+### Wave 7 inspection & tournament commands
+
+```bash
+# Run read-only multi-venue tournament scorecard once (never creates/mutates *.db)
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/offensive_tournament.py --once
+
+# Run independent per-engine graduation gate (--force is rejected with exit 2)
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/graduation_gate.py --help
+
+# Run watchdog with opt-in financebot-venues.service liveness monitoring
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python ops/watchdog.py --once --check-venues
+```
+
+`/opt/financebot` remains paused and untouched post `D-036`; Wave 7 runs in paper-pure mode in the
+dev tree pending the independent 6/6 Wave 7 Closure Gate and explicit owner deploy authorization.
+
 ## Dual-Horizon Engine (additive, opt-in)
 
 A second, additive engine layers a **slow interday Strategist** and a **fast
