@@ -153,6 +153,7 @@ def run_dual() -> None:
         broker=broker,
         loop_interval_seconds=config.LOOP_INTERVAL_SECONDS,
         allocation_refresh_interval=timedelta(seconds=config.ALLOCATION_STALE_SECONDS),
+        live_market_data_refresh=True,
     )
     executor.run_forever()
 

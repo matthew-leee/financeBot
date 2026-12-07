@@ -966,6 +966,9 @@ class TacticalExecutor:
         equity_curve_path: str | None = None,
         cost_model: SymbolCostModel | None = None,
         system1_gate: object | None = None,
+        live_market_data_refresh: bool = False,
+        live_snapshot_path: str | None = None,
+        store_persist_interval_seconds: float = 900.0,
     ) -> None:
         self.strategist = strategist
         # SECURITY/SAFETY: verify the live model-role contract FIRST -- before
@@ -1037,6 +1040,14 @@ class TacticalExecutor:
         # Rolling-window telemetry: the anchor actually used by the last
         # ``rolling_pnl_status`` call (None when the window is unknown).
         self.last_rolling_anchor_ts: datetime | None = None
+        # SPEC-W7-06h: opt-in per-pass live market-data refresh (disabled by
+        # default so offline unit tests and replay harnesses stay hermetic).
+        self.live_market_data_refresh: bool = bool(live_market_data_refresh)
+        self.live_snapshot_path: str | None = live_snapshot_path
+        self.store_persist_interval_seconds: float = max(
+            0.0, float(store_persist_interval_seconds)
+        )
+        self._last_store_persist_at: datetime | None = None
         # SPEC-W2-02 I2: the dual engine is a separate startup path from
         # ``src.execution.run()``, so it must state the crypto spot posture too.
         # ``log_crypto_execution_posture`` is once-per-process, so constructing
@@ -1123,11 +1134,10 @@ class TacticalExecutor:
     def run_forever(self) -> None:
         """Run the continuous execution loop until a kill decision is issued."""
         while True:
-            now = datetime.now(timezone.utc)
-            self.run_once(now=now)
+            self.run_once(now=None)
             time.sleep(self.loop_interval_seconds)
 
-    def run_once(self, *, now: datetime) -> list[OrderIntent | SweepOrderIntent]:
+    def run_once(self, *, now: datetime | None = None) -> list[OrderIntent | SweepOrderIntent]:
         """One full execution pass. Returns the order intents that were submitted.
 
         Ordering is part of the contract (SPEC-W2-05): every strategy entry/
@@ -1135,13 +1145,25 @@ class TacticalExecutor:
         runs exactly once with this pass's risk-increasing order notional
         reserved, so the sweep can never starve an entry submitted alongside it.
         A submitted sweep intent is appended to the returned list LAST.
+
+        When ``now`` is ``None`` (the live ``run_forever`` path), the pass
+        clock is stamped AFTER broker reconciliation and live market-data
+        refresh finish so quotes stamped during the network round-trip are
+        strictly ``<= now`` without altering or clamping broker timestamps.
         """
         pm = self.portfolio_manager
         pm.poll_and_apply_fills()
         reconciliation = pm.reconcile_with_broker()
         snapshot = pm.snapshot()
 
-        metrics = self.build_risk_metrics(snapshot, reconciliation, now=now)
+        if self.live_market_data_refresh:
+            self._refresh_live_market_data(snapshot=snapshot, now=now)
+
+        effective_now = (
+            datetime.now(timezone.utc) if now is None else self._to_utc(now)
+        )
+
+        metrics = self.build_risk_metrics(snapshot, reconciliation, now=effective_now)
         risk_decision = self.risk_machine.evaluate(metrics)
 
         if risk_decision.kill_process:
@@ -1150,14 +1172,14 @@ class TacticalExecutor:
             # memory of why it tripped. Recording happens before cancelling so
             # a broker hiccup cannot swallow the forensics.
             self._record_breaker_trip_before_exit(
-                now=now,
+                now=effective_now,
                 metrics=metrics,
                 reason=getattr(risk_decision, "reason", None),
             )
             self._cancel_all_open_orders()
             raise SystemExit(1)
 
-        allocation = self.refresh_allocation_if_due(now=now)
+        allocation = self.refresh_allocation_if_due(now=effective_now)
         symbols = self.build_processing_universe(allocation)
 
         # SPEC-W2-05 I1/I4: unfilled BUY commitments from EARLIER passes still
@@ -1175,7 +1197,7 @@ class TacticalExecutor:
                     symbol=symbol,
                     allocation=allocation,
                     risk_decision=risk_decision,
-                    now=now,
+                    now=effective_now,
                 )
                 if intent is not None:
                     submitted.append(intent)
@@ -1192,14 +1214,355 @@ class TacticalExecutor:
         # (``process_symbol`` returned ``None``, so it is in ``submitted``
         # nowhere) is still reserved (SPEC-W2-05 I1).
         sweep_intent = self._sweep_idle_cash(
-            now=now,
+            now=effective_now,
             snapshot=snapshot,
             entries=submitted,
             prior_pending_notional=prior_pending_notional,
         )
         if sweep_intent is not None:
             submitted.append(sweep_intent)
+
+        self._emit_pass_telemetry(
+            snapshot=snapshot,
+            metrics=metrics,
+            risk_decision=risk_decision,
+            submitted=submitted,
+            now=effective_now,
+        )
         return submitted
+
+    def _live_refresh_symbols(self, snapshot: object) -> list[str]:
+        """Union of active allocation, held positions, core/hedge, and sweep."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+
+        def _add(raw: object) -> None:
+            if not isinstance(raw, str):
+                return
+            sym = raw.strip()
+            if sym and sym not in seen:
+                seen.add(sym)
+                ordered.append(sym)
+
+        if self._allocation is not None:
+            syms_fn = getattr(self._allocation, "symbols", None)
+            if callable(syms_fn):
+                for sym in syms_fn():
+                    _add(sym)
+            else:
+                rows = getattr(self._allocation, "rows", None) or {}
+                if isinstance(rows, dict):
+                    for sym in rows:
+                        _add(sym)
+        positions = getattr(snapshot, "positions", None) or {}
+        if isinstance(positions, dict):
+            for sym in positions:
+                _add(sym)
+        fifo_fn = getattr(self.portfolio_manager, "internal_fifo_symbols", None)
+        if callable(fifo_fn):
+            try:
+                for sym in fifo_fn():
+                    _add(sym)
+            except Exception:  # noqa: BLE001
+                pass
+        for sym in getattr(config, "CORE_UNIVERSE", ()) or ():
+            _add(sym)
+        for sym in getattr(config, "HEDGE_UNIVERSE", ()) or ():
+            _add(sym)
+        if bool(getattr(config, "SWEEP_ENABLED", False)):
+            _add(getattr(config, "SWEEP_SYMBOL", "SGOV"))
+        return ordered
+
+    def _refresh_live_market_data(
+        self, *, snapshot: object, now: datetime | None
+    ) -> int:
+        """Fetch live broker snapshots and upsert verified PIT intraday records.
+
+        SPEC-W7-06h: keeps the in-memory ``feature_store`` fresh with real
+        intraday bars/trades and two-sided ``bid``/``ask`` quotes, atomically
+        persists ``models/live_market_snapshot.json`` for the dashboard,
+        periodically persists ``records.jsonl`` across restarts, and logs a
+        ``[loop] <SYM>: price=...`` heartbeat ONLY when a genuinely fresh live
+        price was observed from the broker (never fabricated).
+        """
+        from src.data import PointInTimeRecord, persist_live_market_snapshot
+
+        symbols = self._live_refresh_symbols(snapshot)
+        if not symbols:
+            return 0
+
+        raw_snapshots: dict[str, dict] = {}
+        get_snapshots = getattr(self.broker, "get_market_snapshots", None)
+        if callable(get_snapshots):
+            try:
+                fetched = get_snapshots(symbols)
+                if isinstance(fetched, dict):
+                    raw_snapshots = fetched
+            except Exception as exc:  # noqa: BLE001 -- fail closed, never crash loop
+                print(f"[executor] live market refresh failed: {exc}")
+                return 0
+        else:
+            get_quote = getattr(self.broker, "get_quote", None)
+            if callable(get_quote):
+                for sym in symbols:
+                    try:
+                        q = get_quote(sym)
+                    except Exception:  # noqa: BLE001
+                        q = None
+                    if isinstance(q, dict):
+                        raw_snapshots[sym] = {"quote": q}
+
+        if not raw_snapshots:
+            return 0
+
+        now_utc = (
+            datetime.now(timezone.utc) if now is None else self._to_utc(now)
+        )
+
+        max_age_sec = float(getattr(config, "MAX_DATA_STALENESS_SECONDS", 900.0))
+        records: list[PointInTimeRecord] = []
+        summary_symbols: dict[str, dict[str, object]] = {}
+        fresh_heartbeats: list[tuple[bool, float, str, float, str]] = []
+
+        for sym, payload in raw_snapshots.items():
+            if not isinstance(payload, dict):
+                continue
+            sym_summary: dict[str, object] = {}
+            freshest_ts: datetime | None = None
+
+            # 1) Verified two-sided quote (bid, ask, aware timestamp <= now).
+            quote = payload.get("quote")
+            if isinstance(quote, dict):
+                bid = self._finite_float(quote.get("bid"))
+                ask = self._finite_float(quote.get("ask"))
+                q_ts = self._coerce_timestamp(quote.get("timestamp"))
+                if (
+                    bid is not None
+                    and ask is not None
+                    and bid > 0.0
+                    and ask > 0.0
+                    and ask >= bid
+                    and q_ts is not None
+                    and q_ts <= now_utc
+                ):
+                    rev = f"{sym}:{q_ts.isoformat()}"
+                    records.append(
+                        PointInTimeRecord(
+                            event_time=q_ts,
+                            available_at=q_ts,
+                            source="alpaca",
+                            entity_id=sym,
+                            field="bid",
+                            value=bid,
+                            revision_id=rev,
+                            retrieved_at=now_utc,
+                        )
+                    )
+                    records.append(
+                        PointInTimeRecord(
+                            event_time=q_ts,
+                            available_at=q_ts,
+                            source="alpaca",
+                            entity_id=sym,
+                            field="ask",
+                            value=ask,
+                            revision_id=rev,
+                            retrieved_at=now_utc,
+                        )
+                    )
+                    sym_summary["bid"] = bid
+                    sym_summary["ask"] = ask
+                    sym_summary["quote_timestamp"] = q_ts.isoformat()
+                    freshest_ts = q_ts
+
+            # 2) Verified intraday bar / trade price (never fabricated from quote).
+            chosen_price: float | None = None
+            chosen_ts: datetime | None = None
+            chosen_source: str | None = None
+
+            mbar = payload.get("minute_bar")
+            if isinstance(mbar, dict):
+                bar_close = self._finite_float(mbar.get("close"))
+                bar_ts = self._coerce_timestamp(mbar.get("timestamp"))
+                if bar_close is not None and bar_close > 0.0 and bar_ts is not None and bar_ts <= now_utc:
+                    rev = f"{sym}:{bar_ts.isoformat()}"
+                    records.append(
+                        PointInTimeRecord(
+                            event_time=bar_ts,
+                            available_at=bar_ts,
+                            source="alpaca",
+                            entity_id=sym,
+                            field="close",
+                            value=bar_close,
+                            revision_id=rev,
+                            retrieved_at=now_utc,
+                        )
+                    )
+                    for opt_field in ("high", "low"):
+                        val = self._finite_float(mbar.get(opt_field))
+                        if val is not None and val > 0.0:
+                            records.append(
+                                PointInTimeRecord(
+                                    event_time=bar_ts,
+                                    available_at=bar_ts,
+                                    source="alpaca",
+                                    entity_id=sym,
+                                    field=opt_field,
+                                    value=val,
+                                    revision_id=rev,
+                                    retrieved_at=now_utc,
+                                )
+                            )
+                    vol = self._finite_float(mbar.get("volume"))
+                    if vol is not None and vol >= 0.0:
+                        records.append(
+                            PointInTimeRecord(
+                                event_time=bar_ts,
+                                available_at=bar_ts,
+                                source="alpaca",
+                                entity_id=sym,
+                                field="volume",
+                                value=vol,
+                                revision_id=rev,
+                                retrieved_at=now_utc,
+                            )
+                        )
+                    chosen_price = bar_close
+                    chosen_ts = bar_ts
+                    chosen_source = "minute_bar"
+
+            ltrade = payload.get("latest_trade")
+            if isinstance(ltrade, dict):
+                t_price = self._finite_float(ltrade.get("price"))
+                t_ts = self._coerce_timestamp(ltrade.get("timestamp"))
+                if t_price is not None and t_price > 0.0 and t_ts is not None and t_ts <= now_utc:
+                    if chosen_ts is None or t_ts > chosen_ts:
+                        rev = f"{sym}:{t_ts.isoformat()}"
+                        records.append(
+                            PointInTimeRecord(
+                                event_time=t_ts,
+                                available_at=t_ts,
+                                source="alpaca",
+                                entity_id=sym,
+                                field="close",
+                                value=t_price,
+                                revision_id=rev,
+                                retrieved_at=now_utc,
+                            )
+                        )
+                        chosen_price = t_price
+                        chosen_ts = t_ts
+                        chosen_source = "latest_trade"
+
+            if chosen_price is not None and chosen_ts is not None:
+                sym_summary["price"] = chosen_price
+                sym_summary["price_timestamp"] = chosen_ts.isoformat()
+                sym_summary["price_source"] = chosen_source
+                if freshest_ts is None or chosen_ts > freshest_ts:
+                    freshest_ts = chosen_ts
+                price_age = max(0.0, (now_utc - chosen_ts).total_seconds())
+                if price_age <= max_age_sec:
+                    is_equity = "/" not in sym
+                    fresh_heartbeats.append(
+                        (not is_equity, price_age, sym, chosen_price, chosen_source or "intraday")
+                    )
+
+            if sym_summary and freshest_ts is not None:
+                age = max(0.0, (now_utc - freshest_ts).total_seconds())
+                sym_summary["age_seconds"] = round(age, 2)
+                summary_symbols[sym] = sym_summary
+
+        accepted = 0
+        if records:
+            upsert = getattr(self.feature_store, "upsert_records", None)
+            if callable(upsert):
+                try:
+                    accepted = int(upsert(records))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[executor] feature store upsert failed: {exc}")
+
+        if summary_symbols:
+            ages = [float(v["age_seconds"]) for v in summary_symbols.values()]
+            fresh_count = sum(1 for a in ages if a <= max_age_sec)
+            persist_live_market_snapshot(
+                {
+                    "updated_at": now_utc.isoformat(),
+                    "market_open": self._equity_market_open(now_utc),
+                    "symbol_count": len(summary_symbols),
+                    "fresh_count": fresh_count,
+                    "freshest_age_seconds": round(min(ages), 2),
+                    "stalest_age_seconds": round(max(ages), 2),
+                    "symbols": summary_symbols,
+                },
+                path=self.live_snapshot_path,
+            )
+
+        if fresh_heartbeats:
+            fresh_heartbeats.sort(key=lambda item: (item[0], item[1], item[2]))
+            _, hb_age, hb_sym, hb_price, hb_src = fresh_heartbeats[0]
+            print(
+                f"[loop] {hb_sym}: price={hb_price:.4f} "
+                f"source={hb_src} age_seconds={hb_age:.0f}"
+            )
+
+        if accepted > 0:
+            should_persist = (
+                self._last_store_persist_at is None
+                or (now_utc - self._last_store_persist_at).total_seconds()
+                >= self.store_persist_interval_seconds
+            )
+            save_fn = getattr(self.feature_store, "save_to_disk", None)
+            if should_persist and callable(save_fn):
+                try:
+                    save_fn()
+                    self._last_store_persist_at = now_utc
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[executor] feature store persist failed: {exc}")
+
+        return accepted
+
+    def _emit_pass_telemetry(
+        self,
+        *,
+        snapshot: object,
+        metrics: object,
+        risk_decision: object,
+        submitted: list[OrderIntent | SweepOrderIntent],
+        now: datetime,
+    ) -> None:
+        """Emit one truthful ``[telemetry]`` pass-summary line (SPEC-W7-06h).
+
+        When ``metrics.broker_available`` is True, includes the canonical
+        watchdog broker-truth tokens (``equity=``, ``positions=``,
+        ``submitted=``, ``api_error_rate=``). When the broker is degraded or
+        unavailable, deliberately omits ALL broker-truth tokens so
+        ``ops/watchdog.py`` still fails closed with ``stale_broker_truth``.
+        """
+        raw_state = getattr(risk_decision, "state", None)
+        if raw_state is None:
+            raw_state = getattr(self.risk_machine, "state", "unknown")
+        state_str = getattr(raw_state, "value", str(raw_state))
+        staleness = getattr(metrics, "data_staleness_seconds", "unknown")
+        broker_ok = bool(getattr(metrics, "broker_available", False))
+        if not broker_ok:
+            print(
+                f"[telemetry] engine=dual broker_degraded=true "
+                f"risk_state={state_str} data_staleness_seconds={staleness}"
+            )
+            return
+
+        equity = float(getattr(metrics, "equity", 0.0))
+        positions = getattr(snapshot, "positions", None) or {}
+        pos_count = len(positions) if isinstance(positions, dict) else 0
+        api_err = float(getattr(metrics, "api_error_rate", 1.0))
+        market_open = self._equity_market_open(self._to_utc(now))
+        print(
+            f"[telemetry] engine=dual equity={equity:.2f} "
+            f"positions={pos_count} submitted={len(submitted)} "
+            f"risk_state={state_str} api_error_rate={api_err:.2f} "
+            f"data_staleness_seconds={staleness} "
+            f"market_open={str(market_open).lower()}"
+        )
 
     def _pending_buy_notional_from_earlier_passes(self) -> float | None:
         """Cash committed by UNFILLED strategy buys in the durable buy map.

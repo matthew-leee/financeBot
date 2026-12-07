@@ -807,6 +807,149 @@ class Broker:
             print(f"[broker] get_quote failed for {symbol}: {exc}")
             return None
 
+    def get_market_snapshots(self, symbols: "list[str] | tuple[str, ...]") -> dict[str, dict]:
+        """Batched live snapshots (quote + minute_bar + latest_trade) per symbol.
+
+        SPEC-W7-06h: read-only batched market-data refresh for the dual-horizon
+        executor. Makes at most one Alpaca request for equities and one for
+        crypto, throttled through ``self._throttle()``.
+
+        Fail-closed rules:
+          * Never fabricates a bid/ask from a trade price or a timestamp from
+            wall-clock ``now``.
+          * Quotes require finite positive uncrossed ``bid <= ask`` and a
+            parseable timezone-aware timestamp.
+          * Bars/trades require finite positive prices and an aware timestamp.
+          * Transport/API errors are logged, recorded via ``self._note(False)``,
+            and return partial/empty results without raising.
+        """
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols or ():
+            if not isinstance(raw, str):
+                continue
+            sym = raw.strip()
+            if not sym or sym in seen:
+                continue
+            seen.add(sym)
+            cleaned.append(sym)
+        if not cleaned:
+            return {}
+
+        equity_syms = [s for s in cleaned if "/" not in s]
+        crypto_syms = [s for s in cleaned if "/" in s]
+        out: dict[str, dict] = {}
+
+        def _parse_quote(quote_obj: object) -> "dict | None":
+            if quote_obj is None:
+                return None
+            bid = _finite_float(_quote_field(quote_obj, "bid_price"))
+            ask = _finite_float(_quote_field(quote_obj, "ask_price"))
+            stamps: dict[str, datetime] = {}
+            for name in _QUOTE_TIMESTAMP_FIELD_NAMES:
+                raw_stamp = _quote_field(quote_obj, name)
+                if raw_stamp is None:
+                    continue
+                parsed = _parse_aware_iso(raw_stamp)
+                if parsed is None:
+                    return None
+                stamps[name] = parsed
+            if (
+                bid is None
+                or ask is None
+                or bid <= 0.0
+                or ask <= 0.0
+                or ask < bid
+                or not stamps
+            ):
+                return None
+            wall_now = datetime.now(timezone.utc)
+            future = [stamp for stamp in stamps.values() if stamp > wall_now]
+            timestamp = max(future) if future else min(stamps.values())
+            return {"bid": bid, "ask": ask, "timestamp": timestamp}
+
+        def _parse_bar(bar_obj: object) -> "dict | None":
+            if bar_obj is None:
+                return None
+            close = _finite_float(_quote_field(bar_obj, "close"))
+            ts = _parse_aware_iso(_quote_field(bar_obj, "timestamp"))
+            if close is None or close <= 0.0 or ts is None:
+                return None
+            entry: dict = {"close": close, "timestamp": ts}
+            for field in ("open", "high", "low"):
+                val = _finite_float(_quote_field(bar_obj, field))
+                if val is not None and val > 0.0:
+                    entry[field] = val
+            vol = _finite_float(_quote_field(bar_obj, "volume"))
+            if vol is not None and vol >= 0.0:
+                entry["volume"] = vol
+            return entry
+
+        def _parse_trade(trade_obj: object) -> "dict | None":
+            if trade_obj is None:
+                return None
+            price = _finite_float(_quote_field(trade_obj, "price"))
+            ts = _parse_aware_iso(_quote_field(trade_obj, "timestamp"))
+            if price is None or price <= 0.0 or ts is None:
+                return None
+            return {"price": price, "timestamp": ts}
+
+        def _extract_batch(resp: object, batch_syms: list[str]) -> None:
+            if not isinstance(resp, dict):
+                return
+            for sym in batch_syms:
+                snap = resp.get(sym)
+                if snap is None:
+                    continue
+                quote = _parse_quote(_quote_field(snap, "latest_quote"))
+                minute_bar = _parse_bar(_quote_field(snap, "minute_bar"))
+                latest_trade = _parse_trade(_quote_field(snap, "latest_trade"))
+                entry: dict = {}
+                if quote is not None:
+                    entry["quote"] = quote
+                if minute_bar is not None:
+                    entry["minute_bar"] = minute_bar
+                if latest_trade is not None:
+                    entry["latest_trade"] = latest_trade
+                if entry:
+                    out[sym] = entry
+
+        if equity_syms:
+            self._throttle()
+            try:
+                from alpaca.data.historical import StockHistoricalDataClient
+                from alpaca.data.requests import StockSnapshotRequest
+
+                client = StockHistoricalDataClient(
+                    api_key=self._key, secret_key=self._secret
+                )
+                resp = client.get_stock_snapshot(
+                    StockSnapshotRequest(symbol_or_symbols=equity_syms)
+                )
+                _extract_batch(resp, equity_syms)
+                self._note(True, health=False)
+            except Exception as exc:  # noqa: BLE001
+                self._note(False, health=False)
+                print(f"[broker] get_market_snapshots(equity) failed: {exc}")
+
+        if crypto_syms:
+            self._throttle()
+            try:
+                from alpaca.data.historical import CryptoHistoricalDataClient
+                from alpaca.data.requests import CryptoSnapshotRequest
+
+                client = CryptoHistoricalDataClient()
+                resp = client.get_crypto_snapshot(
+                    CryptoSnapshotRequest(symbol_or_symbols=crypto_syms)
+                )
+                _extract_batch(resp, crypto_syms)
+                self._note(True, health=False)
+            except Exception as exc:  # noqa: BLE001
+                self._note(False, health=False)
+                print(f"[broker] get_market_snapshots(crypto) failed: {exc}")
+
+        return out
+
     # -- fills ---------------------------------------------------------------
 
     def list_recent_fills(self, limit: int = 100) -> list:
