@@ -1649,14 +1649,18 @@ Operational notes:
       staged in-repo (`FINANCEBOT_PAPER=true`, `OnFailure=financebot-alert@%n.service`,
       `Restart=on-failure`, `MemoryMax=1G`). Monitored via
       `ops/watchdog.py --check-venues` (opt-in, stdlib-only, fail-closed).
-    - **Historical causal replay CLI (`ops/run_w7_replays.py`, `SPEC-W7-06c` @ `ad99ae7`):**
+    - **Historical causal replay CLI (`ops/run_w7_replays.py`, `SPEC-W7-06c` @ `ad99ae7` / `7d6bb49`; `ops/fetch_alpaca_pit_history.py`, `SPEC-W7-06e` @ `7e166cc`):**
       deterministic causal replays for Engine `2B` (1-yr HL TSMOM) & Engine `3`
       (2-yr Alpaca PIT catalysts). First manual read-only 1-yr Hyperliquid `2B`
       backfill (`2025-12-07`→`2026-12-07`, `BTC/ETH/SOL/HYPE`, `$0.00`, zero keys)
       recorded `29` trades, `+$96.39/trade` net expectancy, `+27.95%` return,
       Sharpe `1.11`, max DD `17.08%`, 95% CI `[-$62.66, +$269.33]`
-      (`not_significant`, `CONTINUE_PAPER`). Do not install or start units on
-      `/opt/financebot` until an explicit owner deploy decision is issued.
+      (`not_significant`, `CONTINUE_PAPER`). First real 2-yr Alpaca + SEC EDGAR
+      PIT Engine `3` replay (`2024-12-09`→`2026-12-04`, `31/40` mid-caps, `220`
+      raw PIT events, `41` executed trades, `0` PIT violations) recorded trading
+      net PnL `-$1,334.72` and separate `SGOV` carry `+$26.91`
+      (`insufficient_evidence`, `CONTINUE_PAPER`). Live Polymarket Gamma + Kalshi
+      discovery (`SPEC-W7-06d` @ `1b887d8`) is wired into `ops/venues_paper_runner.py`.
 
 **Pre-registered kill criteria:** if net-of-cost expectancy is ≤ 0 over ≥100
 additional fills at small size (6–8 weeks), declare the *price-model thesis*
