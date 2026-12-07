@@ -157,15 +157,19 @@ from typing import Callable, Iterable, Literal, Sequence
 __all__ = [
     "AlertResult",
     "CommandResult",
+    "DEFAULT_VENUES_UNIT",
     "HealthSnapshot",
     "HealthVerdict",
     "JournalReading",
     "JournalWrite",
     "StateReading",
+    "VenuesHealthSnapshot",
     "build_parser",
     "collect_snapshot",
+    "collect_venues_snapshot",
     "detect_positions_open",
     "evaluate_health",
+    "evaluate_venues_health",
     "main",
     "parse_active_window",
     "parse_duration",
@@ -204,6 +208,7 @@ BROKER_TRUTH_TOKENS: tuple[str, ...] = (
 )
 
 DEFAULT_UNIT = "financebot"
+DEFAULT_VENUES_UNIT = "financebot-venues.service"
 WATCHDOG_TAG = "financebot-watchdog"
 DEFAULT_ALERT_UNIT = "financebot-alert@watchdog.service"
 
@@ -214,6 +219,7 @@ SEVERITY_EXIT_CODE: dict[str, int] = {"ok": 0, "warn": 1, "critical": 2}
 # Contract defaults (SPEC-W1-13).  Every one is overridable from the CLI/env so a
 # different engine cadence does not require editing this file.
 TELEMETRY_MAX_AGE = timedelta(minutes=30)
+VENUES_TELEMETRY_MAX_AGE = timedelta(minutes=30)
 BROKER_MAX_AGE = timedelta(minutes=15)
 DATA_MAX_AGE = timedelta(minutes=15)
 DATA_CRITICAL_AGE_WITH_POSITIONS = timedelta(minutes=60)
@@ -465,6 +471,128 @@ def evaluate_health(
         severity=final_severity,
         exit_code=SEVERITY_EXIT_CODE[final_severity],
     )
+
+
+# ---------------------------------------------------------------------------
+# Venues tournament monitoring (SPEC-W7-06, opt-in --check-venues)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VenuesHealthSnapshot:
+    """One point-in-time view of the ``financebot-venues`` tournament unit."""
+
+    now: datetime
+    telemetry_last: datetime | None
+    service_active: bool | None
+    journal_readable: bool = True
+    service_state_known: bool = True
+
+
+def evaluate_venues_health(
+    snap: VenuesHealthSnapshot,
+    *,
+    telemetry_max_age: timedelta = VENUES_TELEMETRY_MAX_AGE,
+) -> HealthVerdict:
+    """Pure fail-closed evaluation of the venues tournament unit.
+
+    An unreadable journal, an unknown/inactive unit, or a silent
+    tournament (no fresh ``[telemetry]`` line) is ``critical``;
+    a future timestamp is ``warn`` (never a crash).  Never raises.
+    """
+    if not snap.journal_readable:
+        return HealthVerdict(
+            healthy=False,
+            reasons=("venues_cannot_read_journal",),
+            severity="critical",
+            exit_code=SEVERITY_EXIT_CODE["critical"],
+        )
+    now = _as_utc(snap.now)
+    reasons: list[str] = []
+    severity: str = "ok"
+
+    def note(reason: str, level: str) -> None:
+        nonlocal severity
+        if reason not in reasons:
+            reasons.append(reason)
+        if SEVERITY_RANK[level] > SEVERITY_RANK[severity]:
+            severity = level
+
+    telemetry_age = (
+        None if snap.telemetry_last is None else now - _as_utc(snap.telemetry_last)
+    )
+    if telemetry_age is not None and telemetry_age < timedelta(0):
+        note("venues_future_timestamp", "warn")
+    if not snap.service_state_known or snap.service_active is None:
+        note("venues_cannot_determine_service_state", "critical")
+    elif snap.service_active is False:
+        note("venues_service_inactive", "critical")
+    if telemetry_age is None or telemetry_age > telemetry_max_age:
+        note("venues_missing_telemetry", "critical")
+    if severity == "ok":
+        return HealthVerdict(healthy=True, reasons=("healthy",), severity="ok", exit_code=0)
+    final_severity: Severity = "critical" if severity == "critical" else "warn"
+    return HealthVerdict(
+        healthy=False,
+        reasons=tuple(reasons),
+        severity=final_severity,
+        exit_code=SEVERITY_EXIT_CODE[final_severity],
+    )
+
+
+def collect_venues_snapshot(
+    *,
+    now: datetime | None = None,
+    unit: str = DEFAULT_VENUES_UNIT,
+    simulate_silence: timedelta | None = None,
+    journal_since_minutes: float = DEFAULT_JOURNAL_SINCE_MINUTES,
+    journalctl: str = "journalctl",
+    systemctl: str = "systemctl",
+) -> tuple[VenuesHealthSnapshot, dict[str, object]]:
+    """Build the venues snapshot the pure evaluator sees.
+
+    ``simulate_silence`` fabricates a hung-but-running tournament
+    (telemetry frozen, service still active) for drills; live mode
+    reads that unit's journal and systemctl state via the same
+    bounded helpers as the main snapshot.  Unknown service state
+    stays ``None`` (fail closed).
+    """
+    moment = _as_utc(now or datetime.now(timezone.utc))
+    if simulate_silence is not None:
+        snapshot = VenuesHealthSnapshot(
+            now=moment,
+            telemetry_last=moment - simulate_silence,
+            service_active=True,
+            journal_readable=True,
+        )
+        diagnostics: dict[str, object] = {
+            "mode": "drill",
+            "unit": unit,
+            "simulated_silence_seconds": simulate_silence.total_seconds(),
+        }
+        return snapshot, diagnostics
+    journal = read_journal_telemetry(
+        unit=unit,
+        since_minutes=journal_since_minutes,
+        journalctl=journalctl,
+    )
+    active, service_detail = read_service_active(unit=unit, systemctl=systemctl)
+    snapshot = VenuesHealthSnapshot(
+        now=moment,
+        telemetry_last=journal.last_telemetry,
+        service_active=active,
+        journal_readable=journal.readable,
+    )
+    diagnostics = {
+        "mode": "live",
+        "unit": unit,
+        "journal_detail": journal.detail,
+        "journal_entries_scanned": journal.entries_scanned,
+        "journal_marker_hits": journal.marker_hits,
+        "service_state": "unknown" if active is None else ("active" if active else "inactive"),
+        "service_detail": service_detail,
+    }
+    return snapshot, diagnostics
 
 
 # ---------------------------------------------------------------------------
@@ -1295,6 +1423,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--unit", default=_env("FINANCEBOT_WATCHDOG_UNIT", DEFAULT_UNIT), help="Bot systemd unit to inspect.")
     parser.add_argument(
+        "--venues-unit",
+        default=_env("FINANCEBOT_WATCHDOG_VENUES_UNIT", DEFAULT_VENUES_UNIT),
+        help="Venues tournament systemd unit to inspect when --check-venues is set.",
+    )
+    parser.add_argument(
+        "--check-venues",
+        action="store_true",
+        default=os.environ.get("FINANCEBOT_WATCHDOG_CHECK_VENUES", "").strip().lower() == "true",
+        help="Also monitor the venues tournament unit (SPEC-W7-06); default off (single-unit behavior unchanged).",
+    )
+    parser.add_argument(
+        "--venues-telemetry-max-age",
+        type=parse_duration,
+        default=VENUES_TELEMETRY_MAX_AGE,
+        help="Max age of the venues [telemetry] heartbeat before critical (default 30m).",
+    )
+    parser.add_argument(
         "--models-dir",
         default=_env("FINANCEBOT_WATCHDOG_MODELS_DIR", str(DEFAULT_MODELS_DIR)),
         help="Directory holding portfolio/inventory state (default: <repo>/models).",
@@ -1394,6 +1539,18 @@ def _emit(payload: dict[str, object]) -> None:
     print(json.dumps(payload, sort_keys=True, default=str), flush=True)
 
 
+def _venues_snapshot_payload(snapshot: VenuesHealthSnapshot | None) -> dict[str, object] | None:
+    if snapshot is None:
+        return None
+    return {
+        "now": _iso(snapshot.now),
+        "telemetry_last": _iso(snapshot.telemetry_last),
+        "service_active": snapshot.service_active,
+        "service_state_known": snapshot.service_state_known,
+        "journal_readable": snapshot.journal_readable,
+    }
+
+
 def _run_once(args: argparse.Namespace) -> int:
     unit = str(args.unit)
     simulate_silence = args.simulate_silence
@@ -1422,6 +1579,45 @@ def _run_once(args: argparse.Namespace) -> int:
         data_critical_age_with_positions=args.data_critical_age_with_positions,
         active_window=active_window,
     )
+
+    # SPEC-W7-06: opt-in venues tournament monitoring. Disabled by default
+    # so the single-unit verdict, payload reasons and exit code are
+    # byte-identical to the SPEC-W1-13 behavior tested by tests/test_watchdog.py.
+    check_venues = bool(getattr(args, "check_venues", False))
+    venues_snapshot: VenuesHealthSnapshot | None = None
+    venues_verdict: HealthVerdict | None = None
+    venues_diagnostics: dict[str, object] | None = None
+    if check_venues:
+        venues_unit = str(getattr(args, "venues_unit", DEFAULT_VENUES_UNIT))
+        venues_snapshot, venues_diagnostics = collect_venues_snapshot(
+            unit=venues_unit,
+            simulate_silence=simulate_silence,
+            journal_since_minutes=float(args.journal_since_minutes),
+            journalctl=args.journalctl,
+            systemctl=args.systemctl,
+        )
+        venues_verdict = evaluate_venues_health(
+            venues_snapshot,
+            telemetry_max_age=getattr(args, "venues_telemetry_max_age", VENUES_TELEMETRY_MAX_AGE),
+        )
+        merged_reasons: list[str] = []
+        for reason in list(verdict.reasons) + list(venues_verdict.reasons):
+            if reason == "healthy":
+                continue
+            if reason not in merged_reasons:
+                merged_reasons.append(reason)
+        merged_severity = (
+            verdict.severity
+            if SEVERITY_RANK[verdict.severity] >= SEVERITY_RANK[venues_verdict.severity]
+            else venues_verdict.severity
+        )
+        merged_severity_typed: Severity = merged_severity  # type: ignore[assignment]
+        verdict = HealthVerdict(
+            healthy=merged_severity_typed == "ok",
+            reasons=tuple(merged_reasons) or ("healthy",),
+            severity=merged_severity_typed,
+            exit_code=SEVERITY_EXIT_CODE[merged_severity_typed],
+        )
 
     alert_payload: dict[str, object] | None = None
     if verdict.severity != "ok" and not args.no_alert:
@@ -1456,6 +1652,17 @@ def _run_once(args: argparse.Namespace) -> int:
             "diagnostics": diagnostics,
             "alert": alert_payload,
             "systemd_alert_triggered": systemd_alert_triggered,
+            "venues": None
+            if venues_verdict is None
+            else {
+                "unit": str(getattr(args, "venues_unit", DEFAULT_VENUES_UNIT)),
+                "severity": venues_verdict.severity,
+                "healthy": venues_verdict.healthy,
+                "reasons": list(venues_verdict.reasons),
+                "exit_code": venues_verdict.exit_code,
+                "snapshot": _venues_snapshot_payload(venues_snapshot),
+                "diagnostics": venues_diagnostics,
+            },
             "thresholds": {
                 "telemetry_max_age_seconds": args.telemetry_max_age.total_seconds(),
                 "broker_max_age_seconds": args.broker_max_age.total_seconds(),
