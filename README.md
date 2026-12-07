@@ -898,6 +898,20 @@ Alpaca, and staging the Wave 7B dual-latch live-adapter contract:
   - `deploy/financebot-venues.service` & `ops/watchdog.py`: 24/7 read-only tournament unit (`systemd-analyze
     verify` clean) with opt-in stdlib-only watchdog monitoring (`--check-venues` /
     `FINANCEBOT_WATCHDOG_CHECK_VENUES=true`).
+- **Live Dual-Engine Refresh, Curator Resilience & Honest V16 Health Surfacing (`SPEC-W7-06h`, `SPEC-W7-06i`):**
+  - `src/broker.py::Broker.get_market_snapshots()`, `src/tactical_executor.py`, `run_bot.py`: batched fail-closed
+    Alpaca snapshot refresh on every live dual-engine pass (opt-in `live_market_data_refresh=True` in `run_dual()`,
+    default `False` in offline tests) populating live intraday `bid`/`ask`/`close` PIT records without contaminating
+    daily series, atomically updating `models/live_market_snapshot.json`, throttling `records.jsonl` persistence, and
+    emitting honest per-pass `[loop]` and `[telemetry]` watchdog heartbeats.
+  - `src/llm/models.py`, `src/llm/client.py`, `src/llm/service.py`, `src/news.py`: empty HTTP 200 OpenRouter replies
+    mark `retryable=False, fallback_eligible=True` so curator/strategist routes fall back cleanly to `meta/muse-ember`
+    without burning retries (while HTTP 400/401/403 still halt), and `POLICY_FEEDS` uses live Fed, BLS Latest, and SEC
+    RSS feeds.
+  - `ops/venues_paper_runner.py`, `src/dashboard_v16_data.py`, `dashboard_v16.py`: per-cycle vs cumulative venue error
+    counters, read-only oneshot `systemctl show` verdicts for `financebot-watchdog.service`, `financebot-curate.service`,
+    and `financebot-sentiment.service`, live stock price freshness tracking, and a top-of-page plain-English Operational
+    Health Alert Banner.
 
 ### Wave 7 inspection & tournament commands
 

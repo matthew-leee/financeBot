@@ -230,7 +230,10 @@ _SYSTEMD_EXPLAINERS: dict[str, str] = {
     "financebot": "Main Alpaca dual-horizon equities trading loop (paper mode).",
     "financebot-venues-runner": "Background paper runner for Hyperliquid, Polymarket & Kalshi.",
     "financebot-venues": "Venue health monitor & connectivity watchdog.",
-    "financebot-watchdog.timer": "Periodic timer checking bot heartbeats and liveness.",
+    "financebot-watchdog.timer": "5-minute timer schedule that triggers the health check.",
+    "financebot-watchdog.service": "Actual pass/fail verdict of the latest 5-minute health check.",
+    "financebot-curate.service": "Weekly Sunday stock-picker (universe curation + AI macro check).",
+    "financebot-sentiment.service": "Weekday daily market-mood scorer.",
 }
 
 JARGON_GLOSSARY: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
@@ -1891,6 +1894,46 @@ def render() -> None:
         else _stamp_html(risk_name, bg=PALETTE["green"], fg=PALETTE["black"])
     )
 
+    # ------------------------------------------------------------------
+    # Plain-English Operational Health Banner (SPEC-W7-06i — no blind spots)
+    # ------------------------------------------------------------------
+    alerts = getattr(snapshot, "operational_alerts", ()) or ()
+    if alerts:
+        has_critical = any(str(a.get("severity", "")) == "critical" for a in alerts)
+        banner_bg = "#2A0F0E" if has_critical else "#271A0A"
+        banner_border = PALETTE["red"] if has_critical else PALETTE["orange"]
+        banner_badge = (
+            _stamp_html("ACTION NEEDED", bg=PALETTE["red"], fg=PALETTE["cream"])
+            if has_critical
+            else _stamp_html("ATTENTION", bg=PALETTE["orange"], fg=PALETTE["black"])
+        )
+        items_html = "".join(
+            f'<div style="margin-top:6px;font-size:13px;color:#F3EED9;">'
+            f'<strong style="color:{PALETTE["red"] if a.get("severity") == "critical" else PALETTE["orange"]};">'
+            f'[{html.escape(str(a.get("severity", "warn")).upper())}]</strong> '
+            f'<strong>{html.escape(str(a.get("title", "")))}</strong> — '
+            f'<span style="color:#B8B19C;">{html.escape(str(a.get("detail", "")))}</span></div>'
+            for a in alerts
+        )
+        st.markdown(
+            f'<div style="background:{banner_bg};border:2px solid {banner_border};'
+            'padding:12px 16px;margin-bottom:14px;">'
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">'
+            '<span style="font-family:\'Archivo Black\',sans-serif;font-size:14px;letter-spacing:0.06em;color:#F3EED9;">'
+            f'OPERATIONAL HEALTH ALERTS ({len(alerts)})</span>{banner_badge}</div>'
+            f"{items_html}</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<div style="background:#102218;border:2px solid #1FB870;padding:10px 16px;margin-bottom:14px;'
+            'display:flex;align-items:center;justify-content:space-between;gap:12px;">'
+            '<span style="font-family:\'Archivo Black\',sans-serif;font-size:13px;letter-spacing:0.06em;color:#F3EED9;">'
+            'OPERATIONAL HEALTH // ALL CHECKS PASSING</span>'
+            f'{_stamp_html("HEALTHY", bg=PALETTE["green"], fg=PALETTE["black"])}</div>',
+            unsafe_allow_html=True,
+        )
+
     st.markdown(
         '<div class="vhs-poster-grid">'
         # Card 01: Full-Bleed Cadmium Yellow (Card 04 homage)
@@ -2701,13 +2744,20 @@ def render() -> None:
                         "Average Brier Skill Score across resolved contracts.",
                     ),
                     (
-                        "VENUE API ERRORS",
-                        f"HL:{dict(snapshot.venue_errors).get('hyperliquid', snapshot.hl_errors)} · "
+                        "VENUE API ERRORS (LAST / TOTAL)",
+                        f"NOW HL:{dict(snapshot.last_cycle_venue_errors).get('hyperliquid', 0)} · "
+                        f"PM:{dict(snapshot.last_cycle_venue_errors).get('polymarket', 0)} · "
+                        f"K:{dict(snapshot.last_cycle_venue_errors).get('kalshi', 0)}",
+                        f"lifetime HL:{dict(snapshot.venue_errors).get('hyperliquid', snapshot.hl_errors)} · "
                         f"PM:{dict(snapshot.venue_errors).get('polymarket', snapshot.pm_errors)} · "
                         f"K:{dict(snapshot.venue_errors).get('kalshi', snapshot.kalshi_errors)}",
-                        f"intel spend: {_format_usd(scoring_summary.get('scores_sum_intel_cost', 0.0))}",
-                        PALETTE["orange"],
-                        "Cumulative runner API/parse error counters by venue.",
+                        PALETTE["orange"]
+                        if any(
+                            int(v or 0) > 0
+                            for v in dict(snapshot.last_cycle_venue_errors).values()
+                        )
+                        else PALETTE["green"],
+                        "Errors on the most recent runner cycle (NOW) versus cumulative lifetime history.",
                     ),
                 ]
             ),
@@ -2740,6 +2790,15 @@ def render() -> None:
             anchor_val = str(snapshot.equity_anchor)
         breaker_text = "TRIPPED" if snapshot.breaker else "CLEAR"
 
+        md_age = getattr(snapshot, "market_data_age_seconds", None)
+        md_fresh = bool(getattr(snapshot, "market_data_fresh", False))
+        if isinstance(md_age, (int, float)):
+            md_val = f"{int(md_age)}s" if md_age < 120 else (f"{md_age / 60.0:.1f}m" if md_age < 3600 else f"{md_age / 3600.0:.1f}h")
+            md_val = f"{md_val} · {'FRESH' if md_fresh else 'STALE'}"
+        else:
+            md_val = "UNKNOWN"
+        md_src = getattr(snapshot, "market_data_source", None) or "no live price snapshot"
+
         st.markdown(
             _tape_strip_html(
                 [
@@ -2749,6 +2808,13 @@ def render() -> None:
                         "new buys paused" if risk_name == "FREEZE_NEW_ENTRIES" else "active entries",
                         PALETTE["orange"] if risk_name == "FREEZE_NEW_ENTRIES" else PALETTE["green"],
                         "NORMAL allows new entries; FREEZE_NEW_ENTRIES blocks new buys and allows exits/de-risking only.",
+                    ),
+                    (
+                        "STOCK PRICE FRESHNESS",
+                        md_val,
+                        str(md_src),
+                        PALETTE["green"] if md_fresh else PALETTE["red"],
+                        "Age of the latest live stock price feed (must stay under 15 minutes for new trades).",
                     ),
                     (
                         "HIGH-WATERMARK (HWM)",
@@ -3083,8 +3149,9 @@ def render() -> None:
             sd_rows = []
             for unit, status in dict(snapshot.systemd_statuses).items():
                 st_str = str(status)
-                sd_bg = PALETTE["green"] if st_str == "active" else (PALETTE["red"] if st_str == "failed" else PALETTE["rule"])
-                sd_fg = PALETTE["black"] if st_str == "active" else PALETTE["cream"]
+                is_healthy_unit = st_str in ("active", "ok")
+                sd_bg = PALETTE["green"] if is_healthy_unit else (PALETTE["red"] if st_str == "failed" else PALETTE["rule"])
+                sd_fg = PALETTE["black"] if is_healthy_unit else PALETTE["cream"]
                 sd_rows.append(
                     [
                         unit,

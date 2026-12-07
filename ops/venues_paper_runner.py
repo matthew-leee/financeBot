@@ -197,6 +197,8 @@ def _fresh_state() -> dict[str, Any]:
         "last_cycle_at": None,
         "last_cycle_mode": "live",
         "venue_errors": {"hyperliquid": 0, "polymarket": 0, "kalshi": 0},
+        "last_cycle_venue_errors": {"hyperliquid": 0, "polymarket": 0, "kalshi": 0},
+        "last_venue_error_at": {"hyperliquid": None, "polymarket": None, "kalshi": None},
         "hl": {
             "cycles": 0,
             "errors": 0,
@@ -296,6 +298,15 @@ def _venue_error(state: dict[str, Any], venue: str, exc: BaseException) -> None:
             errors[venue] = int(errors.get(venue, 0)) + 1
         except (TypeError, ValueError):
             errors[venue] = 1
+    cycle_errors = state.get("last_cycle_venue_errors")
+    if isinstance(cycle_errors, dict):
+        try:
+            cycle_errors[venue] = int(cycle_errors.get(venue, 0)) + 1
+        except (TypeError, ValueError):
+            cycle_errors[venue] = 1
+    last_error_at = state.get("last_venue_error_at")
+    if isinstance(last_error_at, dict):
+        last_error_at[venue] = _iso(_utc_now())
     section = state.get(venue)
     if isinstance(section, dict) and "errors" in section:
         try:
@@ -2719,6 +2730,14 @@ def run_once(
         state["first_cycle_at"] = _iso(moment)
     state["last_cycle_at"] = _iso(moment)
     state["last_cycle_mode"] = "dry_run_fixtures" if dry_run_fixtures else "live"
+    # SPEC-W7-06i: reset per-cycle venue error counters at the start of every
+    # cycle so operators and the dashboard can distinguish live cycle errors
+    # from historical lifetime counts.
+    state["last_cycle_venue_errors"] = {
+        "hyperliquid": 0,
+        "polymarket": 0,
+        "kalshi": 0,
+    }
 
     # SPEC-W7-06d: live Gamma + Kalshi discovery (fail-closed, isolated).
     if not dry_run_fixtures and not disable_discovery:
@@ -2823,6 +2842,11 @@ def run_once(
         for value in (state.get("venue_errors") or {}).values()
         if isinstance(value, (int, float))
     )
+    cycle_errors = sum(
+        int(value or 0)
+        for value in (state.get("last_cycle_venue_errors") or {}).values()
+        if isinstance(value, (int, float))
+    )
     arb = state["pm"]["arb"] if isinstance(state.get("pm"), dict) else {}
     print(
         "[telemetry] venues_runner "
@@ -2834,6 +2858,7 @@ def run_once(
         f"kalshi_snapshots={pm_summary.get('kalshi_snapshots', 0)} "
         f"pm_positions_opened={pm_summary.get('positions_opened', 0)} "
         f"arb_verified={arb.get('verified_total', 0) if isinstance(arb, dict) else 0} "
+        f"cycle_errors={cycle_errors} "
         f"venue_errors={total_errors} "
         f"graduation_inputs={models / GRADUATION_FILENAME}",
         flush=True,

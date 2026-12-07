@@ -51,11 +51,15 @@ class ProviderError(LLMError):
         *args: Any,
         status_code: int | None = None,
         retryable: bool = True,
+        fallback_eligible: bool | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args)
         self.status_code = status_code
         self.retryable = retryable
+        self.fallback_eligible = (
+            bool(retryable) if fallback_eligible is None else bool(fallback_eligible)
+        )
 
 
 class OpenRouterError(LLMError):

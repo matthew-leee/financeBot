@@ -7,6 +7,14 @@ releases start being cut. Until then each entry maps to a push to `master`.
 ## [Unreleased]
 
 ### Fixed
+- **`SPEC-W7-06h` (independently audited `PASS`, Claude Sonnet 5.5 read-only `plan` mode) — Live Dual-Engine Intraday Market-Data Refresh & Watchdog Heartbeat Telemetry:**
+  - Added batched read-only `Broker.get_market_snapshots()` (`src/broker.py`) validating finite positive uncrossed quotes and aware-timestamped bars/trades fail-closed with zero fabricated prices or timestamps.
+  - Added opt-in `live_market_data_refresh=True` in `run_bot.py::run_dual()` (`TacticalExecutor` defaults `False` for hermetic offline tests) that refreshes active allocation + held positions + core/hedge/sweep symbols on every loop before `build_risk_metrics()`, upserts PIT-safe intraday `bid`/`ask`/`close` records without contaminating daily series, atomically persists `models/live_market_snapshot.json`, throttles `records.jsonl` disk flushes, emits `[loop] <SYM>: price=...` only on genuinely fresh live prices, and emits `[telemetry] engine=dual ...` with broker-truth tokens only when `broker_available=True` (omitting all `BROKER_TRUTH_TOKENS` when degraded so `ops/watchdog.py` still fails closed).
+- **`SPEC-W7-06i` (independently audited `PASS`, Claude Sonnet 5.5 read-only `plan` mode) — Weekly Curator Resilience, Venue Cycle Error Tracking & Honest V16 Dashboard Health Surfacing:**
+  - Extended `ProviderError` (`src/llm/models.py`) with `fallback_eligible` (defaulting to `bool(retryable)`): OpenRouter HTTP 200 empty content (`src/llm/client.py`) now raises `retryable=False, fallback_eligible=True` so `LLMService.call()` (`src/llm/service.py`) advances cleanly to the next fallback model (`meta/muse-ember`) without retrying the failing model, while non-retryable 400/401/403 errors still halt the chain immediately.
+  - Replaced permanently 404 Treasury / legacy-BLS RSS URLs in `src/news.py::POLICY_FEEDS` with live federal feeds (Federal Reserve, BLS Latest `bls_latest.rss`, SEC Press Releases).
+  - Added per-cycle `last_cycle_venue_errors`, `last_venue_error_at`, and `cycle_errors=` telemetry in `ops/venues_paper_runner.py` alongside cumulative `venue_errors`.
+  - Upgraded read-only `src/dashboard_v16_data.py` & `dashboard_v16.py` (AST guard intact) to inspect actual oneshot systemd results (`financebot-watchdog.service`, `financebot-curate.service`, `financebot-sentiment.service` via `systemctl show`), surface live stock price freshness (`live_market_snapshot.json` / `records.jsonl` fallback), display last-cycle vs lifetime venue errors, and show a plain-English Operational Health Alert Banner at the top whenever any check fails or prices go stale.
 - **Clock-drift test fixture (`tests/test_train_dual.py`):** anchored `_seed_store`
   relative to `datetime.now(UTC)` instead of hardcoded `2025-06-01`, so
   `test_build_panel_is_leakage_safe_and_complete` remains inside

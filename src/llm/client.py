@@ -363,10 +363,15 @@ class OpenRouterClient:
             )
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
+            # SPEC-W7-06i: empty HTTP 200 content (e.g., reasoning-token
+            # exhaustion on Gemini or transient upstream empty reply) must NOT
+            # retry the same model (retryable=False), but MUST allow the router
+            # to fall back to the next candidate model (fallback_eligible=True).
             raise ProviderError(
                 self._scrub("OpenRouter returned empty content", key),
                 status_code=status,
                 retryable=False,
+                fallback_eligible=(status == 200),
             )
         usage_raw = data.get("usage")
         if not isinstance(usage_raw, dict):

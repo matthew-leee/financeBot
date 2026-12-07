@@ -35,8 +35,10 @@ __all__ = [
     "DEFAULT_SYSTEMD_UNITS",
     "ENGINE_VENUE",
     "EngineProgress",
+    "ONESHOT_SYSTEMD_UNITS",
     "ThresholdProgress",
     "V16DashboardSnapshot",
+    "build_operational_alerts",
     "compute_engine_progress",
     "get_systemd_statuses",
     "load_v16_dashboard_snapshot",
@@ -54,13 +56,29 @@ ENGINE_VENUE: dict[str, str] = {
     "3": "alpaca",
 }
 
-#: Read-only systemd units surfaced in the dashboard header (SPEC-W7-06g).
+#: Read-only systemd units surfaced in the dashboard header (SPEC-W7-06g/06i).
 DEFAULT_SYSTEMD_UNITS: tuple[str, ...] = (
     "financebot",
     "financebot-venues-runner",
     "financebot-venues",
     "financebot-watchdog.timer",
+    "financebot-watchdog.service",
+    "financebot-curate.service",
+    "financebot-sentiment.service",
 )
+
+#: Oneshot systemd units whose health depends on last Result/ExecMainStatus,
+#: not ``is-active`` (a passing oneshot is ``inactive`` + ``Result=success``).
+ONESHOT_SYSTEMD_UNITS: frozenset[str] = frozenset(
+    {
+        "financebot-watchdog.service",
+        "financebot-curate.service",
+        "financebot-sentiment.service",
+    }
+)
+
+#: Freshness threshold (seconds) matching ``config.MAX_DATA_STALENESS_SECONDS``.
+MARKET_DATA_FRESH_MAX_SECONDS: float = 900.0
 
 
 def _finite_or_none(value: Any) -> float | None:
@@ -443,6 +461,8 @@ class V16DashboardSnapshot:
     fill_integrity: float | None = None
     arb_telemetry: Mapping[str, Any] = field(default_factory=dict)
     venue_errors: Mapping[str, Any] = field(default_factory=dict)
+    last_cycle_venue_errors: Mapping[str, Any] = field(default_factory=dict)
+    last_venue_error_at: Mapping[str, Any] = field(default_factory=dict)
     pending_maker_orders: Mapping[str, Any] = field(default_factory=dict)
     open_carry_by_coin: Mapping[str, Any] = field(default_factory=dict)
     maker_fills_checked: int = 0
@@ -476,6 +496,13 @@ class V16DashboardSnapshot:
     live_arms: tuple[Any, ...] = ()
     systemd_statuses: Mapping[str, str] = field(default_factory=dict)
     check_systemd: bool = False
+    market_data_status: str = "missing"
+    market_data_source: str | None = None
+    market_data_age_seconds: float | None = None
+    market_data_fresh: bool = False
+    market_data_fresh_count: int = 0
+    market_data_symbol_count: int = 0
+    operational_alerts: tuple[dict[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_dir", Path(self.base_dir))
@@ -510,6 +537,16 @@ class V16DashboardSnapshot:
         )
         object.__setattr__(
             self,
+            "last_cycle_venue_errors",
+            MappingProxyType(dict(self.last_cycle_venue_errors)),
+        )
+        object.__setattr__(
+            self,
+            "last_venue_error_at",
+            MappingProxyType(dict(self.last_venue_error_at)),
+        )
+        object.__setattr__(
+            self,
             "pending_maker_orders",
             MappingProxyType(dict(self.pending_maker_orders)),
         )
@@ -529,6 +566,9 @@ class V16DashboardSnapshot:
         object.__setattr__(self, "live_arms", tuple(self.live_arms))
         object.__setattr__(
             self, "systemd_statuses", MappingProxyType(dict(self.systemd_statuses))
+        )
+        object.__setattr__(
+            self, "operational_alerts", tuple(dict(a) for a in self.operational_alerts)
         )
 
     @property
@@ -609,11 +649,51 @@ class V16DashboardSnapshot:
                 for item in self.engine_progress
             ],
             "systemd_statuses": dict(self.systemd_statuses),
+            "last_cycle_venue_errors": dict(self.last_cycle_venue_errors),
+            "last_venue_error_at": dict(self.last_venue_error_at),
+            "market_data_status": self.market_data_status,
+            "market_data_source": self.market_data_source,
+            "market_data_age_seconds": self.market_data_age_seconds,
+            "market_data_fresh": self.market_data_fresh,
+            "operational_alerts": list(self.operational_alerts),
         }
 
 
+def _classify_oneshot_show(stdout: str) -> str:
+    """Classify ``systemctl show`` output for a oneshot unit (SPEC-W7-06i)."""
+    props: dict[str, str] = {}
+    for line in (stdout or "").splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        props[k.strip()] = v.strip()
+    active_state = props.get("ActiveState", "")
+    result = props.get("Result", "")
+    exit_status = props.get("ExecMainStatus", "")
+    if not active_state and not result:
+        return "unknown"
+    if active_state == "failed":
+        return "failed"
+    if result not in ("", "success"):
+        return "failed"
+    if exit_status not in ("", "0"):
+        return "failed"
+    if active_state in ("active", "activating"):
+        return "active"
+    if active_state == "inactive" and result == "success":
+        return "ok"
+    return active_state or "unknown"
+
+
 def get_systemd_statuses(units: Any = DEFAULT_SYSTEMD_UNITS) -> dict[str, str]:
-    """Return ``{unit: status}`` read-only; ``"unknown"`` on any failure."""
+    """Return ``{unit: status}`` read-only; ``"unknown"`` on any failure.
+
+    SPEC-W7-06i: oneshot services (``financebot-watchdog.service``,
+    ``financebot-curate.service``, ``financebot-sentiment.service``) are
+    inspected via ``systemctl show -p ActiveState -p Result -p ExecMainStatus``
+    so a healthy completed run reports ``"ok"`` and a failing run reports
+    ``"failed"`` instead of being hidden behind an active timer.
+    """
     if isinstance(units, str):
         selected: tuple[str, ...] = (units,)
     else:
@@ -623,9 +703,25 @@ def get_systemd_statuses(units: Any = DEFAULT_SYSTEMD_UNITS) -> dict[str, str]:
             selected = ()
     statuses: dict[str, str] = {}
     for unit in selected:
+        is_oneshot = unit in ONESHOT_SYSTEMD_UNITS
+        cmd = (
+            [
+                "systemctl",
+                "show",
+                unit,
+                "-p",
+                "ActiveState",
+                "-p",
+                "Result",
+                "-p",
+                "ExecMainStatus",
+            ]
+            if is_oneshot
+            else ["systemctl", "is-active", unit]
+        )
         try:
             result = subprocess.run(
-                ["systemctl", "is-active", unit],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=2.0,
@@ -640,10 +736,204 @@ def get_systemd_statuses(units: Any = DEFAULT_SYSTEMD_UNITS) -> dict[str, str]:
         except Exception:  # noqa: BLE001 -- never raise from a status probe
             statuses[unit] = "unknown"
             continue
-        output = (result.stdout or "").strip().splitlines()
-        value = output[0].strip() if output else ""
-        statuses[unit] = value if value else "unknown"
+        if is_oneshot:
+            statuses[unit] = _classify_oneshot_show(result.stdout or "")
+        else:
+            output = (result.stdout or "").strip().splitlines()
+            value = output[0].strip() if output else ""
+            statuses[unit] = value if value else "unknown"
     return statuses
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _load_market_data_freshness(
+    base: Path,
+    models_dir: Path,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    """Read-only live market-data freshness probe (SPEC-W7-06i)."""
+    snap_path = models_dir / "live_market_snapshot.json"
+    snap_status, snap_raw, _ = _read_json_file(snap_path)
+    if snap_status == "ok" and isinstance(snap_raw, dict):
+        updated = _parse_iso_utc(snap_raw.get("updated_at"))
+        if updated is None:
+            return {
+                "status": "corrupt",
+                "source": "live_market_snapshot.json",
+                "age_seconds": None,
+                "fresh": False,
+                "fresh_count": 0,
+                "symbol_count": 0,
+            }
+        snap_age = max(0.0, (now - updated).total_seconds())
+        freshest = _finite_or_none(snap_raw.get("freshest_age_seconds"))
+        effective_age = max(snap_age, freshest) if freshest is not None else snap_age
+        fresh_count = _as_int(snap_raw.get("fresh_count"), 0)
+        symbol_count = _as_int(snap_raw.get("symbol_count"), 0)
+        market_open = snap_raw.get("market_open")
+        fresh = (effective_age <= MARKET_DATA_FRESH_MAX_SECONDS) and (
+            fresh_count > 0 or market_open is False
+        )
+        return {
+            "status": "ok",
+            "source": "live_market_snapshot.json",
+            "age_seconds": round(effective_age, 1),
+            "fresh": bool(fresh),
+            "fresh_count": fresh_count,
+            "symbol_count": symbol_count,
+        }
+    if snap_status == "corrupt":
+        return {
+            "status": "corrupt",
+            "source": "live_market_snapshot.json",
+            "age_seconds": None,
+            "fresh": False,
+            "fresh_count": 0,
+            "symbol_count": 0,
+        }
+
+    records_path = base / "data" / "feature_store" / "records.jsonl"
+    if records_path.is_file():
+        try:
+            mtime = datetime.fromtimestamp(records_path.stat().st_mtime, tz=timezone.utc)
+            age = max(0.0, (now - mtime).total_seconds())
+            return {
+                "status": "ok",
+                "source": "data/feature_store/records.jsonl",
+                "age_seconds": round(age, 1),
+                "fresh": bool(age <= MARKET_DATA_FRESH_MAX_SECONDS),
+                "fresh_count": 0,
+                "symbol_count": 0,
+            }
+        except OSError:
+            pass
+    return {
+        "status": "missing",
+        "source": None,
+        "age_seconds": None,
+        "fresh": False,
+        "fresh_count": 0,
+        "symbol_count": 0,
+    }
+
+
+def build_operational_alerts(
+    *,
+    systemd_statuses: Mapping[str, str],
+    check_systemd: bool,
+    risk_state_name: str | None,
+    market_data: Mapping[str, Any],
+    last_cycle_venue_errors: Mapping[str, Any],
+) -> tuple[dict[str, str], ...]:
+    """Plain-English operational alerts so nothing fails silently (SPEC-W7-06i)."""
+    alerts: list[dict[str, str]] = []
+    if check_systemd:
+        if systemd_statuses.get("financebot") not in (None, "active"):
+            alerts.append(
+                {
+                    "severity": "critical",
+                    "code": "bot_not_active",
+                    "title": "Main stock bot is not running",
+                    "detail": f"financebot status is {systemd_statuses.get('financebot', 'unknown')}.",
+                }
+            )
+        if systemd_statuses.get("financebot-watchdog.service") == "failed":
+            alerts.append(
+                {
+                    "severity": "critical",
+                    "code": "watchdog_failed",
+                    "title": "5-minute health check (watchdog) is failing",
+                    "detail": "The dead-man's-switch detected missing heartbeat, stale broker truth, or stale market prices.",
+                }
+            )
+        if systemd_statuses.get("financebot-curate.service") == "failed":
+            alerts.append(
+                {
+                    "severity": "warning",
+                    "code": "curator_failed",
+                    "title": "Weekly stock-picker failed on its last run",
+                    "detail": "The bot safely kept the previous stock list, but the weekly refresh needs attention.",
+                }
+            )
+        if systemd_statuses.get("financebot-sentiment.service") == "failed":
+            alerts.append(
+                {
+                    "severity": "warning",
+                    "code": "sentiment_failed",
+                    "title": "Daily market-mood check failed on its last run",
+                    "detail": "Check financebot-sentiment.service logs for details.",
+                }
+            )
+    if risk_state_name == "KILL_PROCESS":
+        alerts.append(
+            {
+                "severity": "critical",
+                "code": "risk_kill",
+                "title": "Emergency stop (KILL_PROCESS) is active",
+                "detail": "Trading is halted pending operator inspection and reset.",
+            }
+        )
+    elif risk_state_name == "FREEZE_NEW_ENTRIES":
+        age = market_data.get("age_seconds")
+        stale_note = (
+            f" Stock price data is {int(age // 60)}m old."
+            if isinstance(age, (int, float)) and not market_data.get("fresh")
+            else ""
+        )
+        alerts.append(
+            {
+                "severity": "warning",
+                "code": "risk_freeze",
+                "title": "Main stock bot paused new buys (exits only)",
+                "detail": f"Risk state is FREEZE_NEW_ENTRIES.{stale_note}",
+            }
+        )
+    if market_data.get("status") in ("ok", "corrupt") and not market_data.get("fresh"):
+        age = market_data.get("age_seconds")
+        age_text = (
+            f"{age / 3600.0:.1f}h old"
+            if isinstance(age, (int, float)) and age >= 3600
+            else (f"{int(age // 60)}m old" if isinstance(age, (int, float)) else "unreadable")
+        )
+        alerts.append(
+            {
+                "severity": "critical" if market_data.get("status") == "corrupt" else "warning",
+                "code": "stale_market_data",
+                "title": f"Stock price data is stale ({age_text})",
+                "detail": f"Source: {market_data.get('source') or 'unknown'} (freshness limit is 15 min).",
+            }
+        )
+    active_venue_errs = {
+        str(k): int(v)
+        for k, v in (last_cycle_venue_errors or {}).items()
+        if isinstance(v, (int, float)) and int(v) > 0
+    }
+    if active_venue_errs:
+        summary = ", ".join(f"{k}: {v}" for k, v in sorted(active_venue_errs.items()))
+        alerts.append(
+            {
+                "severity": "warning",
+                "code": "venue_cycle_errors",
+                "title": "Side-venue runner hit errors on the latest cycle",
+                "detail": f"Errors on last cycle -> {summary}.",
+            }
+        )
+    return tuple(alerts)
 
 
 def _read_json_file(path: Path) -> tuple[str, Any, str | None]:
@@ -1248,6 +1538,8 @@ def load_v16_dashboard_snapshot(
     fill_integrity: float | None = None
     arb_telemetry: dict[str, Any] = {}
     venue_errors: dict[str, Any] = {}
+    last_cycle_venue_errors: dict[str, Any] = {}
+    last_venue_error_at: dict[str, Any] = {}
     pending_orders: dict[str, Any] = {}
     open_carry: dict[str, Any] = {}
     maker_checked = 0
@@ -1273,6 +1565,14 @@ def load_v16_dashboard_snapshot(
         kalshi_section = kalshi_section if isinstance(kalshi_section, dict) else {}
         raw_errors = runner_state.get("venue_errors")
         venue_errors = dict(raw_errors) if isinstance(raw_errors, dict) else {}
+        raw_cycle_errors = runner_state.get("last_cycle_venue_errors")
+        last_cycle_venue_errors = (
+            dict(raw_cycle_errors) if isinstance(raw_cycle_errors, dict) else {}
+        )
+        raw_last_err_at = runner_state.get("last_venue_error_at")
+        last_venue_error_at = (
+            dict(raw_last_err_at) if isinstance(raw_last_err_at, dict) else {}
+        )
         runner_cycles = _as_int(runner_state.get("cycles"), 0)
         if "hourly_ticks" in hl_section:
             hourly_ticks = _as_int(hl_section.get("hourly_ticks"), 0)
@@ -1385,6 +1685,17 @@ def load_v16_dashboard_snapshot(
     if check_systemd:
         systemd = get_systemd_statuses(DEFAULT_SYSTEMD_UNITS)
 
+    market_data = _load_market_data_freshness(
+        base, models_dir, now=datetime.now(timezone.utc)
+    )
+    operational_alerts = build_operational_alerts(
+        systemd_statuses=systemd,
+        check_systemd=bool(check_systemd),
+        risk_state_name=risk_name,
+        market_data=market_data,
+        last_cycle_venue_errors=last_cycle_venue_errors,
+    )
+
     return V16DashboardSnapshot(
         base_dir=base,
         models_dir=models_dir,
@@ -1423,6 +1734,8 @@ def load_v16_dashboard_snapshot(
         fill_integrity=fill_integrity,
         arb_telemetry=dict(arb_telemetry),
         venue_errors=dict(venue_errors),
+        last_cycle_venue_errors=dict(last_cycle_venue_errors),
+        last_venue_error_at=dict(last_venue_error_at),
         pending_maker_orders=dict(pending_orders),
         open_carry_by_coin=dict(open_carry),
         maker_fills_checked=int(maker_checked),
@@ -1456,4 +1769,11 @@ def load_v16_dashboard_snapshot(
         live_arms=tuple(live_arms),
         systemd_statuses=dict(systemd),
         check_systemd=bool(check_systemd),
+        market_data_status=str(market_data["status"]),
+        market_data_source=market_data["source"],
+        market_data_age_seconds=market_data["age_seconds"],
+        market_data_fresh=bool(market_data["fresh"]),
+        market_data_fresh_count=int(market_data["fresh_count"]),
+        market_data_symbol_count=int(market_data["symbol_count"]),
+        operational_alerts=operational_alerts,
     )

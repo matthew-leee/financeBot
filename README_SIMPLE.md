@@ -710,12 +710,13 @@ there:
 | Quarantine | The forced time-out after the red button: one day, two, four, then a week |
 | Operator clear | The grown-up's signed note that ends a time-out early (`models/breaker_clear.json`) |
 | Watchdog | A separate alarm clock that checks the robot is still awake and says so |
+| Operational health banner | The red/orange/green strip at the top of the V16 dashboard that shows plain-English alerts whenever the watchdog, weekly stock-picker, or live stock price feed has a problem |
 | Paper trading | Full-speed practice with pretend money |
 | Regime | The weather report: sunny, stormy, or "inflation!" |
 | Reconciliation | "Robot, count your toys" vs "Store, count his toys" |
 | Bank statement (ledger) | The store's own list of what it really sold us -- the only thing that can approve a bigger allowance |
 | Order ACK | "The store heard my order". Not a purchase, and it never gets a profit number written next to it |
-| Fresh price tag | A price young enough to shop with today, not yesterday's close |
+| Fresh price tag | A price young enough to shop with today, refreshed from the live store on every loop instead of relying on yesterday's close |
 
 ---
 

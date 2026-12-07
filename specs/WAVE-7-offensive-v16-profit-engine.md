@@ -408,3 +408,66 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 #### Required Offline Tests & PASS Evidence (`SPEC-W7-06g`)
 - New `tests/test_w7_06g_dashboard_v16.py` testing: `load_v16_dashboard_snapshot(tmp_path)` against empty dir, populated SQLite DBs (`hl_paper.db`, `polymarket_positions.db`, `scoring.db`) + JSON files proving strictly read-only reads (zero DB mutation, zero DB creation on missing files), corrupt SQLite handling (never crashes, reports `corrupt`), interactive router simulation wrapper calling `allocate_capital`, graduation progress calculation, AST guard proving zero write/order/network/secret paths in `src/dashboard_v16_data.py` & `dashboard_v16.py`, and `deploy/financebot-dashboard.service` directive checks (`ProtectSystem=strict`, `NoNewPrivileges=true`, `MemoryMax=512M`, `ExecStart`).
 - **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06g_dashboard_v16.py tests/test_dashboard.py tests/test_account_dashboard.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06h` — Live Dual-Engine Intraday Market-Data Refresh & Watchdog Heartbeat Telemetry
+
+**Covers:** `FBOT-01`, `FBOT-02`, `FBOT-07`, `FBOT-10`.
+
+#### Exact File Targets & Contracts
+1. **Batched Read-Only Live Market Snapshot Fetcher (`src/broker.py`):**
+   - Add `Broker.get_market_snapshots(self, symbols: Sequence[str]) -> dict[str, dict]` using `StockHistoricalDataClient.get_stock_snapshot(StockSnapshotRequest(...))` for equities and `CryptoHistoricalDataClient.get_crypto_snapshot(CryptoSnapshotRequest(...))` for crypto (`"/"` in symbol), with `self._throttle()` between calls.
+   - **Strict Fail-Closed Validation (zero fabricated prices or timestamps):**
+     - `latest_quote`: accepted ONLY when `bid > 0`, `ask > 0`, `ask >= bid` (uncrossed), finite, and carrying a parseable timezone-aware timestamp. Never fabricates `bid`/`ask` from a trade price; never fabricates a timestamp from wall-clock `now`.
+     - `minute_bar` (`open`/`high`/`low`/`close`/`volume`/`timestamp`) and `latest_trade` (`price`/`timestamp`): accepted ONLY when positive, finite, and carrying a parseable timezone-aware timestamp.
+     - API/transport failures record `self._note(False, health=False)`, log cleanly, and return `{}` (never raise out of the loop, never substitute stale/synthetic defaults).
+2. **Opt-In Per-Pass Live Market-Data Refresh & Honest Watchdog Telemetry (`src/tactical_executor.py`, `run_bot.py`):**
+   - Extend `TacticalExecutor.__init__` with opt-in `live_market_data_refresh: bool = False` (default `False` so every existing offline/replay/ablation test stays byte-identical) and `live_snapshot_path: str | None = None`, `store_persist_interval_seconds: float = 900.0`.
+   - Wire `live_market_data_refresh=True` in `run_bot.py::run_dual()`.
+   - Inside `TacticalExecutor.run_once(now=now)` **before** `build_risk_metrics(...)`:
+     - When `live_market_data_refresh` is `True`, refresh the union of active allocation symbols, held broker positions, `CORE_UNIVERSE`, `HEDGE_UNIVERSE`, and `SGOV` (when `SWEEP_ENABLED`) via `broker.get_market_snapshots(symbols)` (falling back to `broker.get_quote(sym)` only if a custom broker lacks `get_market_snapshots`).
+     - Reject any record whose timestamp exceeds `now + 60s` (anti-lookahead / future-clock guard).
+     - Upsert validated intraday `PointInTimeRecord`s (`source="alpaca"`, `revision_id=f"{sym}:{ts.isoformat()}"` containing `"T"` so `_is_intraday_bar_record` keeps daily interday series uncontaminated!) for `bid`, `ask`, `close` (from verified `minute_bar` or newer `latest_trade`, never fabricated), and optional `high`/`low`/`volume` into `self.feature_store.upsert_records(...)`.
+     - Atomically persist a lightweight live quote summary to `models/live_market_snapshot.json` via `src.data.persist_live_market_snapshot(...)` (carrying `updated_at`, `symbols`, `fresh_count`, `stalest_fresh_age_seconds`) ONLY when at least one valid quote/price was retrieved.
+     - Persist the updated feature store via `self.feature_store.save_to_disk()` at most once per `store_persist_interval_seconds` (default 15 min) when new records were accepted, keeping `records.jsonl` fresh across restarts without disk churn.
+     - Emit a `[loop] <SYM>: price=<p> source=<src> age_seconds=<age>` journal line ONLY when a genuinely fresh live price (`age_seconds <= MAX_DATA_STALENESS_SECONDS`) was retrieved on that pass (proving live market data to `ops/watchdog.py` without ever faking freshness on a dead feed).
+   - At the end of `TacticalExecutor.run_once(now=now)`, emit ONE structured `[telemetry]` pass-summary line:
+     - When `metrics.broker_available` is `True`: `[telemetry] engine=dual equity=<val> positions=<n> submitted=<k> risk_state=<state> api_error_rate=<rate> data_staleness_seconds=<age> market_open=<bool>` (satisfies `ops/watchdog.py` `TELEMETRY_MARKER` and `BROKER_TRUTH_TOKENS` honestly).
+     - When `metrics.broker_available` is `False` (broker unreachable/degraded): emit `[telemetry] engine=dual broker_degraded=true risk_state=<state> data_staleness_seconds=<age>` **omitting** all `BROKER_TRUTH_TOKENS` (`equity=`, `positions=`, `submitted=`, `api_error_rate=`, `broker_truth`) so the watchdog still fails closed with `stale_broker_truth` on a real broker outage.
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06h`)
+- New `tests/test_w7_06h_live_refresh_and_telemetry.py` testing:
+  - `Broker.get_market_snapshots` (mocked `alpaca-py` clients, zero network calls): accepts valid stock + crypto snapshots, rejects crossed quotes (`ask < bid`), non-positive/NaN prices, missing/naive timestamps, and fails closed to `{}` on API exception.
+  - `TacticalExecutor` with `live_market_data_refresh=True`: ingests fresh live quotes + intraday bars before `build_risk_metrics()`, brings `_data_staleness_seconds` under `MAX_DATA_STALENESS_SECONDS`, populates real `bid`/`ask` (`quote_source="quote"`, never `"missing_quote"`), keeps `resolution="daily"` interday series uncontaminated, persists `live_market_snapshot.json`, throttles `save_to_disk()`, rejects future timestamps (`> now + 60s`), emits `[loop] ... price=` ONLY on genuinely fresh live prices (never on stale/empty fetches), and emits `[telemetry]` WITH broker-truth tokens when `broker_available=True` and WITHOUT them when `broker_available=False`.
+  - Default `live_market_data_refresh=False` leaves existing offline/replay behavior untouched (zero calls to `get_market_snapshots`).
+  - Watchdog integration check (`ops/watchdog.py::read_journal_telemetry` + `evaluate_health`) proving the new dual-engine `[telemetry]` and `[loop]` lines turn healthy (`exit_code=0`) when fresh and still fail closed (`exit_code=2`) when broker is degraded or silent.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06h_live_refresh_and_telemetry.py tests/test_watchdog.py tests/test_tactical_contract.py -p no:cacheprovider -q`
+
+---
+
+### `SPEC-W7-06i` — Weekly Curator Resilience, Venue Cycle Error Tracking & Honest V16 Dashboard Health Surfacing
+
+**Covers:** `FBOT-02`, `FBOT-05`, `FBOT-07`, `FBOT-10`, `FBOT-14`.
+
+#### Exact File Targets & Contracts
+1. **Weekly Curator Fallback & Policy Feed Resilience (`src/llm/models.py`, `src/llm/client.py`, `src/llm/service.py`, `src/news.py`):**
+   - Extend `ProviderError.__init__` in `src/llm/models.py` with optional `fallback_eligible: bool | None = None` (default `bool(retryable)` for 100% backwards compatibility).
+   - In `src/llm/client.py`, when HTTP 200 returns empty/whitespace `message.content`, raise `ProviderError(..., status_code=status, retryable=False, fallback_eligible=True)` — preventing wasted retries on the same model while allowing `LLMService.call()` (`src/llm/service.py`) to advance to the next configured fallback model (e.g., `google/gemini-4-carbon` → `meta/muse-ember`). Non-retryable client/auth errors (`400`/`401`/`403`, `fallback_eligible=False`) MUST still stop the fallback chain immediately.
+   - Update `POLICY_FEEDS` in `src/news.py` to replace the permanently 404 Treasury/legacy-BLS URLs with live working federal RSS feeds: Federal Reserve (`https://www.federalreserve.gov/feeds/press_all.xml`), BLS Latest (`https://www.bls.gov/feed/bls_latest.rss`), and SEC Press Releases (`https://www.sec.gov/news/pressreleases.rss`).
+2. **Per-Cycle vs Cumulative Venue Error Telemetry (`ops/venues_paper_runner.py`):**
+   - Track `last_cycle_venue_errors: {"hyperliquid": 0, "polymarket": 0, "kalshi": 0}` and `last_venue_error_at: {"hyperliquid": None, "polymarket": None, "kalshi": None}` in `venues_runner_state.json` alongside cumulative `venue_errors` (backwards-compatible with existing state files), resetting `last_cycle_venue_errors` to zeros at the start of each `run_once()` cycle so current-cycle errors are distinguishable from historical lifetime counts, and emit `cycle_errors=<n>` in the `[telemetry] venues_runner ...` line.
+3. **Honest Read-Only Operational Health Surfacing in V16 Dashboard (`src/dashboard_v16_data.py`, `dashboard_v16.py`):**
+   - Strictly read-only (AST guard preserved: zero writes, zero network calls, zero order paths).
+   - Expand `DEFAULT_SYSTEMD_UNITS` and `get_systemd_statuses` to inspect actual oneshot outcomes (`Result` / `ExecMainStatus` via read-only `systemctl show`) for `financebot-watchdog.service`, `financebot-curate.service`, and `financebot-sentiment.service` (returning `"ok"` when `inactive` + `Result=success`, `"failed"` when `failed` or non-zero exit — never masking a failing watchdog behind a green timer!).
+   - Read live market-data freshness in `load_v16_dashboard_snapshot` from `models/live_market_snapshot.json` (falling back to `data/feature_store/records.jsonl` mtime when absent), exposing `market_data_age_seconds`, `market_data_source`, and `market_data_fresh` (against `900s`, fail-closed `False` when stale or unknown).
+   - Surface `last_cycle_venue_errors` & `last_venue_error_at` alongside cumulative `venue_errors` on the Venues tab.
+   - Display a clear plain-English Operational Health Alert Banner at the top of `dashboard_v16.py` whenever any critical operational alert exists (`financebot-watchdog.service == "failed"`, `financebot-curate.service == "failed"`, `risk_state in ("FREEZE_NEW_ENTRIES", "KILL_PROCESS")`, or stale/missing market data).
+
+#### Required Offline Tests & PASS Evidence (`SPEC-W7-06i`)
+- New `tests/test_w7_06i_curator_and_dashboard_health.py` (plus existing LLM, curator, venues runner, and V16 dashboard tests) testing:
+  - `OpenRouterClient` HTTP 200 empty content raises `ProviderError(retryable=False, fallback_eligible=True)`; `LLMService.call()` does NOT retry the failing model and DOES fall back to the next candidate (`meta/muse-ember`), while HTTP 400 (`fallback_eligible=False`) still halts the fallback chain immediately.
+  - `src.news.POLICY_FEEDS` contains the updated Fed/BLS-latest/SEC URLs and offline `fetch_policy_news` parses them cleanly and degrades on errors.
+  - `ops/venues_paper_runner.py` tracks `last_cycle_venue_errors` (resets per cycle) and `last_venue_error_at` while preserving cumulative `venue_errors`.
+  - `src/dashboard_v16_data.py` accurately classifies oneshot systemd units (`inactive`+`success` → `"ok"`, `failed` → `"failed"`), computes `market_data_age_seconds` / `market_data_fresh` from `live_market_snapshot.json` and `records.jsonl` fallback (failing closed on missing/stale/corrupt files), exposes `last_cycle_venue_errors`, and passes the strict read-only AST guard.
+- **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06i_curator_and_dashboard_health.py tests/llm/test_router_and_clients.py tests/llm/test_budget_and_service.py tests/test_universe_curator.py tests/test_w7_06b_venues_runner.py tests/test_w7_06g_dashboard_v16.py -p no:cacheprovider -q`

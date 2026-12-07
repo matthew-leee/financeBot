@@ -589,13 +589,19 @@ class LLMService:
                 break
             except (RateLimitedError, AgyClientError, ProviderError, OpenRouterError) as exc:
                 retryable = bool(getattr(exc, "retryable", False))
+                fallback_eligible = bool(
+                    getattr(exc, "fallback_eligible", retryable)
+                )
                 status = getattr(exc, "status_code", None)
                 last_failure_kind = _FAILURE_PROVIDER
                 if isinstance(exc, ProviderError):
                     last_provider_exc = exc
                 else:
                     last_provider_exc = ProviderError(
-                        str(exc), status_code=status, retryable=retryable
+                        str(exc),
+                        status_code=status,
+                        retryable=retryable,
+                        fallback_eligible=fallback_eligible,
                     )
                 transition_reason = f"{type(exc).__name__}(status={status})"
                 last_transition_reason = transition_reason
@@ -613,7 +619,7 @@ class LLMService:
                     ),
                     reason=transition_reason,
                 )
-                if not retryable:
+                if not retryable and not fallback_eligible:
                     logger.error(
                         "[service] non-retryable provider error role=%s model=%s "
                         "status=%s; stopping fallback chain",

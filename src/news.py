@@ -44,8 +44,8 @@ def _default_http_get(url: str, *, timeout: float = 20.0) -> bytes:
 
 POLICY_FEEDS: tuple[tuple[str, str], ...] = (
     ("federalreserve", "https://www.federalreserve.gov/feeds/press_all.xml"),
-    ("treasury", "https://home.treasury.gov/news/press-releases/feed"),
-    ("bls", "https://www.bls.gov/feed/news_release.rss"),
+    ("bls", "https://www.bls.gov/feed/bls_latest.rss"),
+    ("sec", "https://www.sec.gov/news/pressreleases.rss"),
 )
 
 
