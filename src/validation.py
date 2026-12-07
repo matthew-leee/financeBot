@@ -785,6 +785,9 @@ def walk_forward_validate_panel(
         "skipped_folds": float(n_splits - len(folds)),
         "mean_rank_ic": _agg("rank_ic"),
         "mean_hit_rate": _agg("hit_rate"),
+        # SPEC-W7-04 G8: aggregate out-of-sample mean return is required
+        # positive-expectancy evidence (computed from the per-fold metrics).
+        "mean_return": _agg("mean_return"),
         "mean_net_sharpe": (
             float(np.mean([m.net_sharpe for m in performance_folds]))
             if performance_folds
@@ -958,11 +961,13 @@ def assert_validation_gate(
     min_folds: int = 3,
     min_performance_folds: int = 2,
     accept_ic_only: bool = False,
+    allow_negative_oos: bool = False,
 ) -> ValidationGateResult:
     """
     Raise ``ValidationGateError`` unless the report proves out-of-sample validity.
 
-    Rules G1-G7 (SPEC-W1-05), all hard unless explicitly marked bypassable:
+    Rules G1-G8 (SPEC-W1-05 / SPEC-W7-04), all hard unless explicitly marked
+    bypassable:
 
     G1 at least ``min_folds`` folds, counted from ``report.metrics_by_fold`` --
        never from ``aggregate["folds"]``, which a caller (or a bug) can inflate;
@@ -978,6 +983,14 @@ def assert_validation_gate(
     G7 ``aggregate["performance_folds"] >= min_performance_folds``; only
        ``accept_ic_only=True`` bypasses this, and it stamps the artifact
        ``evidence_grade="ic_only"`` so downstream code can refuse it.
+    G8 the out-of-sample aggregate ``cost_adjusted_pnl`` (aliases:
+       ``total_cost_adjusted_pnl``) and ``mean_return`` must be finite and
+       strictly positive whenever performance evidence is claimed.  An
+       explicitly supplied ``None``/NaN/inf fails closed; an aggregate key
+       that is entirely absent is reconstructed from the real per-fold
+       evidence, and fails closed when no finite fold evidence exists.  Only
+       the explicit ``allow_negative_oos=True`` opt-in bypasses G8
+       (default ``False``).
 
     Returns a ``ValidationGateResult`` whose ``evidence_grade`` the caller must
     persist (``train_dual.py`` stamps it into the registry entry, and
@@ -990,6 +1003,11 @@ def assert_validation_gate(
         raise ValueError("min_folds must be a positive integer.")
     if min_performance_folds < 0:
         raise ValueError("min_performance_folds must be non-negative.")
+    if not isinstance(allow_negative_oos, bool):
+        raise ValueError(
+            "allow_negative_oos must be a bool (default False); "
+            f"got {type(allow_negative_oos).__name__}: {allow_negative_oos!r}"
+        )
 
     problems: list[str] = []
     checks: dict[str, bool] = {}
@@ -1068,6 +1086,88 @@ def assert_validation_gate(
             "re-run with accept_ic_only=True to promote an IC-only artifact explicitly"
         )
     checks["ic_only_accepted"] = bool(accept_ic_only) and not has_performance_evidence
+
+    # G8 -- positive out-of-sample expectancy floor (SPEC-W7-04).
+    # The production walk-forward report calls the aggregate
+    # ``total_cost_adjusted_pnl``; tests and callers may use the shorter
+    # ``cost_adjusted_pnl``.  Both name the same economic quantity.  When the
+    # aggregate key is entirely absent it is reconstructed from the per-fold
+    # evidence (never when the key is present-but-None: that is an explicit
+    # "computed and unavailable" signal and fails closed).
+    def _fold_metric_values(field_name: str) -> list[float]:
+        preferred = [
+            metrics
+            for metrics in folds
+            if getattr(metrics, "performance_status", None) == "performance"
+        ]
+        for pool in (preferred, folds):
+            values: list[float] = []
+            for metrics in pool:
+                value = getattr(metrics, field_name, None)
+                if not _is_finite_or_none(value) or value is None:
+                    continue
+                values.append(float(value))
+            if values:
+                return values
+        return []
+
+    if "cost_adjusted_pnl" in aggregate:
+        cost_adjusted_key = "cost_adjusted_pnl"
+        cost_adjusted_value = aggregate.get(cost_adjusted_key)
+    elif "total_cost_adjusted_pnl" in aggregate:
+        cost_adjusted_key = "total_cost_adjusted_pnl"
+        cost_adjusted_value = aggregate.get(cost_adjusted_key)
+    else:
+        cost_adjusted_key = "cost_adjusted_pnl"
+        fold_pnl = _fold_metric_values("cost_adjusted_pnl")
+        cost_adjusted_value = float(sum(fold_pnl)) if fold_pnl else None
+    if "mean_return" in aggregate:
+        mean_return_value = aggregate.get("mean_return")
+    else:
+        fold_returns = _fold_metric_values("mean_return")
+        mean_return_value = (
+            float(sum(fold_returns) / len(fold_returns)) if fold_returns else None
+        )
+
+    positive_metrics: list[tuple[str, object]] = []
+    if has_performance_evidence:
+        positive_metrics = [
+            (cost_adjusted_key, cost_adjusted_value),
+            ("mean_return", mean_return_value),
+        ]
+    else:
+        # IC-only reports make no performance claim, so absent metrics are not
+        # a G8 failure.  A metric that IS supplied must still never be <= 0.
+        for key, value in (
+            ("cost_adjusted_pnl", aggregate.get("cost_adjusted_pnl")),
+            ("total_cost_adjusted_pnl", aggregate.get("total_cost_adjusted_pnl")),
+            ("mean_return", aggregate.get("mean_return")),
+        ):
+            if key in aggregate and value is not None:
+                positive_metrics.append((key, value))
+
+    positive_oos = True
+    if not allow_negative_oos:
+        for label, value in positive_metrics:
+            if (
+                value is None
+                or isinstance(value, bool)
+                or not _is_finite_or_none(value)
+            ):
+                positive_oos = False
+                problems.append(
+                    f"out-of-sample {label} is missing/non-finite: {value!r}; "
+                    "positive-expectancy evidence is required (G8)"
+                )
+                continue
+            if float(value) <= 0.0:
+                positive_oos = False
+                problems.append(
+                    f"out-of-sample {label} is not positive: {value!r} (<= 0); "
+                    "a non-positive OOS model may never be registered or "
+                    "promoted (pass allow_negative_oos=True only deliberately)"
+                )
+    checks["positive_oos_expectancy"] = positive_oos
 
     if problems:
         raise ValidationGateError(problems)

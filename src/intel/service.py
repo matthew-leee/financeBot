@@ -7,8 +7,9 @@
     verdict's ``filter_version``/``ontology_version``) and the rejected ones
     (audit table) -- future ``available_at`` events are skipped cleanly, never
     leaked into passing state at ``as_of``.
-  * :meth:`IntelService.derive_intel_features` recomputes the seven
-    ``intel:*`` features from the PIT store at ``as_of`` only
+  * :meth:`IntelService.derive_intel_features` recomputes the Wave 3
+    ``intel:*`` features plus the four signed catalyst features from the PIT
+    store at ``as_of`` only
     (``available_at <= as_of``, invariant I4). Every verdict is recomputed with
     ``apply_filter(..., known_events=prior_events)`` so feature values are
     100% reproducible at ``as_of`` (I3). Each feature is emitted ONLY when
@@ -62,6 +63,24 @@ INTEL_FEATURE_FIELDS: tuple[str, ...] = (
     "intel:gpr_shock_z",
     "intel:gdelt_shock_intensity",
     "intel:causal_horizon_mode",
+)
+
+#: Signed Intel v2 + System 1 catalyst features (SPEC-W7-04).  Kept as a
+#: separate additive tuple so the Wave 3 ``INTEL_FEATURE_FIELDS`` contract and
+#: every Wave 1-6 test stay byte-identical; ``ALL_INTEL_FEATURE_FIELDS`` is the
+#: full derivation surface.
+SIGNED_INTEL_FEATURE_FIELDS: tuple[str, ...] = (
+    "intel:pead_gap_z",
+    "intel:insider_cluster_usd_pct_mcap",
+    "intel:digest_signed_score",
+    "intel:s1_signed_conviction",
+)
+
+#: Backwards-friendly alias for callers that omit the ``INTEL_`` prefix.
+SIGNED_FEATURE_FIELDS = SIGNED_INTEL_FEATURE_FIELDS
+
+ALL_INTEL_FEATURE_FIELDS: tuple[str, ...] = (
+    INTEL_FEATURE_FIELDS + SIGNED_INTEL_FEATURE_FIELDS
 )
 
 INTEL_MACRO_FIELDS = ("intel:gpr_shock_z", "intel:gdelt_shock_intensity")
@@ -191,6 +210,108 @@ def _cluster_score(event: IntelEvent) -> float:
     if distinct is not None:
         return float(distinct)
     return 1.0
+
+
+def _raw_first_float(raw: Mapping, *names: str) -> float | None:
+    """First finite REAL value among ``names``; bools/strings are rejected."""
+    for name in names:
+        if name not in raw:
+            continue
+        value = raw.get(name)
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            continue
+        number = float(value)
+        if math.isfinite(number):
+            return number
+    return None
+
+
+def _pead_gap_z(event: IntelEvent) -> float | None:
+    raw = event.raw
+    value = _raw_first_float(raw, "pead_gap_z", "gap_z", "abnormal_gap_z")
+    if value is not None:
+        return value
+    gap = _raw_first_float(raw, "gap_pct", "abnormal_gap", "earnings_gap")
+    if gap is None:
+        return None
+    sigma = _raw_first_float(raw, "gap_sigma", "gap_std", "gap_volatility")
+    if sigma is not None and sigma > 0.0:
+        return gap / sigma
+    history = raw.get("gap_history") or raw.get("prior_gaps")
+    if isinstance(history, (list, tuple)) and len(history) >= 2:
+        values = [
+            value
+            for value in (_as_float(entry) for entry in history)
+            if value is not None
+        ]
+        if len(values) >= 2:
+            mean = sum(values) / len(values)
+            variance = sum((item - mean) ** 2 for item in values) / (
+                len(values) - 1
+            )
+            if variance > 0.0:
+                return (gap - mean) / math.sqrt(variance)
+    return None
+
+
+def _insider_cluster_pct_mcap(event: IntelEvent) -> float | None:
+    raw = event.raw
+    direct = _raw_first_float(
+        raw, "insider_cluster_usd_pct_mcap", "cluster_usd_pct_mcap"
+    )
+    if direct is not None:
+        return direct if direct >= 0.0 else None
+    total = _raw_first_float(
+        raw, "total_buy_usd", "aggregate_usd", "insider_buy_usd"
+    )
+    market_cap = _raw_first_float(raw, "market_cap_usd", "market_cap", "mcap_usd")
+    if total is None or market_cap is None or market_cap <= 0.0:
+        return None
+    return total / market_cap
+
+
+def _digest_signed_value(event: IntelEvent) -> float | None:
+    raw = event.raw
+    direct = _raw_first_float(
+        raw, "digest_signed_score", "signed_digest_score"
+    )
+    if direct is not None:
+        return direct if -1.0 <= direct <= 1.0 else None
+    digest = raw.get("digest") or raw.get("digest_brief") or raw.get("brief")
+    if not isinstance(digest, Mapping):
+        digest = raw
+    relevance = _as_float(
+        digest.get("relevance") if isinstance(digest, Mapping) else None
+    )
+    direction = digest.get("direction") if isinstance(digest, Mapping) else None
+    if relevance is None or isinstance(direction, bool) or direction not in (-1, 0, 1):
+        return None
+    return float(relevance) * float(direction)
+
+
+def _signed_conviction(event: IntelEvent) -> float | None:
+    raw = event.raw
+    direct = _raw_first_float(
+        raw,
+        "s1_signed_conviction",
+        "signed_conviction",
+        "signed_conviction_score",
+    )
+    if direct is not None:
+        return direct if -1.0 <= direct <= 1.0 else None
+    verdict = raw.get("s1_verdict") or raw.get("verdict")
+    if verdict is None and (
+        "rubric_id" in raw or "probabilities" in raw or "choice_probabilities" in raw
+    ):
+        verdict = raw
+    if verdict is None:
+        return None
+    try:
+        from src.system1.rubrics import signed_conviction_score
+
+        return float(signed_conviction_score(verdict))
+    except Exception:  # noqa: BLE001 -- malformed/no evidence -> absent feature
+        return None
 
 
 class IntelService:
@@ -488,6 +609,63 @@ class IntelService:
                 float(sum(_cluster_score(event) for event in contributing)),
                 contributing,
             )
+        if field == "intel:pead_gap_z":
+            events = sorted(
+                self._window(
+                    passing, as_of_utc=as_of_utc, days=5,
+                    source="sec_8k", entity_id=entity_id,
+                ),
+                key=lambda e: (e.event_time, e.available_at, e.event_id),
+                reverse=True,
+            )
+            for event in events:
+                value = _pead_gap_z(event)
+                if value is not None:
+                    return float(value), (event,)
+            return None
+        if field == "intel:insider_cluster_usd_pct_mcap":
+            events = self._window(
+                passing, as_of_utc=as_of_utc, days=14,
+                source="sec_form4", entity_id=entity_id,
+            )
+            contributions: list[tuple[float, IntelEvent]] = []
+            for event in events:
+                value = _insider_cluster_pct_mcap(event)
+                if value is not None:
+                    contributions.append((value, event))
+            if not contributions:
+                return None
+            return (
+                float(sum(value for value, _ in contributions)),
+                tuple(event for _, event in contributions),
+            )
+        if field == "intel:digest_signed_score":
+            events = sorted(
+                self._window(
+                    passing, as_of_utc=as_of_utc, days=5,
+                    source="sec_8k", entity_id=entity_id,
+                ),
+                key=lambda e: (e.event_time, e.available_at, e.event_id),
+                reverse=True,
+            )
+            for event in events:
+                value = _digest_signed_value(event)
+                if value is not None:
+                    return float(value), (event,)
+            return None
+        if field == "intel:s1_signed_conviction":
+            events = sorted(
+                self._window(
+                    passing, as_of_utc=as_of_utc, days=7, entity_id=entity_id
+                ),
+                key=lambda e: (e.event_time, e.available_at, e.event_id),
+                reverse=True,
+            )
+            for event in events:
+                value = _signed_conviction(event)
+                if value is not None:
+                    return float(value), (event,)
+            return None
         if field == "intel:gpr_shock_z":
             return self._gpr_shock_value(passing)
         if field == "intel:gdelt_shock_intensity":
@@ -591,7 +769,7 @@ class IntelService:
     def derive_intel_features(
         self, *, symbols: Iterable[str], as_of: datetime
     ) -> MaterializedIntel:
-        """Pure PIT derivation of the seven ``intel:*`` features at ``as_of``."""
+        """Pure PIT derivation of all ``intel:*`` features at ``as_of``."""
         as_of_utc = ensure_utc(as_of, "as_of")
         passing, verdicts = self._passing_events(as_of_utc)
 
@@ -613,7 +791,7 @@ class IntelService:
 
         entity_ids = list(entity_aliases)
         symbol_fields = tuple(
-            f for f in INTEL_FEATURE_FIELDS if f not in INTEL_MACRO_FIELDS
+            f for f in ALL_INTEL_FEATURE_FIELDS if f not in INTEL_MACRO_FIELDS
         )
 
         records: list[PointInTimeRecord] = []
@@ -708,7 +886,7 @@ class IntelService:
         features) return ``()`` -- never fabricated ids.
         """
         as_of_utc = ensure_utc(as_of, "as_of")
-        if field not in INTEL_FEATURE_FIELDS:
+        if field not in ALL_INTEL_FEATURE_FIELDS:
             return ()
         entity_id = self._resolve_symbol(symbol)
         if entity_id is None:

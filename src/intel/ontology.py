@@ -7,6 +7,7 @@ in-process callers are trusted (no DRM/ContextVar/weakref).
 from __future__ import annotations
 import hashlib
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -365,6 +366,271 @@ def load_company_tickers(source: str | Path | Mapping[str, Any]) -> dict[str, Co
     else:
         raise OntologyIntegrityError("company_tickers source must be a path or a mapping")
     return _parse_company_payload(payload)
+_SEC_TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,19}$")
+
+
+def _sec_cap_bound(name: str, value: Any) -> float | None:
+    """Validate one optional market-cap bound (``None`` means unbounded)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OntologyIntegrityError(
+            f"{name} must be a finite number or None, got {value!r}"
+        )
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        raise OntologyIntegrityError(
+            f"{name} must be a finite non-negative number or None, got {value!r}"
+        )
+    return number
+
+
+def _read_sec_cik_payload(source: str | Path | Mapping[str, Any] | list[Any]) -> Any:
+    if isinstance(source, Mapping) or isinstance(source, list):
+        return source
+    if not isinstance(source, (str, Path)):
+        raise OntologyIntegrityError(
+            "SEC CIK snapshot source must be a path, mapping or list of records"
+        )
+    path = Path(source)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OntologyIntegrityError(
+            f"cannot read SEC CIK snapshot from {str(path)!r}: {exc}"
+        ) from exc
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise OntologyIntegrityError(
+            f"SEC CIK snapshot {str(path)!r} is not valid JSON: {exc}"
+        ) from exc
+
+
+def _parse_sec_cik_records(
+    payload: Any,
+    *,
+    min_market_cap_usd: float | None,
+    max_market_cap_usd: float | None,
+) -> tuple[dict[str, Any], ...]:
+    """Validate a PIT ``company_tickers.json`` payload into normalized rows.
+
+    Both the official dict-of-dicts shape (``{"0": {...}}``) and a
+    list-of-dicts shape are accepted.  Required identity fields are validated
+    strictly; the optional ``market_cap_usd`` filter only removes rows whose
+    *present* market cap falls outside the requested band.
+    """
+    if isinstance(payload, Mapping):
+        if not payload:
+            raise OntologyIntegrityError("SEC CIK snapshot must be a non-empty mapping")
+        raw_rows = list(payload.values())
+    elif isinstance(payload, (list, tuple)):
+        raw_rows = list(payload)
+    else:
+        raise OntologyIntegrityError(
+            "SEC CIK snapshot must be a mapping or a list of records"
+        )
+    if not raw_rows:
+        raise OntologyIntegrityError("SEC CIK snapshot contains no records")
+
+    records: list[dict[str, Any]] = []
+    seen_tickers: set[str] = set()
+    for index, raw in enumerate(raw_rows):
+        if not isinstance(raw, Mapping):
+            raise OntologyIntegrityError(
+                f"SEC CIK record {index} must be a mapping, got "
+                f"{type(raw).__name__}"
+            )
+        cik_raw = raw.get("cik_str", raw.get("cik"))
+        if cik_raw is None:
+            raise OntologyIntegrityError(
+                f"SEC CIK record {index} is missing required 'cik_str'/'cik'"
+            )
+        cik = _normalize_cik(cik_raw)
+        ticker_raw = raw.get("ticker")
+        if not isinstance(ticker_raw, str) or not ticker_raw.strip():
+            raise OntologyIntegrityError(
+                f"SEC CIK record {index} has an invalid 'ticker'"
+            )
+        ticker = ticker_raw.strip().upper()
+        if not _SEC_TICKER_RE.fullmatch(ticker) or not any(
+            ch.isalpha() for ch in ticker
+        ):
+            raise OntologyIntegrityError(
+                f"SEC CIK record {index} has a malformed ticker {ticker_raw!r}"
+            )
+        if ticker in seen_tickers:
+            raise OntologyIntegrityError(
+                f"SEC CIK snapshot maps ticker {ticker!r} twice; duplicates are refused"
+            )
+        seen_tickers.add(ticker)
+        title_raw = raw.get("title")
+        if not isinstance(title_raw, str) or not title_raw.strip():
+            raise OntologyIntegrityError(
+                f"SEC CIK record {index} has an invalid 'title'"
+            )
+        title = title_raw.strip()
+
+        market_cap: float | None = None
+        if "market_cap_usd" in raw and raw.get("market_cap_usd") is not None:
+            cap_raw = raw["market_cap_usd"]
+            if isinstance(cap_raw, bool) or not isinstance(cap_raw, (int, float)):
+                raise OntologyIntegrityError(
+                    f"SEC CIK record {index} has a non-numeric market_cap_usd "
+                    f"{cap_raw!r}"
+                )
+            market_cap = float(cap_raw)
+            if not math.isfinite(market_cap):
+                raise OntologyIntegrityError(
+                    f"SEC CIK record {index} has a non-finite market_cap_usd "
+                    f"{cap_raw!r}"
+                )
+            if market_cap < 0.0:
+                raise OntologyIntegrityError(
+                    f"SEC CIK record {index} has a negative market_cap_usd "
+                    f"{cap_raw!r}"
+                )
+        if market_cap is not None:
+            if (
+                min_market_cap_usd is not None
+                and market_cap < min_market_cap_usd
+            ):
+                continue
+            if (
+                max_market_cap_usd is not None
+                and market_cap > max_market_cap_usd
+            ):
+                continue
+        records.append({"cik": cik, "ticker": ticker, "title": title})
+    return tuple(records)
+
+
+def load_sec_cik_ontology(
+    path: str | Path | Mapping[str, Any] | list[Any],
+    *,
+    base_ontology: Ontology | None = None,
+    min_market_cap_usd: float | None = 300_000_000.0,
+    max_market_cap_usd: float | None = 10_000_000_000.0,
+) -> Ontology:
+    """Build an ontology from a PIT SEC ``company_tickers.json`` snapshot.
+
+    Deterministic and fail-closed (SPEC-W7-04 item 1):
+
+    * required fields ``cik_str``/``cik``, ``ticker`` and ``title`` are
+      validated; malformed JSON/records raise :class:`OntologyIntegrityError`;
+    * rows whose *present* ``market_cap_usd`` falls outside
+      ``[min_market_cap_usd, max_market_cap_usd]`` are excluded;
+    * every entity in ``base_ontology`` (default :data:`DEFAULT_ONTOLOGY`) is
+      preserved byte-for-byte.  A snapshot ticker that already exists in the
+      base ontology never overwrites/merges it, so the seed ``PSQ`` (ETF) and
+      ``PSQH`` (equity) identities and their distinct CIKs stay canonical;
+    * only new equity identities are added, with deterministic entity ids and
+      a content fingerprint derived from the resulting immutable registry.
+    """
+    minimum = _sec_cap_bound("min_market_cap_usd", min_market_cap_usd)
+    maximum = _sec_cap_bound("max_market_cap_usd", max_market_cap_usd)
+    if (
+        minimum is not None
+        and maximum is not None
+        and minimum > maximum
+    ):
+        raise OntologyIntegrityError(
+            "min_market_cap_usd must be <= max_market_cap_usd "
+            f"({minimum!r} > {maximum!r})"
+        )
+    base = DEFAULT_ONTOLOGY if base_ontology is None else base_ontology
+    if not isinstance(base, Ontology):
+        raise OntologyError(
+            "base_ontology must be an Ontology instance or None, got "
+            f"{type(base_ontology).__name__}"
+        )
+    payload = _read_sec_cik_payload(path)
+    records = _parse_sec_cik_records(
+        payload,
+        min_market_cap_usd=minimum,
+        max_market_cap_usd=maximum,
+    )
+
+    entities = list(base.entities)
+    used_ids = {entity.entity_id for entity in entities}
+    ticker_owner: dict[str, Entity] = {
+        entity.ticker.upper(): entity
+        for entity in entities
+        if entity.ticker is not None
+    }
+    used_names: set[str] = set()
+    for entity in entities:
+        used_names.add(_normalize_title(entity.legal_name))
+        for name in entity.aliases:
+            used_names.add(_normalize_title(name))
+        if entity.alpaca_asset_name:
+            used_names.add(_normalize_title(entity.alpaca_asset_name))
+    base_ciks = {
+        entity.cik
+        for entity in entities
+        if entity.cik is not None
+    }
+
+    # Group NEW share-class tickers that share a canonical CIK.  The first
+    # ticker (deterministic lexical order) becomes the entity; additional
+    # tickers become resolution aliases only when the legal title is identical.
+    groups: dict[str, list[dict[str, Any]]] = {}
+    reserved_tickers = set(ticker_owner)
+    for record in sorted(records, key=lambda r: (r["cik"], r["ticker"])):
+        ticker = record["ticker"]
+        if ticker in reserved_tickers:
+            continue
+        if _normalize_title(ticker) in used_names:
+            continue
+        if _normalize_title(record["title"]) in used_names:
+            continue
+        # A CIK already claimed by a base entity may not be merged with a new
+        # asset class, and a base entity may never be mutated.
+        if record["cik"] in base_ciks:
+            continue
+        groups.setdefault(record["cik"], []).append(record)
+        reserved_tickers.add(ticker)
+
+    for cik in sorted(groups):
+        group = sorted(groups[cik], key=lambda r: r["ticker"])
+        primary = group[0]
+        entity_id = f"equity:US:{primary['ticker']}"
+        if entity_id in used_ids:
+            continue
+        aliases: list[str] = []
+        primary_title = _normalize_title(primary["title"])
+        reserved_aliases = {primary["ticker"]}
+        for extra in group[1:]:
+            alias = extra["ticker"]
+            if alias in ticker_owner or alias in reserved_aliases:
+                continue
+            if _normalize_title(extra["title"]) != primary_title:
+                continue
+            if _normalize_title(alias) in used_names:
+                continue
+            aliases.append(alias)
+            reserved_aliases.add(alias)
+        entities.append(
+            Entity(
+                entity_id=entity_id,
+                ticker=primary["ticker"],
+                legal_name=primary["title"],
+                aliases=tuple(aliases),
+                cik=cik,
+                alpaca_asset_name=None,
+                asset_class="equity",
+                driver_links=(),
+            )
+        )
+        used_ids.add(entity_id)
+        ticker_owner[primary["ticker"]] = entities[-1]
+        used_names.add(primary_title)
+        for alias in aliases:
+            used_names.add(_normalize_title(alias))
+
+    return Ontology(entities)
+
+
 def build_ontology(*, alpaca_asset_names: Mapping[str, str] | None = None, company_tickers: Any = None, extra_entities: Iterable[Entity] = ()) -> Ontology:
     """Build from seeds + validated external injections (see SPEC-W3-02)."""
     extras: list[Entity] = []
@@ -455,4 +721,4 @@ def entities_by_cik(cik: str | int) -> tuple[Entity, ...]:
     return DEFAULT_ONTOLOGY.entities_by_cik(cik)
 def entity_by_cik(cik: str | int) -> Entity:
     return DEFAULT_ONTOLOGY.entity_by_cik(cik)
-__all__ = ["AMBIGUOUS_TICKERS", "ONTOLOGY_VERSION", "VALID_ASSET_CLASSES", "AmbiguousEntity", "CompanyTickerRecord", "DriverLink", "Entity", "NoCanonicalEntity", "Ontology", "OntologyError", "OntologyIntegrityError", "DEFAULT_ONTOLOGY", "build_ontology", "driver_exposure", "entities_by_cik", "entity_by_cik", "load_company_tickers", "resolve", "resolve_exact", "search_query_for"]
+__all__ = ["AMBIGUOUS_TICKERS", "ONTOLOGY_VERSION", "VALID_ASSET_CLASSES", "AmbiguousEntity", "CompanyTickerRecord", "DriverLink", "Entity", "NoCanonicalEntity", "Ontology", "OntologyError", "OntologyIntegrityError", "DEFAULT_ONTOLOGY", "build_ontology", "driver_exposure", "entities_by_cik", "entity_by_cik", "load_company_tickers", "load_sec_cik_ontology", "resolve", "resolve_exact", "search_query_for"]

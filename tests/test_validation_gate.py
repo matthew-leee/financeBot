@@ -89,6 +89,8 @@ def _report(
         "skipped_folds": float(max(4 - len(metrics_by_fold), 0)),
         "mean_rank_ic": 0.05,
         "mean_hit_rate": 0.55,
+        # SPEC-W7-04 G8 requires positive out-of-sample mean return evidence.
+        "mean_return": 0.01,
         "mean_net_sharpe": 0.8 if performance_folds else None,
         "total_cost_adjusted_pnl": 0.06 if performance_folds else None,
         "worst_max_drawdown": -0.02 if performance_folds else None,

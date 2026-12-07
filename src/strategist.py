@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import numbers
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -50,18 +52,30 @@ import config
 
 # Re-exported so callers/tests can catch the fail-closed dispatch error from
 # either module, and so registry errors (same class) propagate unchanged.
+from src.catalyst_scanner import evaluate_catalyst_exit as _evaluate_catalyst_exit
 from src.model_io import ModelArtifactError
 from src.rate_guard import apply_rate_guard, evaluate_rate_guard
 
 __all__ = [
     "AllocationMatrix",
+    "CATALYST_SGOV_SYMBOL",
     "DETERMINISTIC_ROLE_CONTRACT",
     "DirectionBias",
     "InterdayStrategist",
+    "MAX_CATALYST_PAIRWISE_CORRELATION",
+    "MAX_CATALYST_SYMBOL_WEIGHT",
     "MODEL_BACKED_ROLES",
     "ModelArtifactError",
+    "OFFENSIVE_CATALYST_FULL_EQUITY",
+    "OFFENSIVE_CATALYST_FULL_SLOTS",
+    "OFFENSIVE_CATALYST_MID_SLOTS",
+    "OFFENSIVE_CATALYST_MIN_EQUITY",
+    "OffensiveCatalystAllocation",
+    "PortfolioStrategist",
     "StrategistConfig",
     "TargetAllocation",
+    "VOLATILITY_TARGET_ANNUAL",
+    "allocate_offensive_catalysts",
     "resolve_allow_model_fallback",
 ]
 
@@ -104,6 +118,19 @@ _KNOWN_REGIMES: frozenset[str] = frozenset(
 # an interday expected return is a ~1 week estimate, not a 1 day estimate, so a
 # silent default of 1 would understate the required edge (SPEC-W1-08 P0-A).
 DEFAULT_HORIZON_DAYS = 5
+
+# -- SPEC-W7-04 concentrated offensive catalyst sleeve -----------------------
+# Alpaca catalyst capital is a concentrated, risk-budgeted long-only book:
+# four to five slots at $2.5k-$5k, six to eight at $5k+, never more than 25%
+# of equity in one symbol, and SGOV only as the unallocated residual.
+CATALYST_SGOV_SYMBOL = "SGOV"
+OFFENSIVE_CATALYST_MIN_EQUITY = 2_500.0
+OFFENSIVE_CATALYST_FULL_EQUITY = 5_000.0
+OFFENSIVE_CATALYST_MID_SLOTS: tuple[int, int] = (4, 5)
+OFFENSIVE_CATALYST_FULL_SLOTS: tuple[int, int] = (6, 8)
+MAX_CATALYST_SYMBOL_WEIGHT = 0.25
+VOLATILITY_TARGET_ANNUAL = 0.25
+MAX_CATALYST_PAIRWISE_CORRELATION = 0.85
 
 _TRUTHY_ENV = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSY_ENV = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -480,6 +507,566 @@ def _psd_floor(matrix: np.ndarray, eigen_floor: float) -> np.ndarray:
     return vecs @ np.diag(vals) @ vecs.T
 
 
+@dataclass(frozen=True)
+class CatalystSlotAllocation:
+    """One selected concentrated catalyst slot (weights are fractions of equity)."""
+
+    symbol: str
+    weight: float
+    expected_return: float
+    expected_volatility: float
+    intel_score: float
+    catalyst_type: str
+
+
+@dataclass(frozen=True)
+class OffensiveCatalystAllocation:
+    """Deterministic concentrated catalyst book + SGOV residual evidence."""
+
+    equity: float
+    as_of: datetime | None
+    slots: tuple[CatalystSlotAllocation, ...]
+    weights: dict[str, float]
+    sgov_symbol: str
+    sgov_weight: float
+    sgov_notional: float
+    gross_weight: float
+    portfolio_volatility: float
+    volatility_scale: float
+    target_slots: int
+    diagnostics: dict[str, float | str] = field(default_factory=dict)
+
+    @property
+    def slot_count(self) -> int:
+        return len(self.slots)
+
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        return tuple(slot.symbol for slot in self.slots)
+
+    @property
+    def cash_weight(self) -> float:
+        return self.sgov_weight
+
+    @property
+    def catalyst_weights(self) -> dict[str, float]:
+        """Catalyst-only weights (SGOV is deliberately excluded)."""
+        return dict(self.weights)
+
+    @property
+    def all_weights(self) -> dict[str, float]:
+        """Full book view including the SGOV residual (``0.0`` when full)."""
+        weights = dict(self.weights)
+        weights[self.sgov_symbol] = self.sgov_weight
+        return weights
+
+    def weight_for(self, symbol: str) -> float:
+        key = str(symbol).strip().upper()
+        if key == self.sgov_symbol:
+            return self.sgov_weight
+        return float(self.weights.get(key, 0.0))
+
+    def notional_for(self, symbol: str) -> float:
+        return self.equity * self.weight_for(symbol)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "equity": self.equity,
+            "as_of": self.as_of.isoformat() if self.as_of else None,
+            "slots": [
+                {
+                    "symbol": slot.symbol,
+                    "weight": slot.weight,
+                    "expected_return": slot.expected_return,
+                    "expected_volatility": slot.expected_volatility,
+                    "intel_score": slot.intel_score,
+                    "catalyst_type": slot.catalyst_type,
+                }
+                for slot in self.slots
+            ],
+            "weights": dict(self.weights),
+            "sgov_symbol": self.sgov_symbol,
+            "sgov_weight": self.sgov_weight,
+            "sgov_notional": self.sgov_notional,
+            "gross_weight": self.gross_weight,
+            "portfolio_volatility": self.portfolio_volatility,
+            "volatility_scale": self.volatility_scale,
+            "target_slots": self.target_slots,
+            "diagnostics": dict(self.diagnostics),
+        }
+
+
+def _catalyst_number(
+    value: object,
+    name: str,
+    *,
+    positive: bool = False,
+    nonnegative: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if positive and number <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if nonnegative and number < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return number
+
+
+def _catalyst_get(obj: object, *names: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        for name in names:
+            if name in obj:
+                return obj[name]
+        return default
+    for name in names:
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    return default
+
+
+def _catalyst_features(
+    candidate: object,
+    intel_features: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, float | None]:
+    symbol = _catalyst_get(candidate, "symbol", "ticker", default=None)
+    symbol_key = symbol.strip().upper() if isinstance(symbol, str) else None
+    containers: list[Mapping[str, Any]] = []
+    if intel_features is not None:
+        if not isinstance(intel_features, Mapping):
+            raise ValueError("intel_features must be a symbol -> feature mapping")
+        for key in (
+            symbol,
+            symbol_key,
+            symbol.lower() if isinstance(symbol, str) else None,
+        ):
+            if key is not None and key in intel_features:
+                value = intel_features[key]
+                if isinstance(value, Mapping):
+                    containers.append(value)
+                break
+    for container in (
+        _catalyst_get(candidate, "intel_features", "features", default=None),
+        _catalyst_get(candidate, "metadata", default=None),
+    ):
+        if isinstance(container, Mapping):
+            containers.append(container)
+    if isinstance(candidate, Mapping):
+        containers.append(candidate)
+
+    def _feature(name: str) -> float | None:
+        short = name.replace("intel:", "", 1)
+        for container in containers:
+            for key in (name, short):
+                if key in container and container[key] is not None:
+                    raw = container[key]
+                    if isinstance(raw, bool) or not isinstance(
+                        raw, numbers.Real
+                    ):
+                        raise ValueError(f"{name} must be a finite number")
+                    number = float(raw)
+                    if not math.isfinite(number):
+                        raise ValueError(f"{name} must be finite")
+                    return number
+        direct = _catalyst_get(candidate, name, short, default=None)
+        if direct is None:
+            return None
+        if isinstance(direct, bool) or not isinstance(direct, numbers.Real):
+            raise ValueError(f"{name} must be a finite number")
+        number = float(direct)
+        if not math.isfinite(number):
+            raise ValueError(f"{name} must be finite")
+        return number
+
+    return {
+        "pead_gap_z": _feature("intel:pead_gap_z"),
+        "insider_cluster_usd_pct_mcap": _feature(
+            "intel:insider_cluster_usd_pct_mcap"
+        ),
+        "digest_signed_score": _feature("intel:digest_signed_score"),
+        "s1_signed_conviction": _feature("intel:s1_signed_conviction"),
+    }
+
+
+def _catalyst_expected_returns(
+    expected_returns: Mapping[str, Any] | pd.Series,
+) -> dict[str, float]:
+    if isinstance(expected_returns, pd.Series):
+        items = expected_returns.to_dict().items()
+    elif isinstance(expected_returns, Mapping):
+        items = expected_returns.items()
+    else:
+        raise ValueError("expected_returns must be a Series or mapping")
+    out: dict[str, float] = {}
+    for key, value in items:
+        symbol = str(key).strip().upper()
+        if not symbol:
+            raise ValueError("expected_returns contains an empty symbol")
+        out[symbol] = _catalyst_number(
+            value, f"expected_return[{symbol!r}]"
+        )
+    return out
+
+
+def _cap_catalyst_weights(weights: np.ndarray, cap: float) -> np.ndarray:
+    """Cap weights then redistribute residual to uncapped names deterministically."""
+    capped = np.clip(weights.astype("float64"), 0.0, cap)
+    for _ in range(16):
+        total = float(capped.sum())
+        residual = 1.0 - total
+        if residual <= _EPS:
+            break
+        free = capped < cap - _EPS
+        if not bool(free.any()):
+            break
+        free_mass = float(capped[free].sum())
+        if free_mass <= _EPS:
+            capped[free] = residual / float(free.sum())
+        else:
+            capped[free] = capped[free] + residual * (
+                capped[free] / free_mass
+            )
+        capped = np.clip(capped, 0.0, cap)
+    return capped
+
+
+def allocate_offensive_catalysts(
+    *,
+    equity: object,
+    candidates: object,
+    expected_returns: Mapping[str, Any] | pd.Series,
+    covariance: pd.DataFrame,
+    intel_features: Mapping[str, Mapping[str, Any]] | None = None,
+    as_of: datetime | None = None,
+    sgov_symbol: str = CATALYST_SGOV_SYMBOL,
+    max_symbol_weight: float = MAX_CATALYST_SYMBOL_WEIGHT,
+    volatility_target_annual: float = VOLATILITY_TARGET_ANNUAL,
+    max_pairwise_correlation: float = MAX_CATALYST_PAIRWISE_CORRELATION,
+) -> OffensiveCatalystAllocation:
+    """Concentrated Alpaca catalyst allocation (SPEC-W7-04 item 3).
+
+    Selection ranks PIT catalyst candidates by the Dual-Horizon
+    ``expected_return`` plus the signed Intel/System 1 features, rejects
+    pairwise correlation above the ceiling using the ANNUALIZED covariance
+    from :meth:`InterdayStrategist.estimate_covariance`, caps every symbol at
+    ``0.25``, scales the book toward ``VOLATILITY_TARGET_ANNUAL = 0.25``, and
+    gives SGOV ONLY ``max(0.0, 1.0 - sum(catalyst_weights))``.
+    """
+    capital = _catalyst_number(equity, "equity", positive=True)
+    if as_of is not None:
+        if not isinstance(as_of, datetime):
+            raise ValueError("as_of must be a datetime or None")
+        if as_of.tzinfo is None or as_of.utcoffset() is None:
+            raise ValueError("as_of must be timezone-aware")
+        as_of = as_of.astimezone(timezone.utc)
+    if not isinstance(sgov_symbol, str) or not sgov_symbol.strip():
+        raise ValueError("sgov_symbol must be a non-empty string")
+    sgov_symbol = sgov_symbol.strip().upper()
+    cap = _catalyst_number(
+        max_symbol_weight, "max_symbol_weight", positive=True
+    )
+    cap = min(cap, MAX_CATALYST_SYMBOL_WEIGHT)
+    vol_target = _catalyst_number(
+        volatility_target_annual, "volatility_target_annual", positive=True
+    )
+    corr_ceiling = _catalyst_number(
+        max_pairwise_correlation, "max_pairwise_correlation", positive=True
+    )
+    if corr_ceiling > 1.0:
+        raise ValueError("max_pairwise_correlation must be <= 1.0")
+    if not isinstance(covariance, pd.DataFrame) or covariance.empty:
+        raise ValueError(
+            "annualized covariance is required for catalyst sizing/correlation "
+            "caps; pass estimate_covariance(...) output"
+        )
+    cov = covariance.copy().astype("float64")
+    if not np.isfinite(cov.to_numpy()).all():
+        raise ValueError("covariance contains non-finite values")
+
+    if capital < OFFENSIVE_CATALYST_MIN_EQUITY:
+        target_slots = 0
+        slot_band = (0, 0)
+    elif capital < OFFENSIVE_CATALYST_FULL_EQUITY:
+        slot_band = OFFENSIVE_CATALYST_MID_SLOTS
+        target_slots = slot_band[1]
+    else:
+        slot_band = OFFENSIVE_CATALYST_FULL_SLOTS
+        target_slots = slot_band[1]
+
+    mu = _catalyst_expected_returns(expected_returns)
+    if candidates is None:
+        raw_candidates: tuple[object, ...] = ()
+    elif isinstance(candidates, Mapping):
+        raw_candidates = (candidates,)
+    elif isinstance(candidates, (str, bytes)):
+        raise ValueError("candidates must be an iterable of mappings/objects")
+    else:
+        try:
+            raw_candidates = tuple(candidates)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise ValueError("candidates must be iterable") from exc
+
+    rejected: dict[str, int] = {}
+
+    def _reject(reason: str) -> None:
+        rejected[reason] = rejected.get(reason, 0) + 1
+
+    scored: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
+    for candidate in raw_candidates:
+        symbol_raw = _catalyst_get(candidate, "symbol", "ticker", default=None)
+        if not isinstance(symbol_raw, str) or not symbol_raw.strip():
+            _reject("invalid_symbol")
+            continue
+        symbol = symbol_raw.strip().upper()
+        if symbol == sgov_symbol:
+            _reject("sgov_residual_only")
+            continue
+        if symbol in seen_symbols:
+            _reject("duplicate_symbol")
+            continue
+        seen_symbols.add(symbol)
+        catalyst_type = _catalyst_get(
+            candidate, "catalyst_type", "type", default=None
+        )
+        if catalyst_type not in ("form4_cluster", "pead", "material_8k"):
+            _reject("unsupported_catalyst_type")
+            continue
+        if symbol not in mu:
+            _reject("missing_expected_return")
+            continue
+        expected_return = mu[symbol]
+        if expected_return <= 0.0:
+            _reject("non_positive_expected_return")
+            continue
+        if symbol not in cov.index or symbol not in cov.columns:
+            _reject("missing_covariance")
+            continue
+        variance = float(cov.loc[symbol, symbol])
+        if not math.isfinite(variance) or variance <= 0.0:
+            _reject("invalid_covariance")
+            continue
+        volatility = math.sqrt(variance)
+        try:
+            features = _catalyst_features(candidate, intel_features)
+        except ValueError:
+            _reject("invalid_signed_feature")
+            continue
+        pead = features["pead_gap_z"]
+        insider = features["insider_cluster_usd_pct_mcap"]
+        digest = features["digest_signed_score"]
+        s1 = features["s1_signed_conviction"]
+        if insider is not None and insider < 0.0:
+            _reject("negative_insider_feature")
+            continue
+        if digest is not None and not -1.0 <= digest <= 1.0:
+            _reject("invalid_digest_feature")
+            continue
+        if s1 is not None and not -1.0 <= s1 <= 1.0:
+            _reject("invalid_s1_feature")
+            continue
+
+        if catalyst_type == "form4_cluster" and insider is None:
+            _reject("missing_insider_feature")
+            continue
+        if catalyst_type == "pead" and pead is None:
+            _reject("missing_pead_feature")
+            continue
+        if catalyst_type == "material_8k" and digest is None:
+            _reject("missing_digest_feature")
+            continue
+
+        z_component = (
+            0.30 * float(np.clip(pead / 3.0, -1.0, 1.0))
+            if pead is not None
+            else 0.0
+        )
+        insider_component = (
+            0.30 * float(np.clip(insider / 0.005, 0.0, 1.0))
+            if insider is not None
+            else 0.0
+        )
+        digest_component = (
+            0.20 * float(np.clip(digest, -1.0, 1.0))
+            if digest is not None
+            else 0.0
+        )
+        s1_component = (
+            0.20 * float(np.clip(s1, -1.0, 1.0)) if s1 is not None else 0.0
+        )
+        intel_score = (
+            z_component + insider_component + digest_component + s1_component
+        )
+        if not math.isfinite(intel_score) or intel_score <= 0.0:
+            _reject("non_positive_intel_score")
+            continue
+        scored.append(
+            {
+                "symbol": symbol,
+                "catalyst_type": catalyst_type,
+                "expected_return": expected_return,
+                "expected_volatility": volatility,
+                "intel_score": intel_score,
+                # Dual-Horizon expected return is the primary ranker; signed
+                # Intel/System 1 conviction breaks ties and filters negatives.
+                "rank_score": expected_return + 0.01 * intel_score,
+            }
+        )
+
+    scored.sort(key=lambda item: (-item["rank_score"], item["symbol"]))
+    selected: list[dict[str, Any]] = []
+    correlation_rejections = 0
+    for item in scored:
+        if len(selected) >= target_slots:
+            break
+        symbol = item["symbol"]
+        vol = item["expected_volatility"]
+        correlated = False
+        for existing in selected:
+            other = existing["symbol"]
+            if other not in cov.index or other not in cov.columns:
+                correlated = True
+                break
+            covariance_value = float(cov.loc[symbol, other])
+            denominator = vol * existing["expected_volatility"]
+            if denominator <= _EPS or not math.isfinite(covariance_value):
+                correlated = True
+                break
+            correlation = covariance_value / denominator
+            if not math.isfinite(correlation):
+                correlated = True
+                break
+            if abs(correlation) > corr_ceiling + 1e-12:
+                correlated = True
+                break
+        if correlated:
+            correlation_rejections += 1
+            _reject("pairwise_correlation_cap")
+            continue
+        selected.append(item)
+
+    if not selected:
+        return OffensiveCatalystAllocation(
+            equity=capital,
+            as_of=as_of,
+            slots=(),
+            weights={},
+            sgov_symbol=sgov_symbol,
+            sgov_weight=1.0,
+            sgov_notional=capital,
+            gross_weight=0.0,
+            portfolio_volatility=0.0,
+            volatility_scale=0.0,
+            target_slots=target_slots,
+            diagnostics={
+                "slot_band_min": float(slot_band[0]),
+                "slot_band_max": float(slot_band[1]),
+                "target_slots": float(target_slots),
+                "selected_slots": 0.0,
+                "rejected_candidates": float(sum(rejected.values())),
+                "rejected_by_reason": ",".join(
+                    f"{key}:{rejected[key]}" for key in sorted(rejected)
+                ),
+                "correlation_rejections": float(correlation_rejections),
+                "max_symbol_weight": float(cap),
+                "volatility_target_annual": float(vol_target),
+                "max_pairwise_correlation": float(corr_ceiling),
+            },
+        )
+
+    symbols = [item["symbol"] for item in selected]
+    vols = np.array(
+        [item["expected_volatility"] for item in selected], dtype="float64"
+    )
+    inverse_vol = 1.0 / np.clip(vols, _EPS, None)
+    weights = inverse_vol / float(inverse_vol.sum())
+    weights = _cap_catalyst_weights(weights, cap)
+
+    sub_cov = cov.loc[symbols, symbols].to_numpy(dtype="float64")
+    portfolio_variance = float(weights @ sub_cov @ weights)
+    if not math.isfinite(portfolio_variance) or portfolio_variance <= _EPS:
+        raise ValueError("selected catalyst covariance has no usable variance")
+    portfolio_volatility = math.sqrt(portfolio_variance)
+    scale = min(1.0, vol_target / portfolio_volatility)
+    weights = weights * scale
+
+    total = float(weights.sum())
+    if total > 1.0 + 1e-9:
+        weights = weights / total
+        total = 1.0
+    residual = 1.0 - total
+    if 0.0 < residual <= 1e-9:
+        room = cap - weights
+        index = int(np.argmax(room))
+        if room[index] + 1e-12 >= residual:
+            weights[index] += residual
+            total = float(weights.sum())
+            residual = 1.0 - total
+    if residual < 0.0 and residual > -1e-9:
+        residual = 0.0
+    sgov_weight = max(0.0, residual) if total < 1.0 + 1e-9 else 0.0
+
+    slot_allocations: list[CatalystSlotAllocation] = []
+    weight_map: dict[str, float] = {}
+    for item, weight in zip(selected, weights):
+        value = float(weight)
+        if value <= 0.0:
+            continue
+        slot_allocations.append(
+            CatalystSlotAllocation(
+                symbol=item["symbol"],
+                weight=value,
+                expected_return=float(item["expected_return"]),
+                expected_volatility=float(item["expected_volatility"]),
+                intel_score=float(item["intel_score"]),
+                catalyst_type=str(item["catalyst_type"]),
+            )
+        )
+        weight_map[item["symbol"]] = value
+    gross_weight = float(sum(weight_map.values()))
+    if gross_weight > 1.0 + 1e-9:
+        raise ValueError("catalyst weights exceed 100% of equity")
+    sgov_weight = max(0.0, 1.0 - gross_weight)
+    if sgov_weight <= 1e-9:
+        sgov_weight = 0.0
+
+    return OffensiveCatalystAllocation(
+        equity=capital,
+        as_of=as_of,
+        slots=tuple(slot_allocations),
+        weights=weight_map,
+        sgov_symbol=sgov_symbol,
+        sgov_weight=float(sgov_weight),
+        sgov_notional=float(capital * sgov_weight),
+        gross_weight=gross_weight,
+        portfolio_volatility=float(portfolio_volatility * scale),
+        volatility_scale=float(scale),
+        target_slots=target_slots,
+        diagnostics={
+            "slot_band_min": float(slot_band[0]),
+            "slot_band_max": float(slot_band[1]),
+            "target_slots": float(target_slots),
+            "selected_slots": float(len(slot_allocations)),
+            "rejected_candidates": float(sum(rejected.values())),
+            "rejected_by_reason": ",".join(
+                f"{key}:{rejected[key]}" for key in sorted(rejected)
+            ),
+            "correlation_rejections": float(correlation_rejections),
+            "max_symbol_weight": float(cap),
+            "volatility_target_annual": float(vol_target),
+            "volatility_scale": float(scale),
+            "portfolio_volatility": float(portfolio_volatility * scale),
+            "max_pairwise_correlation": float(corr_ceiling),
+            "sgov_weight": float(sgov_weight),
+            "gross_weight": gross_weight,
+        },
+    )
+
+
 class InterdayStrategist:
     """Daily portfolio construction layer (see Architecture Module C)."""
 
@@ -799,6 +1386,67 @@ class InterdayStrategist:
         ]
         self._save_state(combined, active_hedges)
         return matrix
+
+    def allocate_offensive_catalysts(
+        self,
+        *,
+        equity: object,
+        candidates: object,
+        expected_returns: Mapping[str, Any] | pd.Series,
+        covariance: pd.DataFrame | None = None,
+        intel_features: Mapping[str, Mapping[str, Any]] | None = None,
+        as_of: datetime | None = None,
+        sgov_symbol: str = CATALYST_SGOV_SYMBOL,
+        max_symbol_weight: float = MAX_CATALYST_SYMBOL_WEIGHT,
+        volatility_target_annual: float = VOLATILITY_TARGET_ANNUAL,
+        max_pairwise_correlation: float = MAX_CATALYST_PAIRWISE_CORRELATION,
+    ) -> OffensiveCatalystAllocation:
+        """Opt-in offensive catalyst book; the default matrix path is untouched.
+
+        When ``covariance`` is omitted, the annualized estimate is computed
+        from the feature store's return panel with this strategist's configured
+        covariance halflife/shrinkage (SPEC-W7-01 ``estimate_covariance``).
+        """
+        if covariance is None:
+            if as_of is None:
+                raise ValueError(
+                    "as_of is required when covariance is omitted (returns must "
+                    "be loaded PIT)"
+                )
+            symbols: list[str] = []
+            raw_candidates = (
+                (candidates,) if isinstance(candidates, Mapping) else tuple(candidates or ())
+            )
+            for candidate in raw_candidates:
+                symbol = _catalyst_get(
+                    candidate, "symbol", "ticker", default=None
+                )
+                if isinstance(symbol, str) and symbol.strip():
+                    key = symbol.strip().upper()
+                    if key not in symbols:
+                        symbols.append(key)
+            returns = self._load_return_panel(tuple(symbols), as_of)
+            covariance = self.estimate_covariance(
+                returns,
+                halflife_days=self.config.covariance_halflife_days,
+                shrinkage=self.config.covariance_shrinkage,
+            )
+        return allocate_offensive_catalysts(
+            equity=equity,
+            candidates=candidates,
+            expected_returns=expected_returns,
+            covariance=covariance,
+            intel_features=intel_features,
+            as_of=as_of,
+            sgov_symbol=sgov_symbol,
+            max_symbol_weight=max_symbol_weight,
+            volatility_target_annual=volatility_target_annual,
+            max_pairwise_correlation=max_pairwise_correlation,
+        )
+
+    def evaluate_catalyst_exit(self, **kwargs: Any) -> Any:
+        """Delegate the reduce-only catalyst exit ladder (opt-in path)."""
+        return _evaluate_catalyst_exit(**kwargs)
 
     # -- expected returns / regime ------------------------------------------
 
@@ -1491,3 +2139,55 @@ class InterdayStrategist:
                 json.dump(state, fh, indent=2)
         except Exception as exc:  # noqa: BLE001 -- persistence must not crash run
             print(f"[strategist] Failed to persist state: {exc}")
+
+
+class PortfolioStrategist:
+    """Thin offensive-mode facade around :func:`allocate_offensive_catalysts`.
+
+    The existing :class:`InterdayStrategist` behaviour (and every Wave 2
+    ablation path) is unchanged; callers explicitly opt into the concentrated
+    catalyst book by constructing this facade or by calling the module-level
+    allocator directly.
+    """
+
+    def __init__(
+        self,
+        *,
+        config: StrategistConfig | None = None,
+        sgov_symbol: str = CATALYST_SGOV_SYMBOL,
+    ) -> None:
+        self.config = config
+        if not isinstance(sgov_symbol, str) or not sgov_symbol.strip():
+            raise ValueError("sgov_symbol must be a non-empty string")
+        self.sgov_symbol = sgov_symbol.strip().upper()
+
+    def allocate_offensive_catalysts(
+        self,
+        *,
+        equity: object,
+        candidates: object,
+        expected_returns: Mapping[str, Any] | pd.Series,
+        covariance: pd.DataFrame,
+        intel_features: Mapping[str, Mapping[str, Any]] | None = None,
+        as_of: datetime | None = None,
+        sgov_symbol: str | None = None,
+        max_symbol_weight: float = MAX_CATALYST_SYMBOL_WEIGHT,
+        volatility_target_annual: float = VOLATILITY_TARGET_ANNUAL,
+        max_pairwise_correlation: float = MAX_CATALYST_PAIRWISE_CORRELATION,
+    ) -> OffensiveCatalystAllocation:
+        return allocate_offensive_catalysts(
+            equity=equity,
+            candidates=candidates,
+            expected_returns=expected_returns,
+            covariance=covariance,
+            intel_features=intel_features,
+            as_of=as_of,
+            sgov_symbol=self.sgov_symbol if sgov_symbol is None else sgov_symbol,
+            max_symbol_weight=max_symbol_weight,
+            volatility_target_annual=volatility_target_annual,
+            max_pairwise_correlation=max_pairwise_correlation,
+        )
+
+    def evaluate_catalyst_exit(self, **kwargs: Any) -> Any:
+        """Exits are always ``reduce_only=True`` on any of the four triggers."""
+        return _evaluate_catalyst_exit(**kwargs)
