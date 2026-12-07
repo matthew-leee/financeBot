@@ -1,8 +1,9 @@
 # financeBot, Explained Like You're 5
 
 This is the "no scary words" version of the README. If you want every detail,
-go read `README.md`. If you want to understand what this robot *does*, read
-this.
+go read `README.md`. For a step-by-step, ELI5 tour of every tab, button, chart,
+and badge on the live V16 web dashboard, read `DASHBOARD_MANUAL.md`. If you want
+to understand what this robot *does*, read this.
 
 Every morning (before the stock store opens), a smart helper reads the news and
 writes a mood card for every toy: "SPY feels 7/10 happy today." The robot reads

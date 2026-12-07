@@ -6,6 +6,9 @@ releases start being cut. Until then each entry maps to a push to `master`.
 
 ## [Unreleased]
 
+### Added
+- **V16 Dashboard ELI5 Manual (`DASHBOARD_MANUAL.md`):** step-by-step plain-English guide explaining every sidebar control, masthead badge, Operational Health Banner alert, hero card, KPI box, tab (`01`–`05`), slider, chart, table column, and a 60-second daily check routine for non-finance readers.
+
 ### Fixed
 - **`SPEC-W7-06j` (independently audited `PASS`, Claude Sonnet 5.5 read-only `plan` mode) — V16 Dashboard & Tournament Scorecard Full Data-Accuracy Audit Fixes:**
   - Updated `ops/offensive_tournament.py::discover_ledgers()` to resolve live canonical filenames (`llm_budget_ledger.db`, `system1_budget_ledger.db`, and populated scoped `account_ledger.paper-*.db` over empty `account_ledger.paper.db`) with legacy fallbacks, and updated `collect_ledger()` to extract deterministic `latest_budget_day`, `latest_day_spent_usd`, and `daily_limit_usd` from `budget_days`.
