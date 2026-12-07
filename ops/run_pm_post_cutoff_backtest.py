@@ -75,7 +75,8 @@ DEFAULT_SPREAD_HAIRCUT_BPS = 200.0
 DEFAULT_KELLY_LAMBDA = 0.25
 DEFAULT_BANKROLL_USD = 400.0
 DEFAULT_MAX_NOTIONAL_USD = 20.0
-DEFAULT_MAX_OUTPUT_TOKENS = 512
+DEFAULT_MAX_OUTPUT_TOKENS = 2048
+DEFAULT_REASONING_EFFORT: str | None = "low"
 
 FORBIDDEN_PROMPT_FIELDS: frozenset[str] = frozenset(
     {
@@ -867,6 +868,7 @@ def run_post_cutoff_backtest(
     bankroll_usd: float = DEFAULT_BANKROLL_USD,
     max_notional_usd: float = DEFAULT_MAX_NOTIONAL_USD,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
     venue_profile: str = POLYMARKET_DEFAULT_VENUE_PROFILE,
     bootstrap: int = 2000,
     seed: int = 42,
@@ -915,7 +917,7 @@ def run_post_cutoff_backtest(
 
         # Interleave market-by-market across models/modes so if a budget cap is
         # hit partway through, BOTH models have matched paired markets!
-        for market in markets:
+        for mkt_idx, market in enumerate(markets, start=1):
             if halted_on_budget_cap:
                 break
             market_id = str(market["market_id"])
@@ -979,7 +981,7 @@ def run_post_cutoff_backtest(
                         logprobs=False,
                         cache_control=(0,),
                         idempotency_key=f"pm-backtest-{bundle.prompt_hash[:16]}-{mid}-{mode}",
-                        reasoning_effort=None,
+                        reasoning_effort=reasoning_effort,
                         timeout_seconds=90.0,
                     )
 
@@ -1068,6 +1070,15 @@ def run_post_cutoff_backtest(
                             "trade": trade_meta,
                         }
                     )
+
+            if mkt_idx % 10 == 0 or mkt_idx == len(markets):
+                cur_spent, _ = ledger.totals()
+                print(
+                    f"[pm_backtest_progress] {mkt_idx}/{len(markets)} markets "
+                    f"records={len(per_market_records)} errors={len(call_errors)} "
+                    f"spent=${cur_spent:.5f}/${max_spend_usd}",
+                    flush=True,
+                )
 
         total_spent_usd, total_reserved_usd = ledger.totals()
 
@@ -1215,6 +1226,7 @@ def run_post_cutoff_backtest(
             "bankroll_usd": bankroll_usd,
             "max_notional_usd": max_notional_usd,
             "max_output_tokens": max_output_tokens,
+            "reasoning_effort": reasoning_effort,
             "venue_profile": venue_profile,
             "bootstrap": bootstrap,
             "seed": seed,
@@ -1410,6 +1422,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bankroll-usd", type=float, default=DEFAULT_BANKROLL_USD)
     parser.add_argument("--max-notional-usd", type=float, default=DEFAULT_MAX_NOTIONAL_USD)
     parser.add_argument("--max-output-tokens", type=int, default=DEFAULT_MAX_OUTPUT_TOKENS)
+    parser.add_argument(
+        "--reasoning-effort",
+        default=DEFAULT_REASONING_EFFORT,
+        help="OpenRouter reasoning effort (e.g. 'low', 'minimal', 'medium', or 'none' to omit).",
+    )
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--call-delay-seconds", type=float, default=0.05)
@@ -1430,6 +1447,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except InvalidOperation as exc:
         raise SystemExit(f"invalid --max-spend-usd: {exc}") from exc
 
+    raw_effort = str(args.reasoning_effort).strip().lower() if args.reasoning_effort is not None else "none"
+    reasoning_effort = None if raw_effort in {"", "none", "null"} else raw_effort
+
     report = run_post_cutoff_backtest(
         dataset,
         models=models,
@@ -1440,6 +1460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         bankroll_usd=args.bankroll_usd,
         max_notional_usd=args.max_notional_usd,
         max_output_tokens=args.max_output_tokens,
+        reasoning_effort=reasoning_effort,
         bootstrap=args.bootstrap,
         seed=args.seed,
         call_delay_seconds=args.call_delay_seconds,

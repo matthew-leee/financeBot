@@ -610,9 +610,11 @@ def test_paired_backtest_bootstrap_topic_ece_and_reproducibility() -> None:
         for r in rejected
     )
 
-    # Every prompt must have temperature=0.0, odds_seen=False, and ZERO leaked future headlines
+    # Every prompt must have temperature=0.0, reasoning_effort='low', odds_seen=False, and ZERO leaked future headlines
     for req in client_1.requests:
         assert req.temperature == 0.0
+        assert req.reasoning_effort == "low"
+        assert req.max_tokens == 2048
         full_prompt = "\n".join(m["content"] for m in req.messages)
         assert "LEAKED FUTURE HEADLINE" not in full_prompt
         assert "market_prob_at_decision" not in full_prompt
