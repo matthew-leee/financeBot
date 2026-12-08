@@ -36,14 +36,11 @@ flag.
 
 ```bash
 # 1. Offline unit/regression tests green.
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. .venv/bin/python -m pytest -p no:cacheprovider -q
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. .venv/bin/python -m pytest -m "not live_data" -p no:cacheprovider -q
 
 # 2. Real-internet read-only @pytest.mark.live_data suite green.
-set -a && source /etc/financebot.env && set +a && \
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. .venv/bin/python -m pytest tests/test_live_news_pipeline.py -p no:cacheprovider -v
-# NOTE: tests/test_live_venues_and_broker_readonly.py is planned in the
-# upcoming live-test phase — do not add it to the runnable command until
-# that file exists.
+# conftest.py auto-loads /etc/financebot.env for live_data tests.
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. .venv/bin/python -m pytest tests/test_live_news_pipeline.py tests/test_live_venues_and_broker_readonly.py -p no:cacheprovider -v
 
 # 3. Independent cross-vendor read-only review PASS (including AGENTS.md
 #    Rule #10 live-wiring check). The reviewer runs the evidence commands

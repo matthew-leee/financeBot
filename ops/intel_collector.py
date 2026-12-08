@@ -304,7 +304,10 @@ def collect_live_intel(
                         ordered.append((sym, cik, ent_id))
                 for sym, cik, ent_id in ordered[:f4_limit]:
                     try:
-                        res_f4 = f4_fn(cik=cik, sleeper=sleep_fn, retrieved_at=now_utc)
+                        try:
+                            res_f4 = f4_fn(cik=cik, sleeper=sleep_fn, retrieved_at=now_utc, since_days=30, max_filings=15, delay_seconds=0.15)
+                        except TypeError:
+                            res_f4 = f4_fn(cik=cik, sleeper=sleep_fn, retrieved_at=now_utc)
                         res_errors = getattr(res_f4, "errors", ()) or ()
                         if res_errors:
                             errors.extend(f"sec_form4({sym}): {e}" for e in list(res_errors)[:1])
@@ -525,7 +528,11 @@ def collect_live_intel(
                 ordered_digest = list(digest_source)
             events_to_digest = ordered_digest[: int(max_digest_events)]
             if events_to_digest:
-                dig = digestor if digestor is not None else IntelDigestor(build_default_llm_service())
+                if digestor is not None:
+                    dig = digestor
+                else:
+                    _ledger_kw = {"ledger_path": m_dir / "llm_budget_ledger.db"} if models_dir is not None else {}
+                    dig = IntelDigestor(build_default_llm_service(**_ledger_kw))
                 dig_res = dig.digest(events_to_digest, as_of=now_utc)
                 briefs_raw = list(getattr(dig_res, "briefs", ()) or ())
 

@@ -623,8 +623,15 @@ def _normalize_form4_xml_url(url: str) -> str:
 def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, symbols=None,
                           urls=None, xml_urls=None, url=None, xml_url=None, accession=None,
                           acceptance_time=None, http_get=None, sleeper=None, delay_seconds=None,
-                          retrieved_at=None) -> SecFetchResult:
-    """Fetch Form 4 XML (direct URLs, or CIK submissions -> primaryDocument)."""
+                          retrieved_at=None, since_days: float | None = None,
+                          max_filings: int | None = None) -> SecFetchResult:
+    """Fetch Form 4 XML (direct URLs, or CIK submissions -> primaryDocument).
+
+    When ``since_days`` / ``max_filings`` are given, candidate Form 4 filings
+    older than ``since_days`` (by ``acceptanceDateTime``, else ``filingDate``)
+    and filings beyond ``max_filings`` per CIK are skipped BEFORE downloading
+    XML, so large issuers with hundreds of historical filings stay bounded.
+    """
     errors: list[str] = []
     transport, sleep_fn = http_get or _default_http_get, sleeper or time.sleep
     delay = _delay() if delay_seconds is None else float(delay_seconds)
@@ -632,6 +639,27 @@ def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, sym
     retrieved = _utc(retrieved_at, "retrieved_at") if retrieved_at else None
     if retrieved_at is not None and retrieved is None:
         return SecFetchResult(errors=("retrieved_at must be timezone-aware; fetch aborted",))
+    cutoff_utc = None
+    if since_days is not None:
+        if isinstance(since_days, bool):
+            return SecFetchResult(errors=(f"since_days must be non-negative, got {since_days!r}",))
+        try:
+            _since = float(since_days)
+        except (TypeError, ValueError):
+            return SecFetchResult(errors=(f"since_days must be non-negative, got {since_days!r}",))
+        if not math.isfinite(_since) or _since < 0:
+            return SecFetchResult(errors=(f"since_days must be non-negative, got {since_days!r}",))
+        cutoff_utc = (retrieved or datetime.now(timezone.utc)) - timedelta(days=_since)
+    _max_filings: int | None = None
+    if max_filings is not None:
+        if isinstance(max_filings, bool):
+            return SecFetchResult(errors=(f"max_filings must be non-negative, got {max_filings!r}",))
+        try:
+            _max_filings = int(max_filings)
+        except (TypeError, ValueError, OverflowError):
+            return SecFetchResult(errors=(f"max_filings must be non-negative, got {max_filings!r}",))
+        if _max_filings < 0:
+            return SecFetchResult(errors=(f"max_filings must be non-negative, got {max_filings!r}",))
     calls = 0
 
     def fetch_one(fetch_url, context):
@@ -693,6 +721,7 @@ def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, sym
         filing_errors: list[str] = []
         all_filings = _filings(submissions, filing_errors)
         errors.extend(filing_errors)
+        fetched_for_cik = 0
         for filing in all_filings:
             if str(_get(filing, "form") or "").strip() not in ("4", "4/A"):
                 continue
@@ -712,6 +741,13 @@ def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, sym
             if not (isinstance(primary, str) and primary.strip().lower().endswith(".xml")):
                 errors.append(f"Form 4 {acc}: no XML primary document; skipped")
                 continue
+            if cutoff_utc is not None:
+                _ts = acc_time if acc_time is not None else _filing_date(_get(filing, "filingDate", "filing_date"))
+                if _ts is None or _ts < cutoff_utc:
+                    continue
+            if _max_filings is not None and fetched_for_cik >= int(_max_filings):
+                break
+            fetched_for_cik += 1
             xml_url_fetch = f"https://www.sec.gov/Archives/edgar/data/{int(normalized)}/{acc.replace('-', '')}/{primary.strip()}"
             payload = fetch_one(xml_url_fetch, f"SEC Form 4 fetch {xml_url_fetch}")
             if payload is None:

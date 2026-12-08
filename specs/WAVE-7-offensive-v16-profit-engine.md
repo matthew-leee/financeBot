@@ -860,3 +860,41 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 - **Docs Contract Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_watchdog.py -k test_ops_docs_keep_the_goal_and_fail_closed_contracts -p no:cacheprovider -v`
 - **Docs-Only Diff Check:** `git diff --name-only master` contains ONLY the 7 markdown files (`README.md`, `README_SIMPLE.md`, `DASHBOARD_MANUAL.md`, `Vision.md`, `specs/ACCEPTANCE-PROTOCOL.md`, `specs/WAVE-7-offensive-v16-profit-engine.md`, `CHANGELOG.md`) — zero `.py` files, zero `Decisions.md` / `MEMORY.md` edits.
 - **Full-Repo All-Docs Rescan:** Automated grep across ALL active `.md` files (`AGENTS.md`, `Vision.md`, `OPERATIONS.md`, `README.md`, `README_SIMPLE.md`, `DASHBOARD_MANUAL.md`, `docs/agent-guides/01..04.md`, `specs/ACCEPTANCE-PROTOCOL.md`, `specs/WAVE-7-offensive-v16-profit-engine.md`) confirms zero active offline-only test bans, zero stale `32`/`45`/`50`/`$0.50`/`$0.10` active cages, and zero hardcoded active/routing/reviewer/worker model names in the updated docs.
+
+---
+
+### SPEC-W7-07d2 — Live Read-Only Test Harness Hardening, Stage 3 Live Bug Fixes & Broker/Venue Read-Only Suite
+
+**Covers:** `FBOT-02`, `FBOT-03`, `FBOT-05`, `FBOT-06`, `FBOT-10`, `FBOT-13`, `FBOT-14`.
+
+#### Exact File Targets & Contracts
+
+1. **`tests/conftest.py` (Fixed First — Dual-Layer Test Harness):**
+   - Keep offline isolation (`_dummy_test_credentials`, `_block_nonlocal_sockets`) intact for fast unit tests (`not live_data`).
+   - Add `_load_readonly_env_file()` + `autouse` `_hydrate_live_data_env` fixture for `@pytest.mark.live_data` tests so missing environment variables are auto-hydrated read-only from `/etc/financebot.env` (never printed, never clobbering explicit env vars) and `pytest -m live_data` runs cleanly in a single command.
+   - Add `is_blocked_trade_write_http(method, url)` + `autouse` `_block_live_trade_writes` fixture for `@pytest.mark.live_data` tests that physically blocks order/position writes across **three layers**: HTTP (`requests.Session.request`, `urllib.request.urlopen`, and `httpx` if installed — blocking non-read methods on Alpaca trading endpoints, Polymarket CLOB, Kalshi, and Hyperliquid `/exchange`, while allowing read-only `GET`/`HEAD`/`OPTIONS`, Hyperliquid `POST /info`, and AI inference endpoints), Alpaca SDK (`TradingClient` order/cancel/close methods), and `src.broker.Broker` (`submit_market_order`, `submit_order_intent`, `cancel_all_open_orders`), while forcing `FINANCEBOT_PAPER=true` during live tests.
+2. **`src/universe.py` (Live Bug #1 — Alpaca `TXSE` Exchange Crash in `discover_us_equity_candidates`):**
+   - Live Alpaca `/v2/assets` returns active US equities on `TXSE` (Texas Stock Exchange), causing `alpaca-py`'s Pydantic `AssetExchange` enum to raise validation errors and collapse discovery to `0` symbols.
+   - Construct `TradingClient(..., raw_data=True)` inside `discover_us_equity_candidates()` so raw JSON asset dicts bypass brittle SDK exchange enums.
+   - Update `_asset_field()` to read both `Mapping` dicts (including Alpaca's raw `"class"` alias for `"asset_class"`) and object attributes (preserving mock-object unit tests), and include `"NYSEARCA"` and `"TXSE"` in `_US_EQUITY_EXCHANGES`.
+3. **`src/intel/connectors/sec_edgar.py` & `ops/intel_collector.py` (Live Bug #2 — Unbounded SEC Form 4 XML Lookback):**
+   - Live SEC `submissions.recent` for large issuers contains hundreds of historical Form 4 filings (`AAPL` alone has `593`), causing `fetch_form4_purchases()` and `ops/intel_collector.py` Stage 3b to hang downloading hundreds of old XML files.
+   - Add optional `since_days: float | None = None` and `max_filings: int | None = None` parameters to `fetch_form4_purchases()` that filter candidate Form `4`/`4/A` filings by `acceptanceDateTime` / `filingDate` (relative to `retrieved_at` or UTC now) and cap the number of XML fetches per CIK **before** downloading XML documents (preserving default `None` behavior for existing callers/tests).
+   - Update `ops/intel_collector.py` Stage 3b to pass `since_days=30, max_filings=15, delay_seconds=0.15` (with graceful `TypeError` fallback for legacy mock `form4_fetcher` callables in unit tests) so live collection completes in seconds.
+4. **`tests/test_live_venues_and_broker_readonly.py` (NEW — Mandatory Real-Internet Read-Only Verification Suite, `@pytest.mark.live_data`):**
+   - Static AST zero-order guard verifying zero broker/venue order-submission or cancel calls in the test module.
+   - Real-internet read-only verification covering Sessions 1, 2, and 3:
+     - Session 1: live Alpaca paper account read-only checks (`Broker().get_equity()`, `is_cash_account()`, `get_account_id()`) and owner-override risk/slot policy (`resolve_risk_policy()`, `resolve_effective_slots()`).
+     - Session 2: live `AccountActivitySync.sync_once()` against real Alpaca paper activities into `tmp_path` SQLite ledger, `discover_scoped_ledger_path()`, and read-only `ops/watchdog.py` dashboard/news health probes.
+     - Session 3: live `discover_us_equity_candidates()` returning real active US equities (proving `TXSE` no longer crashes discovery), live `fetch_bars_batch()` multi-symbol fetch, live bounded `fetch_form4_purchases(since_days=30, max_filings=5)`, live `fetch_sec_shares_outstanding()`, and live full SEC `company_tickers.json` load via `load_sec_cik_ontology()`.
+5. **Unit Regression Tests & Docs Sync (`tests/test_w7_07d_discovery_sec_and_run_dual.py`, `OPERATIONS.md`, `AGENTS.md`, `CHANGELOG.md`):**
+   - Add offline unit regression tests for `conftest.py` live trade-write blocker & env-file parser, raw dict + `TXSE` + `"class"` alias in `discover_us_equity_candidates()`, and `since_days` / `max_filings` pre-fetch filtering in `fetch_form4_purchases()` and `ops/intel_collector.py`.
+   - Update `OPERATIONS.md` §1 Step 2 and `AGENTS.md` Rule #8 so `tests/test_live_venues_and_broker_readonly.py` is active (no longer "planned"), and add `SPEC-W7-07d2` to `CHANGELOG.md` under `[Unreleased]` (zero hardcoded model names).
+
+#### Required Verification & PASS Evidence (SPEC-W7-07d2)
+
+- **Targeted Unit Tests:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_07d_discovery_sec_and_run_dual.py tests/intel/test_sec_edgar.py tests/test_universe.py tests/test_w7_06l_live_news_wiring.py tests/test_watchdog.py -p no:cacheprovider -q`
+- **Mandatory Real-Internet Read-Only Suites (BOTH must pass 100%, zero trades):**
+  `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_news_pipeline.py tests/test_live_venues_and_broker_readonly.py -p no:cacheprovider -v`
+- **Docs Contract Test:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_watchdog.py -k test_ops_docs_keep_the_goal_and_fail_closed_contracts -p no:cacheprovider -v`
+- **Full Offline Suite (on merge to `master`):** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest -m "not live_data" -p no:cacheprovider -q`

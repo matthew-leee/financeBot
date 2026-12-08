@@ -54,7 +54,7 @@ still apply — these guides add project gates and never narrow them.
    broker calls) so tests never move money. Every external news, filings,
    macro, market-data, broker, venue, or AI pipeline MUST ALSO pass the
    mandatory real-internet read-only suites (`@pytest.mark.live_data`):
-   `tests/test_live_news_pipeline.py` and planned
+   `tests/test_live_news_pipeline.py` and
    `tests/test_live_venues_and_broker_readonly.py`, against real live
    read-only endpoints (news, filings, macro, Alpaca read-only data/sync,
    Polymarket, Kalshi, Hyperliquid, and AI endpoints) — if any live feed fails

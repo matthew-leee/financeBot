@@ -101,7 +101,7 @@ def normalize_symbols(raw_symbols: Iterable[str]) -> list[str]:
 # Dynamic US equity discovery (SPEC-W7-07d T3.2)
 # ---------------------------------------------------------------------------
 
-_US_EQUITY_EXCHANGES = frozenset({"NYSE", "NASDAQ", "ARCA", "AMEX", "BATS"})
+_US_EQUITY_EXCHANGES = frozenset({"NYSE", "NASDAQ", "ARCA", "AMEX", "BATS", "NYSEARCA", "TXSE"})
 # Alpaca common-stock symbols are short; share-class dots/dashes are allowed.
 _CLEAN_EQUITY_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,5}$")
 # Warrants/rights/units/preferreds are separate securities, not common equity.
@@ -114,8 +114,20 @@ _INVERSE_NAME_RE = re.compile(
 
 
 def _asset_field(asset: object, name: str):
-    """Read an Alpaca asset field, unwrapping enum values when present."""
-    value = getattr(asset, name, None)
+    """Read an Alpaca asset field, unwrapping enum values when present.
+
+    Supports raw ``Mapping`` payloads (``TradingClient(raw_data=True)``) —
+    including Alpaca's raw ``"class"`` key for ``asset_class`` — and plain
+    objects (mock/``alpaca-py`` models) via attribute access.
+    """
+    from collections.abc import Mapping as _Mapping
+
+    if isinstance(asset, _Mapping):
+        value = asset.get(name)
+        if name == "asset_class" and value is None:
+            value = asset.get("class")
+    else:
+        value = getattr(asset, name, None)
     return getattr(value, "value", value)
 
 
@@ -160,6 +172,7 @@ def discover_us_equity_candidates(
             api_key=api_key,
             secret_key=secret_key,
             paper=bool(getattr(config, "PAPER", True)),
+            raw_data=True,
         )
 
     request = None

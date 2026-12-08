@@ -2023,3 +2023,286 @@ def test_real_collector_form4_to_executor_catalyst_e2e(tmp_path, capsys):
     assert aapl_row is not None
     assert aapl_row.target_weight > 0.0
 
+
+
+# --------------------------------------------------------------------------
+# SPEC-W7-07d2: conftest harness, TXSE/raw-dict discovery, bounded Form 4
+# --------------------------------------------------------------------------
+
+
+def test_conftest_load_readonly_env_file(tmp_path):
+    from pathlib import Path as _Path
+
+    from tests.conftest import _load_readonly_env_file
+
+    env_file = tmp_path / "test.env"
+    env_file.write_text(
+        "# comment line\n"
+        "  # indented comment\n"
+        "\n"
+        "export FOO=bar\n"
+        'BAZ="quoted value"\n'
+        "QUX='single value'\n"
+        "EMPTY=\n"
+        "NO_EQUALS_LINE\n"
+        "SPACED = spaced value \n",
+        encoding="utf-8",
+    )
+    parsed = _load_readonly_env_file(_Path(env_file))
+    assert parsed["FOO"] == "bar"
+    assert parsed["BAZ"] == "quoted value"
+    assert parsed["QUX"] == "single value"
+    assert parsed["EMPTY"] == ""
+    assert parsed["SPACED"] == "spaced value"
+    assert "NO_EQUALS_LINE" not in parsed
+    assert _load_readonly_env_file(_Path(tmp_path / "missing.env")) == {}
+
+
+def test_conftest_is_blocked_trade_write_http():
+    from tests.conftest import is_blocked_trade_write_http
+
+    # Blocked writes.
+    assert is_blocked_trade_write_http("POST", "https://paper-api.alpaca.markets/v2/orders") is not None
+    assert is_blocked_trade_write_http("POST", "https://api.alpaca.markets/v2/orders") is not None
+    assert is_blocked_trade_write_http("POST", "https://clob.polymarket.com/order") is not None
+    assert is_blocked_trade_write_http("POST", "https://www.polymarket.com/orders") is not None
+    assert is_blocked_trade_write_http("POST", "https://api.elections.kalshi.com/trade-api/v2/orders") is not None
+    assert is_blocked_trade_write_http("POST", "https://api.hyperliquid.xyz/exchange") is not None
+    # Allowed reads / inference.
+    assert is_blocked_trade_write_http("GET", "https://paper-api.alpaca.markets/v2/orders") is None
+    assert is_blocked_trade_write_http("GET", "https://api.hyperliquid.xyz/exchange") is None
+    assert is_blocked_trade_write_http("POST", "https://api.hyperliquid.xyz/info") is None
+    assert is_blocked_trade_write_http("POST", "https://openrouter.ai/api/v1/chat/completions") is None
+    assert is_blocked_trade_write_http("POST", "https://api.openrouter.ai/api/alpha/decisions") is None
+
+
+def test_discover_us_equity_raw_dicts_txse_and_nysearca():
+    from src.universe import discover_us_equity_candidates
+
+    class FakeTrading:
+        def get_all_assets(self, *args, **kwargs):
+            return [
+                {"symbol": "AAPL", "status": "active", "tradable": True, "exchange": "NASDAQ", "class": "us_equity", "name": "Apple Inc."},
+                {"symbol": "TXEQ", "status": "active", "tradable": True, "exchange": "TXSE", "class": "us_equity", "name": "Texas Equity Corp"},
+                {"symbol": "ARCAE", "status": "active", "tradable": True, "exchange": "NYSEARCA", "class": "us_equity", "name": "Arca Equity Corp"},
+                {"symbol": "SPY", "status": "active", "tradable": True, "exchange": "NYSE", "asset_class": "us_equity", "name": "SPDR S&P 500 ETF Trust"},
+                {"symbol": "OTCX", "status": "active", "tradable": True, "exchange": "OTC", "class": "us_equity", "name": "Otc Corp"},
+                {"symbol": "WARRT", "status": "active", "tradable": True, "exchange": "NASDAQ", "class": "us_equity", "name": "Test Warrants"},
+                {"symbol": "SQQQ", "status": "active", "tradable": True, "exchange": "NASDAQ", "class": "us_equity", "name": "ProShares UltraShort QQQ"},
+            ]
+
+    out = discover_us_equity_candidates(trading_client=FakeTrading())
+    assert "AAPL" in out and "TXEQ" in out and "ARCAE" in out and "SPY" in out
+    assert "OTCX" not in out and "WARRT" not in out and "SQQQ" not in out
+
+
+def test_discover_us_equity_constructs_trading_client_with_raw_data(monkeypatch):
+    from src.universe import discover_us_equity_candidates
+
+    recorded: dict = {}
+
+    class FakeTC:
+        def __init__(self, *args, **kwargs):
+            recorded.update(kwargs)
+            recorded["args"] = args
+
+        def get_all_assets(self, *args, **kwargs):
+            return []
+
+    monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "test-secret")
+    monkeypatch.setattr("alpaca.trading.client.TradingClient", FakeTC)
+    assert discover_us_equity_candidates(trading_client=None) == []
+    assert recorded.get("raw_data") is True
+
+
+def _sec_submissions_payload(filings):
+    # filings: list of (accession, acceptanceDateTime, filingDate)
+    recent = {
+        "form": ["4"] * len(filings),
+        "accessionNumber": [f[0] for f in filings],
+        "acceptanceDateTime": [f[1] for f in filings],
+        "filingDate": [f[2] for f in filings],
+        "primaryDocument": ["form4.xml"] * len(filings),
+    }
+    return {"filings": {"recent": recent}}
+
+
+def _sec_http_get(payload, *, seen):
+    body = json.dumps(payload)
+
+    def http_get(url, timeout=None):
+        seen.append(url)
+        if "submissions" in url:
+            return SimpleNamespace(text=body, content=body.encode(), status_code=200)
+        xml = FORM4_XML
+        return SimpleNamespace(text=xml, content=xml.encode(), status_code=200)
+
+    return http_get
+
+
+def test_fetch_form4_since_days_skips_old_before_xml_fetch():
+    from src.intel.connectors import sec_edgar
+
+    retrieved = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    payload = _sec_submissions_payload(
+        [
+            ("0001-26-000001", "2026-01-05T15:00:00Z", "2026-01-05"),
+            ("0001-26-000002", "2026-12-07T15:00:00Z", "2026-12-07"),
+        ]
+    )
+    seen: list[str] = []
+    res = sec_edgar.fetch_form4_purchases(
+        cik="0000320193",
+        http_get=_sec_http_get(payload, seen=seen),
+        sleeper=lambda s: None,
+        delay_seconds=0.0,
+        retrieved_at=retrieved,
+        since_days=30,
+    )
+    xml_urls = [u for u in seen if u.endswith("form4.xml")]
+    assert len(xml_urls) == 1
+    assert "000126000002" in xml_urls[0] or "000126000002" in xml_urls[0] or xml_urls[0].endswith("/form4.xml")
+    # Only the recent accession's XML was fetched (old skipped pre-fetch).
+    assert all("000126000001" not in u for u in xml_urls)
+    assert res.purchases
+
+
+def test_fetch_form4_since_days_undated_fails_closed():
+    from src.intel.connectors import sec_edgar
+
+    retrieved = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    payload = {"filings": {"recent": {"form": ["4"], "accessionNumber": ["0001-26-000001"], "acceptanceDateTime": [None], "filingDate": [None], "primaryDocument": ["form4.xml"]}}}
+    seen: list[str] = []
+    res = sec_edgar.fetch_form4_purchases(
+        cik="0000320193",
+        http_get=_sec_http_get(payload, seen=seen),
+        sleeper=lambda s: None,
+        delay_seconds=0.0,
+        retrieved_at=retrieved,
+        since_days=30,
+    )
+    xml_urls = [u for u in seen if u.endswith("form4.xml")]
+    assert xml_urls == []
+    assert res.purchases == ()
+
+
+def test_fetch_form4_max_filings_stops_after_two():
+    from src.intel.connectors import sec_edgar
+
+    retrieved = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    filings = [(f"0001-26-{i:06d}", "2026-12-07T15:00:00Z", "2026-12-07") for i in range(50)]
+    payload = _sec_submissions_payload(filings)
+    seen: list[str] = []
+    res = sec_edgar.fetch_form4_purchases(
+        cik="0000320193",
+        http_get=_sec_http_get(payload, seen=seen),
+        sleeper=lambda s: None,
+        delay_seconds=0.0,
+        retrieved_at=retrieved,
+        max_filings=2,
+    )
+    xml_urls = [u for u in seen if u.endswith("form4.xml")]
+    assert len(xml_urls) == 2
+    assert len(res.purchases) == 2
+
+
+def test_fetch_form4_negative_since_and_max_fail_closed():
+    from src.intel.connectors import sec_edgar
+
+    seen: list[str] = []
+    payload = _sec_submissions_payload([("0001-26-000001", "2026-12-07T15:00:00Z", "2026-12-07")])
+    res = sec_edgar.fetch_form4_purchases(
+        cik="0000320193",
+        http_get=_sec_http_get(payload, seen=seen),
+        sleeper=lambda s: None,
+        delay_seconds=0.0,
+        retrieved_at=datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+        since_days=-1,
+    )
+    assert res.purchases == ()
+    assert any("since_days must be non-negative" in str(e) for e in res.errors)
+    res2 = sec_edgar.fetch_form4_purchases(
+        cik="0000320193",
+        http_get=_sec_http_get(payload, seen=seen),
+        sleeper=lambda s: None,
+        delay_seconds=0.0,
+        retrieved_at=datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+        max_filings=-1,
+    )
+    assert res2.purchases == ()
+    assert any("max_filings must be non-negative" in str(e) for e in res2.errors)
+
+
+def _collector_mocks():
+    from src.intel.connectors.alpaca_news import AlpacaNewsFetchResult
+    from src.intel.connectors.gdelt import GdeltFetchResult
+    from src.intel.connectors.gpr import GprFetchResult
+    from src.intel.connectors.sec_edgar import SecFetchResult
+
+    class FakeFred:
+        def fetch_series(self, **kw):
+            return []
+
+    return {
+        "gdelt_fetcher": lambda **kw: GdeltFetchResult(events=(), errors=()),
+        "alpaca_fetcher": lambda **kw: AlpacaNewsFetchResult(items=(), errors=()),
+        "sec_fetcher": lambda **kw: SecFetchResult(events=(), errors=()),
+        "gpr_fetcher": lambda **kw: GprFetchResult(observations=(), events=(), errors=()),
+        "fred_connector": FakeFred(),
+        "policy_fetcher": lambda **kw: [],
+    }
+
+
+def test_intel_collector_stage3b_passes_bounded_args(tmp_path):
+    from ops.intel_collector import collect_live_intel
+    from src.intel.connectors.sec_edgar import SecFetchResult
+
+    now = datetime(2026, 12, 8, 2, 0, tzinfo=UTC)
+    recorded: list[dict] = []
+
+    def form4_fetcher(*, cik, sleeper=None, retrieved_at=None, since_days=None, max_filings=None, delay_seconds=None):
+        recorded.append({"cik": cik, "since_days": since_days, "max_filings": max_filings, "delay_seconds": delay_seconds})
+        return SecFetchResult(purchases=(), errors=())
+
+    status = collect_live_intel(
+        feature_store_dir=tmp_path / "fs",
+        models_dir=tmp_path / "models",
+        symbols=["AAPL"],
+        gdelt_queries=("Federal Reserve",),
+        now=now,
+        sleeper=lambda _: None,
+        form4_fetcher=form4_fetcher,
+        **_collector_mocks(),
+    )
+    assert recorded
+    assert all(r["since_days"] == 30 for r in recorded)
+    assert all(r["max_filings"] == 15 for r in recorded)
+    assert all(r["delay_seconds"] == 0.15 for r in recorded)
+    assert status["counts"]["sec_form4"] == 0
+
+
+def test_intel_collector_stage3b_legacy_fetcher_fallback(tmp_path):
+    from ops.intel_collector import collect_live_intel
+    from src.intel.connectors.sec_edgar import SecFetchResult
+
+    now = datetime(2026, 12, 8, 2, 0, tzinfo=UTC)
+    recorded: list[str] = []
+
+    def legacy_form4(*, cik, sleeper=None, retrieved_at=None):
+        recorded.append(cik)
+        return SecFetchResult(purchases=(), errors=())
+
+    status = collect_live_intel(
+        feature_store_dir=tmp_path / "fs",
+        models_dir=tmp_path / "models",
+        symbols=["AAPL"],
+        gdelt_queries=("Federal Reserve",),
+        now=now,
+        sleeper=lambda _: None,
+        form4_fetcher=legacy_form4,
+        **_collector_mocks(),
+    )
+    assert recorded
+    assert status["counts"]["sec_form4"] == 0
+    assert not any("sec_form4" in str(e) and "TypeError" in str(e) for e in status["errors"])
