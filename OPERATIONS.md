@@ -132,7 +132,7 @@ then `[telemetry]` lines.
 
 | Unit | Schedule | Purpose |
 |---|---|---|
-| `financebot.service` | continuous (loop every 150 s) | trading loop (legacy engine) |
+| `financebot.service` | continuous (loop every 150 s) | trading loop (dual engine, `run_bot.py --engine dual`) |
 | `financebot-watchdog.timer` → `.service` | every 5 min (`OnCalendar=*:0/5`, `Persistent=true`) | independent dead-man's switch: `ops/watchdog.py --once`, exit 0/1/2 |
 | `financebot-alert@.service` | `OnFailure=` hook, or a manual drill start | alert target: journal `[ALERT]` line (+ optional bounded webhook) |
 | `financebot-sentiment.timer` → `.service` | weekdays ~10:30 UTC (+0–5 min jitter) | daily mood card (`daily_sentiment.json`) via OpenRouter LLM |
@@ -146,10 +146,18 @@ The three `SPEC-W1-13` units and the journald drop-in are **installed and
 enabled on this host** (2026-10-26) — see “Live host installation verification”
 at the end of this section for the verbatim outputs.
 
-Planned (Phase 1): `ops/watchdog.py` coverage extends to
-`financebot-venues-runner`, `models/live_news_status.json` freshness, and
-`financebot-dashboard` health (`/_stcore/health`), so a stale venue runner,
+Landed in dev (`SPEC-W7-07c`, `/root/financeBot`): `ops/watchdog.py` coverage
+extends to `financebot-venues-runner` (the default `--venues-unit`),
+`models/live_news_status.json` freshness (plus non-empty `news.jsonl`), and
+`financebot-dashboard` health (`/_stcore/health` probe), so a stale venue runner,
 stale news status, or dead dashboard pages the same as a dead trading loop.
+On `/opt/financebot` the new checks remain repo-staged until the
+owner-authorized deploy installs the updated units
+(`deploy/financebot-watchdog.service` sets
+`FINANCEBOT_WATCHDOG_CHECK_VENUES=true`,
+`FINANCEBOT_WATCHDOG_CHECK_NEWS=true`, and
+`FINANCEBOT_WATCHDOG_CHECK_DASHBOARD=true` before
+`EnvironmentFile=-/etc/financebot.env`, which can still override them).
 
 Notes:
 - The live loop **hot-refreshes** its universe when `active_universe.json`

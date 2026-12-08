@@ -9,7 +9,7 @@
 #   APCA_API_KEY_ID=...
 #   APCA_API_SECRET_KEY=...
 #   FINANCEBOT_PAPER=true
-#   FINANCEBOT_ENGINE=legacy
+#   FINANCEBOT_ENGINE=dual
 #   FINANCEBOT_RISK_PROFILE=micro_live
 #   FINANCEBOT_UNIVERSE_STRICT=true
 #
@@ -53,7 +53,7 @@ WorkingDirectory=/opt/financebot
 EnvironmentFile=/etc/financebot.env
 # journald gets telemetry live, not after 8KB of stdout buffering.
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/run_bot.py
+ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/run_bot.py --engine dual
 Restart=on-failure
 RestartSec=10
 

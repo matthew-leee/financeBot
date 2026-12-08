@@ -685,7 +685,7 @@ def test_venues_service_directives():
     text = unit.read_text(encoding="utf-8")
     assert "Environment=PYTHONUNBUFFERED=1" in text
     assert "Environment=FINANCEBOT_PAPER=true" in text
-    assert service.get("ExecStart") == "/opt/financebot/.venv/bin/python /opt/financebot/ops/offensive_tournament.py --loop"
+    assert service.get("ExecStart") == "/opt/financebot/.venv/bin/python /opt/financebot/ops/offensive_tournament.py --loop --output-json /opt/financebot/models/tournament_scorecard.json"
     assert service.get("Restart") == "on-failure"
     assert service.get("RestartSec") == "15"
     assert service.get("NoNewPrivileges") == "true"
@@ -697,7 +697,7 @@ def test_venues_service_directives():
 
 
 def test_watchdog_venues_evaluation_and_cli(capsys):
-    assert watchdog.DEFAULT_VENUES_UNIT == "financebot-venues.service"
+    assert watchdog.DEFAULT_VENUES_UNIT == "financebot-venues-runner.service"
     healthy = watchdog.evaluate_venues_health(
         watchdog.VenuesHealthSnapshot(now=NOW, telemetry_last=NOW - timedelta(minutes=2), service_active=True)
     )
@@ -722,7 +722,7 @@ def test_watchdog_venues_evaluation_and_cli(capsys):
     # CLI defaults keep single-unit behavior (venues None, healthy still ok).
     parser = watchdog.build_parser()
     args = parser.parse_args(["--once"])
-    assert args.venues_unit == "financebot-venues.service"
+    assert args.venues_unit == "financebot-venues-runner.service"
     assert args.check_venues is False
     args_on = parser.parse_args(["--once", "--check-venues", "--venues-unit", "financebot-venues.service"])
     assert args_on.check_venues is True

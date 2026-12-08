@@ -157,22 +157,34 @@ from typing import Callable, Iterable, Literal, Sequence
 __all__ = [
     "AlertResult",
     "CommandResult",
+    "DEFAULT_DASHBOARD_HEALTH_TIMEOUT",
+    "DEFAULT_DASHBOARD_HEALTH_URL",
+    "DEFAULT_DASHBOARD_UNIT",
+    "DEFAULT_NEWS_STATUS_FILE",
     "DEFAULT_VENUES_UNIT",
+    "DashboardHealthSnapshot",
     "HealthSnapshot",
     "HealthVerdict",
     "JournalReading",
     "JournalWrite",
+    "NEWS_STATUS_MAX_AGE",
+    "NewsHealthSnapshot",
     "StateReading",
     "VenuesHealthSnapshot",
     "build_parser",
+    "collect_dashboard_snapshot",
+    "collect_news_snapshot",
     "collect_snapshot",
     "collect_venues_snapshot",
     "detect_positions_open",
+    "evaluate_dashboard_health",
     "evaluate_health",
+    "evaluate_news_health",
     "evaluate_venues_health",
     "main",
     "parse_active_window",
     "parse_duration",
+    "probe_dashboard_health",
     "read_journal_telemetry",
     "read_service_active",
     "read_state_files",
@@ -208,7 +220,11 @@ BROKER_TRUTH_TOKENS: tuple[str, ...] = (
 )
 
 DEFAULT_UNIT = "financebot"
-DEFAULT_VENUES_UNIT = "financebot-venues.service"
+DEFAULT_VENUES_UNIT = "financebot-venues-runner.service"
+DEFAULT_NEWS_STATUS_FILE = "live_news_status.json"
+DEFAULT_DASHBOARD_UNIT = "financebot-dashboard.service"
+DEFAULT_DASHBOARD_HEALTH_URL = "http://127.0.0.1:8501/_stcore/health"
+DEFAULT_DASHBOARD_HEALTH_TIMEOUT = 5.0
 WATCHDOG_TAG = "financebot-watchdog"
 DEFAULT_ALERT_UNIT = "financebot-alert@watchdog.service"
 
@@ -220,6 +236,7 @@ SEVERITY_EXIT_CODE: dict[str, int] = {"ok": 0, "warn": 1, "critical": 2}
 # different engine cadence does not require editing this file.
 TELEMETRY_MAX_AGE = timedelta(minutes=30)
 VENUES_TELEMETRY_MAX_AGE = timedelta(minutes=30)
+NEWS_STATUS_MAX_AGE = timedelta(minutes=30)
 BROKER_MAX_AGE = timedelta(minutes=15)
 DATA_MAX_AGE = timedelta(minutes=15)
 DATA_CRITICAL_AGE_WITH_POSITIONS = timedelta(minutes=60)
@@ -591,6 +608,420 @@ def collect_venues_snapshot(
         "journal_marker_hits": journal.marker_hits,
         "service_state": "unknown" if active is None else ("active" if active else "inactive"),
         "service_detail": service_detail,
+    }
+    return snapshot, diagnostics
+
+
+# ---------------------------------------------------------------------------
+# Live news pipeline monitoring (SPEC-W7-07c, opt-in --check-news)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NewsHealthSnapshot:
+    """One point-in-time view of the live news pipeline status file."""
+
+    now: datetime
+    status_present: bool
+    status_valid: bool
+    healthy_flag: bool | None
+    updated_at: datetime | None
+    news_jsonl_bytes: int | None = None
+    errors: tuple[str, ...] = ()
+
+
+def evaluate_news_health(
+    snap: NewsHealthSnapshot,
+    *,
+    max_age: timedelta = NEWS_STATUS_MAX_AGE,
+) -> HealthVerdict:
+    """Pure fail-closed evaluation of the live news pipeline.
+
+    Missing, corrupt, unhealthy, stale, or empty-``news.jsonl`` is
+    ``critical`` (exit 2); a future ``updated_at`` is ``warn`` (never a
+    crash). Never raises.
+    """
+    now = _as_utc(snap.now)
+    reasons: list[str] = []
+    severity: str = "ok"
+
+    def note(reason: str, level: str) -> None:
+        nonlocal severity
+        if reason not in reasons:
+            reasons.append(reason)
+        if SEVERITY_RANK[level] > SEVERITY_RANK[severity]:
+            severity = level
+
+    if not snap.status_present:
+        note("news_status_missing", "critical")
+    elif not snap.status_valid:
+        note("news_status_corrupt", "critical")
+    else:
+        if snap.healthy_flag is not True:
+            note("news_pipeline_unhealthy", "critical")
+        if snap.updated_at is None:
+            note("news_status_stale", "critical")
+        else:
+            age = now - _as_utc(snap.updated_at)
+            if age < timedelta(0):
+                note("news_future_timestamp", "warn")
+            elif age > max_age:
+                note("news_status_stale", "critical")
+    if snap.status_present and snap.news_jsonl_bytes is not None and snap.news_jsonl_bytes == 0:
+        note("news_jsonl_empty", "critical")
+    if severity == "ok":
+        return HealthVerdict(healthy=True, reasons=("healthy",), severity="ok", exit_code=0)
+    final_severity: Severity = "critical" if severity == "critical" else "warn"
+    return HealthVerdict(
+        healthy=False,
+        reasons=tuple(reasons),
+        severity=final_severity,
+        exit_code=SEVERITY_EXIT_CODE[final_severity],
+    )
+
+
+def _news_jsonl_size(models: Path) -> int:
+    """Size of ``news.jsonl`` for the live layout, or 0 when absent."""
+    candidates = (
+        models.parent / "data" / "feature_store" / "news.jsonl",
+        models / "news.jsonl",
+    )
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return int(candidate.stat().st_size)
+        except OSError:
+            continue
+    return 0
+
+
+def collect_news_snapshot(
+    *,
+    now: datetime | None = None,
+    models_dir: Path | str = DEFAULT_MODELS_DIR,
+    news_status_path: Path | str | None = None,
+    simulate_silence: timedelta | None = None,
+) -> tuple[NewsHealthSnapshot, dict[str, object]]:
+    """Build the news snapshot the pure evaluator sees.
+
+    ``simulate_silence`` fabricates a frozen status (drill-safe, zero
+    external deps): ``updated_at`` is ``simulate_silence`` old so the
+    staleness rule fires. Live mode reads ``live_news_status.json`` under
+    ``models_dir`` (or ``news_status_path``) plus the ``news.jsonl`` size.
+    """
+    moment = _as_utc(now or datetime.now(timezone.utc))
+    models = Path(models_dir)
+    status_path = Path(news_status_path) if news_status_path else models / DEFAULT_NEWS_STATUS_FILE
+    if simulate_silence is not None:
+        snapshot = NewsHealthSnapshot(
+            now=moment,
+            status_present=True,
+            status_valid=True,
+            healthy_flag=True,
+            updated_at=moment - simulate_silence,
+            news_jsonl_bytes=1,
+            errors=(),
+        )
+        diagnostics: dict[str, object] = {
+            "mode": "drill",
+            "news_status_path": str(status_path),
+            "simulated_silence_seconds": simulate_silence.total_seconds(),
+            "news_jsonl_bytes": 1,
+        }
+        return snapshot, diagnostics
+    news_bytes = _news_jsonl_size(models)
+    try:
+        present = status_path.exists()
+    except OSError:
+        present = False
+    if not present:
+        snapshot = NewsHealthSnapshot(
+            now=moment,
+            status_present=False,
+            status_valid=False,
+            healthy_flag=None,
+            updated_at=None,
+            news_jsonl_bytes=news_bytes,
+            errors=(),
+        )
+        return snapshot, {
+            "mode": "live",
+            "news_status_path": str(status_path),
+            "news_jsonl_bytes": news_bytes,
+            "status_present": False,
+        }
+    data = _load_json(status_path)
+    if not isinstance(data, dict):
+        snapshot = NewsHealthSnapshot(
+            now=moment,
+            status_present=True,
+            status_valid=False,
+            healthy_flag=None,
+            updated_at=None,
+            news_jsonl_bytes=news_bytes,
+            errors=("news_status_corrupt",),
+        )
+        return snapshot, {
+            "mode": "live",
+            "news_status_path": str(status_path),
+            "news_jsonl_bytes": news_bytes,
+            "status_present": True,
+            "status_valid": False,
+        }
+    updated_at = _parse_stamp(data.get("updated_at"))
+    raw_errors = data.get("errors")
+    errors: tuple[str, ...] = (
+        tuple(str(item) for item in raw_errors if item)
+        if isinstance(raw_errors, (list, tuple))
+        else ()
+    )
+    healthy_raw = data.get("healthy")
+    healthy_flag: bool | None = healthy_raw if isinstance(healthy_raw, bool) else None
+    # Preserve a non-bool healthy value as unhealthy: ``None`` is not True,
+    # so the evaluator fails closed exactly as it does for healthy=False.
+    if healthy_raw is not None and not isinstance(healthy_raw, bool):
+        healthy_flag = None
+    snapshot = NewsHealthSnapshot(
+        now=moment,
+        status_present=True,
+        status_valid=True,
+        healthy_flag=healthy_flag,
+        updated_at=updated_at,
+        news_jsonl_bytes=news_bytes,
+        errors=errors,
+    )
+    diagnostics = {
+        "mode": "live",
+        "news_status_path": str(status_path),
+        "news_jsonl_bytes": news_bytes,
+        "status_present": True,
+        "status_valid": True,
+        "healthy": healthy_raw,
+        "updated_at": _iso(updated_at),
+        "errors": list(errors),
+        "error_count": len(errors),
+    }
+    return snapshot, diagnostics
+
+
+# ---------------------------------------------------------------------------
+# Dashboard health monitoring (SPEC-W7-07c, opt-in --check-dashboard)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DashboardHealthSnapshot:
+    """One point-in-time view of the dashboard unit + HTTP health probe."""
+
+    now: datetime
+    service_active: bool | None
+    http_ok: bool
+    http_status: int | None = None
+    http_body: str = ""
+    service_state_known: bool = True
+
+
+def evaluate_dashboard_health(snap: DashboardHealthSnapshot) -> HealthVerdict:
+    """Pure fail-closed evaluation of the dashboard unit and HTTP probe.
+
+    Unknown unit state, an inactive unit, or a failed / non-200 / non-``ok``
+    HTTP probe is ``critical`` (exit 2). Never raises.
+    """
+    reasons: list[str] = []
+    severity: str = "ok"
+
+    def note(reason: str, level: str) -> None:
+        nonlocal severity
+        if reason not in reasons:
+            reasons.append(reason)
+        if SEVERITY_RANK[level] > SEVERITY_RANK[severity]:
+            severity = level
+
+    if not snap.service_state_known or snap.service_active is None:
+        note("dashboard_cannot_determine_service_state", "critical")
+    elif snap.service_active is False:
+        note("dashboard_service_inactive", "critical")
+    # ``http_ok`` is the probe's verdict; explicit status/body evidence is
+    # re-checked when present so a snapshot cannot claim ok with a 500 or
+    # a non-"ok" body. Defaults (None/"") are the probe's "no evidence"
+    # shape and do not override an explicit ``http_ok``.
+    http_evidence_ok = bool(snap.http_ok)
+    if snap.http_status is not None and snap.http_status != 200:
+        http_evidence_ok = False
+    if snap.http_body not in ("", None) and str(snap.http_body).strip().lower() != "ok":
+        http_evidence_ok = False
+    if not http_evidence_ok:
+        note("dashboard_health_check_failed", "critical")
+    if severity == "ok":
+        return HealthVerdict(healthy=True, reasons=("healthy",), severity="ok", exit_code=0)
+    final_severity: Severity = "critical" if severity == "critical" else "warn"
+    return HealthVerdict(
+        healthy=False,
+        reasons=tuple(reasons),
+        severity=final_severity,
+        exit_code=SEVERITY_EXIT_CODE[final_severity],
+    )
+
+
+def _dashboard_http_get_default(url: str, *, timeout: float) -> tuple[int | None, str]:
+    """Stdlib ``urllib.request`` GET used when no ``http_get`` is injected."""
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "financebot-watchdog/1"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=max(0.1, float(timeout))) as response:  # noqa: S310 -- operator-supplied loopback health URL
+            status = getattr(response, "status", None)
+            if status is None:
+                try:
+                    status = response.getcode()  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    status = None
+            raw = response.read()
+    except Exception as exc:  # noqa: BLE001 -- HTTPError carries code/body evidence
+        code = getattr(exc, "code", None)
+        if code is None:
+            raise
+        try:
+            raw_exc = exc.read()  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            raw_exc = b""
+        body_exc = raw_exc.decode("utf-8", "replace") if isinstance(raw_exc, (bytes, bytearray)) else str(raw_exc or "")
+        return int(code), body_exc
+    body = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    return (int(status) if status is not None else None), body
+
+
+def _call_http_get(http_get: Callable[..., object], url: str, timeout: float) -> tuple[int | None, str]:
+    """Call an injected ``http_get`` and normalize its return shape."""
+    try:
+        raw = http_get(url, timeout=timeout)
+    except TypeError:
+        try:
+            raw = http_get(url, timeout)  # type: ignore[operator]
+        except TypeError:
+            raw = http_get(url)  # type: ignore[operator]
+    if isinstance(raw, (list, tuple)):
+        if len(raw) == 2:
+            status, body = raw
+        elif len(raw) >= 3:
+            status, body = raw[1], raw[2]
+        else:
+            return None, ""
+    elif isinstance(raw, dict):
+        status = raw.get("status", raw.get("http_status"))
+        body = raw.get("body", raw.get("text", ""))
+    elif isinstance(raw, str):
+        return 200, raw
+    else:
+        status = getattr(raw, "status", None)
+        if status is None:
+            status = getattr(raw, "status_code", None)
+        if status is None:
+            status = getattr(raw, "code", None)
+        body = getattr(raw, "text", None)
+        if body is None:
+            body = getattr(raw, "body", None)
+        if body is None:
+            body = getattr(raw, "content", None)
+        if body is None and hasattr(raw, "read"):
+            try:
+                body = raw.read()  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                body = ""
+        if body is None:
+            body = ""
+    status_int: int | None
+    try:
+        status_int = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status_int = None
+    body_str = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    return status_int, body_str
+
+
+def probe_dashboard_health(
+    url: str = DEFAULT_DASHBOARD_HEALTH_URL,
+    *,
+    timeout: float = DEFAULT_DASHBOARD_HEALTH_TIMEOUT,
+    http_get: Callable[..., object] | None = None,
+) -> tuple[bool, int | None, str]:
+    """Probe the dashboard health endpoint; never raises.
+
+    Returns ``(ok, status, body)`` where ``ok`` is True only for HTTP 200
+    with a body of exactly ``ok`` (case/whitespace tolerant). ``http_get``
+    is injectable for 100% offline tests; the default is stdlib
+    ``urllib.request``. Any timeout/exception yields ``(False, None, "")``
+    (or the HTTP error code/body when the endpoint itself answered).
+    """
+    try:
+        if http_get is None:
+            status, body = _dashboard_http_get_default(url, timeout=timeout)
+        else:
+            status, body = _call_http_get(http_get, url, float(timeout))
+    except Exception:  # noqa: BLE001 -- a probe must never crash the watchdog
+        return False, None, ""
+    ok = status == 200 and str(body or "").strip().lower() == "ok"
+    return ok, status, str(body or "")
+
+
+def collect_dashboard_snapshot(
+    *,
+    now: datetime | None = None,
+    unit: str = DEFAULT_DASHBOARD_UNIT,
+    health_url: str = DEFAULT_DASHBOARD_HEALTH_URL,
+    timeout: float = DEFAULT_DASHBOARD_HEALTH_TIMEOUT,
+    simulate_silence: timedelta | None = None,
+    systemctl: str = "systemctl",
+    http_get: Callable[..., object] | None = None,
+) -> tuple[DashboardHealthSnapshot, dict[str, object]]:
+    """Build the dashboard snapshot the pure evaluator sees.
+
+    ``simulate_silence`` fabricates a hung-but-running dashboard (unit
+    active, HTTP probe failing) for drills; live mode reads the unit via
+    ``systemctl`` and probes ``health_url`` via :func:`probe_dashboard_health`.
+    """
+    moment = _as_utc(now or datetime.now(timezone.utc))
+    if simulate_silence is not None:
+        snapshot = DashboardHealthSnapshot(
+            now=moment,
+            service_active=True,
+            http_ok=False,
+            http_status=None,
+            http_body="",
+            service_state_known=True,
+        )
+        diagnostics: dict[str, object] = {
+            "mode": "drill",
+            "unit": unit,
+            "health_url": health_url,
+            "simulated_silence_seconds": simulate_silence.total_seconds(),
+            "http_ok": False,
+            "http_status": None,
+        }
+        return snapshot, diagnostics
+    active, service_detail = read_service_active(unit=unit, systemctl=systemctl)
+    http_ok, http_status, http_body = probe_dashboard_health(
+        health_url, timeout=timeout, http_get=http_get
+    )
+    snapshot = DashboardHealthSnapshot(
+        now=moment,
+        service_active=active,
+        http_ok=http_ok,
+        http_status=http_status,
+        http_body=http_body,
+        service_state_known=active is not None,
+    )
+    diagnostics = {
+        "mode": "live",
+        "unit": unit,
+        "health_url": health_url,
+        "service_state": "unknown" if active is None else ("active" if active else "inactive"),
+        "service_detail": service_detail,
+        "http_ok": http_ok,
+        "http_status": http_status,
+        "http_body": http_body,
     }
     return snapshot, diagnostics
 
@@ -1081,6 +1512,28 @@ def read_state_files(
             detail.append(f"broker_truth={candidate}")
             break
     if broker_truth_last is None and broker_truth_path is None:
+        # SPEC-W7-07c: scoped ledgers (``account_ledger.{mode}-<id>.db``) are
+        # the real broker truth when the unscoped artifacts are absent.
+        try:
+            scoped_candidates = sorted(models.glob("account_ledger.*.db"))
+        except OSError:
+            scoped_candidates = []
+        best_stamp: datetime | None = None
+        best_path: Path | None = None
+        for candidate in scoped_candidates:
+            try:
+                if not candidate.is_file():
+                    continue
+            except OSError:
+                continue
+            stamp = _mtime(candidate)
+            if stamp is not None and (best_stamp is None or stamp > best_stamp):
+                best_stamp = stamp
+                best_path = candidate
+        if best_stamp is not None and best_path is not None:
+            broker_truth_last = best_stamp
+            detail.append(f"broker_truth={best_path}")
+    if broker_truth_last is None and broker_truth_path is None:
         # SPEC-W1-13: a legacy host has no ``portfolio_state.json``; its
         # per-pass heartbeat in ``bot_state.json`` is the real broker truth.
         broker_truth_last = _bot_state_heartbeat(
@@ -1434,6 +1887,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also monitor the venues tournament unit (SPEC-W7-06); default off (single-unit behavior unchanged).",
     )
     parser.add_argument(
+        "--check-news",
+        action="store_true",
+        default=os.environ.get("FINANCEBOT_WATCHDOG_CHECK_NEWS", "").strip().lower() == "true",
+        help="Also monitor the live news pipeline (SPEC-W7-07c); default off (single-unit behavior unchanged).",
+    )
+    parser.add_argument(
+        "--news-status-path",
+        default=_env("FINANCEBOT_WATCHDOG_NEWS_STATUS_PATH"),
+        help="Path to live_news_status.json (default: <models-dir>/live_news_status.json).",
+    )
+    parser.add_argument(
+        "--news-max-age",
+        type=parse_duration,
+        default=NEWS_STATUS_MAX_AGE,
+        help="Max age of the news status before critical (default 30m).",
+    )
+    parser.add_argument(
+        "--check-dashboard",
+        action="store_true",
+        default=os.environ.get("FINANCEBOT_WATCHDOG_CHECK_DASHBOARD", "").strip().lower() == "true",
+        help="Also monitor the dashboard unit + HTTP health (SPEC-W7-07c); default off (single-unit behavior unchanged).",
+    )
+    parser.add_argument(
+        "--dashboard-unit",
+        default=_env("FINANCEBOT_WATCHDOG_DASHBOARD_UNIT", DEFAULT_DASHBOARD_UNIT),
+        help="Dashboard systemd unit to inspect when --check-dashboard is set.",
+    )
+    parser.add_argument(
+        "--dashboard-health-url",
+        default=_env("FINANCEBOT_WATCHDOG_DASHBOARD_HEALTH_URL", DEFAULT_DASHBOARD_HEALTH_URL),
+        help="Dashboard HTTP health URL to probe when --check-dashboard is set.",
+    )
+    parser.add_argument(
+        "--dashboard-timeout",
+        type=float,
+        default=DEFAULT_DASHBOARD_HEALTH_TIMEOUT,
+        help="Dashboard HTTP probe timeout in seconds (default 5).",
+    )
+    parser.add_argument(
         "--venues-telemetry-max-age",
         type=parse_duration,
         default=VENUES_TELEMETRY_MAX_AGE,
@@ -1551,6 +2043,33 @@ def _venues_snapshot_payload(snapshot: VenuesHealthSnapshot | None) -> dict[str,
     }
 
 
+def _news_snapshot_payload(snapshot: NewsHealthSnapshot | None) -> dict[str, object] | None:
+    if snapshot is None:
+        return None
+    return {
+        "now": _iso(snapshot.now),
+        "status_present": snapshot.status_present,
+        "status_valid": snapshot.status_valid,
+        "healthy_flag": snapshot.healthy_flag,
+        "updated_at": _iso(snapshot.updated_at),
+        "news_jsonl_bytes": snapshot.news_jsonl_bytes,
+        "errors": list(snapshot.errors),
+    }
+
+
+def _dashboard_snapshot_payload(snapshot: DashboardHealthSnapshot | None) -> dict[str, object] | None:
+    if snapshot is None:
+        return None
+    return {
+        "now": _iso(snapshot.now),
+        "service_active": snapshot.service_active,
+        "service_state_known": snapshot.service_state_known,
+        "http_ok": snapshot.http_ok,
+        "http_status": snapshot.http_status,
+        "http_body": snapshot.http_body,
+    }
+
+
 def _run_once(args: argparse.Namespace) -> int:
     unit = str(args.unit)
     simulate_silence = args.simulate_silence
@@ -1580,9 +2099,11 @@ def _run_once(args: argparse.Namespace) -> int:
         active_window=active_window,
     )
 
-    # SPEC-W7-06: opt-in venues tournament monitoring. Disabled by default
-    # so the single-unit verdict, payload reasons and exit code are
-    # byte-identical to the SPEC-W1-13 behavior tested by tests/test_watchdog.py.
+    # SPEC-W7-06 / SPEC-W7-07c: opt-in venues/news/dashboard monitoring.
+    # Disabled by default so the single-unit verdict, payload reasons and
+    # exit code are byte-identical to the SPEC-W1-13 behavior tested by
+    # tests/test_watchdog.py. Enabled checks merge into the top-level
+    # verdict (worst severity wins) and their own JSON blocks.
     check_venues = bool(getattr(args, "check_venues", False))
     venues_snapshot: VenuesHealthSnapshot | None = None
     venues_verdict: HealthVerdict | None = None
@@ -1600,17 +2121,54 @@ def _run_once(args: argparse.Namespace) -> int:
             venues_snapshot,
             telemetry_max_age=getattr(args, "venues_telemetry_max_age", VENUES_TELEMETRY_MAX_AGE),
         )
+
+    check_news = bool(getattr(args, "check_news", False))
+    news_snapshot: NewsHealthSnapshot | None = None
+    news_verdict: HealthVerdict | None = None
+    news_diagnostics: dict[str, object] | None = None
+    if check_news:
+        news_snapshot, news_diagnostics = collect_news_snapshot(
+            models_dir=args.models_dir,
+            news_status_path=getattr(args, "news_status_path", None),
+            simulate_silence=simulate_silence,
+        )
+        news_verdict = evaluate_news_health(
+            news_snapshot,
+            max_age=getattr(args, "news_max_age", NEWS_STATUS_MAX_AGE),
+        )
+
+    check_dashboard = bool(getattr(args, "check_dashboard", False))
+    dashboard_snapshot: DashboardHealthSnapshot | None = None
+    dashboard_verdict: HealthVerdict | None = None
+    dashboard_diagnostics: dict[str, object] | None = None
+    if check_dashboard:
+        dashboard_snapshot, dashboard_diagnostics = collect_dashboard_snapshot(
+            unit=str(getattr(args, "dashboard_unit", DEFAULT_DASHBOARD_UNIT)),
+            health_url=str(getattr(args, "dashboard_health_url", DEFAULT_DASHBOARD_HEALTH_URL)),
+            timeout=float(getattr(args, "dashboard_timeout", DEFAULT_DASHBOARD_HEALTH_TIMEOUT)),
+            simulate_silence=simulate_silence,
+            systemctl=args.systemctl,
+        )
+        dashboard_verdict = evaluate_dashboard_health(dashboard_snapshot)
+
+    extra_verdicts = [
+        item
+        for item in (venues_verdict, news_verdict, dashboard_verdict)
+        if item is not None
+    ]
+    if extra_verdicts:
         merged_reasons: list[str] = []
-        for reason in list(verdict.reasons) + list(venues_verdict.reasons):
+        for reason in list(verdict.reasons) + [
+            reason for item in extra_verdicts for reason in item.reasons
+        ]:
             if reason == "healthy":
                 continue
             if reason not in merged_reasons:
                 merged_reasons.append(reason)
-        merged_severity = (
-            verdict.severity
-            if SEVERITY_RANK[verdict.severity] >= SEVERITY_RANK[venues_verdict.severity]
-            else venues_verdict.severity
-        )
+        merged_severity = verdict.severity
+        for item in extra_verdicts:
+            if SEVERITY_RANK[item.severity] > SEVERITY_RANK[merged_severity]:
+                merged_severity = item.severity
         merged_severity_typed: Severity = merged_severity  # type: ignore[assignment]
         verdict = HealthVerdict(
             healthy=merged_severity_typed == "ok",
@@ -1663,11 +2221,33 @@ def _run_once(args: argparse.Namespace) -> int:
                 "snapshot": _venues_snapshot_payload(venues_snapshot),
                 "diagnostics": venues_diagnostics,
             },
+            "news": None
+            if news_verdict is None
+            else {
+                "severity": news_verdict.severity,
+                "healthy": news_verdict.healthy,
+                "reasons": list(news_verdict.reasons),
+                "exit_code": news_verdict.exit_code,
+                "snapshot": _news_snapshot_payload(news_snapshot),
+                "diagnostics": news_diagnostics,
+            },
+            "dashboard": None
+            if dashboard_verdict is None
+            else {
+                "unit": str(getattr(args, "dashboard_unit", DEFAULT_DASHBOARD_UNIT)),
+                "severity": dashboard_verdict.severity,
+                "healthy": dashboard_verdict.healthy,
+                "reasons": list(dashboard_verdict.reasons),
+                "exit_code": dashboard_verdict.exit_code,
+                "snapshot": _dashboard_snapshot_payload(dashboard_snapshot),
+                "diagnostics": dashboard_diagnostics,
+            },
             "thresholds": {
                 "telemetry_max_age_seconds": args.telemetry_max_age.total_seconds(),
                 "broker_max_age_seconds": args.broker_max_age.total_seconds(),
                 "data_max_age_seconds": args.data_max_age.total_seconds(),
                 "data_critical_age_with_positions_seconds": args.data_critical_age_with_positions.total_seconds(),
+                "news_max_age_seconds": getattr(args, "news_max_age", NEWS_STATUS_MAX_AGE).total_seconds(),
                 "active_window": None
                 if active_window is None
                 else [active_window[0].isoformat(), active_window[1].isoformat()],

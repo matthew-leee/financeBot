@@ -31,6 +31,46 @@ import config
 from src.execution import run as run_legacy
 
 
+def _build_live_account_sync(broker) -> object | None:
+    """Build the live incremental account-activity sync (SPEC-W7-07c T2.2).
+
+    Obtains the broker's scoped accounting ledger (fail closed with a clear
+    log when it is unavailable, so the SGOV sweep keeps failing closed on
+    unproven settlement) and binds a read-only ``AccountActivitySync`` to
+    the broker's own client. Returns ``None`` when no sync can be built;
+    the caller then runs without periodic sync rather than crashing boot.
+    The initial startup ``sync_once()`` itself lives in ``run_dual()`` so
+    its success can stamp the executor's sync cursor.
+    """
+    try:
+        ledger = broker.get_accounting_ledger()
+    except Exception as exc:  # noqa: BLE001 -- RuntimeError or any ledger failure
+        print(
+            f"[startup] WARNING: account ledger unavailable for periodic "
+            f"account sync; SGOV sweep will fail closed: {exc}"
+        )
+        return None
+    if ledger is None:
+        print(
+            "[startup] WARNING: account ledger is None; periodic account "
+            "sync disabled and the SGOV sweep will fail closed."
+        )
+        return None
+    try:
+        from src.account_sync import AccountActivitySync
+
+        client = getattr(broker, "_client", None)
+        return AccountActivitySync(
+            client=client,
+            paper=bool(getattr(config, "PAPER", True)),
+            ledger=ledger,
+            min_delay_seconds=0.25,
+        )
+    except Exception as exc:  # noqa: BLE001 -- scope mismatch etc. fail closed
+        print(f"[startup] WARNING: could not build account sync: {exc}")
+        return None
+
+
 def run_dual() -> None:
     """Boot the dual-horizon engine: strategist -> executor -> portfolio manager."""
     # Imported lazily so the legacy path never pays for the new engine''s deps.
@@ -170,6 +210,21 @@ def run_dual() -> None:
             policy, equity=boot_equity, universe_size=len(config.CORE_UNIVERSE)
         )
     )
+    # SPEC-W7-07c T2.2: live scoped-ledger sync. Startup sync runs inside
+    # exception isolation (a transient broker failure must not kill boot);
+    # on success its timestamp is stamped on the executor so pass 1 does
+    # not immediately double-sync.
+    account_sync = _build_live_account_sync(broker)
+    startup_sync_at = None
+    if account_sync is not None:
+        try:
+            account_sync.sync_once()  # type: ignore[attr-defined]
+            startup_sync_at = datetime.now(timezone.utc)
+        except Exception as exc:  # noqa: BLE001 -- periodic sync will retry
+            print(
+                f"[startup] WARNING: initial account ledger sync failed; "
+                f"periodic sync will retry: {exc}"
+            )
     executor = TacticalExecutor(
         strategist=strategist,
         portfolio_manager=portfolio_manager,
@@ -179,7 +234,11 @@ def run_dual() -> None:
         loop_interval_seconds=config.LOOP_INTERVAL_SECONDS,
         allocation_refresh_interval=timedelta(seconds=config.ALLOCATION_STALE_SECONDS),
         live_market_data_refresh=True,
+        account_sync=account_sync,
+        account_sync_interval_seconds=config.ACCOUNT_SYNC_INTERVAL_SECONDS,
     )
+    if startup_sync_at is not None:
+        executor._last_account_sync_at = startup_sync_at
     executor.run_forever()
 
 

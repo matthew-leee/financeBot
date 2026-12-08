@@ -2,6 +2,7 @@
 Description=financeBot weekly universe curator (macro + news + Gemini)
 After=network-online.target
 Wants=network-online.target
+OnFailure=financebot-alert@%n.service
 
 [Service]
 Type=oneshot

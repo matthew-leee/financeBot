@@ -14,8 +14,9 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import config
@@ -101,6 +102,61 @@ def namespaced_db_path(path: str, scope: AccountScope) -> str:
     else:
         filename = f"{tail}.{values['scope']}"
     return prefix + filename
+
+
+def discover_scoped_ledger_path(
+    base: str,
+    *,
+    paper: bool,
+    account_id: str | None = None,
+) -> str | None:
+    """Resolve the account-scoped ledger path for ``base`` (fail closed).
+
+    With a non-empty ``account_id`` this is exactly
+    :func:`namespaced_db_path` for that scope. Without one, the ``base``
+    parent directory is scanned for existing ``{stem}.{mode}-*.{suffix}``
+    files strictly scoped to ``mode``; exactly one match is returned, zero
+    or multiple distinct matches return ``None`` (never guess between two
+    accounts, never cross-mix paper and live).
+    """
+    mode = "paper" if paper else "live"
+    if account_id is not None and str(account_id).strip() != "":
+        return namespaced_db_path(
+            base, AccountScope(mode=mode, account_id=str(account_id))
+        )
+    base_path = Path(str(base))
+    parent = base_path.parent
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return None
+    tail = base_path.name
+    if "." in tail:
+        stem, _, suffix = tail.rpartition(".")
+    else:
+        stem, suffix = tail, ""
+    prefix = f"{stem}.{mode}-"
+    suffix_part = f".{suffix}" if suffix else ""
+    matches: list[str] = []
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        name = entry.name
+        if not name.startswith(prefix):
+            continue
+        if suffix_part and not name.endswith(suffix_part):
+            continue
+        middle = name[len(prefix) : len(name) - len(suffix_part) if suffix_part else len(name)]
+        if not middle:
+            continue
+        matches.append(str(entry))
+    distinct = sorted(set(matches))
+    if len(distinct) == 1:
+        return distinct[0]
+    return None
 
 
 @dataclass(frozen=True)
@@ -505,6 +561,37 @@ class AccountActivitySync:
             complete=True,
             since=since_dt,
         )
+
+    def sync_once(
+        self,
+        *,
+        since: datetime | str | None = None,
+        page_size: int = 100,
+        lookback_seconds: float = 300.0,
+    ) -> SyncResult:
+        """Incremental read-only sync cursor (SPEC-W7-07c T2.2).
+
+        Fails closed without an attached ledger. The ACK reference cache is
+        cleared on every call so newly written ``order_acks_log.csv`` rows
+        are matched on this cycle. When ``since`` is not supplied the cursor
+        is the ledger's latest activity timestamp minus a five-minute
+        overlap (idempotent ``activity_id`` ingestion deduplicates it); an
+        empty ledger performs an initial full backfill.
+        """
+        if self.ledger is None:
+            raise AccountSyncError("sync_once requires an attached ledger.")
+        self._reference_index = None
+        self._references_unavailable = False
+        effective_since: datetime | str | None = since
+        if since is None:
+            latest = self.ledger.latest_activity_timestamp()
+            if latest is not None:
+                effective_since = latest - timedelta(
+                    seconds=max(0.0, float(lookback_seconds))
+                )
+            else:
+                effective_since = None
+        return self.full_refresh(since=effective_since, page_size=page_size)
 
     # -- arrival reference prices (SPEC-W1-11) -----------------------------
 

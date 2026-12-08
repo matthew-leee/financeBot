@@ -1447,6 +1447,25 @@ class AccountingLedger:
             for row in self._conn.execute("SELECT activity_id FROM activities")
         )
 
+    def latest_activity_timestamp(self) -> datetime | None:
+        """Newest aware UTC timestamp from the ``activities`` table.
+
+        Returns ``None`` when the ledger holds no activities. The stored
+        ``occurred_at`` text is normalized UTC ISO-8601 on ingest, so the
+        SQL ``MAX`` is chronological; it is still parsed back through
+        :func:`_parse_timestamp` so callers always get an aware UTC value.
+        """
+        row = self._conn.execute(
+            "SELECT MAX(occurred_at) AS latest FROM activities"
+        ).fetchone()
+        if row is None:
+            return None
+        raw = row["latest"]
+        if raw is None:
+            return None
+        parsed, _date_only = _parse_timestamp(str(raw), "occurred_at")
+        return parsed
+
     def set_fill_references(self, references: Mapping[str, Any]) -> int:
         """Record order-arrival reference prices for known FILL activities.
 

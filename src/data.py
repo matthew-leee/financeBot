@@ -583,6 +583,38 @@ class NewsEvent:
     event_weight: float
 
 
+def _news_event_payload(ev: NewsEvent) -> dict[str, Any]:
+    """JSON payload for one news event (shared by save + reload-merge)."""
+    return {
+        "event_id": ev.event_id,
+        "event_time": ev.event_time.isoformat(),
+        "available_at": ev.available_at.isoformat(),
+        "source": ev.source,
+        "text_hash": ev.text_hash,
+        "tickers": list(ev.tickers),
+        "themes": list(ev.themes),
+        "embedding": [float(x) for x in np.asarray(ev.embedding).ravel()],
+        "source_weight": ev.source_weight,
+        "event_weight": ev.event_weight,
+    }
+
+
+def _news_event_from_mapping(raw: Mapping[str, Any]) -> NewsEvent:
+    """Rebuild a news event from its JSON payload (accepts legacy rows)."""
+    return NewsEvent(
+        event_id=str(raw["event_id"]),
+        event_time=datetime.fromisoformat(str(raw["event_time"])),
+        available_at=datetime.fromisoformat(str(raw["available_at"])),
+        source=str(raw["source"]),
+        text_hash=str(raw["text_hash"]),
+        tickers=tuple(raw.get("tickers", ())),
+        themes=tuple(raw.get("themes", ())),
+        embedding=np.asarray(raw.get("embedding", []), dtype="float64"),
+        source_weight=float(raw.get("source_weight", 1.0)),
+        event_weight=float(raw.get("event_weight", 1.0)),
+    )
+
+
 @dataclass(frozen=True)
 class FeatureSnapshot:
     """Immutable model input matrix generated as of one decision timestamp."""
@@ -871,38 +903,72 @@ class PointInTimeFeatureStore:
             print(f"[pit] Failed to persist records: {exc}")
             return 0
 
-        # News is optional cargo; a failure here must not undo record writes.
+        # News uses the same multi-process discipline as records
+        # (SPEC-W7-07c T2.1): ``ops/intel_collector.py`` and the tactical
+        # executor both persist ``news.jsonl``. Reload + merge under an
+        # exclusive lock so a concurrent writer's headlines are preserved,
+        # and never wipe a non-empty unreadable/corrupt file to 0 bytes
+        # when this store holds no news of its own.
         try:
-            tmp_fd, tmp_path = tempfile.mkstemp(
-                dir=self.storage_path, suffix=".tmp", prefix="news_"
-            )
-            try:
-                with _os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-                    for ev in self._news.values():
-                        fh.write(
-                            _json.dumps(
-                                {
-                                    "event_id": ev.event_id,
-                                    "event_time": ev.event_time.isoformat(),
-                                    "available_at": ev.available_at.isoformat(),
-                                    "source": ev.source,
-                                    "text_hash": ev.text_hash,
-                                    "tickers": list(ev.tickers),
-                                    "themes": list(ev.themes),
-                                    "embedding": [
-                                        float(x) for x in np.asarray(ev.embedding).ravel()
-                                    ],
-                                    "source_weight": ev.source_weight,
-                                    "event_weight": ev.event_weight,
-                                }
+            with open(f"{self.news_path}.lock", "a+", encoding="utf-8") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    merged_news: dict[str, NewsEvent] = {}
+                    disk_corrupt_or_unreadable = False
+                    disk_nonempty = False
+                    if _os.path.exists(self.news_path):
+                        try:
+                            disk_nonempty = _os.path.getsize(self.news_path) > 0
+                        except OSError:
+                            disk_nonempty = True
+                        try:
+                            with open(self.news_path, "r", encoding="utf-8") as fh:
+                                for line in fh:
+                                    line = line.strip()
+                                    if not line:
+                                        continue
+                                    try:
+                                        ev = _news_event_from_mapping(_json.loads(line))
+                                    except Exception as exc:  # noqa: BLE001 -- corrupt line
+                                        disk_corrupt_or_unreadable = True
+                                        print(
+                                            f"[pit] WARNING: skipping corrupt news line "
+                                            f"at {self.news_path}: {exc}"
+                                        )
+                                        continue
+                                    merged_news[ev.event_id] = ev
+                        except Exception as exc:  # noqa: BLE001 -- unreadable disk file
+                            disk_corrupt_or_unreadable = True
+                            print(
+                                f"[pit] WARNING: could not merge existing "
+                                f"news at {self.news_path}: {exc}; "
+                                "preserving on-disk file when in-memory news is empty."
                             )
-                            + "\n"
+                    merged_news.update(self._news)
+                    if disk_corrupt_or_unreadable and not merged_news and disk_nonempty:
+                        print(
+                            f"[pit] WARNING: refusing to overwrite non-empty "
+                            f"unreadable/corrupt news at {self.news_path} with "
+                            "0 bytes when in-memory news is empty."
                         )
-                _os.replace(tmp_path, self.news_path)
-            except Exception:
-                if _os.path.exists(tmp_path):
-                    _os.unlink(tmp_path)
-                raise
+                    else:
+                        tmp_fd, tmp_path = tempfile.mkstemp(
+                            dir=self.storage_path, suffix=".tmp", prefix="news_"
+                        )
+                        try:
+                            with _os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                                for ev in merged_news.values():
+                                    fh.write(_json.dumps(_news_event_payload(ev)) + "\n")
+                                fh.flush()
+                                _os.fsync(fh.fileno())
+                            _os.replace(tmp_path, self.news_path)
+                        except Exception:
+                            if _os.path.exists(tmp_path):
+                                _os.unlink(tmp_path)
+                            raise
+                        self._news = merged_news
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         except Exception as exc:  # noqa: BLE001
             print(f"[pit] Failed to persist news events: {exc}")
 
@@ -947,20 +1013,7 @@ class PointInTimeFeatureStore:
                         if not line:
                             continue
                         raw = _json.loads(line)
-                        ev = NewsEvent(
-                            event_id=str(raw["event_id"]),
-                            event_time=datetime.fromisoformat(raw["event_time"]),
-                            available_at=datetime.fromisoformat(raw["available_at"]),
-                            source=str(raw["source"]),
-                            text_hash=str(raw["text_hash"]),
-                            tickers=tuple(raw.get("tickers", ())),
-                            themes=tuple(raw.get("themes", ())),
-                            embedding=np.asarray(
-                                raw.get("embedding", []), dtype="float64"
-                            ),
-                            source_weight=float(raw.get("source_weight", 1.0)),
-                            event_weight=float(raw.get("event_weight", 1.0)),
-                        )
+                        ev = _news_event_from_mapping(raw)
                         news[ev.event_id] = ev
             except Exception as exc:  # noqa: BLE001
                 print(f"[pit] Discarding corrupt news file {npath}: {exc}")

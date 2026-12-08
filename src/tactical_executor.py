@@ -983,6 +983,8 @@ class TacticalExecutor:
         live_market_data_refresh: bool = False,
         live_snapshot_path: str | None = None,
         store_persist_interval_seconds: float = 900.0,
+        account_sync: object | None = None,
+        account_sync_interval_seconds: float = 900.0,
     ) -> None:
         self.strategist = strategist
         # SECURITY/SAFETY: verify the live model-role contract FIRST -- before
@@ -1064,6 +1066,17 @@ class TacticalExecutor:
         self._last_store_persist_at: datetime | None = None
         # SPEC-W7-07b T1.2: cached cash-account probe (None = unknown).
         self._cached_is_cash_account: bool | None = None
+        # SPEC-W7-07c T2.2: optional incremental account-ledger sync. ``None``
+        # (default) keeps offline unit/replay tests hermetic; the live dual
+        # engine injects a read-only ``AccountActivitySync`` in ``run_bot``.
+        self.account_sync: object | None = account_sync
+        try:
+            self.account_sync_interval_seconds: float = max(
+                0.0, float(account_sync_interval_seconds)
+            )
+        except (TypeError, ValueError):
+            self.account_sync_interval_seconds = 900.0
+        self._last_account_sync_at: datetime | None = None
         # SPEC-W2-02 I2: the dual engine is a separate startup path from
         # ``src.execution.run()``, so it must state the crypto spot posture too.
         # ``log_crypto_execution_posture`` is once-per-process, so constructing
@@ -1172,6 +1185,48 @@ class TacticalExecutor:
             self.run_once(now=None)
             time.sleep(self.loop_interval_seconds)
 
+    def _maybe_sync_account_ledger(self, *, now: datetime) -> bool:
+        """Incrementally sync the scoped ledger when due (SPEC-W7-07c T2.2).
+
+        Returns ``True`` only when a sync actually ran successfully.
+        ``False`` covers every other outcome -- no sync configured, not yet
+        due, or a transient broker failure -- and never raises: the loop
+        must not crash and a failed sync must never fabricate settled cash
+        (the sweep then fails closed on the stale ledger). On any attempt
+        ``_last_account_sync_at`` is stamped to ``now`` so repeated failures
+        cannot hammer the broker endpoint every pass.
+        """
+        sync = getattr(self, "account_sync", None)
+        if sync is None:
+            return False
+        try:
+            interval = float(getattr(self, "account_sync_interval_seconds", 900.0))
+        except (TypeError, ValueError):
+            interval = 900.0
+        now_utc = self._to_utc(now)
+        last = getattr(self, "_last_account_sync_at", None)
+        if last is not None:
+            try:
+                elapsed = (now_utc - self._to_utc(last)).total_seconds()
+            except Exception:  # noqa: BLE001 -- a bad stamp means "due now"
+                elapsed = interval
+            if elapsed < max(0.0, interval):
+                return False
+        self._last_account_sync_at = now_utc
+        try:
+            sync_once = getattr(sync, "sync_once", None)
+            if not callable(sync_once):
+                print("[executor] WARNING: account_sync has no sync_once(); skipping ledger sync.")
+                return False
+            sync_once()
+        except Exception as exc:  # noqa: BLE001 -- transient sync failure: hold, never crash
+            print(
+                f"[executor] WARNING: account ledger sync failed; settled cash "
+                f"unchanged and the SGOV sweep will fail closed: {exc}"
+            )
+            return False
+        return True
+
     def run_once(self, *, now: datetime | None = None) -> list[OrderIntent | SweepOrderIntent]:
         """One full execution pass. Returns the order intents that were submitted.
 
@@ -1213,6 +1268,12 @@ class TacticalExecutor:
             )
             self._cancel_all_open_orders()
             raise SystemExit(1)
+
+        # SPEC-W7-07c T2.2: refresh settled broker truth into the scoped
+        # ledger BEFORE entries and the SGOV sweep read it, so the sweep
+        # sees real settled cash. Fully exception-isolated inside
+        # ``_maybe_sync_account_ledger`` (no crash, no fabricated cash).
+        self._maybe_sync_account_ledger(now=effective_now)
 
         allocation = self.refresh_allocation_if_due(now=effective_now)
         symbols = self.build_processing_universe(allocation)

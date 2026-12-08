@@ -2,6 +2,7 @@
 Description=financeBot daily sentiment generator (LLM via OpenRouter)
 After=network-online.target
 Wants=network-online.target
+OnFailure=financebot-alert@%n.service
 
 [Service]
 Type=oneshot

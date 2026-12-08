@@ -224,6 +224,8 @@ class Broker:
         # Defensive health telemetry (consumed by the risk state machine).
         self._call_log: deque[int] = deque(maxlen=_API_ERROR_WINDOW)  # 1=error 0=ok
         self._available: bool = True
+        # Cached broker account id (SPEC-W7-07c T2.2); ``None`` = unknown.
+        self._cached_account_id: str | None = None
 
     # -- rate limiting -------------------------------------------------------
 
@@ -272,6 +274,45 @@ class Broker:
         return bool(getattr(self, "_last_submit_ambiguous", False))
 
     # -- account / positions -------------------------------------------------
+
+    def get_account_id(self) -> str | None:
+        """Broker account id, or ``None`` when it cannot be proven.
+
+        Reads ``id`` / ``account_id`` / ``account_number`` from the
+        read-only ``get_account()`` payload (object or mapping shape),
+        caches a non-empty value on ``self._cached_account_id``, and never
+        raises: an unavailable account endpoint yields ``None`` so ledger
+        resolution falls back fail-closed instead of guessing.
+        """
+        cached = getattr(self, "_cached_account_id", None)
+        if cached is not None and str(cached).strip() != "":
+            return str(cached)
+        client = getattr(self, "_client", None)
+        if client is None:
+            return None
+        get_account = getattr(client, "get_account", None)
+        if not callable(get_account):
+            return None
+        try:
+            acct = get_account()
+        except Exception:  # noqa: BLE001 -- unavailable id is unknown, not fatal
+            return None
+        candidate: object = None
+        for name in ("id", "account_id", "account_number"):
+            if isinstance(acct, dict):
+                candidate = acct.get(name)
+            else:
+                candidate = getattr(acct, name, None)
+            if candidate is not None and str(candidate).strip() != "":
+                break
+            candidate = None
+        if candidate is None:
+            return None
+        value = str(candidate).strip()
+        if not value:
+            return None
+        self._cached_account_id = value
+        return value
 
     def get_equity(self) -> "float | None":
         """Current account equity, or None on failure."""
@@ -462,17 +503,23 @@ class Broker:
     def _resolve_accounting_ledger_path(self) -> str | None:
         """Resolve the ONE scoped ledger path for this process.
 
-        Resolution order (SPEC-W7-01 item 1):
+        Resolution order (SPEC-W7-07c T2.2, extending SPEC-W7-01):
 
           1. ``FINANCEBOT_ACCOUNT_LEDGER_PATH`` -- explicit operator override.
-          2. ``namespaced_db_path(config.ACCOUNT_LEDGER_PATH, paper=...)`` --
-             i.e. ``models/account_ledger.{paper|live}.db`` so the paper and
-             live books can never be confused.
-          3. ``config.ACCOUNT_LEDGER_PATH`` -- legacy unscoped file, only when
-             it already exists (never silently migrated/overwritten).
-
-        ``config.ACCOUNTING_DB_PATH`` keeps priority when an operator/tests set
-        it explicitly (it is the deployment knob the accounting tests use).
+          2. ``config.ACCOUNTING_DB_PATH`` -- explicit test/deploy override.
+          3. ``base = config.ACCOUNT_LEDGER_PATH`` (``None`` if unset).
+          4. Account-scoped path via ``discover_scoped_ledger_path``: with a
+             known account id the scoped
+             ``account_ledger.{mode}-<account_id>.db`` is preferred when it
+             exists or ``auto_init`` is enabled, so an empty unscoped
+             ``account_ledger.{mode}.db`` can never shadow the real scoped
+             ledger; with an unknown id an unambiguous single scoped file
+             on disk wins.
+          5. Mode-scoped fallback ``account_ledger.{mode}.db`` when it
+             exists or ``auto_init`` is enabled (backward compatible).
+          6. Legacy unscoped ``base`` when it already exists.
+          7. Canonical target: scoped when the account id is known, else
+             the mode-scoped fallback.
         """
         env_path = (os.environ.get("FINANCEBOT_ACCOUNT_LEDGER_PATH") or "").strip()
         if env_path:
@@ -485,17 +532,40 @@ class Broker:
         base = getattr(config, "ACCOUNT_LEDGER_PATH", None)
         if not base:
             return None
-        namespaced = _paper_live_ledger_path(
-            str(base), paper=bool(getattr(config, "PAPER", True))
-        )
+        paper = bool(getattr(config, "PAPER", True))
+        mode = "paper" if paper else "live"
         auto_init = _env_flag_true("FINANCEBOT_AUTO_INIT_LEDGER") and bool(
             getattr(config, "PAPER", False)
         )
+        account_id = self.get_account_id()
+        scoped: str | None = None
+        if account_id:
+            try:
+                from src.account_sync import namespaced_db_path
+                from src.accounting import AccountScope
+
+                scoped = namespaced_db_path(
+                    str(base), AccountScope(mode=mode, account_id=str(account_id))
+                )
+            except Exception:  # noqa: BLE001 -- scoping must never crash resolution
+                scoped = None
+            if scoped is not None and (os.path.exists(scoped) or auto_init):
+                return scoped
+        else:
+            try:
+                from src.account_sync import discover_scoped_ledger_path
+
+                discovered = discover_scoped_ledger_path(str(base), paper=paper)
+            except Exception:  # noqa: BLE001 -- discovery fails closed to fallback
+                discovered = None
+            if discovered:
+                return discovered
+        namespaced = _paper_live_ledger_path(str(base), paper=paper)
         if os.path.exists(namespaced) or auto_init:
             return namespaced
         if os.path.exists(str(base)):
             return str(base)
-        return namespaced
+        return scoped if scoped is not None else namespaced
 
     def _auto_init_accounting_ledger(self, path: str) -> object:
         """Bootstrap an EMPTY ledger schema for a paper boot.
@@ -509,13 +579,15 @@ class Broker:
 
         from src.accounting import AccountScope, AccountingLedger
 
+        account_id = self.get_account_id()
+        scope_account = str(account_id) if account_id else "paper-auto-init"
         print(
             f"[broker] FINANCEBOT_AUTO_INIT_LEDGER: bootstrapping empty paper "
             f"ledger at {path!r} (zero opening cash, no fills)."
         )
         return AccountingLedger(
             path,
-            AccountScope("paper", "paper-auto-init"),
+            AccountScope("paper", scope_account),
             Decimal("0"),
             datetime.now(timezone.utc),
             empty_start_confirmed=True,

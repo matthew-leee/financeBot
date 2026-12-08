@@ -49,6 +49,11 @@ Group=financebot
 WorkingDirectory=/opt/financebot
 # `-` prefix: a missing env file must not stop the monitor (secrets are optional
 # here; the webhook lives in FINANCEBOT_ALERT_WEBHOOK when configured).
+# SPEC-W7-07c: enable venues/news/dashboard checks by default; they are
+# declared BEFORE EnvironmentFile so /etc/financebot.env can still override.
+Environment=FINANCEBOT_WATCHDOG_CHECK_VENUES=true
+Environment=FINANCEBOT_WATCHDOG_CHECK_NEWS=true
+Environment=FINANCEBOT_WATCHDOG_CHECK_DASHBOARD=true
 EnvironmentFile=-/etc/financebot.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/ops/watchdog.py --once

@@ -25,7 +25,7 @@ WorkingDirectory=/opt/financebot
 EnvironmentFile=/etc/financebot.env
 Environment=PYTHONUNBUFFERED=1
 Environment=FINANCEBOT_PAPER=true
-ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/ops/offensive_tournament.py --loop
+ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/ops/offensive_tournament.py --loop --output-json /opt/financebot/models/tournament_scorecard.json
 Restart=on-failure
 RestartSec=15
 
