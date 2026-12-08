@@ -485,10 +485,15 @@ def build_curator_prompt(
     }
     rubric = (
         "Select symbols for the active universe using the target_size and "
-        "max_per_sector fields in the user payload: at most target_size "
-        "symbols total, with at most max_per_sector per sector. Prefer "
+        "max_per_sector fields in the user payload: select target_size "
+        "symbols whenever enough liquid candidates exist, never exceeding "
+        "target_size total, with at most max_per_sector per sector. Prefer "
         "liquid, diversified names supported by both quant and macro "
-        "evidence. Give a one-sentence rationale per selection."
+        "evidence. Label each symbol with its true broad sector (tech, "
+        "financials, health, energy, industrials, cons_disc, cons_staples, "
+        "comm, materials, utilities, reit, broad, rates_credit, metals, "
+        "intl). Keep each rationale concise (12 words or fewer per "
+        "selection)."
     )
     return _render(role="curator", rubric=rubric, payload=payload)
 

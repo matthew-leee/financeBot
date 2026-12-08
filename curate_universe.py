@@ -73,6 +73,68 @@ SECTOR_GROUPS: dict[str, str] = {
 }
 CRYPTO = ("BTC/USD", "ETH/USD")
 
+# Broad curator buckets, keyed by separator-normalized labels (lowercase,
+# single spaces). Unknown or narrow labels deliberately miss this map so
+# _validate_selection falls back to "other" instead of minting a fresh
+# per-sector bucket that would bypass the breadth cap.
+_SECTOR_ALIASES: dict[str, str] = {
+    "tech": "tech",
+    "technology": "tech",
+    "information technology": "tech",
+    "financials": "financials",
+    "financial": "financials",
+    "finance": "financials",
+    "financial services": "financials",
+    "health": "health",
+    "healthcare": "health",
+    "health care": "health",
+    "energy": "energy",
+    "industrials": "industrials",
+    "industrial": "industrials",
+    "cons disc": "cons_disc",
+    "consumer discretionary": "cons_disc",
+    "consumer disc": "cons_disc",
+    "cons staples": "cons_staples",
+    "consumer staples": "cons_staples",
+    "comm": "comm",
+    "communication": "comm",
+    "communication services": "comm",
+    "telecom": "comm",
+    "telecommunication": "comm",
+    "telecommunications": "comm",
+    "materials": "materials",
+    "basic materials": "materials",
+    "utilities": "utilities",
+    "utility": "utilities",
+    "reit": "reit",
+    "real estate": "reit",
+    "broad": "broad",
+    "rates credit": "rates_credit",
+    "ratescredit": "rates_credit",
+    "metals": "metals",
+    "metal": "metals",
+    "intl": "intl",
+    "international": "intl",
+}
+
+
+def _normalize_sector_label(raw: object) -> str | None:
+    """Normalize an LLM sector label to a broad bucket, or None.
+
+    Returns None for empty, "other"/"unknown", and any label outside the
+    broad archetype vocabulary so callers can fall back to "other".
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    normalized = re.sub(r"[\s_\-]+", " ", text).strip()
+    normalized = re.sub(r"\s+", " ", normalized)
+    if normalized in ("", "other", "unknown", "na", "n a", "none", "misc", "miscellaneous"):
+        return None
+    return _SECTOR_ALIASES.get(normalized)
+
 
 def _finite(x) -> bool:
     try:
@@ -919,9 +981,17 @@ def _validate_selection(
     *,
     target_size: int,
     allowed_symbols=None,
+    sector_overrides: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Apply hard constraints. Returns (final_pool, audit_lines)."""
     audit: list[str] = []
+    overrides_map: dict[str, object] = {}
+    if isinstance(sector_overrides, dict):
+        for key, value in sector_overrides.items():
+            try:
+                overrides_map[str(key).strip().upper()] = value
+            except Exception:  # noqa: BLE001 -- ignore unusable override keys
+                continue
     if allowed_symbols is not None:
         allowed = {str(sym).upper() for sym in allowed_symbols}
     else:
@@ -989,7 +1059,11 @@ def _validate_selection(
         if sym in CRYPTO:
             breadth.append(sym)
             continue
-        sector = _sector_of(sym)
+        sector = SECTOR_GROUPS.get(str(sym).upper())
+        if sector is None:
+            sector = _normalize_sector_label(overrides_map.get(str(sym).upper()))
+        if sector is None:
+            sector = "other"
         if per_sector.get(sector, 0) >= config.CURATOR_MAX_PER_SECTOR:
             audit.append(f"drop {sym}: sector '{sector}' at cap")
             continue
@@ -1162,7 +1236,13 @@ def curate(
             str(it["symbol"]).upper(): str(it.get("rationale") or "")[:200]
             for it in selected if isinstance(it, dict) and it.get("symbol")
         }
-        pool, audit = _validate_selection(symbols, quant, target_size=target_size)
+        sector_overrides = {
+            str(it["symbol"]).upper(): str(it.get("sector") or "")
+            for it in selected if isinstance(it, dict) and it.get("symbol")
+        }
+        pool, audit = _validate_selection(
+            symbols, quant, target_size=target_size, sector_overrides=sector_overrides
+        )
     else:
         system, user = _build_prompt(quant, macro, corpus, target_size)
         print("[curate] research call ...")

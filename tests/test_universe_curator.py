@@ -10,6 +10,7 @@ import config
 from src.news import NewsItem, _parse_feed, fetch_policy_news, fetch_symbol_news
 from curate_universe import (
     SECTOR_GROUPS,
+    _normalize_sector_label,
     _sector_of,
     _validate_selection,
 )
@@ -151,3 +152,172 @@ def test_research_body_uses_supported_reasoning_shape(monkeypatch):
     assert captured["max_tokens"] >= 8000
     assert captured.get("reasoning_effort") == "low"
     assert "reasoning" not in captured  # the rejected enabled:false shape
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W7-07h: sector-label normalization + 120-stock override bucketing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("technology", "tech"),
+        ("Information Technology", "tech"),
+        ("TECH", "tech"),
+        ("healthcare", "health"),
+        ("Health Care", "health"),
+        ("health", "health"),
+        ("financial", "financials"),
+        ("Finance", "financials"),
+        ("financials", "financials"),
+        ("consumer discretionary", "cons_disc"),
+        ("Consumer Discretionary", "cons_disc"),
+        ("cons_disc", "cons_disc"),
+        ("consumer staples", "cons_staples"),
+        ("cons_staples", "cons_staples"),
+        ("communication services", "comm"),
+        ("telecom", "comm"),
+        ("comm", "comm"),
+        ("real estate", "reit"),
+        ("REIT", "reit"),
+        ("basic materials", "materials"),
+        ("Materials", "materials"),
+        ("energy", "energy"),
+        ("industrials", "industrials"),
+        ("utilities", "utilities"),
+        ("broad", "broad"),
+        ("rates_credit", "rates_credit"),
+        ("Rates Credit", "rates_credit"),
+        ("metals", "metals"),
+        ("intl", "intl"),
+        ("International", "intl"),
+    ],
+)
+def test_normalize_sector_label_aliases(raw, expected):
+    assert _normalize_sector_label(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [None, "", "   ", "other", "Other", "UNKNOWN", "unknown", "misc"])
+def test_normalize_sector_label_empty_or_unknown_is_none(raw):
+    assert _normalize_sector_label(raw) is None
+
+
+def test_normalize_sector_label_unknown_narrow_returns_none():
+    assert _normalize_sector_label("semiconductors") is None
+    assert _normalize_sector_label("banks") is None
+    assert _normalize_sector_label(123) is None
+
+
+def test_validate_selection_120_dynamic_with_sector_overrides(monkeypatch):
+    monkeypatch.setattr(config, "CURATOR_MAX_PER_SECTOR", 25)
+    broad = [
+        "tech", "financials", "health", "energy", "industrials",
+        "cons_disc", "cons_staples", "comm", "materials", "utilities",
+        "reit", "broad", "rates_credit", "metals", "intl",
+    ]
+    # Exercise alias normalization in the bulk path, not just canonical ids.
+    alias_for = {
+        "tech": "technology",
+        "financials": "Finance",
+        "health": "healthcare",
+        "energy": "Energy",
+        "industrials": "Industrials",
+        "cons_disc": "consumer discretionary",
+        "cons_staples": "Consumer Staples",
+        "comm": "telecom",
+        "materials": "basic materials",
+        "utilities": "Utilities",
+        "reit": "real estate",
+        "broad": "Broad",
+        "rates_credit": "Rates Credit",
+        "metals": "Metals",
+        "intl": "International",
+    }
+    symbols = [f"DYN{i:03d}" for i in range(120)]
+    quant = {s: _stats(s) for s in symbols}
+    overrides = {
+        sym: alias_for[broad[i % len(broad)]] for i, sym in enumerate(symbols)
+    }
+    pool, audit = _validate_selection(
+        symbols, quant, target_size=120, sector_overrides=overrides
+    )
+    assert len(pool) == 120
+    assert pool[0] == "BTC/USD" and pool[1] == "ETH/USD"
+    assert not any("sector" in a and "at cap" in a for a in audit)
+    # Every kept equity has a real bucket (none collapsed into "other").
+    for sym in pool[2:]:
+        assert _normalize_sector_label(overrides[sym]) is not None
+    # Bottleneck proof: the same 120 names without overrides all collide in
+    # "other" and cap out far below 120.
+    pool_no_overrides, _ = _validate_selection(
+        symbols, quant, target_size=120
+    )
+    assert len(pool_no_overrides) < 30
+
+
+def test_validate_selection_sector_overrides_cap_enforced(monkeypatch):
+    monkeypatch.setattr(config, "CURATOR_MAX_PER_SECTOR", 2)
+    raw = ["DYN000", "DYN001", "DYN002", "DYN003"]
+    quant = {s: _stats(s) for s in raw}
+    overrides = {s: "technology" for s in raw}
+    pool, audit = _validate_selection(
+        raw, quant, target_size=32, sector_overrides=overrides
+    )
+    assert pool == ["BTC/USD", "ETH/USD", "DYN000", "DYN001"]
+    assert any("sector 'tech' at cap" in a for a in audit)
+
+
+def test_validate_selection_sector_groups_priority_over_overrides(monkeypatch):
+    monkeypatch.setattr(config, "CURATOR_MAX_PER_SECTOR", 1)
+    raw = ["NVDA", "DYN000"]
+    quant = {s: _stats(s) for s in raw}
+    # NVDA is in SECTOR_GROUPS as tech; its override says healthcare but must
+    # not win. DYN000 -> tech, so the tech cap of 1 drops DYN000.
+    overrides = {"NVDA": "healthcare", "DYN000": "technology"}
+    pool, audit = _validate_selection(
+        raw, quant, target_size=32, sector_overrides=overrides
+    )
+    assert pool == ["BTC/USD", "ETH/USD", "NVDA"]
+    assert any("DYN000" in a and "sector 'tech' at cap" in a for a in audit)
+
+
+def test_validate_selection_sector_overrides_unknown_falls_back_to_other(monkeypatch):
+    monkeypatch.setattr(config, "CURATOR_MAX_PER_SECTOR", 1)
+    raw = ["DYN000", "DYN001"]
+    quant = {s: _stats(s) for s in raw}
+    overrides = {"DYN000": "semiconductors", "DYN001": "unknown"}
+    pool, audit = _validate_selection(
+        raw, quant, target_size=32, sector_overrides=overrides
+    )
+    # Neither override names a real sector, so both land in "other" (cap 1).
+    assert pool == ["BTC/USD", "ETH/USD", "DYN000"]
+    assert any("sector 'other' at cap" in a for a in audit)
+
+
+def test_build_curator_prompt_rubric_target_size_and_broad_sectors():
+    from src.llm.prompts import build_curator_prompt
+
+    rendered = build_curator_prompt(
+        {}, {}, [], target_size=120, max_per_sector=25, as_of="2026-12-08"
+    )
+    content = rendered.messages[0]["content"]
+    assert "target_size" in content and "max_per_sector" in content
+    assert "select target_size symbols whenever enough liquid candidates exist" in content
+    assert "never exceeding" in content
+    assert "at most max_per_sector per sector" in content
+    for label in (
+        "tech", "financials", "health", "energy", "industrials",
+        "cons_disc", "cons_staples", "comm", "materials", "utilities",
+        "reit", "broad", "rates_credit", "metals", "intl",
+    ):
+        assert label in content
+    assert "12 words" in content
+    # Static prefix stays stable: volatile sizing lives in messages[1] only.
+    other = build_curator_prompt(
+        {"a": 1}, {"b": 2}, [{"x": 1}], target_size=32, max_per_sector=6, as_of="2026-12-06"
+    )
+    assert rendered.prefix_hash == other.prefix_hash
+    assert rendered.messages[0] == other.messages[0]
+    assert "120" not in content and "32" not in content
+    assert json.loads(rendered.messages[1]["content"])["target_size"] == 120

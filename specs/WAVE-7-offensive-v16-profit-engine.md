@@ -1110,3 +1110,29 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
   `systemd-analyze verify deploy/*.service deploy/*.timer`
 - **Full Offline Suite (on merge to `master`, 0 failures across all 3,140+ tests):**
   `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest -m "not live_data" -p no:cacheprovider -q`
+
+---
+
+### SPEC-W7-07h — Post-Deploy Live Catch: Fix 120-Stock Curator Sector-Bucket Bottleneck, Prompt Target Sizing & Root-Anchored Deploy `rsync`
+
+**Covers:** `FBOT-02`, `FBOT-10`, `FBOT-13`, `FBOT-14`.
+
+#### Exact File Targets & Contracts
+
+1. **`src/llm/prompts.py` (`build_curator_prompt`):**
+   - Update the `curator` rubric wording from `"at most target_size symbols total"` (which allowed models to stop at ~48 picks and trip `curate_universe.py`'s `len(pool) < max(int(target_size * 0.6), 8)` fail-closed floor on `target_size=120`) to instruct selecting `target_size` symbols whenever enough liquid candidates exist (never exceeding `target_size`, at most `max_per_sector` per sector), labeling each symbol with its true broad sector (`tech`, `financials`, `health`, `energy`, `industrials`, `cons_disc`, `cons_staples`, `comm`, `materials`, `utilities`, `reit`, `broad`, `rates_credit`, `metals`, `intl`), and keeping each rationale concise (`<= 12 words`) so 120 selections fit cleanly inside `max_output_tokens=8192`.
+2. **`curate_universe.py` (`_normalize_sector_label`, `_validate_selection`, `curate`):**
+   - Add `_normalize_sector_label(raw: object) -> str | None` normalizing common sector labels/aliases (e.g. `technology`/`information technology` -> `tech`, `healthcare`/`health care` -> `health`, `financial`/`finance` -> `financials`, `consumer discretionary` -> `cons_disc`, `consumer staples` -> `cons_staples`, `communication services`/`telecom` -> `comm`, `real estate` -> `reit`, `basic materials` -> `materials`, etc.; returning `None` for empty/`"other"`/`"unknown"`).
+   - Extend `_validate_selection(proposed, quant, *, target_size: int, sector_overrides: dict[str, str] | None = None)` (100% backwards-compatible default `None`): resolve each equity's sector from `SECTOR_GROUPS` first, then `_normalize_sector_label(sector_overrides.get(sym))`, falling back to `"other"` only when neither supplies a real sector. Keep `per_sector[sector] >= config.CURATOR_MAX_PER_SECTOR` strictly enforced on every sector (zero concentration bypass).
+   - In `curate()` (`LLMService` path): extract `sector_overrides` from `res.data["selected"]` (`item["sector"]`) and pass it into `_validate_selection(...)` so dynamically discovered equities outside the legacy 45-stock `SECTOR_GROUPS` table are bucketed into their real sectors instead of all colliding in `"other"` and capping out at 25.
+3. **`OPERATIONS.md` (§1 Step 4 `rsync`):**
+   - Root-anchor `--exclude '/models/'`, `--exclude '/data/'`, `--exclude '/active_universe.json'`, `--exclude '/daily_sentiment.json'`, and `--exclude '/artifacts/'` so live `/opt/financebot/data/` is protected without excluding nested package data such as `src/llm/data/w4_bakeoff_snapshot.json`.
+4. **Tests & `CHANGELOG.md` (`tests/test_universe_curator.py`, `CHANGELOG.md`):**
+   - Add offline unit tests in `tests/test_universe_curator.py` proving 120 dynamically discovered equities with `sector_overrides` pass `_validate_selection(..., target_size=120)` while still enforcing `CURATOR_MAX_PER_SECTOR` per sector, and verifying `build_curator_prompt` rubric guidance.
+   - Add `SPEC-W7-07h` under `[Unreleased]` above `SPEC-W7-07g` in `CHANGELOG.md` (zero hardcoded active/routing/reviewer/worker model names).
+5. **Live Wiring Call-Site (Rule #10):**
+   - `deploy/financebot-curate.timer` -> `deploy/financebot-curate.service` -> `curate_universe.py::main()` -> `curate()` -> `build_curator_prompt()` -> `LLMService.call("curator")` -> `_validate_selection(..., sector_overrides=...)` -> atomic `active_universe.json`.
+
+#### Required Verification & PASS Evidence (SPEC-W7-07h)
+- **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_universe_curator.py tests/test_w7_07d_discovery_sec_and_run_dual.py tests/llm/test_router_and_clients.py tests/test_watchdog.py -p no:cacheprovider -q`
+- **Live Curator Read-Only Test:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k test_live_session6_openrouter_sentiment_and_curator_capped -p no:cacheprovider -v`

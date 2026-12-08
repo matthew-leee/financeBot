@@ -47,9 +47,9 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. .venv/bin/python -m pytest tests/test_liv
 #    itself; author-pasted output is not evidence.
 
 # 4. Sync + unit sync + restart (only after steps 1-3 pass).
-rsync -a --exclude '.venv' --exclude 'models/' \
-  --exclude 'active_universe.json' --exclude 'daily_sentiment.json' \
-  --exclude '*.csv' --exclude '__pycache__' --exclude 'artifacts/' \
+rsync -a --exclude '.venv' --exclude '/models/' --exclude '/data/' \
+  --exclude '/active_universe.json' --exclude '/daily_sentiment.json' --exclude '/artifacts/' \
+  --exclude '*.csv' --exclude '__pycache__' \
   /root/financeBot/ /opt/financebot/
 chown -R financebot:financebot /opt/financebot
 systemctl daemon-reload
