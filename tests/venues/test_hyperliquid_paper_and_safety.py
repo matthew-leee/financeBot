@@ -338,9 +338,21 @@ def test_readonly_collector_parses_verified_fixture_skew_and_rejects_malformed()
         )
 
     assert hl.HYPERLIQUID_ALLOWED_INFO_TYPES == frozenset(
-        {"metaAndAssetCtxs", "l2Book", "fundingHistory"}
+        {
+            "metaAndAssetCtxs",
+            "spotMetaAndAssetCtxs",
+            "l2Book",
+            "fundingHistory",
+            "candleSnapshot",
+        }
     )
-    for good_type in ("metaAndAssetCtxs", "l2Book", "fundingHistory"):
+    for good_type in (
+        "metaAndAssetCtxs",
+        "spotMetaAndAssetCtxs",
+        "l2Book",
+        "fundingHistory",
+        "candleSnapshot",
+    ):
         assert hl.validate_info_payload({"type": good_type}) == {
             "type": good_type
         }

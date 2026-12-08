@@ -14,7 +14,12 @@ from typing import Any
 
 import config
 from src.llm.agy_client import AgyClient
-from src.llm.bakeoff import RoleEligibility, check_migration_eligible
+from src.llm.bakeoff import (
+    DEFAULT_BAKEOFF_SNAPSHOT_PATH,
+    RoleEligibility,
+    check_migration_eligible,
+    load_default_bakeoff_snapshot,
+)
 from src.llm.client import OpenRouterClient
 from src.llm.ledger import BudgetLedger, DegradationMode
 from src.llm.models import Role
@@ -23,18 +28,10 @@ from src.llm.router import Router, default_routes
 from src.llm.service import LLMService
 
 logger = logging.getLogger(__name__)
-DEFAULT_BAKEOFF_SNAPSHOT_PATH = (
-    Path(__file__).resolve().parents[2] / "tests" / "llm" / "fixtures" / "w4_bakeoff_snapshot.json"
-)
 
 
 def load_bakeoff_snapshot(path: Path | None = None) -> dict[str, Any] | None:
-    target = Path(path) if path is not None else DEFAULT_BAKEOFF_SNAPSHOT_PATH
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 -- fail closed to BLOCKED upstream
-        return None
-    return data if isinstance(data, dict) else None
+    return load_default_bakeoff_snapshot(path)
 
 
 def is_role_migration_eligible(role: Role, bakeoff_snapshot: Any = None) -> RoleEligibility:

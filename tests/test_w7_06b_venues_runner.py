@@ -949,7 +949,7 @@ def test_discover_polymarket_gamma_url_is_volume_ranked_and_wider():
     assert int(query["limit"][0]) >= 100
     assert int(query["limit"][0]) == 100
 
-    # Wider selection caps the page at 200 even when 5x exceeds it.
+    # Wider selection caps the page at 500 even when 5x exceeds it.
     runner.discover_polymarket_markets(
         transport=gamma_transport,
         now=NOW,
@@ -957,7 +957,7 @@ def test_discover_polymarket_gamma_url_is_volume_ranked_and_wider():
         blind_estimator=blind_estimator,
     )
     capped_query = urllib.parse.parse_qs(urllib.parse.urlsplit(seen_urls[1]).query)
-    assert int(capped_query["limit"][0]) == 200
+    assert int(capped_query["limit"][0]) == 500
 
 
 # ---------------------------------------------------------------------------

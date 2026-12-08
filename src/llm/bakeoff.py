@@ -27,6 +27,18 @@ TIER_B_OPENROUTER_FALLBACKS = ("google/gemini-4-carbon", "meta/muse-ember", "dee
 _CANONICAL = frozenset({"INTRADAY", "DAYS_1_5", "WEEKS_1_4", "MONTHS_1_12", "STRUCTURAL"})
 _ROLES: tuple[Role, ...] = ("digestor", "sentiment", "curator", "strategist")
 
+DEFAULT_BAKEOFF_SNAPSHOT_PATH = Path(__file__).resolve().parent / "data" / "w4_bakeoff_snapshot.json"
+
+
+def load_default_bakeoff_snapshot(path: Path | None = None) -> dict[str, Any] | None:
+    """Load the bundled production bake-off snapshot (fail closed to None)."""
+    target = Path(path) if path is not None else DEFAULT_BAKEOFF_SNAPSHOT_PATH
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 -- fail closed to BLOCKED upstream
+        return None
+    return data if isinstance(data, dict) else None
+
 # Wave 3 horizon cues in filter.py priority order (one alternation per horizon).
 _HORIZONS = (
     ("STRUCTURAL", r"structural(?:ly)?|secular|permanent(?:ly)?|bankruptcy|bankrupt|receivership|delist(?:ed|ing)?|regime\s+change|overhaul|transformation|long[- ]term|long[- ]run|multi[- ]years?|decades?|irreversible|paradigm\s+shift"),
@@ -412,6 +424,7 @@ def render_rd05_markdown(evaluation: BakeoffEvaluation) -> str:
 
 __all__ = ["BAKEOFF_SCHEMA_VERSION", "MIN_JSON_VALIDITY", "MIN_ENTITY_PRECISION", "MAX_BAKEOFF_BUDGET_USD",
            "TIER_A_CANDIDATES", "TIER_B_PRIMARY_MODEL", "TIER_B_OPENROUTER_FALLBACKS",
+           "DEFAULT_BAKEOFF_SNAPSHOT_PATH", "load_default_bakeoff_snapshot",
            "ModelMetrics", "RoleEligibility", "FallbackEconomics", "BakeoffEvaluation", "load_wave3_bakeoff_corpus",
            "build_sentiment_scenarios", "build_curator_scenarios", "build_strategist_scenarios", "evaluate_snapshot",
            "check_migration_eligible", "corpus_digest", "render_rd07_markdown", "render_rd05_markdown"]

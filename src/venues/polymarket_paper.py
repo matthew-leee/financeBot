@@ -18,12 +18,12 @@ import numbers
 import os
 import sqlite3
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from src.intel.models import canonical_json, ensure_utc
 from src.intel.recorder import BookSnapshot, InsufficientDepth
@@ -284,6 +284,155 @@ def polymarket_taker_rate_for_category(
 
 # Backwards-friendly alias.
 polymarket_fee_rate_for_category = polymarket_taker_rate_for_category
+
+
+def resolve_pm_category_taker_rate(
+    category: str, profile: str | None = None, *, fallback_rate: float = 0.02
+) -> float:
+    """Runner-facing taker rate that never raises on unmapped Gamma tags.
+
+    Delegates to :func:`polymarket_taker_rate_for_category` and applies a
+    conservative non-zero ``fallback_rate`` for unmapped tags such as
+    ``"other"``.  :func:`polymarket_taker_rate_for_category` itself stays
+    fail-closed (``ValueError`` on unknown categories).
+    """
+
+    fallback = _finite_number(fallback_rate, "fallback_rate")
+    if fallback < 0.0:
+        raise ValueError("fallback_rate must be non-negative")
+    try:
+        return polymarket_taker_rate_for_category(category, profile)
+    except ValueError:
+        return float(fallback)
+
+
+def _gamma_price(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _gamma_resolved_at(payload: Mapping[str, Any]) -> datetime | None:
+    for key in (
+        "resolvedAt",
+        "resolved_at",
+        "resolutionTime",
+        "resolution_time",
+        "endDate",
+        "end_date",
+        "closeTime",
+        "close_time",
+    ):
+        raw = payload.get(key)
+        if isinstance(raw, datetime):
+            try:
+                return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(
+                    tzinfo=timezone.utc
+                )
+            except (OverflowError, ValueError):
+                return None
+        if isinstance(raw, str) and raw.strip():
+            text = raw.strip().replace("Z", "+00:00")
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+    return None
+
+
+def parse_gamma_market_resolution(
+    payload: Any,
+) -> tuple[int, datetime | None] | None:
+    """Parse one Gamma market payload into ``(outcome, resolved_at)``.
+
+    Returns ``1`` (YES won) or ``0`` (NO won) only when ``closed is True``
+    and ``outcomePrices`` decisively resolve (YES ``>= 0.99`` with NO
+    ``<= 0.01``, or the mirror).  Voided/cancelled (``["0", "0"]``),
+    active, split, or malformed payloads fail closed to ``None``.
+    """
+
+    if not isinstance(payload, Mapping):
+        return None
+    if payload.get("closed") is not True:
+        return None
+    raw_prices = payload.get("outcomePrices", payload.get("outcome_prices"))
+    prices: list[float] = []
+    if isinstance(raw_prices, (list, tuple)):
+        for item in raw_prices:
+            number = _gamma_price(item)
+            if number is None:
+                return None
+            prices.append(number)
+    elif isinstance(raw_prices, str) and raw_prices.strip():
+        try:
+            decoded = json.loads(raw_prices)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(decoded, (list, tuple)):
+            return None
+        for item in decoded:
+            number = _gamma_price(item)
+            if number is None:
+                return None
+            prices.append(number)
+    else:
+        return None
+    if len(prices) < 2:
+        return None
+    yes_px, no_px = prices[0], prices[1]
+    if yes_px >= 0.99 and no_px <= 0.01:
+        outcome = 1
+    elif yes_px <= 0.01 and no_px >= 0.99:
+        outcome = 0
+    else:
+        return None
+    return (outcome, _gamma_resolved_at(payload))
+
+
+def poll_resolved_polymarket_positions(
+    open_market_ids: Sequence[str],
+    *,
+    transport: Callable[[str, float], Any],
+    timeout: float = 15.0,
+) -> dict[str, tuple[int, datetime | None]]:
+    """Poll Gamma for the resolution of each open market id.
+
+    Every URL is validated through :func:`validate_polymarket_url` and
+    failures are isolated per market: one bad payload or transport error
+    skips that market without aborting the rest.  Only decisively resolved
+    markets appear in the returned mapping.
+    """
+
+    if not callable(transport):
+        raise ValueError("transport must be callable")
+    timeout_value = _finite_number(timeout, "timeout")
+    if timeout_value <= 0.0:
+        raise ValueError("timeout must be greater than zero")
+    resolved: dict[str, tuple[int, datetime | None]] = {}
+    if isinstance(open_market_ids, (str, bytes)) or open_market_ids is None:
+        raise ValueError("open_market_ids must be a sequence of strings")
+    for market_id in open_market_ids:
+        if not isinstance(market_id, str) or not market_id.strip():
+            continue
+        url = f"https://gamma-api.polymarket.com/markets/{quote(market_id.strip(), safe='')}"
+        try:
+            validate_polymarket_url(url)
+            payload = transport(url, timeout_value)
+            parsed = parse_gamma_market_resolution(payload)
+        except Exception:  # noqa: BLE001 - per-market isolation
+            continue
+        if parsed is not None:
+            resolved[market_id.strip()] = parsed
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -1542,6 +1691,7 @@ class PolymarketPaperEngine:
         kelly_fraction: float = 0.25,
         caps: PositionCaps = PositionCaps(),
         venue_profile: str | None = None,
+        kappa: float | None = None,
     ) -> list[PaperPosition]:
         if not isinstance(snapshot, BookSnapshot):
             raise ValueError("snapshot must be a BookSnapshot")
@@ -1560,6 +1710,14 @@ class PolymarketPaperEngine:
         intel = float(intel_cost_usd)
         if equity <= 0.0 or requested <= 0.0 or intel < 0.0:
             return []
+        if kappa is not None:
+            if isinstance(kappa, bool) or not isinstance(kappa, numbers.Real):
+                return []
+            kappa_value = float(kappa)
+            if not math.isfinite(kappa_value) or not 0.0 <= kappa_value <= 1.0:
+                return []
+        else:
+            kappa_value = None
         if not isinstance(caps, PositionCaps):
             return []
 
@@ -1581,17 +1739,33 @@ class PolymarketPaperEngine:
             if not snapshot.asks:
                 return []
             best_ask = min(p for p, _ in snapshot.asks)
-            if estimate.lower_bound > best_ask:
+            effective_prob = estimate.probability
+            effective_lower = estimate.lower_bound
+            if kappa_value is not None:
+                half_width = estimate.probability - estimate.lower_bound
+                if snapshot.bids:
+                    best_bid_ref = max(p for p, _ in snapshot.bids)
+                    p_mkt = (best_ask + best_bid_ref) / 2.0
+                else:
+                    p_mkt = best_ask
+                p_mkt = min(1.0, max(0.0, p_mkt))
+                effective_prob = min(
+                    1.0, max(0.0, p_mkt + kappa_value * (estimate.probability - p_mkt))
+                )
+                effective_lower = min(
+                    effective_prob, max(0.0, effective_prob - half_width)
+                )
+            if effective_lower > best_ask:
                 side: Literal["YES", "NO"] = "YES"
-                p_lower = estimate.lower_bound
+                p_lower = effective_lower
                 side_market_prob = best_ask
             else:
                 side = "NO"
                 if not snapshot.bids:
                     return []
                 best_bid = max(p for p, _ in snapshot.bids)
-                half_width = estimate.probability - estimate.lower_bound
-                yes_upper = min(1.0, estimate.probability + half_width)
+                half_width = effective_prob - effective_lower
+                yes_upper = min(1.0, effective_prob + half_width)
                 p_lower = max(0.0, 1.0 - yes_upper)
                 side_market_prob = 1.0 - best_bid
                 if not 0.0 <= side_market_prob <= 1.0:
@@ -1824,8 +1998,11 @@ __all__ = [
     "depth_walked_cost",
     "get_venue_fee_profile",
     "offensive_position_caps",
+    "parse_gamma_market_resolution",
+    "poll_resolved_polymarket_positions",
     "polymarket_fee_rate_for_category",
     "polymarket_taker_rate_for_category",
+    "resolve_pm_category_taker_rate",
     "resolve_venue_profile",
     "simulate_maker_fill",
     "validate_polymarket_url",

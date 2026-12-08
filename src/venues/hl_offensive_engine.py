@@ -28,6 +28,7 @@ from src.venues.hyperliquid_paper import (
     HYPERLIQUID_SPOT_TAKER_FEE_BPS,
     HyperliquidPayloadError,
     SpotPerpUniverseEntry,
+    canonical_perp_base_for_spot,
     select_spot_perp_universe,
 )
 
@@ -323,9 +324,16 @@ def plan_carry_entry(
         raise ValueError("margin_mode must be a string")
 
     pair_parts = pair.split("/")
+    if len(pair_parts) == 2:
+        try:
+            pair_canonical = canonical_perp_base_for_spot(pair_parts[0])
+        except ValueError:
+            pair_canonical = ""
+    else:
+        pair_canonical = ""
     pair_matches = (
         len(pair_parts) == 2
-        and pair_parts[0].strip() == base
+        and pair_canonical == base
         and bool(pair_parts[1].strip())
     )
     spot_qty = notional / spot
@@ -963,6 +971,111 @@ def evaluate_crowding(
         paying_funding_apr=paying,
         reasons=tuple(vetoes + notes),
     )
+
+
+def build_tsmom_context_from_candles(
+    candles: Any,
+    *,
+    spread_bps: float = 2.0,
+    oi_zscore_14d: float | None = None,
+    gpr_shock_z: float | None = None,
+) -> dict[str, Any] | None:
+    """Build a 2B TSMOM context from daily candles (pure, fail closed).
+
+    Requires at least 61 daily candles.  Returns ``None`` on insufficient
+    or invalid data instead of fabricating momentum/volatility figures.
+    Accepts Hyperliquid ``candleSnapshot`` records (``c``/``h``/``l``) or
+    ``{"close", "high", "low"}`` mappings with string or numeric values.
+    """
+
+    if candles is None or isinstance(candles, (str, bytes)):
+        return None
+    try:
+        items = list(candles)  # type: ignore[arg-type]
+    except TypeError:
+        return None
+    if len(items) < 61:
+        return None
+    try:
+        spread = _nonnegative(spread_bps, "spread_bps")
+    except ValueError:
+        return None
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    try:
+        for item in items:
+            if not isinstance(item, Mapping):
+                return None
+            close_value = item.get(
+                "close", item.get("c", item.get("closePrice", item.get("close_price")))
+            )
+            high_value = item.get("high", item.get("h"))
+            low_value = item.get("low", item.get("l"))
+            close = _market_number(close_value, "close")
+            high = _market_number(high_value, "high")
+            low = _market_number(low_value, "low")
+            if close <= 0.0 or high <= 0.0 or low <= 0.0:
+                return None
+            if high < low:
+                return None
+            highs.append(high)
+            lows.append(low)
+            closes.append(close)
+    except ValueError:
+        return None
+    if len(closes) < 61:
+        return None
+    last_close = closes[-1]
+    if last_close <= 0.0:
+        return None
+    r_20 = last_close / closes[-21] - 1.0
+    r_60 = last_close / closes[-61] - 1.0
+    log_returns: list[float] = []
+    for index in range(1, len(closes)):
+        previous = closes[index - 1]
+        current = closes[index]
+        if previous <= 0.0 or current <= 0.0:
+            return None
+        log_returns.append(math.log(current / previous))
+    if not log_returns:
+        return None
+    window = log_returns[-60:]
+    mean_return = math.fsum(window) / float(len(window))
+    variance = math.fsum((value - mean_return) ** 2 for value in window) / float(
+        len(window)
+    )
+    if variance < 0.0 or not math.isfinite(variance):
+        return None
+    sigma_ann = math.sqrt(variance) * math.sqrt(365.0)
+    true_ranges: list[float] = []
+    for index in range(1, len(closes)):
+        previous_close = closes[index - 1]
+        high_low = highs[index] - lows[index]
+        gap_up = abs(highs[index] - previous_close)
+        gap_down = abs(lows[index] - previous_close)
+        true_ranges.append(max(high_low, gap_up, gap_down))
+    if not true_ranges:
+        return None
+    atr_window = true_ranges[-14:]
+    atr_value = math.fsum(atr_window) / float(len(atr_window))
+    atr_bps = atr_value / last_close * _BPS_PER_UNIT
+    if not all(math.isfinite(value) for value in (r_20, r_60, sigma_ann, atr_bps)):
+        return None
+    bars = [
+        {"high": highs[index], "low": lows[index], "close": closes[index]}
+        for index in range(len(closes))
+    ]
+    return {
+        "spread_bps": float(spread),
+        "atr_bps": float(atr_bps),
+        "r_20": float(r_20),
+        "r_60": float(r_60),
+        "sigma_ann": float(sigma_ann),
+        "oi_zscore_14d": oi_zscore_14d,
+        "gpr_shock_z": gpr_shock_z,
+        "bars": bars,
+    }
 
 
 def plan_tsmom_entry(
@@ -2416,6 +2529,7 @@ __all__ = [
     "TsmomSimulationResult",
     "TsmomUniverseEntry",
     "check_carry_collateral",
+    "build_tsmom_context_from_candles",
     "evaluate_crowding",
     "maker_limit_fill",
     "plan_carry_entry",

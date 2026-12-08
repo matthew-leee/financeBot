@@ -321,6 +321,60 @@ class RuleEquivalenceReceipt:
             "rationale": self.rationale,
         }
 
+    def to_scanner_receipt(
+        self,
+        market_a_id: str,
+        market_b_id: str,
+        source_a: str | None = None,
+        source_b: str | None = None,
+        deadline_a: str | None = None,
+        deadline_b: str | None = None,
+        threshold_a: str | None = None,
+        threshold_b: str | None = None,
+        *,
+        ambiguous: bool = False,
+    ) -> Any:
+        """Convert to a canonical scanner ``RuleEquivalenceReceipt``.
+
+        Fail closed: ``auditor_match=True`` / ``"same"`` only when
+        ``equivalent`` and all three element matches are ``True``.
+        """
+        from src.venues.pm_arb_scanner import RuleEquivalenceReceipt as ScannerReceipt
+
+        fallback_rule = self.market_question or "unspecified"
+        return ScannerReceipt(
+            market_a_id=str(market_a_id),
+            market_b_id=str(market_b_id),
+            source_a=str(source_a) if source_a is not None else fallback_rule,
+            source_b=str(source_b) if source_b is not None else fallback_rule,
+            deadline_a=str(deadline_a) if deadline_a is not None else fallback_rule,
+            deadline_b=str(deadline_b) if deadline_b is not None else fallback_rule,
+            threshold_a=str(threshold_a) if threshold_a is not None else fallback_rule,
+            threshold_b=str(threshold_b) if threshold_b is not None else fallback_rule,
+            auditor_match=bool(
+                self.equivalent is True
+                and self.source_match is True
+                and self.deadline_match is True
+                and self.threshold_match is True
+            ),
+            resolution_equivalence=(
+                "same"
+                if (
+                    self.equivalent is True
+                    and self.source_match is True
+                    and self.deadline_match is True
+                    and self.threshold_match is True
+                )
+                else "different"
+            ),
+            ambiguous=bool(ambiguous),
+            market_question=self.market_question,
+            source_match=self.source_match,
+            deadline_match=self.deadline_match,
+            threshold_match=self.threshold_match,
+            rationale=self.rationale,
+        )
+
 
 def validate_rule_equivalence_receipt(raw_text: str) -> dict[str, Any]:
     """Validate raw model JSON against the ``pm_rule_auditor`` schema."""

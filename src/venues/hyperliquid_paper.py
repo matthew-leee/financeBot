@@ -29,7 +29,13 @@ HYPERLIQUID_VENUE_VERSION = "1.0.0"
 HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 HYPERLIQUID_ALLOWED_URLS: frozenset[str] = frozenset({HYPERLIQUID_INFO_URL})
 HYPERLIQUID_ALLOWED_INFO_TYPES: frozenset[str] = frozenset(
-    {"metaAndAssetCtxs", "l2Book", "fundingHistory"}
+    {
+        "metaAndAssetCtxs",
+        "spotMetaAndAssetCtxs",
+        "l2Book",
+        "fundingHistory",
+        "candleSnapshot",
+    }
 )
 HYPERLIQUID_TIER0_MAKER_FEE_BPS = 1.5
 HYPERLIQUID_TIER0_TAKER_FEE_BPS = 4.5
@@ -45,11 +51,38 @@ HYPERLIQUID_BASELINE_FUNDING_RATE_HOURLY = 0.0001 / 8.0
 HYPERLIQUID_BASELINE_FUNDING_INTERVALS_PER_DAY = 3
 HYPERLIQUID_BASELINE_INTEREST_APR = 0.1095
 HYPERLIQUID_NATIVE_SPOT_BASES: tuple[str, ...] = ("BTC", "ETH", "SOL", "HYPE")
+HYPERLIQUID_WRAPPED_SPOT_BASE_MAP: dict[str, str] = {
+    "UBTC": "BTC",
+    "UETH": "ETH",
+    "USOL": "SOL",
+    "UFART": "FARTCOIN",
+    "UPUMP": "PUMP",
+    "UXPL": "XPL",
+}
+
+
+def canonical_perp_base_for_spot(token_name: str) -> str:
+    """Map a spot token/pair base to its canonical perpetual base.
+
+    Wrapped Hyperliquid spot bases (``UBTC``, ``UETH``, ``USOL`` ...) map
+    to their perpetual equivalent; native bases pass through unchanged.
+    """
+
+    if not isinstance(token_name, str) or not token_name.strip():
+        raise ValueError("token_name must be a non-empty string")
+    head = token_name.strip().upper().split("/")[0].strip()
+    if not head:
+        raise ValueError("token_name must be a non-empty string")
+    return HYPERLIQUID_WRAPPED_SPOT_BASE_MAP.get(head, head)
 
 _BPS_PER_UNIT = 1e4
 _HOURS_PER_DAY = 24.0
 _DAYS_PER_YEAR = 365.0
 _DELTA_TOLERANCE = 1e-9
+# Venue ``fundingHistory`` timestamps drift by milliseconds per hour; a
+# 5-minute slack keeps exactly-hourly grids from failing the trailing-window
+# span check by tens of milliseconds while still rejecting clustered bursts.
+_FUNDING_WINDOW_TOLERANCE_MS = 300_000
 
 Transport = Callable[[str, Mapping[str, Any], float], Any]
 
@@ -739,6 +772,220 @@ class HyperliquidReadOnlyCollector:
                 )
         return tuple(points)
 
+    def discover_liquid_coins(
+        self, min_oi_usd: float = 5_000_000.0
+    ) -> tuple[str, ...]:
+        """Return liquid perpetual coins from the single meta read.
+
+        Coins are sorted by ``openInterest * markPx`` in USD descending;
+        only coins at or above ``min_oi_usd`` are returned.  Malformed
+        contexts are skipped, never priced with a default.
+        """
+
+        floor = _nonnegative_real(min_oi_usd, "min_oi_usd")
+        contexts = _parse_meta_and_asset_contexts(
+            self._info_request({"type": "metaAndAssetCtxs"})
+        )
+        ranked: list[tuple[float, str]] = []
+        for coin, context in contexts.items():
+            try:
+                mark_price = _payload_positive(
+                    context.get("markPx"), f"metaAndAssetCtxs[{coin}].markPx"
+                )
+                oi_coin = _payload_nonnegative(
+                    context.get("openInterest"),
+                    f"metaAndAssetCtxs[{coin}].openInterest",
+                )
+            except HyperliquidPayloadError:
+                continue
+            oi_usd = oi_coin * mark_price
+            if not math.isfinite(oi_usd) or oi_usd < floor:
+                continue
+            ranked.append((oi_usd, coin))
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return tuple(coin for _oi, coin in ranked)
+
+    def fetch_spot_market_prices(self) -> dict[str, float]:
+        """Return ``{canonical_perp_base: spot_mid_price}`` from spot ctxs.
+
+        Each ``spotMeta`` universe entry is matched to its asset context
+        strictly by ``ctx["coin"] == entry["name"]`` via a coin lookup
+        map -- never positionally -- because the live spot universe is
+        not aligned with the context list.  Wrapped bases (``UBTC`` ...)
+        map to their canonical perpetual base; entries without a usable
+        positive mid price are skipped, never zero-filled.
+
+        Live ``spotMetaAndAssetCtxs`` entries look like
+        ``{"name": "@142", "tokens": [197, 0]}`` where
+        ``meta["tokens"]`` maps token ``index`` -> token ``name``
+        (``UBTC``, ``UETH``, ``USOL``, ``HYPE``, ``USDC``, ``PURR``).
+        Base/quote are resolved through that map; only USDC-quoted
+        pairs are kept so USDH/USDE/USDT0 pairs never overwrite USDC
+        prices.  Legacy fixtures without ``tokens`` (``"PURR/USDC"``,
+        ``"UBTC/USDC"``) fall back to splitting ``entry["name"]``.
+        """
+
+        payload = self._info_request({"type": "spotMetaAndAssetCtxs"})
+        universe: Any = None
+        ctxs: Any = None
+        meta_tokens: Any = []
+        if isinstance(payload, (list, tuple)):
+            if len(payload) != 2:
+                raise HyperliquidPayloadError(
+                    "spotMetaAndAssetCtxs response must hold meta and contexts"
+                )
+            meta_value, ctxs = payload[0], payload[1]
+            if isinstance(meta_value, Mapping):
+                universe = meta_value.get("universe")
+                meta_tokens = meta_value.get("tokens", [])
+            else:
+                universe = meta_value
+        elif isinstance(payload, Mapping):
+            universe = payload.get("universe", payload.get("spotMeta"))
+            if isinstance(universe, Mapping):
+                universe = universe.get("universe")
+            ctxs = payload.get("assetCtxs", payload.get("spotAssetCtxs"))
+            meta_tokens = payload.get("tokens", [])
+        if not isinstance(universe, (list, tuple)) or not universe:
+            raise HyperliquidPayloadError(
+                "spotMetaAndAssetCtxs universe must be a non-empty list"
+            )
+        if not isinstance(ctxs, (list, tuple)):
+            raise HyperliquidPayloadError(
+                "spotMetaAndAssetCtxs asset contexts must be a list"
+            )
+        token_names: dict[int, str] = {}
+        if isinstance(meta_tokens, (list, tuple)):
+            for token in meta_tokens:
+                if not isinstance(token, Mapping):
+                    continue
+                index_value = token.get("index")
+                token_name = token.get("name")
+                if isinstance(index_value, bool):
+                    continue
+                try:
+                    index_key = int(index_value)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(token_name, str) or not token_name.strip():
+                    continue
+                token_names[index_key] = token_name.strip().upper()
+        by_coin: dict[str, Mapping[str, Any]] = {}
+        for entry_ctx in ctxs:
+            if not isinstance(entry_ctx, Mapping):
+                continue
+            coin_value = entry_ctx.get("coin")
+            if not isinstance(coin_value, str) or not coin_value.strip():
+                continue
+            by_coin[coin_value.strip()] = entry_ctx
+        prices: dict[str, float] = {}
+        for entry in universe:
+            if isinstance(entry, Mapping):
+                name_value = entry.get("name", entry.get("coin"))
+                entry_tokens = entry.get("tokens")
+            elif isinstance(entry, str):
+                name_value = entry
+                entry_tokens = None
+            else:
+                continue
+            if not isinstance(name_value, str) or not name_value.strip():
+                continue
+            name = name_value.strip()
+            entry_ctx = by_coin.get(name)
+            if entry_ctx is None:
+                continue
+            # Resolve base/quote: tokens map first, name split as fallback.
+            base_tok: str | None = None
+            quote_tok: str | None = None
+            if isinstance(entry_tokens, (list, tuple)) and len(entry_tokens) == 2:
+                token_a, token_b = entry_tokens[0], entry_tokens[1]
+                if not isinstance(token_a, bool) and not isinstance(
+                    token_b, bool
+                ):
+                    try:
+                        base_tok = token_names.get(int(token_a))  # type: ignore[arg-type]
+                        quote_tok = token_names.get(int(token_b))  # type: ignore[arg-type]
+                    except (TypeError, ValueError):
+                        base_tok = None
+                        quote_tok = None
+                if base_tok is None or quote_tok is None:
+                    continue
+            elif "/" in name and not name.startswith("@"):
+                base_part, _, quote_part = name.partition("/")
+                base_tok = base_part.strip().upper() or None
+                quote_tok = quote_part.strip().upper() or None
+                if base_tok is None or quote_tok is None:
+                    continue
+            else:
+                continue
+            if quote_tok != "USDC":
+                continue
+            raw_price = entry_ctx.get("midPx", entry_ctx.get("markPx"))
+            try:
+                price = _payload_positive(
+                    raw_price, f"spotAssetCtxs[{name}].midPx"
+                )
+            except HyperliquidPayloadError:
+                continue
+            try:
+                canonical = canonical_perp_base_for_spot(base_tok)
+            except ValueError:
+                continue
+            if canonical in prices and prices[canonical] != price:
+                continue
+            prices[canonical] = price
+        return prices
+
+    def fetch_candles(
+        self,
+        coin: str,
+        interval: str = "1d",
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        """Read the allow-listed public ``candleSnapshot`` series."""
+
+        if not isinstance(coin, str) or not coin.strip():
+            raise ValueError("coin must be a non-empty string")
+        if not isinstance(interval, str) or not interval.strip():
+            raise ValueError("interval must be a non-empty string")
+        symbol = coin.strip().upper()
+        if end_ms is None:
+            end_value = int(self._received_at().timestamp() * 1000)
+        else:
+            end_value = _positive_millisecond(end_ms, "end_ms")
+        if start_ms is None:
+            start_value = end_value - 90 * 24 * 3_600_000
+        else:
+            start_value = _positive_millisecond(start_ms, "start_ms")
+        if not start_value < end_value:
+            raise ValueError("start_ms must be strictly below end_ms")
+        _milliseconds_to_datetime(start_value)
+        _milliseconds_to_datetime(end_value)
+        response = self._info_request(
+            {
+                "type": "candleSnapshot",
+                "req": {
+                    "coin": symbol,
+                    "interval": interval.strip(),
+                    "startTime": start_value,
+                    "endTime": end_value,
+                },
+            }
+        )
+        if not isinstance(response, (list, tuple)):
+            raise HyperliquidPayloadError(
+                "candleSnapshot response must be a list of records"
+            )
+        candles: list[dict[str, Any]] = []
+        for index, record in enumerate(response):
+            if not isinstance(record, Mapping):
+                raise HyperliquidPayloadError(
+                    f"candleSnapshot[{index}] must be an object"
+                )
+            candles.append(dict(record))
+        return tuple(candles)
+
     def _info_request(self, payload: Mapping[str, Any]) -> Any:
         validate_hyperliquid_url(self.endpoint)
         validated = validate_info_payload(payload)
@@ -958,13 +1205,13 @@ def funding_ema_apr(
     if not parsed:
         return None
     end_ms = parsed[-1].time_ms
-    start_ms = end_ms - window_hours * 3_600_000
+    start_ms = end_ms - window_hours * 3_600_000 - _FUNDING_WINDOW_TOLERANCE_MS
     window = [point for point in parsed if point.time_ms >= start_ms]
     if len(window) < window_hours:
         return None
     if (
         window[-1].time_ms - window[0].time_ms
-        < (window_hours - 1) * 3_600_000
+        < (window_hours - 1) * 3_600_000 - _FUNDING_WINDOW_TOLERANCE_MS
     ):
         return None
     alpha = 2.0 / (window_hours + 1.0)
@@ -1099,16 +1346,24 @@ def funding_history_metrics(
 
 
 def _spot_pair_metadata(base: str, value: Any) -> tuple[str, bool] | None:
+    canonical_base = canonical_perp_base_for_spot(base)
+
+    def _native_for_pair(pair_text: str) -> bool:
+        token = pair_text.split("/")[0].strip().upper() if "/" in pair_text else pair_text.strip().upper()
+        if token in HYPERLIQUID_WRAPPED_SPOT_BASE_MAP:
+            return canonical_perp_base_for_spot(token) == canonical_base
+        return canonical_base in HYPERLIQUID_NATIVE_SPOT_BASES
+
     if isinstance(value, str):
         pair = value.strip().upper()
         if "/" not in pair:
-            if pair == base and base in HYPERLIQUID_NATIVE_SPOT_BASES:
-                pair = f"{base}/USDC"
+            if pair == canonical_base and canonical_base in HYPERLIQUID_NATIVE_SPOT_BASES:
+                pair = f"{canonical_base}/USDC"
             else:
                 return None
-        native = base in HYPERLIQUID_NATIVE_SPOT_BASES
+        native = _native_for_pair(pair)
     elif value is True:
-        pair = f"{base}/USDC"
+        pair = f"{canonical_base}/USDC"
         native = True
     elif isinstance(value, Mapping):
         pair_value = value.get(
@@ -1126,8 +1381,12 @@ def _spot_pair_metadata(base: str, value: Any) -> tuple[str, bool] | None:
             return None
         if native_value is None and verified_value is True:
             native_value = True
+        if pair_value is not None and isinstance(pair_value, str) and "/" in pair_value:
+            pair_probe = pair_value.strip().upper()
+            if native_value is None:
+                native_value = _native_for_pair(pair_probe)
         if native_value is None:
-            native = base in HYPERLIQUID_NATIVE_SPOT_BASES
+            native = canonical_base in HYPERLIQUID_NATIVE_SPOT_BASES
         elif isinstance(native_value, bool):
             native = native_value
         else:
@@ -1135,7 +1394,7 @@ def _spot_pair_metadata(base: str, value: Any) -> tuple[str, bool] | None:
         if pair_value is None:
             if not native:
                 return None
-            pair = f"{base}/USDC"
+            pair = f"{canonical_base}/USDC"
         elif isinstance(pair_value, str):
             pair = pair_value.strip().upper()
         else:
@@ -1145,16 +1404,59 @@ def _spot_pair_metadata(base: str, value: Any) -> tuple[str, bool] | None:
     parts = pair.split("/")
     if len(parts) != 2:
         return None
-    if parts[0].strip() != base or not parts[1].strip():
+    pair_token = parts[0].strip()
+    if not pair_token or not parts[1].strip():
         return None
-    return f"{parts[0].strip()}/{parts[1].strip()}", native
+    try:
+        if canonical_perp_base_for_spot(pair_token) != canonical_base:
+            return None
+    except ValueError:
+        return None
+    return f"{pair_token}/{parts[1].strip()}", native
 
 
 def _spot_asset_registry(spot_assets: Any) -> dict[str, tuple[str, bool]]:
     registry: dict[str, tuple[str, bool]] = {}
+    token_names: dict[int, str] = {}
+    if isinstance(spot_assets, (list, tuple)) and len(spot_assets) == 2:
+        first_value, second_value = spot_assets[0], spot_assets[1]
+        if (
+            isinstance(first_value, Mapping)
+            and isinstance(first_value.get("universe"), (list, tuple))
+            and isinstance(second_value, (list, tuple))
+        ):
+            for token in first_value.get("tokens", []) or []:
+                if not isinstance(token, Mapping):
+                    continue
+                token_index = token.get("index")
+                token_name = token.get("name")
+                if isinstance(token_index, bool):
+                    continue
+                try:
+                    index_key = int(token_index)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(token_name, str) or not token_name.strip():
+                    continue
+                token_names[index_key] = token_name.strip().upper()
+            spot_assets = first_value["universe"]
     if isinstance(spot_assets, Mapping) and isinstance(
         spot_assets.get("universe"), (list, tuple)
     ):
+        for token in spot_assets.get("tokens", []) or []:
+            if not isinstance(token, Mapping):
+                continue
+            token_index = token.get("index")
+            token_name = token.get("name")
+            if isinstance(token_index, bool):
+                continue
+            try:
+                index_key = int(token_index)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(token_name, str) or not token_name.strip():
+                continue
+            token_names[index_key] = token_name.strip().upper()
         spot_assets = spot_assets["universe"]
     if isinstance(spot_assets, Mapping):
         source: list[tuple[Any, Any]] = list(spot_assets.items())
@@ -1171,6 +1473,30 @@ def _spot_asset_registry(spot_assets: Any) -> dict[str, tuple[str, bool]]:
                 # A sequence is an explicit verified-pair whitelist.
                 source.append((base, {"pair": pair, "native": True}))
             elif isinstance(entry, Mapping):
+                entry_tokens = entry.get("tokens")
+                if (
+                    isinstance(entry_tokens, (list, tuple))
+                    and len(entry_tokens) == 2
+                    and token_names
+                ):
+                    token_a, token_b = entry_tokens[0], entry_tokens[1]
+                    base_tok: str | None = None
+                    quote_tok: str | None = None
+                    if not isinstance(token_a, bool) and not isinstance(
+                        token_b, bool
+                    ):
+                        try:
+                            base_tok = token_names.get(int(token_a))  # type: ignore[arg-type]
+                            quote_tok = token_names.get(int(token_b))  # type: ignore[arg-type]
+                        except (TypeError, ValueError):
+                            base_tok = None
+                            quote_tok = None
+                    if base_tok is None or quote_tok is None or quote_tok != "USDC":
+                        continue
+                    source.append(
+                        (base_tok, {"pair": f"{base_tok}/USDC", "native": True})
+                    )
+                    continue
                 base_value = entry.get("coin", entry.get("base"))
                 if not isinstance(base_value, str) or not base_value.strip():
                     pair_value = entry.get("name", entry.get("pair"))
@@ -1186,7 +1512,7 @@ def _spot_asset_registry(spot_assets: Any) -> dict[str, tuple[str, bool]]:
     for key, value in source:
         if not isinstance(key, str) or not key.strip():
             raise ValueError("spot asset keys must be non-empty strings")
-        base = key.strip().upper()
+        base = canonical_perp_base_for_spot(key.strip())
         metadata = _spot_pair_metadata(base, value)
         if metadata is None:
             continue
@@ -1921,6 +2247,7 @@ __all__ = [
     "HYPERLIQUID_TIER0_MAKER_FEE_BPS",
     "HYPERLIQUID_TIER0_TAKER_FEE_BPS",
     "HYPERLIQUID_VENUE_VERSION",
+    "HYPERLIQUID_WRAPPED_SPOT_BASE_MAP",
     "CarryAprDecomposition",
     "FundingArbPlan",
     "FundingArbSimulationResult",
@@ -1934,6 +2261,7 @@ __all__ = [
     "MakerBreakoutPlan",
     "MakerBreakoutResult",
     "SpotPerpUniverseEntry",
+    "canonical_perp_base_for_spot",
     "decompose_carry_apr",
     "fetch_funding_history",
     "funding_ema_24h_apr",

@@ -67,6 +67,45 @@ class PartitionLeg:
             raise ValueError("is_other must be a bool")
 
 
+_GAMMA_OTHER_TITLES: frozenset[str] = frozenset(
+    {
+        "other",
+        "other / none",
+        "other/none",
+        "none of the above",
+        "any other",
+        "other outcome",
+    }
+)
+
+
+def _gamma_title_is_other(title: Any) -> bool:
+    if not isinstance(title, str):
+        return False
+    normalized = title.strip().lower()
+    if not normalized:
+        return False
+    if normalized in _GAMMA_OTHER_TITLES:
+        return True
+    if normalized.startswith("other "):
+        return True
+    if normalized.endswith("(other)"):
+        return True
+    return False
+
+
+def _mapping_gamma_is_other(raw: Mapping[str, Any], market_id: str = "") -> bool:
+    for key in ("negRiskOther", "neg_risk_other"):
+        if raw.get(key) is True:
+            return True
+    for key in ("groupItemTitle", "group_item_title"):
+        if key in raw and _gamma_title_is_other(raw.get(key)):
+            return True
+    if isinstance(market_id, str) and market_id.strip().lower() == "other":
+        return True
+    return False
+
+
 def _coerce_leg(item: Any) -> PartitionLeg:
     if isinstance(item, PartitionLeg):
         return item
@@ -77,9 +116,9 @@ def _coerce_leg(item: Any) -> PartitionLeg:
         is_other = item.get("is_other", False)
         if market_id is None or vwap is None:
             raise ValueError("partition leg missing market_id/vwap_ask")
-        other = False
-        if isinstance(market_id, str) and market_id.strip().lower() == "other":
-            other = True
+        other = _mapping_gamma_is_other(
+            item, market_id if isinstance(market_id, str) else ""
+        )
         return PartitionLeg(
             market_id=str(market_id),
             vwap_ask=float(vwap),  # validated by ctor for type via _finite in ctor path below
@@ -123,6 +162,11 @@ class RuleEquivalenceReceipt:
     auditor_match: bool
     resolution_equivalence: str
     ambiguous: bool = False
+    market_question: str = ""
+    source_match: bool | None = None
+    deadline_match: bool | None = None
+    threshold_match: bool | None = None
+    rationale: str = ""
 
     def __post_init__(self) -> None:
         for name in (
@@ -135,16 +179,114 @@ class RuleEquivalenceReceipt:
         if not isinstance(self.ambiguous, bool):
             raise ValueError("ambiguous must be a bool")
         _non_empty_text(self.resolution_equivalence, "resolution_equivalence")
+        if not isinstance(self.market_question, str):
+            raise ValueError("market_question must be a string")
+        if not isinstance(self.rationale, str):
+            raise ValueError("rationale must be a string")
+        for name in ("source_match", "deadline_match", "threshold_match"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be a bool or None")
+
+    @classmethod
+    def from_auditor_output(
+        cls,
+        auditor_output: Any,
+        market_a_id: str | None = None,
+        market_b_id: str | None = None,
+        source_a: str | None = None,
+        source_b: str | None = None,
+        deadline_a: str | None = None,
+        deadline_b: str | None = None,
+        threshold_a: str | None = None,
+        threshold_b: str | None = None,
+        *,
+        ambiguous: bool = False,
+    ) -> "RuleEquivalenceReceipt":
+        """Build a scanner receipt from an auditor verdict, fail closed.
+
+        ``auditor_match=True`` and ``resolution_equivalence="same"`` only
+        when ``equivalent is True`` and all three element matches are
+        ``True``.  Accepts a ``src.llm.prompts.RuleEquivalenceReceipt``
+        (duck-typed) or a validated ``pm_rule_auditor`` JSON mapping.
+        """
+
+        if isinstance(auditor_output, RuleEquivalenceReceipt):
+            return auditor_output
+
+        def _field(name: str, default: Any = None) -> Any:
+            if isinstance(auditor_output, Mapping):
+                return auditor_output.get(name, default)
+            return getattr(auditor_output, name, default)
+
+        equivalent = _field("equivalent")
+        source_match = _field("source_match")
+        deadline_match = _field("deadline_match")
+        threshold_match = _field("threshold_match")
+        market_question = _field("market_question", "") or ""
+        rationale = _field("rationale", "") or ""
+        if not isinstance(market_question, str):
+            market_question = str(market_question)
+        if not isinstance(rationale, str):
+            rationale = str(rationale)
+        if market_a_id is None or market_b_id is None:
+            raise ValueError(
+                "market_a_id and market_b_id are required to build a receipt"
+            )
+        fallback_rule = market_question or "unspecified"
+        auditor_match = bool(
+            equivalent is True
+            and source_match is True
+            and deadline_match is True
+            and threshold_match is True
+        )
+        return cls(
+            market_a_id=str(market_a_id),
+            market_b_id=str(market_b_id),
+            source_a=str(source_a) if source_a is not None else fallback_rule,
+            source_b=str(source_b) if source_b is not None else fallback_rule,
+            deadline_a=str(deadline_a) if deadline_a is not None else fallback_rule,
+            deadline_b=str(deadline_b) if deadline_b is not None else fallback_rule,
+            threshold_a=str(threshold_a) if threshold_a is not None else fallback_rule,
+            threshold_b=str(threshold_b) if threshold_b is not None else fallback_rule,
+            auditor_match=auditor_match,
+            resolution_equivalence="same" if auditor_match else "different",
+            ambiguous=bool(ambiguous),
+            market_question=market_question,
+            source_match=source_match if isinstance(source_match, bool) else None,
+            deadline_match=deadline_match if isinstance(deadline_match, bool) else None,
+            threshold_match=threshold_match if isinstance(threshold_match, bool) else None,
+            rationale=rationale,
+        )
 
     def is_valid_equivalence(self) -> bool:
-        """True only on a full 3-way deterministic match."""
+        """True on explicit auditor agreement, or legacy prose equality.
+
+        When all three auditor flags are present (``bool``), they alone
+        decide: real Polymarket/Kalshi prose never matches verbatim, so
+        byte-identical strings must NOT be required.  Legacy receipts
+        without auditor flags keep the strict prose-equality gate, and
+        any explicit ``False`` flag hard-rejects in both modes.
+        """
 
         if self.ambiguous:
             return False
         if not self.auditor_match:
             return False
+        for flag in (self.source_match, self.deadline_match, self.threshold_match):
+            if flag is False:
+                return False
         if self.resolution_equivalence.strip().lower() != "same":
             return False
+        if all(
+            isinstance(flag, bool)
+            for flag in (self.source_match, self.deadline_match, self.threshold_match)
+        ):
+            return (
+                self.source_match is True
+                and self.deadline_match is True
+                and self.threshold_match is True
+            )
         if self.source_a.strip().lower() != self.source_b.strip().lower():
             return False
         if self.deadline_a.strip().lower() != self.deadline_b.strip().lower():
@@ -293,6 +435,7 @@ def scan_negrisk_partition(
     min_edge: float = MIN_EDGE,
     min_annualized: float = MIN_ANNUALIZED,
     max_t_days: float = MAX_T_DAYS,
+    require_other: bool = True,
 ) -> NegRiskArbOpportunity | None:
     """E1: exhaustive NegRisk partition arb.  Returns None if no arb.
 
@@ -322,8 +465,17 @@ def scan_negrisk_partition(
         exhaustive = any(leg.is_other for leg in parsed)
     if not exhaustive:
         raise ValueError("partition is not exhaustive")
-    if not any(leg.is_other for leg in parsed):
-        raise ValueError("exhaustive partition must include an Other leg")
+    has_other = any(leg.is_other for leg in parsed)
+    if require_other:
+        if not has_other:
+            raise ValueError("exhaustive partition must include an Other leg")
+    else:
+        # require_other=False is allowed only for a verified complete
+        # non-augmented closed Gamma partition: exhaustive and >= 2 legs.
+        if not exhaustive or len(parsed) < 2:
+            raise ValueError(
+                "require_other=False requires exhaustive=True and at least two legs"
+            )
     if len(parsed) < 2:
         raise ValueError("partition must have at least two legs including Other")
     q = _finite_number(payoff, "payoff")

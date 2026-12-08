@@ -85,11 +85,22 @@ def learn_kappa_from_resolved(
     denominator = 0.0
     for item in items:
         if isinstance(item, dict):
-            p_mkt = item.get("p_mkt", item.get("market_prob"))
+            p_mkt = item.get(
+                "p_mkt",
+                item.get("market_prob", item.get("market_prob_at_entry")),
+            )
             p_model = item.get("p_model", item.get("model_prob"))
             outcome = item.get("outcome", item.get("y"))
         else:
-            p_mkt = getattr(item, "p_mkt", getattr(item, "market_prob", None))
+            p_mkt = getattr(
+                item,
+                "p_mkt",
+                getattr(
+                    item,
+                    "market_prob",
+                    getattr(item, "market_prob_at_entry", None),
+                ),
+            )
             p_model = getattr(item, "p_model", getattr(item, "model_prob", None))
             outcome = getattr(item, "outcome", getattr(item, "y", None))
         if p_mkt is None or p_model is None or outcome is None:

@@ -35,9 +35,16 @@ KALSHI_ALLOWED_READ_PATHS: frozenset[str] = frozenset(
     {
         "/trade-api/v2/markets",
         "/trade-api/v2/events",
+        "/trade-api/v2/series",
         "/markets",
         "/events",
+        "/series",
     }
+)
+# Read-only nested suffixes allowed under a series root, e.g.
+# /trade-api/v2/series/{series_ticker}/markets/{ticker}/candlesticks.
+KALSHI_SERIES_SUFFIXES: frozenset[str] = frozenset(
+    {"markets", "events", "candlesticks", "candlestick", "orderbook"}
 )
 KALSHI_FORBIDDEN_SEGMENTS: frozenset[str] = frozenset(
     {
@@ -126,6 +133,20 @@ def validate_kalshi_url(url: str) -> str:
                 "candlesticks",
                 "candlestick",
             }:
+                allowed = True
+                break
+            # Series-scoped reads, e.g.
+            # /trade-api/v2/series/{series_ticker}/markets/{ticker}/candlesticks
+            # (and the legacy /series/{series_ticker}/markets/{ticker}/candlesticks).
+            if (
+                len(parts) in (3, 4)
+                and parts[1].lower() in ("markets", "events")
+                and (len(parts) == 3 or parts[3].lower() in {
+                    "orderbook",
+                    "candlesticks",
+                    "candlestick",
+                })
+            ):
                 allowed = True
                 break
     if not allowed:
@@ -584,11 +605,17 @@ class KalshiPaperCollector:
         self,
         ticker: str,
         *,
+        series_ticker: str | None = None,
         start_ts: Any = None,
         end_ts: Any = None,
         period_interval: Any = None,
     ) -> Any:
         _non_empty_text(ticker, "ticker")
+        if series_ticker is None:
+            resolved_series = ticker.split("-", 1)[0]
+        else:
+            _non_empty_text(series_ticker, "series_ticker")
+            resolved_series = series_ticker
         params = {
             "start_ts": start_ts,
             "end_ts": end_ts,
@@ -596,7 +623,8 @@ class KalshiPaperCollector:
         }
         return self.get_json(
             self._url(
-                f"/trade-api/v2/markets/{urllib.parse.quote(ticker, safe='')}/candlesticks",
+                f"/trade-api/v2/series/{urllib.parse.quote(resolved_series, safe='')}"
+                f"/markets/{urllib.parse.quote(ticker, safe='')}/candlesticks",
                 params,
             )
         )
@@ -625,6 +653,7 @@ __all__ = [
     "KALSHI_ALLOWED_HOSTS",
     "KALSHI_ALLOWED_READ_PATHS",
     "KALSHI_FORBIDDEN_SEGMENTS",
+    "KALSHI_SERIES_SUFFIXES",
     "KALSHI_MAKER_FEE_RATE",
     "KALSHI_PAPER_VERSION",
     "KALSHI_TAKER_FEE_RATE",

@@ -221,6 +221,42 @@ def test_funding_ema_and_oi_zscore_math_and_fail_closed():
     assert "open_interest_history_insufficient_for_14d" in missing.reasons
 
 
+def test_funding_ema_tolerates_venue_timestamp_jitter():
+    # Live Hyperliquid fundingHistory stamps drift by milliseconds per hour;
+    # an exactly-hourly grader must not fail a 72h window by tens of ms.
+    rate = 0.0000125
+
+    def jittered(count: int):
+        points = []
+        for index in range(count):
+            jitter_ms = ((index * 37) % 201) - 100
+            points.append(
+                hl.FundingHistoryPoint(
+                    coin="BTC",
+                    time_ms=START_MS + index * HOUR_MS + jitter_ms,
+                    funding_rate=rate,
+                )
+            )
+        return points
+
+    points_80 = jittered(80)
+    assert hl.funding_ema_24h_apr(points_80) == pytest.approx(rate * 8760.0)
+    assert hl.funding_ema_72h_apr(points_80) == pytest.approx(rate * 8760.0)
+    assert hl.funding_ema_72h_apr(jittered(72)) == pytest.approx(rate * 8760.0)
+    # Clustered bursts must still fail closed (span check preserved).
+    bursty = [
+        hl.FundingHistoryPoint(
+            coin="BTC",
+            time_ms=START_MS + index * 60_000,
+            funding_rate=rate,
+        )
+        for index in range(72)
+    ]
+    assert hl.funding_ema_72h_apr(bursty) is None
+    assert hl.funding_ema_24h_apr(jittered(23)) is None
+    assert hl.funding_ema_72h_apr(jittered(71)) is None
+
+
 def test_native_spot_perp_universe_filter_and_oi_floor():
     contexts = {
         "BTC": {"markPx": "50000", "openInterest": "100000"},

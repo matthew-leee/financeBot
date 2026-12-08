@@ -54,11 +54,16 @@ from src.venues.hl_offensive_engine import (  # noqa: E402
     SLEEVE_2A_EXIT_FUNDING_APR,
     SLEEVE_2A_EXIT_NEGATIVE_FUNDING_HOURS,
     SLEEVE_2B,
+    SLEEVE_2C,
     HlOffensivePaperEngine,
+    ShadowCarryEpisode,
+    build_tsmom_context_from_candles,
+    plan_shadow_alt_carry,
     simulate_spot_perp_carry,
     simulate_tsmom,
 )
 from src.venues.hyperliquid_paper import (  # noqa: E402
+    HYPERLIQUID_NATIVE_SPOT_BASES,
     HYPERLIQUID_PERP_MAKER_FEE_BPS,
     HYPERLIQUID_PERP_TAKER_FEE_BPS,
     HYPERLIQUID_SPOT_MAKER_FEE_BPS,
@@ -66,6 +71,7 @@ from src.venues.hyperliquid_paper import (  # noqa: E402
     FundingHistoryPoint,
     HlMarketSnapshot,
     HyperliquidReadOnlyCollector,
+    canonical_perp_base_for_spot,
     funding_ema_24h_apr,
     funding_ema_72h_apr,
 )
@@ -82,11 +88,15 @@ from src.venues.pm_arb_scanner import (  # noqa: E402
     scan_monotonicity_arb,
     scan_negrisk_partition,
 )
+from src.venues.pm_velocity_engine import DEFAULT_KAPPA, learn_kappa_from_resolved  # noqa: E402
 from src.venues.polymarket_paper import (  # noqa: E402
     MarketMeta,
     PolymarketPaperEngine,
     PositionCaps,
+    offensive_position_caps,
+    poll_resolved_polymarket_positions,
     polymarket_taker_rate_for_category,
+    resolve_pm_category_taker_rate,
     simulate_maker_fill,
     validate_polymarket_url,
 )
@@ -95,11 +105,15 @@ __all__ = [
     "PolymarketReadOnlyBookFetcher",
     "_sanitize_blind_market_payload",
     "build_parser",
+    "build_live_pm_rule_auditor",
     "discover_kalshi_markets",
+    "discover_kalshi_markets_with_meta",
     "discover_polymarket_markets",
     "export_graduation_inputs",
     "load_runner_state",
     "main",
+    "match_polymarket_kalshi_candidates",
+    "poll_resolved_polymarket_positions",
     "run_hl_cycle",
     "run_loop",
     "run_once",
@@ -124,14 +138,16 @@ FUNDING_FETCH_HOURS = 80
 PM_ARB_T_DAYS = 5.0
 KALSHI_CONTRACTS = 100.0
 ARB_KEYS_CAP = 5000
-DEFAULT_MAX_PM_MARKETS = 20
-DEFAULT_MAX_KALSHI_MARKETS = 15
+DEFAULT_MAX_PM_MARKETS = 150
+DEFAULT_MAX_KALSHI_MARKETS = 150
+DEFAULT_HL_MIN_OI_USD = 5_000_000.0
 DISCOVERY_MAX_HORIZON_DAYS = 30
 DISCOVERY_TIMEOUT_SECONDS = 15.0
 DISCOVERY_RATE_LIMIT_SLEEP_SECONDS = 0.25
 DISCOVERY_FETCH_LIMIT_MIN = 100
-DISCOVERY_FETCH_LIMIT_MAX = 200
+DISCOVERY_FETCH_LIMIT_MAX = 500
 DISCOVERY_FETCH_LIMIT_MULTIPLIER = 5
+DISCOVERY_MAX_PAGES = 5
 #: Kalshi v3.39+ renamed activity metrics to fixed-point decimal strings
 #: (``volume_24h_fp`` / ``open_interest_fp`` / ``volume_fp`` /
 #: ``liquidity_dollars``).  Both schemas are read and the larger valid value
@@ -208,6 +224,7 @@ def _fresh_state() -> dict[str, Any]:
             "carry_collateral_checks": 0,
             "tsmom_entries": 0,
             "tsmom_checked": 0,
+            "shadow_episodes": 0,
             "last_funding_time_ms_by_coin": {},
             "open_carry_by_coin": {},
             "tsmom_seen_by_coin": {},
@@ -225,11 +242,13 @@ def _fresh_state() -> dict[str, Any]:
             "unrecovered_leg_failures": 0,
             "resolved_market_ids": [],
             "pending_maker_orders": {},
+            "learned_kappa": None,
             "arb": {
                 "negrisk": 0,
                 "cross_venue": 0,
                 "monotonicity": 0,
                 "verified_total": 0,
+                "simulated_net_pnl_usd": 0.0,
                 "keys": [],
             },
         },
@@ -571,8 +590,55 @@ def _coerce_positive_float(value: Any, field: str) -> float:
     return number
 
 
+def _env_override_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 0 else default
+
+
+def _env_override_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and value >= 0.0 else default
+
+
+def resolve_max_pm_markets(value: int | None = None) -> int:
+    """Effective PM cap honoring ``FINANCEBOT_MAX_PM_MARKETS``."""
+    if value is not None and value != DEFAULT_MAX_PM_MARKETS:
+        return int(value)
+    return _env_override_int("FINANCEBOT_MAX_PM_MARKETS", int(value or DEFAULT_MAX_PM_MARKETS))
+
+
+def resolve_max_kalshi_markets(value: int | None = None) -> int:
+    """Effective Kalshi cap honoring ``FINANCEBOT_MAX_KALSHI_MARKETS``."""
+    if value is not None and value != DEFAULT_MAX_KALSHI_MARKETS:
+        return int(value)
+    return _env_override_int(
+        "FINANCEBOT_MAX_KALSHI_MARKETS", int(value or DEFAULT_MAX_KALSHI_MARKETS)
+    )
+
+
+def resolve_hl_min_oi_usd(value: float | None = None) -> float:
+    """Effective HL OI floor honoring ``FINANCEBOT_HL_MIN_OI_USD``."""
+    if value is not None and float(value) != DEFAULT_HL_MIN_OI_USD:
+        return float(value)
+    return _env_override_float(
+        "FINANCEBOT_HL_MIN_OI_USD", float(value or DEFAULT_HL_MIN_OI_USD)
+    )
+
+
 def _discovery_fetch_limit(effective_limit: int) -> int:
-    """Wider listing page: 5x the selection cap, floored at 100 and capped at 200."""
+    """Wider listing page: 5x the selection cap, floored at 100 and capped at 500."""
     return min(
         DISCOVERY_FETCH_LIMIT_MAX,
         max(
@@ -783,19 +849,69 @@ def _is_exhaustive_negrisk(raw: Mapping[str, Any]) -> bool:
     augmented: Any = None
     found = False
     for key in ("negRiskAugmented", "neg_risk_augmented"):
-        if key in raw:
+        if key in raw and raw.get(key) is not None:
             augmented = raw.get(key)
             found = True
             break
+    if not found:
+        events_value = raw.get("events")
+        if isinstance(events_value, (list, tuple)) and events_value:
+            first_event = events_value[0]
+            if isinstance(first_event, Mapping):
+                for key in ("negRiskAugmented", "neg_risk_augmented"):
+                    if key in first_event and first_event.get(key) is not None:
+                        augmented = first_event.get(key)
+                        found = True
+                        break
     if not found:
         return False
     return augmented is False
 
 
+_GAMMA_OTHER_EXACT: tuple[str, ...] = (
+    "other",
+    "other / none",
+    "other/none",
+    "none of the above",
+    "any other",
+    "other outcome",
+)
+
+
+def _gamma_title_is_other(title: Any) -> bool:
+    if not isinstance(title, str):
+        return False
+    normalized = title.strip().lower()
+    if not normalized:
+        return False
+    if normalized in _GAMMA_OTHER_EXACT:
+        return True
+    if normalized.startswith("other "):
+        return True
+    if normalized.endswith("(other)"):
+        return True
+    return False
+
+
+def _is_gamma_other_leg(raw: Mapping[str, Any], market_id: str = "") -> bool:
+    """Detect a real Gamma catch-all leg (numeric ids never equal 'other')."""
+    if not isinstance(raw, Mapping):
+        return isinstance(market_id, str) and market_id.strip().lower() == "other"
+    for key in ("negRiskOther", "neg_risk_other"):
+        if raw.get(key) is True:
+            return True
+    for key in ("groupItemTitle", "group_item_title"):
+        if key in raw and _gamma_title_is_other(raw.get(key)):
+            return True
+    if isinstance(market_id, str) and market_id.strip().lower() == "other":
+        return True
+    return False
+
+
 def _group_negrisk_partitions(
     survivors: list[tuple[MarketMeta, Mapping[str, Any]]],
 ) -> tuple[dict[str, Any], ...]:
-    grouped: dict[str, list[MarketMeta]] = {}
+    grouped: dict[str, list[tuple[MarketMeta, Mapping[str, Any]]]] = {}
     order: list[str] = []
     for market, raw in survivors:
         if not _is_exhaustive_negrisk(raw):
@@ -805,7 +921,7 @@ def _group_negrisk_partitions(
             continue
         if key not in grouped:
             order.append(key)
-        grouped.setdefault(key, []).append(market)
+        grouped.setdefault(key, []).append((market, raw))
     partitions: list[dict[str, Any]] = []
     for key in order:
         members = grouped[key]
@@ -814,30 +930,33 @@ def _group_negrisk_partitions(
         legs = tuple(
             {
                 "market_id": member.market_id,
-                "is_other": member.market_id.strip().lower() == "other",
+                "is_other": _is_gamma_other_leg(raw, member.market_id),
             }
-            for member in members
+            for member, raw in members
         )
         partitions.append(
             {
                 "legs": legs,
                 "is_exhaustive": True,
                 "exhaustive": True,
+                "complete_closed_partition": False,
                 "neg_risk_market_id": key,
                 "group_key": key,
-                "market_ids": tuple(member.market_id for member in members),
+                "market_ids": tuple(member.market_id for member, _raw in members),
             }
         )
     return tuple(partitions)
 
 
-def _polymarket_gamma_url(fetch_limit: int) -> str:
+def _polymarket_gamma_url(fetch_limit: int, *, offset: int = 0) -> str:
     """Volume-ranked active Gamma page (wider than the final selection cap)."""
     url = (
         "https://gamma-api.polymarket.com/markets?"
         "active=true&closed=false&order=volume24hr&ascending=false"
         f"&limit={int(fetch_limit)}"
     )
+    if int(offset) > 0:
+        url += f"&offset={int(offset)}"
     validate_polymarket_url(url)
     return url
 
@@ -907,6 +1026,7 @@ def discover_polymarket_markets(
     blind_estimator: Callable[[MarketMeta], tuple[float, float, str]] | None = None,
     timeout: float = DISCOVERY_TIMEOUT_SECONDS,
     gamma_transport: Callable[[str, float], Any] | None = None,
+    max_pages: int = DISCOVERY_MAX_PAGES,
     **_extra: Any,
 ) -> tuple[
     tuple[MarketMeta, ...], dict[str, dict[str, Any]], tuple[dict[str, Any], ...]
@@ -950,49 +1070,68 @@ def discover_polymarket_markets(
     moment = _as_utc(now) if now is not None else _utc_now()
     if effective_limit <= 0:
         return ((), {}, ())
-    url = _polymarket_gamma_url(_discovery_fetch_limit(effective_limit))
+    fetch_limit = _discovery_fetch_limit(effective_limit)
+    try:
+        pages = int(max_pages)
+    except (TypeError, ValueError):
+        pages = DISCOVERY_MAX_PAGES
+    if pages < 1:
+        pages = 1
+    if pages > DISCOVERY_MAX_PAGES:
+        pages = DISCOVERY_MAX_PAGES
     active_transport = effective_transport or _default_gamma_transport
-    payload = active_transport(url, timeout_value)
-    candidates = _extract_gamma_candidates(payload)
-    # The Gamma page is already volume-sorted; re-sorting locally keeps a
-    # mocked/unsorted payload deterministic without leaking volume into the
-    # blind seam. Missing/non-numeric volume ranks last (stable tie-break).
-    ranked_candidates = sorted(
-        (raw for raw in candidates if isinstance(raw, Mapping)),
-        key=lambda raw: _nonnegative_activity(raw.get("volume24hr")),
-        reverse=True,
-    )
     deadline = moment + timedelta(days=horizon)
     survivors: list[tuple[MarketMeta, Mapping[str, Any]]] = []
-    for raw in ranked_candidates:
-        if not isinstance(raw, Mapping):
-            continue
-        if raw.get("active") is not True:
-            continue
-        if raw.get("closed") is True:
-            continue
-        archived = any(raw.get(key) is True for key in ("archived", "isArchived", "is_archived"))
-        if archived:
-            continue
-        has_order_book = any(
-            raw.get(key) is True
-            for key in ("enableOrderBook", "enable_order_book", "enableOrderbook")
+    seen_market_ids: set[str] = set()
+    for page_index in range(pages):
+        url = _polymarket_gamma_url(fetch_limit, offset=page_index * fetch_limit)
+        payload = active_transport(url, timeout_value)
+        candidates = _extract_gamma_candidates(payload)
+        # The Gamma page is already volume-sorted; re-sorting locally keeps a
+        # mocked/unsorted payload deterministic without leaking volume into the
+        # blind seam. Missing/non-numeric volume ranks last (stable tie-break).
+        ranked_candidates = sorted(
+            (raw for raw in candidates if isinstance(raw, Mapping)),
+            key=lambda raw: _nonnegative_activity(raw.get("volume24hr")),
+            reverse=True,
         )
-        if not has_order_book:
-            continue
-        try:
-            market = _sanitize_blind_market_payload(raw)
-        except (ValueError, TypeError):
-            continue
-        if not (moment < market.close_time <= deadline):
-            continue
-        survivors.append((market, raw))
+        for raw in ranked_candidates:
+            if not isinstance(raw, Mapping):
+                continue
+            if raw.get("active") is not True:
+                continue
+            if raw.get("closed") is True:
+                continue
+            archived = any(raw.get(key) is True for key in ("archived", "isArchived", "is_archived"))
+            if archived:
+                continue
+            has_order_book = any(
+                raw.get(key) is True
+                for key in ("enableOrderBook", "enable_order_book", "enableOrderbook")
+            )
+            if not has_order_book:
+                continue
+            try:
+                market = _sanitize_blind_market_payload(raw)
+            except (ValueError, TypeError):
+                continue
+            if market.market_id in seen_market_ids:
+                continue
+            if not (moment < market.close_time <= deadline):
+                continue
+            seen_market_ids.add(market.market_id)
+            survivors.append((market, raw))
+            if len(survivors) >= effective_limit:
+                break
         if len(survivors) >= effective_limit:
+            break
+        if len(candidates) < 100:
             break
     markets = tuple(market for market, _raw in survivors)
     blind_map: dict[str, dict[str, Any]] = {}
     for market in markets:
         try:
+            result: Any = None
             if blind_estimator is None:
                 prob = BLIND_PRIOR_PROBABILITY
                 half_width = BLIND_PRIOR_HALF_WIDTH
@@ -1022,12 +1161,22 @@ def discover_polymarket_markets(
             lower_bound = max(0.0, float(prob) - float(half_width))
             if lower_bound > float(prob):
                 lower_bound = float(prob)
+            intel_cost_value = 0.0
+            try:
+                intel_cost_value = float(
+                    getattr(result, "intel_cost_usd", 0.0)  # type: ignore[arg-type]
+                )
+            except (TypeError, ValueError, NameError):
+                intel_cost_value = 0.0
+            if not math.isfinite(intel_cost_value) or intel_cost_value < 0.0:
+                intel_cost_value = 0.0
             blind_map[market.market_id] = {
                 "probability": float(prob),
                 "lower_bound": float(lower_bound),
                 "rationale": rationale,
                 "evidence_event_ids": [],
                 "model_or_rule": model,
+                "intel_cost_usd": float(intel_cost_value),
             }
         except Exception:  # noqa: BLE001 - per-market fail-closed
             continue
@@ -1035,7 +1184,7 @@ def discover_polymarket_markets(
     return (markets, blind_map, partitions)
 
 
-def discover_kalshi_markets(
+def _discover_kalshi_market_metas(
     transport: Callable[[str, float], Any] | None = None,
     now: datetime | None = None,
     *,
@@ -1049,7 +1198,7 @@ def discover_kalshi_markets(
     kalshi_transport: Callable[[str, float], Any] | None = None,
     require_liquidity: bool = True,
     **_extra: Any,
-) -> tuple[str, ...]:
+) -> tuple[dict[str, Any], ...]:
     """Discover liquid open Kalshi markets via allow-listed read-only listing.
 
     Returns a tuple of tickers resolving within ``max_horizon_days``, ranked
@@ -1102,7 +1251,7 @@ def discover_kalshi_markets(
     payload = active_collector.get_json(url)
     candidates = _extract_kalshi_candidates(payload)
     deadline = moment + timedelta(days=horizon)
-    ranked: list[tuple[float, float, float, float, str]] = []
+    ranked: list[tuple[float, float, float, float, str, dict[str, Any]]] = []
     seen: set[str] = set()
     for raw in candidates:
         if not isinstance(raw, Mapping):
@@ -1145,6 +1294,20 @@ def discover_kalshi_markets(
                 activity["volume"],
                 activity["liquidity"],
                 ticker,
+                {
+                    "ticker": ticker,
+                    "title": title,
+                    "rules_primary": _first_str(
+                        raw, ("rules_primary", "rules", "title")
+                    ) or title,
+                    "close_time": close_time,
+                    "series_ticker": _first_str(
+                        raw, ("series_ticker", "seriesTicker", "series")
+                    ),
+                    "event_ticker": _first_str(
+                        raw, ("event_ticker", "eventTicker", "event")
+                    ),
+                },
             )
         )
     # Descending 24h volume / OI / total volume / liquidity; ticker ascending
@@ -1152,7 +1315,184 @@ def discover_kalshi_markets(
     ranked.sort(
         key=lambda item: (-item[0], -item[1], -item[2], -item[3], item[4])
     )
-    return tuple(item[4] for item in ranked[:effective_limit])
+    return tuple(item[5] for item in ranked[:effective_limit])
+
+
+def discover_kalshi_markets(
+    transport: Callable[[str, float], Any] | None = None,
+    now: datetime | None = None,
+    *,
+    limit: int = DEFAULT_MAX_KALSHI_MARKETS,
+    max_kalshi_markets: int | None = None,
+    max_markets: int | None = None,
+    max_horizon_days: float = DISCOVERY_MAX_HORIZON_DAYS,
+    timeout: float = DISCOVERY_TIMEOUT_SECONDS,
+    collector: Any | None = None,
+    kalshi_collector: Any | None = None,
+    kalshi_transport: Callable[[str, float], Any] | None = None,
+    require_liquidity: bool = True,
+    **_extra: Any,
+) -> tuple[str, ...]:
+    """Discover liquid open Kalshi tickers (ticker-only wrapper)."""
+    metas = _discover_kalshi_market_metas(
+        transport,
+        now,
+        limit=limit,
+        max_kalshi_markets=max_kalshi_markets,
+        max_markets=max_markets,
+        max_horizon_days=max_horizon_days,
+        timeout=timeout,
+        collector=collector,
+        kalshi_collector=kalshi_collector,
+        kalshi_transport=kalshi_transport,
+        require_liquidity=require_liquidity,
+        **_extra,
+    )
+    return tuple(str(meta["ticker"]) for meta in metas)
+
+
+def discover_kalshi_markets_with_meta(
+    transport: Callable[[str, float], Any] | None = None,
+    now: datetime | None = None,
+    *,
+    limit: int = DEFAULT_MAX_KALSHI_MARKETS,
+    max_kalshi_markets: int | None = None,
+    max_markets: int | None = None,
+    max_horizon_days: float = DISCOVERY_MAX_HORIZON_DAYS,
+    timeout: float = DISCOVERY_TIMEOUT_SECONDS,
+    collector: Any | None = None,
+    kalshi_collector: Any | None = None,
+    kalshi_transport: Callable[[str, float], Any] | None = None,
+    require_liquidity: bool = True,
+    **_extra: Any,
+) -> tuple[dict[str, Any], ...]:
+    """Discover liquid open Kalshi markets preserving title/rules/close/series."""
+    return _discover_kalshi_market_metas(
+        transport,
+        now,
+        limit=limit,
+        max_kalshi_markets=max_kalshi_markets,
+        max_markets=max_markets,
+        max_horizon_days=max_horizon_days,
+        timeout=timeout,
+        collector=collector,
+        kalshi_collector=kalshi_collector,
+        kalshi_transport=kalshi_transport,
+        require_liquidity=require_liquidity,
+        **_extra,
+    )
+
+
+_MATCH_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "will", "for", "with", "from", "that", "this",
+        "whether", "before", "after", "above", "below",
+    }
+)
+
+
+def _match_tokens(text: Any) -> set[str]:
+    if not isinstance(text, str):
+        return set()
+    import re as _re
+
+    return {
+        token.lower()
+        for token in _re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", text)
+        if token.lower() not in _MATCH_STOPWORDS
+    }
+
+
+def match_polymarket_kalshi_candidates(
+    pm_markets: Any,
+    kalshi_markets: Any,
+    *,
+    now: datetime | None = None,
+    min_overlap: int = 1,
+    max_pairs: int = 50,
+) -> tuple[dict[str, Any], ...]:
+    """Score Polymarket <-> Kalshi candidate pairs by token overlap + deadline.
+
+    Deterministic and fail-closed: pairs with zero shared content tokens
+    are dropped.  Returns candidate dicts sorted by score descending.
+    """
+    moment = _as_utc(now) if now is not None else _utc_now()
+    pm_items: list[tuple[str, set[str], datetime | None]] = []
+    if isinstance(pm_markets, (list, tuple)):
+        for item in pm_markets:
+            if isinstance(item, Mapping):
+                market_id = _first_id(item, ("market_id", "id", "ticker"))
+                question = _first_str(item, ("question", "title")) or ""
+                close_value = item.get("close_time", item.get("closeTime"))
+                close_dt = _parse_iso_dt(close_value) if isinstance(close_value, str) else close_value
+                if not isinstance(close_dt, datetime):
+                    close_dt = None
+            else:
+                market_id = getattr(item, "market_id", None)
+                question = getattr(item, "question", "") or ""
+                close_dt = getattr(item, "close_time", None)
+                if not isinstance(close_dt, datetime):
+                    close_dt = None
+            if not isinstance(market_id, str) or not market_id.strip():
+                continue
+            pm_items.append((market_id.strip(), _match_tokens(question), close_dt))
+    kalshi_items: list[tuple[str, set[str], datetime | None]] = []
+    if isinstance(kalshi_markets, (list, tuple)):
+        for item in kalshi_markets:
+            if isinstance(item, Mapping):
+                ticker = _first_str(item, ("ticker",))
+                title = _first_str(item, ("title", "rules_primary", "rules")) or ""
+                close_value = item.get("close_time", item.get("closeTime"))
+                close_dt = _parse_iso_dt(close_value) if isinstance(close_value, str) else close_value
+                if not isinstance(close_dt, datetime):
+                    close_dt = None
+            elif isinstance(item, str):
+                ticker = item
+                title = item
+                close_dt = None
+            else:
+                continue
+            if ticker is None:
+                continue
+            kalshi_items.append((str(ticker).strip(), _match_tokens(title), close_dt))
+    candidates: list[dict[str, Any]] = []
+    for pm_id, pm_tokens, pm_close in pm_items:
+        for kalshi_id, kalshi_tokens, kalshi_close in kalshi_items:
+            if not pm_tokens or not kalshi_tokens:
+                continue
+            overlap = len(pm_tokens & kalshi_tokens)
+            if overlap < max(1, int(min_overlap)):
+                continue
+            union = len(pm_tokens | kalshi_tokens) or 1
+            deadline_days: float | None = None
+            proximity = 0.0
+            if pm_close is not None and kalshi_close is not None:
+                delta_days = abs(
+                    (pm_close - kalshi_close).total_seconds()
+                ) / 86400.0
+                deadline_days = delta_days
+                proximity = max(0.0, 1.0 - delta_days / 30.0)
+            score = float(overlap) * (1.0 + proximity)
+            candidates.append(
+                {
+                    "pm_market_id": pm_id,
+                    "kalshi_ticker": kalshi_id,
+                    "score": float(score),
+                    "token_overlap": int(overlap),
+                    "token_union": int(union),
+                    "deadline_days": deadline_days,
+                }
+            )
+    candidates.sort(
+        key=lambda item: (-float(item["score"]), item["pm_market_id"], item["kalshi_ticker"])
+    )
+    try:
+        cap = int(max_pairs)
+    except (TypeError, ValueError):
+        cap = 50
+    if cap < 0:
+        cap = 0
+    return tuple(candidates[:cap])
 
 
 def _enrich_negrisk_partitions(
@@ -1180,21 +1520,24 @@ def _enrich_negrisk_partitions(
             continue
         legs_raw = candidate.get("legs")
         needs_enrich = False
-        market_ids: list[str] = []
+        leg_rows: list[tuple[str, bool]] = []
         if isinstance(legs_raw, (list, tuple)) and legs_raw:
             for leg in legs_raw:
                 if isinstance(leg, Mapping):
                     market_id = leg.get("market_id", leg.get("id"))
-                    market_ids.append(str(market_id) if market_id is not None else "")
+                    member_id = str(market_id) if market_id is not None else ""
+                    leg_rows.append((member_id, bool(leg.get("is_other", False))))
                     if not any(key in leg for key in ("vwap_ask", "vwap", "ask")):
                         needs_enrich = True
                 elif isinstance(leg, PartitionLeg):
-                    market_ids.append(leg.market_id)
+                    leg_rows.append((leg.market_id, bool(leg.is_other)))
                 else:
-                    market_ids.append("")
+                    leg_rows.append(("", False))
         elif isinstance(candidate.get("market_ids"), (list, tuple)):
             needs_enrich = True
-            market_ids = [str(item) for item in candidate.get("market_ids")]  # type: ignore[union-attr]
+            leg_rows = [
+                (str(item), False) for item in candidate.get("market_ids")  # type: ignore[union-attr]
+            ]
         else:
             enriched.append(candidate)
             continue
@@ -1203,7 +1546,7 @@ def _enrich_negrisk_partitions(
             continue
         legs: list[dict[str, Any]] = []
         ok = True
-        for member_id in market_ids:
+        for member_id, member_is_other in leg_rows:
             if not member_id.strip():
                 ok = False
                 break
@@ -1219,13 +1562,22 @@ def _enrich_negrisk_partitions(
                 {
                     "market_id": member_id,
                     "vwap_ask": float(ask),
-                    "is_other": member_id.strip().lower() == "other",
+                    "is_other": bool(member_is_other),
                 }
             )
         if not ok or len(legs) < 2:
             continue
         flag = candidate.get("is_exhaustive") is True or candidate.get("exhaustive") is True
-        enriched.append({"legs": tuple(legs), "is_exhaustive": flag, "exhaustive": flag})
+        enriched.append(
+            {
+                "legs": tuple(legs),
+                "is_exhaustive": flag,
+                "exhaustive": flag,
+                "complete_closed_partition": candidate.get(
+                    "complete_closed_partition", False
+                ),
+            }
+        )
     return enriched
 
 
@@ -1280,6 +1632,7 @@ def run_hl_cycle(
     hl_capital_usd: float = HL_CAPITAL_USD,
     carry_notional_usd: float = CARRY_NOTIONAL_USD,
     tsmom_contexts: Mapping[str, Mapping[str, Any]] | None = None,
+    hl_min_oi_usd: float | None = None,
 ) -> dict[str, Any]:
     """Run one Hyperliquid paper cycle; venue errors are isolated, not raised."""
     moment = now or _utc_now()
@@ -1294,10 +1647,69 @@ def run_hl_cycle(
         "carry_entries": 0,
         "tsmom_entries": 0,
         "tsmom_checked": 0,
+        "shadow_episodes": 0,
+        "coins": list(coins),
     }
     active_collector = collector or HyperliquidReadOnlyCollector()
+    # Live broad discovery: all liquid coins when the collector supports it.
+    active_coins = tuple(str(c).upper() for c in coins)
+    discover_method = getattr(active_collector, "discover_liquid_coins", None)
+    if callable(discover_method) and tuple(coins) == tuple(DEFAULT_COINS):
+        try:
+            discovered = discover_method(min_oi_usd=resolve_hl_min_oi_usd(hl_min_oi_usd))
+            cleaned: list[str] = []
+            for item in discovered or ():
+                if isinstance(item, str) and item.strip():
+                    candidate = item.strip().upper()
+                    if candidate not in cleaned:
+                        cleaned.append(candidate)
+            if cleaned:
+                active_coins = tuple(cleaned)
+        except Exception as exc:  # noqa: BLE001 - discovery falls back to defaults
+            _venue_error(runner_state, "hyperliquid", exc)
+    summary["coins"] = list(active_coins)
+    # True spot-perp basis: real observed spot prices, never the perp mark.
+    spot_prices: dict[str, float] = {}
+    spot_method = getattr(active_collector, "fetch_spot_market_prices", None)
+    has_spot_method = callable(spot_method)
+    if has_spot_method:
+        try:
+            raw_spot = spot_method()
+            if isinstance(raw_spot, Mapping):
+                for key, value in raw_spot.items():
+                    if isinstance(key, str) and key.strip() and not isinstance(
+                        value, bool
+                    ):
+                        try:
+                            price_value = float(value)  # type: ignore[arg-type]
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(price_value) and price_value > 0.0:
+                            spot_prices[key.strip().upper()] = price_value
+        except Exception as exc:  # noqa: BLE001 - per-venue isolation
+            _venue_error(runner_state, "hyperliquid", exc)
+    # Live 2B contexts: fetch 1d candles when not explicitly supplied.
+    effective_tsmom_contexts: dict[str, Any] = {}
+    if tsmom_contexts is not None:
+        effective_tsmom_contexts = dict(tsmom_contexts)
+    else:
+        candle_method = getattr(active_collector, "fetch_candles", None)
+        if callable(candle_method):
+            end_ms = int(moment.timestamp() * 1000)
+            start_ms = end_ms - 90 * 24 * 3_600_000
+            for coin_name in active_coins:
+                try:
+                    candles = candle_method(
+                        coin_name, interval="1d", start_ms=start_ms, end_ms=end_ms
+                    )
+                except Exception as exc:  # noqa: BLE001 - per-coin isolation
+                    _venue_error(runner_state, "hyperliquid", exc)
+                    continue
+                context = build_tsmom_context_from_candles(candles)
+                if context is not None:
+                    effective_tsmom_contexts[coin_name] = context
     try:
-        snapshots = active_collector.fetch_snapshots(symbols=tuple(coins))
+        snapshots = active_collector.fetch_snapshots(symbols=active_coins)
     except Exception as exc:  # noqa: BLE001 - isolation is the contract
         _venue_error(runner_state, "hyperliquid", exc)
         summary["status"] = "error"
@@ -1492,12 +1904,37 @@ def run_hl_cycle(
                         open_record.get("negative_hours") or 0.0
                     ) >= float(SLEEVE_2A_EXIT_NEGATIVE_FUNDING_HOURS):
                         close_reason = "six_consecutive_negative_funding_hours"
+                live_spot = spot_prices.get(coin)
+                if live_spot is not None:
+                    open_record["last_spot_price"] = float(live_spot)
+                if (
+                    close_reason is not None
+                    and not liquidated
+                    and live_spot is None
+                ):
+                    # Never fabricate exit_spot from the perp mark: without
+                    # a live spot print, defer the (non-liquidation) close.
+                    close_reason = None
+                    engine.store.record_telemetry(
+                        sleeve=SLEEVE_2A,
+                        metric="carry_close_deferred_no_live_spot",
+                        value=1.0,
+                        ts=moment,
+                        meta={"coin": coin},
+                    )
                 if close_reason is not None:
                     spot_price = float(open_record["spot_price"])
                     perp_price = float(open_record["perp_price"])
                     entry_fee = float(open_record.get("entry_fee_usd") or 0.0)
                     notional = float(open_record["notional_usd"])
-                    exit_spot = mark
+                    if live_spot is not None:
+                        exit_spot = float(live_spot)
+                    elif liquidated:
+                        exit_spot = float(
+                            open_record.get("last_spot_price") or open_record["spot_price"]
+                        )
+                    else:
+                        exit_spot = float(open_record["spot_price"])
                     exit_perp = (
                         liquidation_price if liquidated else mark
                     )
@@ -1611,24 +2048,42 @@ def run_hl_cycle(
             elif ema_72h is not None and float(
                 ema_72h
             ) >= float(SLEEVE_2A_ENTRY_FUNDING_APR):
-                plan = engine.plan_carry_entry(
-                    coin=coin,
-                    spot_pair=f"{coin}/USDC",
-                    spot_price=mark,
-                    perp_price=mark,
-                    funding_ema_72h_apr=float(ema_72h),
-                    notional_usd=carry_notional_usd,
-                    leverage=2.0,
-                    margin_mode="isolated",
-                )
-                engine.store.record_telemetry(
-                    sleeve=SLEEVE_2A,
-                    metric="carry_authorized",
-                    value=1.0 if plan.authorized else 0.0,
-                    ts=moment,
-                    meta={"coin": coin, "reasons": list(plan.reasons)},
-                )
-                if plan.authorized:
+                # True 2A basis: a real observed spot price is mandatory when
+                # the collector exposes one; coins without a real spot market
+                # are skipped, never priced at the perp mark.
+                observed_spot = spot_prices.get(coin)
+                if has_spot_method and observed_spot is None:
+                    engine.store.record_telemetry(
+                        sleeve=SLEEVE_2A,
+                        metric="carry_skipped_no_real_spot",
+                        value=1.0,
+                        ts=moment,
+                        meta={"coin": coin},
+                    )
+                    plan = None
+                else:
+                    entry_spot_price = (
+                        float(observed_spot) if observed_spot is not None else mark
+                    )
+                    plan = engine.plan_carry_entry(
+                        coin=coin,
+                        spot_pair=f"{coin}/USDC",
+                        spot_price=entry_spot_price,
+                        perp_price=mark,
+                        funding_ema_72h_apr=float(ema_72h),
+                        notional_usd=carry_notional_usd,
+                        leverage=2.0,
+                        margin_mode="isolated",
+                    )
+                if plan is not None:
+                    engine.store.record_telemetry(
+                        sleeve=SLEEVE_2A,
+                        metric="carry_authorized",
+                        value=1.0 if plan.authorized else 0.0,
+                        ts=moment,
+                        meta={"coin": coin, "reasons": list(plan.reasons)},
+                    )
+                if plan is not None and plan.authorized:
                     check = engine.auto_rebalance_carry_collateral(
                         plan,
                         mark_price=mark,
@@ -1683,6 +2138,7 @@ def run_hl_cycle(
                         "position_id": position_id,
                         "entry_ts": _iso(moment),
                         "spot_price": float(plan.spot_price),
+                        "last_spot_price": float(plan.spot_price),
                         "perp_price": float(plan.perp_price),
                         "spot_qty": float(plan.spot_qty),
                         "perp_qty": float(plan.perp_qty),
@@ -1706,8 +2162,216 @@ def run_hl_cycle(
                     }
                     summary["carry_entries"] += 1
                     runner_state["hl"]["carry_entries"] += 1
+            # --- Sleeve 2C: stateful shadow alt-carry (non-major liquid) --
+            if coin not in HYPERLIQUID_NATIVE_SPOT_BASES:
+                try:
+                    open_shadow_map = runner_state["hl"].setdefault(
+                        "open_shadow_2c_by_coin", {}
+                    )
+                    open_shadow = open_shadow_map.get(coin)
+                    funding_apr_now = float(snapshot.funding_apr)
+                    if open_shadow is None:
+                        if abs(funding_apr_now) >= 0.25:
+                            shadow_plan = plan_shadow_alt_carry(
+                                coin=coin,
+                                notional_usd=min(
+                                    float(carry_notional_usd), 100.0
+                                ),
+                                leverage=1.25,
+                                direction=-1 if funding_apr_now > 0 else 1,
+                                margin_mode="isolated",
+                            )
+                            if shadow_plan.authorized:
+                                entry_fee_2c = (
+                                    float(shadow_plan.notional_usd)
+                                    * HYPERLIQUID_PERP_MAKER_FEE_BPS
+                                    / 1e4
+                                )
+                                stop_distance_pct = 0.08
+                                entry_context = effective_tsmom_contexts.get(coin)
+                                if isinstance(entry_context, Mapping):
+                                    try:
+                                        atr_bps_2c = float(
+                                            entry_context.get("atr_bps") or 0.0
+                                        )
+                                    except (TypeError, ValueError):
+                                        atr_bps_2c = 0.0
+                                    if atr_bps_2c > 0.0:
+                                        stop_distance_pct = 3.0 * atr_bps_2c / 1e4
+                                open_shadow_map[coin] = {
+                                    "episode_id": (
+                                        f"shadow-{coin}-"
+                                        f"{moment.strftime('%Y%m%dT%H%M%SZ')}"
+                                    ),
+                                    "coin": coin,
+                                    "direction": int(shadow_plan.direction),
+                                    "entry_mark": mark,
+                                    "qty": float(shadow_plan.notional_usd) / mark,
+                                    "notional_usd": float(
+                                        shadow_plan.notional_usd
+                                    ),
+                                    "margin_required_usd": float(
+                                        shadow_plan.margin_required_usd
+                                    ),
+                                    "entry_fee_usd": float(entry_fee_2c),
+                                    "entry_ts": _iso(moment),
+                                    "accrued_funding_usd": 0.0,
+                                    "peak_equity_usd": float(
+                                        shadow_plan.margin_required_usd
+                                    ),
+                                    "max_drawdown_pct": 0.0,
+                                    "worst_stop_multiple": 0.0,
+                                    "stop_distance_pct": float(
+                                        stop_distance_pct
+                                    ),
+                                    "last_mark_price": mark,
+                                }
+                                engine.store.record_telemetry(
+                                    sleeve=SLEEVE_2C,
+                                    metric="shadow_2c_open",
+                                    value=1.0,
+                                    ts=moment,
+                                    meta={
+                                        "coin": coin,
+                                        "direction": int(shadow_plan.direction),
+                                    },
+                                )
+                    else:
+                        entry_ts_dt = _parse_iso_dt(open_shadow.get("entry_ts"))
+                        if entry_ts_dt is not None and moment > entry_ts_dt:
+                            direction = int(open_shadow.get("direction") or -1)
+                            qty_2c = float(open_shadow.get("qty") or 0.0)
+                            entry_mark = float(
+                                open_shadow.get("entry_mark") or mark
+                            )
+                            margin_req_2c = float(
+                                open_shadow.get("margin_required_usd") or 0.0
+                            )
+                            entry_fee_2c = float(
+                                open_shadow.get("entry_fee_usd") or 0.0
+                            )
+                            accrual_2c = 0.0
+                            for point in new_points:
+                                accrual_2c += (
+                                    -direction
+                                    * qty_2c
+                                    * mark
+                                    * float(point.funding_rate)
+                                )
+                            accrued_2c = float(
+                                open_shadow.get("accrued_funding_usd") or 0.0
+                            ) + accrual_2c
+                            open_shadow["accrued_funding_usd"] = accrued_2c
+                            unrealized_2c = (
+                                direction * qty_2c * (mark - entry_mark)
+                                + accrued_2c
+                                - entry_fee_2c
+                            )
+                            equity_now = margin_req_2c + unrealized_2c
+                            peak_equity = max(
+                                float(
+                                    open_shadow.get("peak_equity_usd")
+                                    or margin_req_2c
+                                ),
+                                equity_now,
+                            )
+                            open_shadow["peak_equity_usd"] = peak_equity
+                            drawdown_now = (
+                                (peak_equity - equity_now) / peak_equity
+                                if peak_equity > 0.0
+                                else 0.0
+                            )
+                            max_drawdown = max(
+                                float(
+                                    open_shadow.get("max_drawdown_pct") or 0.0
+                                ),
+                                drawdown_now,
+                            )
+                            open_shadow["max_drawdown_pct"] = max_drawdown
+                            if direction < 0:
+                                adverse_pct = (
+                                    max(0.0, (mark - entry_mark) / entry_mark)
+                                    if entry_mark > 0.0
+                                    else 0.0
+                                )
+                            else:
+                                adverse_pct = (
+                                    max(0.0, (entry_mark - mark) / entry_mark)
+                                    if entry_mark > 0.0
+                                    else 0.0
+                                )
+                            stop_distance_pct = float(
+                                open_shadow.get("stop_distance_pct") or 0.08
+                            )
+                            stop_multiple_now = (
+                                max(0.0, adverse_pct / stop_distance_pct)
+                                if stop_distance_pct > 0.0
+                                else 0.0
+                            )
+                            worst_stop = max(
+                                float(
+                                    open_shadow.get("worst_stop_multiple") or 0.0
+                                ),
+                                stop_multiple_now,
+                            )
+                            open_shadow["worst_stop_multiple"] = worst_stop
+                            open_shadow["last_mark_price"] = mark
+                            stop_breach = adverse_pct >= stop_distance_pct
+                            funding_normalized = (
+                                direction * funding_apr_now > -0.05
+                            ) or (abs(funding_apr_now) < 0.05)
+                            window_elapsed = (moment - entry_ts_dt) >= timedelta(
+                                hours=24
+                            )
+                            if (
+                                stop_breach
+                                or funding_normalized
+                                or window_elapsed
+                            ):
+                                exit_fee_bps = (
+                                    HYPERLIQUID_PERP_TAKER_FEE_BPS
+                                    if stop_breach
+                                    else HYPERLIQUID_PERP_MAKER_FEE_BPS
+                                )
+                                exit_fee_2c = qty_2c * mark * float(exit_fee_bps) / 1e4
+                                final_pnl_2c = (
+                                    direction * qty_2c * (mark - entry_mark)
+                                    + accrued_2c
+                                    - entry_fee_2c
+                                    - exit_fee_2c
+                                )
+                                engine.record_shadow_episode(
+                                    ShadowCarryEpisode(
+                                        episode_id=str(
+                                            open_shadow.get("episode_id")
+                                            or f"shadow-{coin}-close"
+                                        ),
+                                        coin=coin,
+                                        worst_stop_multiple=float(worst_stop),
+                                        max_drawdown_pct=float(max_drawdown),
+                                        net_pnl_usd=float(final_pnl_2c),
+                                        squeeze_label=(
+                                            "alt_short_squeeze"
+                                            if direction < 0
+                                            else "alt_long_squeeze"
+                                        ),
+                                        entry_ts=entry_ts_dt,
+                                        exit_ts=moment,
+                                    )
+                                )
+                                summary["shadow_episodes"] += 1
+                                runner_state["hl"]["shadow_episodes"] = (
+                                    int(
+                                        runner_state["hl"].get("shadow_episodes")
+                                        or 0
+                                    )
+                                    + 1
+                                )
+                                open_shadow_map.pop(coin, None)
+                except Exception as exc:  # noqa: BLE001 - shadow is non-fatal
+                    _venue_error(runner_state, "hyperliquid", exc)
             # --- Sleeve 2B: carry-aligned TSMOM (deduplicated) -------------
-            context = (tsmom_contexts or {}).get(coin)
+            context = effective_tsmom_contexts.get(coin)
             if context is not None:
                 summary["tsmom_checked"] += 1
                 runner_state["hl"]["tsmom_checked"] += 1
@@ -1729,6 +2393,7 @@ def run_hl_cycle(
                     funding_apr=float(snapshot.funding_apr),
                     oi_zscore_14d=context.get("oi_zscore_14d"),
                     gpr_shock_z=context.get("gpr_shock_z"),
+                    allowed_coins=active_coins,
                 )
                 engine.store.record_telemetry(
                     sleeve=SLEEVE_2B,
@@ -1785,23 +2450,36 @@ def _fetch_kalshi_snapshot(
     return collector.fetch_orderbook_snapshot(ticker, received_at=received_at)
 
 
-def _record_arb_key(state: dict[str, Any], kind: str, key_text: str) -> None:
+def _record_arb_key(
+    state: dict[str, Any], kind: str, key_text: str, net_pnl_usd: float = 0.0
+) -> bool:
+    """Record one verified arb key; credit simulated PnL only on first sight."""
     arb = state["pm"]["arb"]
     arb[kind] = int(arb.get(kind, 0)) + 1
     keys = arb.setdefault("keys", [])
     digest = _sha_key(f"{kind}:{key_text}")
-    if digest not in keys:
+    is_new = digest not in keys
+    if is_new:
         keys.append(digest)
         arb["verified_total"] = int(arb.get("verified_total", 0) or 0) + 1
+        try:
+            pnl_value = float(net_pnl_usd)
+        except (TypeError, ValueError):
+            pnl_value = 0.0
+        if math.isfinite(pnl_value):
+            arb["simulated_net_pnl_usd"] = float(
+                arb.get("simulated_net_pnl_usd") or 0.0
+            ) + pnl_value
     # Rolling window: state must never grow unbounded.
     if len(keys) > ARB_KEYS_CAP:
         remaining = keys[-ARB_KEYS_CAP:]
         keys[:] = remaining
+    return is_new
 
 
 def _coerce_negrisk_partitions(
     partitions: Any | None,
-) -> list[tuple[tuple[PartitionLeg, ...], bool]]:
+) -> list[tuple[tuple[PartitionLeg, ...], bool, bool]]:
     """Normalize explicit NegRisk partitions, failing closed (empty) on junk."""
     if partitions is None:
         return []
@@ -1812,15 +2490,17 @@ def _coerce_negrisk_partitions(
         candidates = list(partitions)
     else:
         return []
-    normalized: list[tuple[tuple[PartitionLeg, ...], bool]] = []
+    normalized: list[tuple[tuple[PartitionLeg, ...], bool, bool]] = []
     for candidate in candidates:
         legs_value: Any = None
         exhaustive = False
+        complete_closed = False
         if isinstance(candidate, Mapping):
             legs_value = candidate.get("legs")
             exhaustive = candidate.get("is_exhaustive") is True
             if "exhaustive" in candidate and "is_exhaustive" not in candidate:
                 exhaustive = candidate.get("exhaustive") is True
+            complete_closed = candidate.get("complete_closed_partition") is True
         elif isinstance(candidate, (list, tuple)) and len(candidate) == 2:
             legs_value, exhaustive_value = candidate
             exhaustive = exhaustive_value is True
@@ -1854,8 +2534,48 @@ def _coerce_negrisk_partitions(
                 break
         if not valid or len(legs) < 2:
             continue
-        normalized.append((tuple(legs), exhaustive))
+        normalized.append((tuple(legs), exhaustive, complete_closed))
     return normalized
+
+
+def _cached_pm_ai_cost(models_dir: Path, market_id: str) -> float:
+    """Real recorded AI spend for ``market_id`` from the estimator cache."""
+    location = Path(models_dir) / "pm_ai_estimates_cache.json"
+    if not location.is_file():
+        return 0.0
+    try:
+        loaded = json.loads(location.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0.0
+    if not isinstance(loaded, dict):
+        return 0.0
+    entry = loaded.get(market_id)
+    if not isinstance(entry, dict):
+        return 0.0
+    raw = entry.get("intel_cost_usd", entry.get("cost_usd", 0.0))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) and value >= 0.0 else 0.0
+
+
+def _pm_intel_cost_usd(
+    models_dir: Path,
+    market_id: str,
+    params: Mapping[str, Any] | None,
+) -> float:
+    """Intel cost for booking: explicit params win, then estimator cache."""
+    if isinstance(params, Mapping):
+        for key in ("intel_cost_usd", "cost_usd"):
+            if key in params:
+                try:
+                    value = float(params.get(key))  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(value) and value >= 0.0:
+                    return float(value)
+    return _cached_pm_ai_cost(models_dir, market_id)
 
 
 def run_pm_cycle(
@@ -1878,6 +2598,11 @@ def run_pm_cycle(
     pm_receipt: RuleEquivalenceReceipt | None = None,
     pm_t_days: float = PM_ARB_T_DAYS,
     negrisk_partitions: Any | None = None,
+    resolution_transport: Any | None = None,
+    poll_resolutions: bool = False,
+    poll_all_open: bool = False,
+    kalshi_markets_meta: Any | None = None,
+    pm_rule_auditor: Any | None = None,
 ) -> dict[str, Any]:
     """Run one Polymarket + Kalshi paper cycle with per-venue isolation."""
     moment = now or _utc_now()
@@ -1895,6 +2620,8 @@ def run_pm_cycle(
         "arb_negrisk": 0,
         "arb_cross_venue": 0,
         "arb_monotonicity": 0,
+        "arb_simulated_net_pnl_usd": 0.0,
+        "learned_kappa": None,
     }
     engine = PolymarketPaperEngine(
         blind_log_path=models / PM_BLIND_LOG_FILENAME,
@@ -1902,6 +2629,14 @@ def run_pm_cycle(
         positions_db_path=models / PM_POSITIONS_DB_FILENAME,
     )
     try:
+        try:
+            learned_kappa = learn_kappa_from_resolved(
+                engine.scoring_ledger.all_scores(), initial_kappa=DEFAULT_KAPPA
+            )
+        except Exception:  # noqa: BLE001 - kappa falls back to the default
+            learned_kappa = float(DEFAULT_KAPPA)
+        runner_state["pm"]["learned_kappa"] = float(learned_kappa)
+        summary["learned_kappa"] = float(learned_kappa)
         books: dict[str, BookSnapshot] = {}
         decided: set[str] = set()
         resolved_early = set(runner_state["pm"].get("resolved_market_ids") or [])
@@ -2019,16 +2754,21 @@ def run_pm_cycle(
             )
             if open_market:
                 continue
+            blind_params = (pm_blind_estimates or {}).get(market.market_id)
             positions = engine.on_book(
                 snapshot,
                 now=moment,
                 equity_usd=pm_equity_usd,
                 requested_notional_usd=pm_requested_notional_usd,
-                intel_cost_usd=0.0,
+                intel_cost_usd=_pm_intel_cost_usd(
+                    models, market.market_id, blind_params
+                ),
                 fee_bps=0.0,
-                taker_fee_rate=0.0,
-                buffer_bps=0.0,
-                caps=PositionCaps(),
+                taker_fee_rate=resolve_pm_category_taker_rate(market.category),
+                buffer_bps=25.0,
+                kelly_fraction=0.25,
+                caps=offensive_position_caps("forecast"),
+                kappa=float(learned_kappa),
             )
             summary["positions_opened"] += len(positions)
             runner_state["pm"]["positions_opened"] += len(positions)
@@ -2048,6 +2788,44 @@ def run_pm_cycle(
             resolved_ids.add(market_id)
             summary["scores_recorded"] += len(scores)
             runner_state["pm"]["scores_recorded"] += len(scores)
+        # Live Gamma resolution poll: settle finished open bets that are no
+        # longer confirmed active-open in this cycle's discovery response.
+        if poll_resolutions or resolution_transport is not None:
+            active_ids = {market.market_id for market in pm_markets}
+            if poll_all_open:
+                poll_candidates = sorted(open_market_ids - resolved_ids)
+            else:
+                poll_candidates = sorted(
+                    open_market_ids - resolved_ids - active_ids
+                )
+            if poll_candidates:
+                poll_transport = (
+                    resolution_transport
+                    if resolution_transport is not None
+                    else _default_gamma_transport
+                )
+                try:
+                    polled = poll_resolved_polymarket_positions(
+                        poll_candidates, transport=poll_transport
+                    )
+                except Exception as exc:  # noqa: BLE001 - poll isolation
+                    _venue_error(runner_state, "polymarket", exc)
+                    polled = {}
+                for market_id, (outcome, resolved_at) in polled.items():
+                    if market_id in resolved_ids or market_id not in open_market_ids:
+                        continue
+                    try:
+                        scores = engine.on_resolution(
+                            market_id,
+                            int(outcome),
+                            resolved_at=resolved_at or moment,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - per-market isolation
+                        _venue_error(runner_state, "polymarket", exc)
+                        continue
+                    resolved_ids.add(market_id)
+                    summary["scores_recorded"] += len(scores)
+                    runner_state["pm"]["scores_recorded"] += len(scores)
         runner_state["pm"]["resolved_market_ids"] = sorted(resolved_ids)
         # Phase 4: Kalshi read-only books (isolated from Polymarket).
         kalshi_books: dict[str, BookSnapshot] = {}
@@ -2078,15 +2856,24 @@ def run_pm_cycle(
         for partition in _coerce_negrisk_partitions(
             _enrich_negrisk_partitions(negrisk_partitions, books)
         ):
-            legs, exhaustive = partition
+            legs, exhaustive, complete_closed = partition
             if not exhaustive:
                 continue
             try:
-                negrisk = (
-                    scan_negrisk_partition(legs, t_days=float(pm_t_days))
-                    if len(legs) >= 2
-                    else None
-                )
+                if complete_closed:
+                    negrisk = (
+                        scan_negrisk_partition(
+                            legs, t_days=float(pm_t_days), require_other=False
+                        )
+                        if len(legs) >= 2
+                        else None
+                    )
+                else:
+                    negrisk = (
+                        scan_negrisk_partition(legs, t_days=float(pm_t_days))
+                        if len(legs) >= 2
+                        else None
+                    )
             except ValueError:
                 negrisk = None
             if negrisk is not None:
@@ -2094,6 +2881,9 @@ def run_pm_cycle(
                     runner_state,
                     "negrisk",
                     ",".join(f"{leg.market_id}@{leg.vwap_ask}" for leg in negrisk.legs),
+                    net_pnl_usd=float(
+                        (negrisk.payoff - negrisk.total_cost) * negrisk.contracts
+                    ),
                 )
                 summary["arb_negrisk"] += 1
         try:
@@ -2106,37 +2896,62 @@ def run_pm_cycle(
                 runner_state,
                 "monotonicity",
                 f"{pair.subset_id}<={pair.superset_id}",
+                net_pnl_usd=float(opportunity.margin),
             )
             summary["arb_monotonicity"] += 1
-        if pm_receipt is not None and books and kalshi_books:
-            pm_market_id, pm_snapshot = next(iter(sorted(books.items())))
-            kalshi_ticker, kalshi_snapshot = next(iter(sorted(kalshi_books.items())))
-            pm_ask = _best_ask(pm_snapshot)
-            kalshi_ask = _best_ask(kalshi_snapshot)
-            if pm_ask is not None and kalshi_ask is not None:
-                market = next(
-                    (m for m in pm_markets if m.market_id == pm_market_id), None
+
+        def _evaluate_cross_pair(
+            pm_id: str,
+            kalshi_id: str,
+            receipt: RuleEquivalenceReceipt,
+        ) -> None:
+            pm_snapshot = books.get(pm_id)
+            kalshi_snapshot = kalshi_books.get(kalshi_id)
+            if pm_snapshot is None or kalshi_snapshot is None:
+                return
+            pm_market = next(
+                (m for m in pm_markets if m.market_id == pm_id), None
+            )
+            category = pm_market.category if pm_market is not None else "economics"
+            rate = resolve_pm_category_taker_rate(category)
+            # Opposite-side hedged legs only: same-side pairs (YES+YES or
+            # NO+NO) are NOT hedges and must never be evaluated.
+            pm_yes_ask = _best_ask(pm_snapshot)
+            kalshi_yes_bid = _best_bid(kalshi_snapshot)
+            pm_yes_bid = _best_bid(pm_snapshot)
+            kalshi_yes_ask = _best_ask(kalshi_snapshot)
+            directions: list[tuple[str, float | None, float | None]] = []
+            if pm_yes_ask is not None and kalshi_yes_bid is not None:
+                hedged_b = 1.0 - float(kalshi_yes_bid)
+                directions.append(("pmYES+kNO", float(pm_yes_ask), hedged_b))
+            if pm_yes_bid is not None and kalshi_yes_ask is not None:
+                hedged_a = 1.0 - float(pm_yes_bid)
+                directions.append(("pmNO+kYES", hedged_a, float(kalshi_yes_ask)))
+            for direction_label, price_a, price_b in directions:
+                if price_a is None or price_b is None:
+                    continue
+                if not (0.0 < float(price_a) < 1.0 and 0.0 < float(price_b) < 1.0):
+                    continue
+                fee_a = (
+                    rate
+                    * KALSHI_CONTRACTS
+                    * float(price_a)
+                    * (1.0 - float(price_a))
                 )
-                category = market.category if market is not None else "economics"
-                try:
-                    rate = polymarket_taker_rate_for_category(category)
-                except ValueError:
-                    rate = 0.0
-                fee_a = rate * KALSHI_CONTRACTS * float(pm_ask) * (1.0 - float(pm_ask))
                 fee_b = compute_kalshi_taker_fee_usd(
-                    contracts=KALSHI_CONTRACTS, price=float(kalshi_ask)
+                    contracts=KALSHI_CONTRACTS, price=float(price_b)
                 )
                 try:
                     cross = evaluate_cross_venue_parity(
-                        vwap_a=float(pm_ask),
+                        vwap_a=float(price_a),
                         fee_a=float(fee_a),
-                        vwap_b=float(kalshi_ask),
+                        vwap_b=float(price_b),
                         fee_b=float(fee_b),
                         contracts=KALSHI_CONTRACTS,
                         t_days=float(pm_t_days),
-                        receipt=pm_receipt,
-                        market_a_id=pm_market_id,
-                        market_b_id=kalshi_ticker,
+                        receipt=receipt,
+                        market_a_id=pm_id,
+                        market_b_id=kalshi_id,
                     )
                 except ValueError:
                     cross = None
@@ -2144,9 +2959,64 @@ def run_pm_cycle(
                     _record_arb_key(
                         runner_state,
                         "cross_venue",
-                        f"{pm_market_id}~{kalshi_ticker}",
+                        f"{pm_id}~{kalshi_id}:{direction_label}",
+                        net_pnl_usd=float(
+                            cross.edge * cross.contracts
+                        ),
                     )
                     summary["arb_cross_venue"] += 1
+
+        if pm_receipt is not None and books and kalshi_books:
+            pm_market_id, _pm_snapshot = next(iter(sorted(books.items())))
+            kalshi_ticker, _kalshi_snapshot = next(
+                iter(sorted(kalshi_books.items()))
+            )
+            _evaluate_cross_pair(pm_market_id, kalshi_ticker, pm_receipt)
+        # Matched Poly<->Kalshi pairs through the cached rule auditor.
+        if pm_rule_auditor is not None and books and kalshi_books:
+            meta_items: list[dict[str, Any]] = []
+            if kalshi_markets_meta is not None:
+                if isinstance(kalshi_markets_meta, Mapping):
+                    meta_items = [dict(kalshi_markets_meta)]
+                elif isinstance(kalshi_markets_meta, (list, tuple)):
+                    meta_items = [
+                        dict(item)
+                        for item in kalshi_markets_meta
+                        if isinstance(item, Mapping)
+                    ]
+            else:
+                meta_items = [
+                    {"ticker": ticker} for ticker in sorted(kalshi_books)
+                ]
+            meta_by_ticker = {
+                str(item.get("ticker")): item
+                for item in meta_items
+                if item.get("ticker")
+            }
+            market_by_id = {market.market_id: market for market in pm_markets}
+            for candidate in match_polymarket_kalshi_candidates(
+                pm_markets, meta_items, now=moment
+            ):
+                pm_id = str(candidate.get("pm_market_id") or "")
+                kalshi_id = str(candidate.get("kalshi_ticker") or "")
+                if pm_id not in books or kalshi_id not in kalshi_books:
+                    continue
+                pm_market = market_by_id.get(pm_id)
+                kalshi_meta = meta_by_ticker.get(kalshi_id)
+                if pm_market is None or kalshi_meta is None:
+                    continue
+                try:
+                    audited_receipt = pm_rule_auditor(pm_market, kalshi_meta)
+                except Exception:  # noqa: BLE001 - auditor fails closed
+                    audited_receipt = None
+                if not isinstance(audited_receipt, RuleEquivalenceReceipt):
+                    continue
+                _evaluate_cross_pair(pm_id, kalshi_id, audited_receipt)
+        arb_section = runner_state["pm"].get("arb")
+        if isinstance(arb_section, dict):
+            summary["arb_simulated_net_pnl_usd"] = float(
+                arb_section.get("simulated_net_pnl_usd") or 0.0
+            )
     finally:
         engine.close()
     runner_state["pm"]["cycles"] += 1
@@ -2314,6 +3184,151 @@ def _finite_or_none(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+_REPLAY_ENGINE_ALIASES: dict[str, str] = {
+    "hl_tsmom": "2B",
+    "alpaca_catalyst": "3",
+}
+
+
+def _discover_replay_documents(models_dir: Path) -> list[Any]:
+    """Auto-discover ``W7-replays-*.json`` under artifacts/research."""
+    research_dir = Path(models_dir).parent / "artifacts" / "research"
+    documents: list[Any] = []
+    if not research_dir.is_dir():
+        return documents
+    candidates = sorted(research_dir.glob("W7-replays-*.json"))
+    base_file = research_dir / "W7-replays.json"
+    if base_file.is_file() and base_file not in candidates:
+        candidates.append(base_file)
+    for candidate in candidates:
+        try:
+            documents.append(
+                json.loads(candidate.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            continue
+    return documents
+
+
+def _merge_discovered_replays(documents: list[Any]) -> dict[str, Any] | None:
+    """Merge discovered replay docs; verified real sections always win."""
+    merged: dict[str, dict[str, Any]] = {}
+    merged_verified: dict[str, bool] = {}
+    for document in documents:
+        if not isinstance(document, Mapping):
+            continue
+        engines_value = document.get("engines")
+        engine_ids: list[str] = []
+        if isinstance(engines_value, Mapping):
+            engine_ids.extend(str(key) for key in engines_value)
+        for key in ("2B", "3", "hl_tsmom", "alpaca_catalyst"):
+            if key in document and key not in engine_ids:
+                engine_ids.append(key)
+        for engine_id in engine_ids:
+            canonical_id = _REPLAY_ENGINE_ALIASES.get(engine_id, engine_id)
+            section = _replay_section(document, engine_id)
+            if section is None:
+                continue
+            verified = _replay_is_verified(section, document)
+            section_copy = dict(section)
+            if (
+                "data_provenance" not in section_copy
+                and isinstance(document, Mapping)
+                and document.get("data_provenance") is not None
+            ):
+                section_copy["data_provenance"] = document.get("data_provenance")
+            if (
+                "real_market_verified" not in section_copy
+                and isinstance(document, Mapping)
+                and document.get("real_market_verified") is not None
+            ):
+                section_copy["real_market_verified"] = document.get(
+                    "real_market_verified"
+                )
+            if canonical_id not in merged:
+                merged[canonical_id] = section_copy
+                merged_verified[canonical_id] = verified
+            elif verified and not merged_verified[canonical_id]:
+                merged[canonical_id] = section_copy
+                merged_verified[canonical_id] = True
+            # Synthetic fixtures never overwrite a verified section.
+    if not merged:
+        return None
+    return {"engines": merged}
+
+
+def _engine3_ledger_metrics(
+    ledger_path: str | Path | None,
+    *,
+    now: datetime,
+) -> tuple[int, float | None, float]:
+    """Real Engine 3 metrics from the Alpaca paper ledger (read-only).
+
+    Returns ``(live_paper_round_trips, slippage_bps, net_pnl_usd)``,
+    failing closed to ``(0, None, 0.0)`` when no valid ledger exists.
+    """
+    if ledger_path is None:
+        return (0, None, 0.0)
+    location = Path(ledger_path)
+    if not location.is_file():
+        return (0, None, 0.0)
+    try:
+        from src.accounting import AccountingLedger
+    except Exception:  # noqa: BLE001 - missing module fails closed
+        return (0, None, 0.0)
+    ledger: Any = None
+    try:
+        ledger = AccountingLedger.open_readonly(location)
+        evidence = ledger.trading_evidence(now=now)
+        try:
+            slippage = evidence.slippage_bps_p95
+        except AttributeError:
+            slippage = None
+        try:
+            pnl_value = float(evidence.trading_pnl)
+        except (TypeError, ValueError, AttributeError):
+            pnl_value = 0.0
+        if not math.isfinite(pnl_value):
+            pnl_value = 0.0
+        round_trips = 0
+        try:
+            replay = ledger._replay()
+            balances = replay.get("balances", {}) if isinstance(replay, dict) else {}
+            carry_symbol = str(balances.get("carry_symbol") or "")
+            rows = ledger._load_transactions()
+            for row in rows:
+                try:
+                    activity_type = row["activity_type"]
+                    side_value = row["side"]
+                    symbol_value = row["canonical_symbol"] or ""
+                except (KeyError, IndexError, TypeError):
+                    continue
+                if activity_type != "FILL" or side_value != "sell":
+                    continue
+                if carry_symbol and symbol_value == carry_symbol:
+                    continue
+                round_trips += 1
+        except Exception:  # noqa: BLE001 - round trips stay fail-closed
+            round_trips = 0
+        slippage_value: float | None = None
+        if slippage is not None:
+            try:
+                candidate = float(slippage)
+            except (TypeError, ValueError):
+                candidate = None
+            if candidate is not None and math.isfinite(candidate):
+                slippage_value = candidate
+        return (int(round_trips), slippage_value, float(pnl_value))
+    except Exception:  # noqa: BLE001 - corrupt/missing ledger fails closed
+        return (0, None, 0.0)
+    finally:
+        if ledger is not None:
+            try:
+                ledger.close()
+            except Exception:  # noqa: BLE001 - close is best-effort
+                pass
+
+
 def export_graduation_inputs(
     *,
     models_dir: str | Path,
@@ -2382,6 +3397,22 @@ def export_graduation_inputs(
                 replay_document = None
         else:
             notes.append("replays_json missing; replay metrics withheld")
+    else:
+        discovered = _discover_replay_documents(models)
+        if discovered:
+            replay_document = _merge_discovered_replays(discovered)
+
+    account_paper = by_key.get("account_ledger_paper")
+    engine3_round_trips, engine3_slippage, engine3_pnl = _engine3_ledger_metrics(
+        account_paper.path if account_paper is not None else None,
+        now=moment,
+    )
+    try:
+        simulated_arb_pnl = float(arb_section.get("simulated_net_pnl_usd") or 0.0)
+    except (TypeError, ValueError):
+        simulated_arb_pnl = 0.0
+    if not math.isfinite(simulated_arb_pnl):
+        simulated_arb_pnl = 0.0
 
     def replay_values(engine_id: str) -> tuple[float | None, bool, int]:
         """Return (replay_ci_low, replay_completed, replay_events), fail-closed."""
@@ -2421,7 +3452,7 @@ def export_graduation_inputs(
             "days_observed": days_observed,
             "unrecovered_leg_failures": unrecovered,
             "fill_integrity": fill_integrity,
-            "net_pnl_usd": 0.0,
+            "net_pnl_usd": float(simulated_arb_pnl),
         },
         "1B": {
             "resolved_contracts": scores_count,
@@ -2445,10 +3476,10 @@ def export_graduation_inputs(
         "3": {
             "replay_events": int(replay_3_events),
             "replay_ci_low": replay_3_ci,
-            "live_paper_round_trips": 0,
+            "live_paper_round_trips": int(engine3_round_trips),
             "days_observed": days_observed,
-            "slippage_bps": None,
-            "net_pnl_usd": 0.0,
+            "slippage_bps": engine3_slippage,
+            "net_pnl_usd": float(engine3_pnl),
         },
     }
     document: dict[str, Any] = {
@@ -2509,6 +3540,13 @@ class _FixtureHlCollector:
                 )
             )
         return tuple(snapshots)
+
+    def fetch_spot_market_prices(self) -> dict[str, float]:
+        """Distinct fixture spot prices (never equal to the perp mark)."""
+        prices: dict[str, float] = {}
+        for index, symbol in enumerate(("BTC", "ETH", "SOL", "HYPE")):
+            prices[symbol] = 99.5 + float(index) * 0.75
+        return prices
 
     def fetch_funding_history(
         self, coin: str, start_ms: int, end_ms: int
@@ -2865,7 +3903,13 @@ def build_live_pm_blind_estimator(
                     timeout_seconds=45.0,
                 )
                 resp = client.chat(req, allowed_model_aliases=spec.canonical_aliases)
-                ledger.reconcile(resv, usage=resp.usage, model=spec)
+                reconciled = ledger.reconcile(resv, usage=resp.usage, model=spec)
+                try:
+                    real_cost_usd = float(reconciled.cost_usd)
+                except (TypeError, ValueError, AttributeError):
+                    real_cost_usd = 0.0
+                if not math.isfinite(real_cost_usd) or real_cost_usd < 0.0:
+                    real_cost_usd = 0.0
                 parsed = json.loads(resp.content)
                 prob = min(0.99, max(0.01, float(parsed["probability"])))
                 lb = min(prob, max(0.01, float(parsed.get("lower_bound", prob - 0.08))))
@@ -2876,6 +3920,8 @@ def build_live_pm_blind_estimator(
                     "half_width": half_width,
                     "model": tag,
                     "ts": now.isoformat(),
+                    "cost_usd": real_cost_usd,
+                    "intel_cost_usd": real_cost_usd,
                 }
                 _atomic_write_json(cache_path, cache)
                 return (prob, half_width, tag)
@@ -2891,6 +3937,219 @@ def build_live_pm_blind_estimator(
             return (BLIND_PRIOR_PROBABILITY, BLIND_PRIOR_HALF_WIDTH, BLIND_PRIOR_MODEL)
 
     return _estimate
+
+
+def build_live_pm_rule_auditor(
+    *,
+    models_dir: str | Path,
+    now: datetime | None = None,
+    cache_path: str | Path | None = None,
+    llm_caller: Any | None = None,
+    openrouter_client: Any | None = None,
+) -> Callable[[Any, Any], Any] | None:
+    """Cached Polymarket<->Kalshi rule auditor (SPEC-W7-07e).
+
+    Returns a callable ``audit(pm_market, kalshi_meta)`` producing a
+    scanner :class:`RuleEquivalenceReceipt` or ``None`` (fail closed).
+    Verdicts persist in ``models/pm_rule_auditor_cache.json`` so each
+    ``(pm_id, kalshi_ticker)`` pair is audited at most once across
+    cycles.  ``llm_caller`` may be injected offline with shape
+    ``(rendered_prompt) -> raw_text``; without it, the live path uses the
+    shared LLM client/budget ledger only when
+    ``FINANCEBOT_PM_LLM_ENABLED=true``.
+    """
+
+    from src.llm.prompts import (
+        build_pm_rule_auditor_prompt,
+        validate_rule_equivalence_receipt,
+    )
+
+    models = Path(models_dir)
+    models.mkdir(parents=True, exist_ok=True)
+    moment = now or _utc_now()
+    location = Path(cache_path) if cache_path is not None else models / "pm_rule_auditor_cache.json"
+    cache: dict[str, dict[str, Any]] = {}
+    if location.exists():
+        try:
+            loaded = json.loads(location.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = {
+                    str(key): dict(value)
+                    for key, value in loaded.items()
+                    if isinstance(value, dict)
+                }
+        except (OSError, ValueError):
+            cache = {}
+
+    def _pm_fields(pm_market: Any) -> tuple[str, str, str, str]:
+        if isinstance(pm_market, Mapping):
+            market_id = _first_id(pm_market, ("market_id", "id")) or ""
+            question = _first_str(pm_market, ("question", "title")) or ""
+            rules = (
+                _first_str(
+                    pm_market,
+                    ("resolution_rules", "description", "rules", "rules_primary"),
+                )
+                or question
+            )
+            close_value = pm_market.get("close_time", pm_market.get("closeTime"))
+            deadline = (
+                close_value.isoformat()
+                if isinstance(close_value, datetime)
+                else str(close_value or "")
+            )
+        else:
+            market_id = str(getattr(pm_market, "market_id", "") or "")
+            question = str(getattr(pm_market, "question", "") or "")
+            rules = str(getattr(pm_market, "resolution_rules", "") or question)
+            close_value = getattr(pm_market, "close_time", None)
+            deadline = (
+                close_value.isoformat()
+                if isinstance(close_value, datetime)
+                else str(close_value or "")
+            )
+        return market_id, question, rules, deadline
+
+    def _kalshi_fields(kalshi_meta: Any) -> tuple[str, str, str, str]:
+        if isinstance(kalshi_meta, Mapping):
+            ticker = _first_str(kalshi_meta, ("ticker",)) or ""
+            title = _first_str(kalshi_meta, ("title", "rules_primary")) or ""
+            rules = (
+                _first_str(kalshi_meta, ("rules_primary", "rules", "title"))
+                or title
+            )
+            close_value = kalshi_meta.get("close_time", kalshi_meta.get("closeTime"))
+            deadline = (
+                close_value.isoformat()
+                if isinstance(close_value, datetime)
+                else str(close_value or "")
+            )
+        else:
+            ticker = str(kalshi_meta or "")
+            title = ticker
+            rules = ticker
+            deadline = ""
+        return ticker, title, rules, deadline
+
+    def _receipt_from_verdict(
+        verdict: Mapping[str, Any],
+        pm_id: str,
+        kalshi_id: str,
+        pm_rules: str,
+        kalshi_rules: str,
+        pm_deadline: str,
+        kalshi_deadline: str,
+    ) -> RuleEquivalenceReceipt | None:
+        try:
+            return RuleEquivalenceReceipt.from_auditor_output(
+                dict(verdict),
+                market_a_id=pm_id,
+                market_b_id=kalshi_id,
+                source_a=pm_rules,
+                source_b=kalshi_rules,
+                deadline_a=pm_deadline or pm_rules,
+                deadline_b=kalshi_deadline or kalshi_rules,
+                threshold_a=pm_rules,
+                threshold_b=kalshi_rules,
+            )
+        except (TypeError, ValueError):
+            return None
+
+    def _audit(pm_market: Any, kalshi_meta: Any) -> RuleEquivalenceReceipt | None:
+        pm_id, _pm_question, pm_rules, pm_deadline = _pm_fields(pm_market)
+        kalshi_id, _kalshi_title, kalshi_rules, kalshi_deadline = _kalshi_fields(
+            kalshi_meta
+        )
+        if not pm_id or not kalshi_id or not pm_rules or not kalshi_rules:
+            return None
+        key = f"{pm_id}|{kalshi_id}"
+        cached = cache.get(key)
+        if isinstance(cached, dict) and cached:
+            return _receipt_from_verdict(
+                cached, pm_id, kalshi_id, pm_rules, kalshi_rules,
+                pm_deadline, kalshi_deadline,
+            )
+        try:
+            rendered = build_pm_rule_auditor_prompt(
+                pm_rules, kalshi_rules, as_of=moment
+            )
+        except (TypeError, ValueError):
+            return None
+        raw_text: Any = None
+        try:
+            if llm_caller is not None:
+                raw_text = llm_caller(rendered)
+            else:
+                flag = os.environ.get("FINANCEBOT_PM_LLM_ENABLED", "").strip().lower()
+                if flag not in {"1", "true", "yes"}:
+                    return None
+                import config
+                from src.llm.client import OpenRouterClient
+                from src.llm.ledger import BudgetLedger, estimate_max_cost_usd
+                from src.llm.models import ChatRequest
+                from src.llm.router import _default_catalog
+
+                catalog = _default_catalog()
+                model_id = "meta/muse-ember"
+                spec = catalog[model_id]
+                ledger = BudgetLedger(
+                    models / "llm_budget_ledger.db",
+                    daily_limit_usd=config.LLM_DAILY_BUDGET_USD,
+                )
+                messages = list(rendered.messages)
+                est_max = estimate_max_cost_usd(messages, 1024, spec)
+                resv = ledger.reserve(
+                    role="pm_rule_auditor",
+                    provider="openrouter",
+                    model_id=model_id,
+                    max_cost_usd=est_max,
+                    call_id=f"pm-audit-{pm_id}-{kalshi_id}-{int(moment.timestamp())}",
+                )
+                try:
+                    client = (
+                        openrouter_client
+                        if openrouter_client is not None
+                        else OpenRouterClient()
+                    )
+                    req = ChatRequest(
+                        model_id=model_id,
+                        messages=messages,
+                        max_tokens=1024,
+                        temperature=0.0,
+                        response_format=rendered.response_format,
+                        json_schema=rendered.json_schema,
+                        logprobs=False,
+                        cache_control=(0,),
+                        idempotency_key=f"pm-audit-{pm_id}-{kalshi_id}",
+                        reasoning_effort="low",
+                        timeout_seconds=45.0,
+                    )
+                    resp = client.chat(req, allowed_model_aliases=spec.canonical_aliases)
+                    ledger.reconcile(resv, usage=resp.usage, model=spec)
+                    raw_text = resp.content
+                except Exception:
+                    try:
+                        ledger.release(resv, reason="pm_audit_error")
+                    except Exception:  # noqa: BLE001 - fail closed
+                        pass
+                    return None
+        except Exception:  # noqa: BLE001 - budget/API failure fails closed
+            return None
+        try:
+            verdict = validate_rule_equivalence_receipt(str(raw_text))
+        except Exception:  # noqa: BLE001 - schema failure fails closed
+            return None
+        cache[key] = dict(verdict)
+        try:
+            _atomic_write_json(location, cache)
+        except OSError:
+            return None
+        return _receipt_from_verdict(
+            verdict, pm_id, kalshi_id, pm_rules, kalshi_rules,
+            pm_deadline, kalshi_deadline,
+        )
+
+    return _audit
 
 
 def run_once(
@@ -2919,12 +4178,18 @@ def run_once(
     gamma_transport: Any | None = None,
     kalshi_markets_transport: Any | None = None,
     blind_estimator: Any | None = None,
+    resolution_transport: Any | None = None,
+    kalshi_markets_meta: Any | None = None,
+    pm_rule_auditor: Any | None = None,
+    hl_min_oi_usd: float | None = None,
     **_run_extra: Any,
 ) -> dict[str, Any]:
     """Run one HL cycle, one PM/Kalshi cycle, then export graduation inputs."""
     moment = now or _utc_now()
     models = Path(models_dir)
     models.mkdir(parents=True, exist_ok=True)
+    max_pm_markets = resolve_max_pm_markets(max_pm_markets)
+    max_kalshi_markets = resolve_max_kalshi_markets(max_kalshi_markets)
     fixture_inputs: dict[str, Any] = {}
     if dry_run_fixtures:
         fixture_inputs = _fixture_pm_inputs(moment)
@@ -2935,6 +4200,12 @@ def run_once(
         kalshi_markets_transport = _run_extra.get("kalshi_discovery_transport")
     if blind_estimator is None and "blind_estimator" in _run_extra:
         blind_estimator = _run_extra.get("blind_estimator")
+    if resolution_transport is None:
+        resolution_transport = _run_extra.get("resolution_transport")
+    if kalshi_markets_meta is None:
+        kalshi_markets_meta = _run_extra.get("kalshi_markets_meta", _run_extra.get("kalshi_markets"))
+    if pm_rule_auditor is None:
+        pm_rule_auditor = _run_extra.get("pm_rule_auditor", _run_extra.get("rule_auditor"))
 
     def pick(name: str, explicit: Any) -> Any:
         return explicit if explicit is not None else fixture_inputs.get(name)
@@ -2971,7 +4242,16 @@ def run_once(
                 )
                 pm_markets = disc_markets
                 if pm_blind_estimates is None:
-                    pm_blind_estimates = disc_blinds
+                    enriched_blinds: dict[str, Any] = {}
+                    for blind_id, blind_entry in disc_blinds.items():
+                        enriched_entry = dict(blind_entry)
+                        cached_cost = _cached_pm_ai_cost(models, blind_id)
+                        if cached_cost > 0.0 and float(
+                            enriched_entry.get("intel_cost_usd") or 0.0
+                        ) <= 0.0:
+                            enriched_entry["intel_cost_usd"] = cached_cost
+                        enriched_blinds[blind_id] = enriched_entry
+                    pm_blind_estimates = enriched_blinds
                 if negrisk_partitions is None:
                     negrisk_partitions = disc_partitions
                 if pm_token_ids is None:
@@ -2987,7 +4267,7 @@ def run_once(
                 if kalshi_collector is not None and callable(
                     getattr(kalshi_collector, "get_json", None)
                 ):
-                    disc_tickers = discover_kalshi_markets(
+                    disc_metas = discover_kalshi_markets_with_meta(
                         None,
                         moment,
                         limit=max_kalshi_markets,
@@ -2995,13 +4275,17 @@ def run_once(
                         require_liquidity=True,
                     )
                 else:
-                    disc_tickers = discover_kalshi_markets(
+                    disc_metas = discover_kalshi_markets_with_meta(
                         kalshi_markets_transport,
                         moment,
                         limit=max_kalshi_markets,
                         require_liquidity=True,
                     )
-                kalshi_tickers = disc_tickers
+                kalshi_tickers = tuple(
+                    str(meta["ticker"]) for meta in disc_metas
+                )
+                if kalshi_markets_meta is None:
+                    kalshi_markets_meta = disc_metas
             except Exception as exc:  # noqa: BLE001 - discovery isolation
                 _venue_error(state, "kalshi_discovery", exc)
                 kalshi_tickers = ()
@@ -3009,6 +4293,13 @@ def run_once(
     effective_hl_collector = hl_collector
     if effective_hl_collector is None and dry_run_fixtures:
         effective_hl_collector = _FixtureHlCollector(moment)
+    if pm_rule_auditor is None and not dry_run_fixtures:
+        try:
+            pm_rule_auditor = build_live_pm_rule_auditor(
+                models_dir=models, now=moment
+            )
+        except Exception:  # noqa: BLE001 - auditor is optional live wiring
+            pm_rule_auditor = None
     try:
         hl_summary = run_hl_cycle(
             models_dir=models,
@@ -3016,6 +4307,7 @@ def run_once(
             collector=effective_hl_collector,
             now=moment,
             tsmom_contexts=pick("tsmom_contexts", tsmom_contexts),
+            hl_min_oi_usd=hl_min_oi_usd,
         )
     except Exception as exc:  # noqa: BLE001 - venue isolation at orchestration
         _venue_error(state, "hyperliquid", exc)
@@ -3041,6 +4333,10 @@ def run_once(
             pm_monotonicity_pairs=pick("pm_monotonicity_pairs", pm_monotonicity_pairs) or (),
             pm_receipt=pick("pm_receipt", pm_receipt),
             negrisk_partitions=pick("negrisk_partitions", negrisk_partitions),
+            resolution_transport=resolution_transport,
+            poll_resolutions=not dry_run_fixtures,
+            kalshi_markets_meta=kalshi_markets_meta,
+            pm_rule_auditor=pm_rule_auditor,
         )
     except Exception as exc:  # noqa: BLE001 - venue isolation at orchestration
         _venue_error(state, "polymarket", exc)
@@ -3108,6 +4404,7 @@ def run_loop(
     hl_collector: Any | None = None,
     pm_fetcher: Any | None = None,
     kalshi_collector: Any | None = None,
+    hl_min_oi_usd: float | None = None,
     **_loop_extra: Any,
 ) -> int:
     """Loop until SIGTERM/SIGINT; returns 0."""
@@ -3137,6 +4434,7 @@ def run_loop(
                     hl_collector=hl_collector,
                     pm_fetcher=pm_fetcher,
                     kalshi_collector=kalshi_collector,
+                    hl_min_oi_usd=hl_min_oi_usd,
                 )
             except Exception as exc:  # noqa: BLE001 - loop stays alive
                 print(
@@ -3179,13 +4477,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-pm-markets",
         type=int,
         default=DEFAULT_MAX_PM_MARKETS,
-        help="Max discovered Polymarket markets per cycle (default 20).",
+        help="Max discovered Polymarket markets per cycle (default 150).",
     )
     parser.add_argument(
         "--max-kalshi-markets",
         type=int,
         default=DEFAULT_MAX_KALSHI_MARKETS,
-        help="Max discovered Kalshi markets per cycle (default 15).",
+        help="Max discovered Kalshi markets per cycle (default 150).",
+    )
+    parser.add_argument(
+        "--hl-min-oi-usd",
+        type=float,
+        default=DEFAULT_HL_MIN_OI_USD,
+        help="Minimum Hyperliquid OI USD for liquid discovery (default 5000000).",
     )
     parser.add_argument(
         "--disable-discovery",
@@ -3223,6 +4527,7 @@ def main(
             hl_collector=hl_collector,
             pm_fetcher=pm_fetcher,
             kalshi_collector=kalshi_collector,
+            hl_min_oi_usd=args.hl_min_oi_usd,
         )
     run_once(
         models_dir=args.models_dir,
@@ -3239,6 +4544,7 @@ def main(
         gamma_transport=gamma_transport,
         kalshi_markets_transport=kalshi_markets_transport,
         blind_estimator=blind_estimator,
+        hl_min_oi_usd=args.hl_min_oi_usd,
     )
     return 0
 
