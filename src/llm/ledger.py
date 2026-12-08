@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 LEDGER_SCHEMA_VERSION = 1
 DAILY_LIMIT_USD = Decimal("2.00")
 MAX_DAILY_LIMIT_USD = Decimal("50.00")
-RESERVATION_SAFETY_MULTIPLIER = Decimal("1.10")
+RESERVATION_SAFETY_MULTIPLIER = Decimal("2.50")
 HALT_REFUSAL_THRESHOLD = 3
 
 # -- SPEC-W7-05 offensive runtime budget profile ---------------------------

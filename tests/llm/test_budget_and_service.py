@@ -1623,10 +1623,10 @@ def test_repair_budget_refusal_degrades_without_model_switch(tmp_path):
         max_output_tokens=400,
     )
     router = _router(route)
-    # SPEC-W7-07b: pin the small test ceiling explicitly so the repair-refusal
+    # SPEC-W7-07i: pin the small test ceiling explicitly so the repair-refusal
     # path (first call leaves too little for the repair) is still exercised
-    # under the new $2.00 default.
-    ledger = _ledger(tmp_path, limit=Decimal("0.50"))
+    # under the new $2.00 default and 2.50 reservation multiplier.
+    ledger = _ledger(tmp_path, limit=Decimal("1.20"))
     fallback_calls: list[Any] = []
 
     def handler(req, aliases):
@@ -1723,6 +1723,10 @@ def test_estimate_max_cost_formula_and_antigravity_zero(tmp_path):
     )
     with pytest.raises(ValueError, match="RenderedPrompt"):
         service._estimate(spec, "not-rendered", service_route)  # type: ignore[arg-type]
+
+
+def test_w7_07i_reservation_safety_multiplier():
+    assert RESERVATION_SAFETY_MULTIPLIER == Decimal("2.50")
 
 
 # ---------------------------------------------------------------------------

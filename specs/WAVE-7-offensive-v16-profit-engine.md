@@ -1136,3 +1136,26 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 #### Required Verification & PASS Evidence (SPEC-W7-07h)
 - **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_universe_curator.py tests/test_w7_07d_discovery_sec_and_run_dual.py tests/llm/test_router_and_clients.py tests/test_watchdog.py -p no:cacheprovider -q`
 - **Live Curator Read-Only Test:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k test_live_session6_openrouter_sentiment_and_curator_capped -p no:cacheprovider -v`
+
+---
+
+### SPEC-W7-07i — Post-Deploy Live Catch: Prevent Reasoning-Token Truncation on 120-Stock Curator/Sentiment & Provider-Price Reservation False Halts
+
+**Covers:** `FBOT-02`, `FBOT-05`, `FBOT-10`, `FBOT-13`, `FBOT-14`, `D-031`, `D-033`.
+
+#### Exact File Targets & Contracts
+
+1. **`src/llm/router.py` (`DEFAULT_ROUTES`):**
+   - Raise `curator` `max_output_tokens` from `8192` to `24576` and `sentiment` `max_output_tokens` from `4096` to `12288` so reasoning models do not exhaust output tokens on chain-of-thought and return empty HTTP 200 or truncated JSON when selecting/scoring `120+` stocks, while preserving `tier`, `primary`, `fallbacks`, `daily_call_cap`, `reasoning_effort`, and `BANNED_MODELS`.
+2. **`src/llm/ledger.py` (`RESERVATION_SAFETY_MULTIPLIER`):**
+   - Raise `RESERVATION_SAFETY_MULTIPLIER` from `Decimal("1.10")` to `Decimal("2.50")` so live provider pricing and reasoning-token billing variance (~`1.5x–2.0x` over static catalog estimates) do not trigger false day-wide `HALT_INTEL` shutdowns when `< 5%` of the daily budget has been spent, while keeping the hard pre-call reservation + reconcile `overrun` (`actual > stored_reserved` or `new_spent > effective_limit`) invariants 100% intact and unweakened.
+3. **Tests & `CHANGELOG.md` (`tests/llm/test_router_and_clients.py`, `tests/llm/test_budget_and_service.py`, `CHANGELOG.md`):**
+   - Add/update offline unit assertions verifying `curator` `max_output_tokens == 24576`, `sentiment` `max_output_tokens == 12288`, and `RESERVATION_SAFETY_MULTIPLIER == Decimal("2.50")` with all existing budget/overrun/halt/routing tests passing.
+   - Add `SPEC-W7-07i` under `[Unreleased]` above `SPEC-W7-07h` in `CHANGELOG.md` (zero hardcoded active/routing/reviewer/worker model names).
+4. **Live Wiring Call-Site (Rule #10):**
+   - `deploy/financebot-curate.service` -> `curate_universe.py` -> `LLMService.call("curator")` (`src/llm/router.py` + `src/llm/ledger.py`).
+   - `deploy/financebot-sentiment.service` -> `generate_sentiment.py` -> `LLMService.call("sentiment")` (`src/llm/router.py` + `src/llm/ledger.py`).
+
+#### Required Verification & PASS Evidence (SPEC-W7-07i)
+- **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/llm/ tests/test_universe_curator.py tests/test_watchdog.py -p no:cacheprovider -q`
+- **Live Curator/Sentiment Read-Only Test:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k test_live_session6_openrouter_sentiment_and_curator_capped -p no:cacheprovider -v`

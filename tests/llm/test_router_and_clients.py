@@ -176,6 +176,15 @@ def test_default_routes_match_d031_and_no_glm_fallback():
         assert "z-ai/glm-5.3-flash" not in ids
 
 
+def test_w7_07i_output_token_ceilings():
+    router = Router()
+    assert router.route_for("curator").max_output_tokens == 24576  # type: ignore[arg-type]
+    assert router.route_for("sentiment").max_output_tokens == 12288  # type: ignore[arg-type]
+    # Other routes keep their ceilings.
+    assert router.route_for("digestor").max_output_tokens == 4096  # type: ignore[arg-type]
+    assert router.route_for("strategist").max_output_tokens == 8192  # type: ignore[arg-type]
+
+
 # ---------------------------------------------------------------------------
 # 2. Catalog parity
 # ---------------------------------------------------------------------------
