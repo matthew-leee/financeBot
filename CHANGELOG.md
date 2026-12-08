@@ -6,6 +6,9 @@ releases start being cut. Until then each entry maps to a push to `master`.
 
 ## [Unreleased]
 
+### Changed
+- **`SPEC-W7-07a` — Phase 0: Governance, Operational Runbook & Cage-Removal Docs Overhaul (Docs-Only):** updated the eight governance/ops docs (`AGENTS.md`, `docs/agent-guides/01-spec-and-waves.md`, `docs/agent-guides/02-review-and-verification.md`, `docs/agent-guides/03-engineering-standards.md`, `docs/agent-guides/04-delivery-and-docs.md`, `Vision.md` + byte-identical vault mirror synced on merge to `master`, `OPERATIONS.md`, this changelog) plus the Wave 7 spec section — with zero hardcoded model names (role-based routing via `config.py`, `src/llm/router.py`, `src/system1/client.py`, `/etc/financebot.env`, Paseo profiles, `BANNED_MODELS` per `D-033`), Option 2A paper sizing & uncapped universe-following slots, owner `/etc/financebot.env` authority vs. AI lock, batched market-wide discovery + adaptive 429 backoff, mandatory `@pytest.mark.live_data` real-internet read-only tests, Guardrail #10 ("No Unplugged Code"), the Real 5-Step Deploy Gate, and the lean review protocol. Zero Python code or `/opt/financebot` changes.
+
 ### Added
 - **`SPEC-W7-06m` — V16 Dashboard & Documentation: Live News Query Pipeline Health Indicator:**
   - Extended read-only `src/dashboard_v16_data.py` with `_load_news_pipeline_health()` (`models/live_news_status.json`, `data/feature_store/{news,live_headlines}.jsonl`, `models/intel_store.db` via `?mode=ro`, `models/pm_ai_estimates_cache.json`), `NEWS_PIPELINE_FRESH_MAX_SECONDS = 1800.0` (30 min), `financebot-intel.{timer,service}` systemd monitoring, and plain-English Operational Health Banner alerts for stale, unhealthy, empty, corrupt, missing, or failed news collection.

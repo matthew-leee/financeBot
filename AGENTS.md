@@ -10,8 +10,8 @@ still apply — these guides add project gates and never narrow them.
   incident log, decision queue.
 - **Read `OPERATIONS.md` §5b before starting work.** The tree may hold another
   agent's in-flight WIP — finish and commit that first, never build alongside it.
-- `Vision.md` is the destination contract (`FBOT-01..09`, `RD-01..08`); `specs/`
-  holds the six wave specs and the acceptance protocol.
+- `Vision.md` is the destination contract (`FBOT-01..14`, `RD-01..10`); `specs/`
+  holds the wave specs (`WAVE-1..7`) and the acceptance protocol.
 
 ## Non-Negotiable Guardrails
 1. **No spec, no code.** No implementation or acceptance without a numbered
@@ -24,31 +24,57 @@ still apply — these guides add project gates and never narrow them.
    commit and the next wave; `build` may not waive it.
 4. **Fail closed.** Never fabricate a price, quote, timestamp, or default when
    real input is missing. No silent fallbacks.
-5. **Never use `GPT-6.1 Terra` or `z-ai/glm-5.3-flash`** in any role, catalog, config, or benchmark.
-6. **Real capital, bounded micro-offensive risk.** Hard-coded per-profile
-   single-order notional caps in `config.py` / `src/guardrails.py`
-   (`soak`: `$5.00`; `offensive_micro`: `min(0.25 * equity, 1250.00)`) are
-   resolved once at startup and never overridable by AI/model logic or env
-   vars (`reduce_only` exits are never clamped); rolling-24h daily-loss
-   breaker (`-6%` for `offensive_micro`) persists durable quarantine and calls
-   `sys.exit(1)`; rate-limit sleeps between API calls.
-7. **No hardcoded secrets** — env vars only (`APCA_API_KEY_ID`,
-   `APCA_API_SECRET_KEY`).
+5. **Permanent banned-model list.** Enforce the banned-model list
+   (`BANNED_MODELS` in `config.py` / `src/llm/router.py` /
+   `src/system1/client.py`, recorded in `Decisions.md` `D-033`) across every
+   role, catalog, config, and benchmark. Active, routing, reviewer, and worker
+   models are role-based references configured in `config.py`,
+   `src/llm/router.py`, `src/system1/client.py`, `/etc/financebot.env`, and
+   Paseo profiles — never hardcoded names in governance or ops docs.
+6. **Real capital, bounded micro-offensive risk — AI lock vs. owner authority.**
+   AI/model logic can NEVER raise or bypass risk limits, slot limits, daily AI
+   budget caps, or Dual-Latch live-money locks (`reduce_only` exits are never
+   clamped). Root-owned `/etc/financebot.env` IS the owner's configuration
+   authority: valid owner overrides for universe size, slots (uncapped
+   universe-following by default, bounded by min order notional `$50–$100`,
+   max symbol weight `10–15%`, and `<= 100%` gross exposure), paper/profile
+   sizing (Option 2A `%`-of-equity sizing on the full paper balance, or
+   optional `FINANCEBOT_VIRTUAL_EQUITY_USD` / `FINANCEBOT_MAX_OPEN_POSITIONS`),
+   and daily AI budget are honored, never clamped or crashed by artificial
+   hardcoded ceilings. (Approved Phase 0 governance contract per `SPEC-W7-07a`; current `.py` code still holds legacy caps — budgets `<= $0.50` / `<= $0.10`, universe `<= 50`, no virtual-equity knob — until the upcoming code phases land.) The rolling-24h `-6%` daily-loss breaker persists
+   durable quarantine and calls `sys.exit(1)`. Real money stays `$0` at risk
+   behind the Dual-Latch lock (`FINANCEBOT_PAPER=true` default). Use batched
+   multi-symbol API calls with adaptive rate-limit header / HTTP 429
+   exponential backoff — no blind fixed sleeps.
+7. **No hardcoded secrets** — root-owned `/etc/financebot.env` only
+   (`APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, mode `600`); never printed,
+   committed, or pasted into prompts.
 8. **Mandatory live read-only data tests; never submit live/paper orders in tests.**
    Unit tests mock order-submission (`submit_order` / `cancel_order` / write
-   broker calls) so tests never move money. Every news, filings, macro, or
-   market-data pipeline MUST ALSO pass a live read-only verification suite
-   (`tests/test_live_news_pipeline.py`) against the real internet — if any live
-   news feed fails to fetch, fails to filter, or fails to digest real articles,
-   the check MUST FAIL (offline fake-data mocks alone never certify live news).
+   broker calls) so tests never move money. Every external news, filings,
+   macro, market-data, broker, venue, or AI pipeline MUST ALSO pass the
+   mandatory real-internet read-only suites (`@pytest.mark.live_data`):
+   `tests/test_live_news_pipeline.py` and planned
+   `tests/test_live_venues_and_broker_readonly.py`, against real live
+   read-only endpoints (news, filings, macro, Alpaca read-only data/sync,
+   Polymarket, Kalshi, Hyperliquid, and AI endpoints) — if any live feed fails
+   to fetch, fails to filter, or fails to digest real articles, the check MUST
+   FAIL (offline fake-data mocks alone never certify live pipelines). All
+   order-submission/cancel endpoints stay 100% mocked.
 9. **Reviewers are read-only.** A file-mutating shell command by a reviewer is a
    protocol violation; its result is discarded.
+10. **No Unplugged Code.** No runtime feature, connector, or strategy may pass
+    review unless it is wired into an active production entrypoint
+    (`run_bot.py`, `ops/venues_paper_runner.py`, `ops/intel_collector.py`,
+    `ops/watchdog.py`, etc.), verified through that entrypoint with zero
+    hardcoded `None`/`0`/`[]` live hooks, and verified live on
+    `/opt/financebot` after deploy.
 
 ## Guide Index — read on demand
 | Read when | File |
 |---|---|
 | Planning/implementing a wave; spec content, wave map, acceptance protocol | `docs/agent-guides/01-spec-and-waves.md` |
-| Dispatching/reviewing tasks; tiers, 2-fail owner escalation, single reviewer (D-032), evidence, commit-per-item, wave gate, sizing, harness, economics | `docs/agent-guides/02-review-and-verification.md` |
+| Dispatching/reviewing tasks; lean review, tiers, 2-fail owner escalation, single reviewer (D-032), evidence, commit-per-item, wave gate, harness | `docs/agent-guides/02-review-and-verification.md` |
 | Writing bot code; stack, APIs, guardrails, testing standards, persona | `docs/agent-guides/03-engineering-standards.md` |
 | Closing work; tests → commit → changelog → README | `docs/agent-guides/04-delivery-and-docs.md` |
 

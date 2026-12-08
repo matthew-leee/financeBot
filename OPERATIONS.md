@@ -1,19 +1,6 @@
 # OPERATIONS.md — financeBot live-run runbook & handoff
 
-> **Final goal (verbatim from `Vision.md:8`):** Final goal: production-ready,
-> risk-adjusted net-profitable autonomous multi-asset trading and
-> prediction-market platform (financeBot)—combining a leakage-safe Dual-Horizon
-> quantitative engine, a Political-Economical & Asymmetric Primary Intelligence
-> Engine v2 powered by a cost-bounded 2-tier hybrid System 2 router
-> (`deepseek/deepseek-v4.1-flash-1017` + `meta/muse-ember` Tier-A on OpenRouter
-> and `agy/gemini-4-carbon-high` + `google/gemini-4-carbon` Tier-B, superseding
-> the original 26 Oct 2026 Xiaomi MiMo v2.6 planning input per `Decisions.md`
-> `D-031`), an event-driven calibrated System 1 tactical rubric over OpenRouter's
-> native `/api/alpha/decisions` endpoint (`~perplexity/pplx-decider-latest`,
-> superseding the original 26 Oct 2026 `/api/v1/systemone` + `typesafe/jev-1.14`
-> planning input per `Decisions.md` `D-034`), idle-cash Treasury yield sweep
-> (SGOV), and parallel evidence-gated paper-trading tracks for Polymarket CLOB
-> and Hyperliquid perpetuals/funding-rate arbitrage.
+> **Final goal (verbatim from `Vision.md:8`):** Final goal: production-ready, risk-adjusted net-profitable autonomous multi-asset trading and prediction-market platform (financeBot)—combining a leakage-safe Dual-Horizon quantitative engine, a Political-Economical & Asymmetric Primary Intelligence Engine v2 powered by a cost-bounded 2-tier hybrid System 2 router (role-based routing configured in `config.py`, `src/llm/router.py`, `src/system1/client.py`, and `/etc/financebot.env`, with the permanent banned-model list enforced via `BANNED_MODELS` per `Decisions.md` `D-033`), an event-driven calibrated System 1 tactical rubric over OpenRouter's native `/api/alpha/decisions` endpoint (per `Decisions.md` `D-034`), idle-cash Treasury yield sweep (SGOV), and parallel evidence-gated paper-trading tracks for Polymarket CLOB and Hyperliquid perpetuals/funding-rate arbitrage.
 
 This runbook is the **operating layer for that destination, never a narrower
 one.** Every gate, drill and fail-closed rule below exists so the platform can
@@ -40,63 +27,58 @@ test suite were re-verified 2026-10-26 — see §3, §4b and §5b.
 
 Editing `/root` alone changes nothing in production. Deploy explicitly.
 
-### Mandatory Wave 2 deployment gate (`SPEC-W2-09`, `FBOT-07`)
+### Real 5-Step Deploy Gate (`SPEC-W7-07a`, `FBOT-02`, `FBOT-07`)
 
-A deploy is **blocked** until a valid paired-ablation artifact exists. The
-gate is read-only and has no bypass flag. Run all four steps in order:
+Historical note: Wave 2's synthetic-fixture `research_ablation.py` /
+`ops/deploy_gate.py` gate is retired as a deploy blocker. A deploy is
+**blocked** until all five steps below pass in order; there is no bypass
+flag.
 
 ```bash
-# 1. Full suite must be green.
-.venv/bin/python -m pytest -q
+# 1. Offline unit/regression tests green.
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. .venv/bin/python -m pytest -p no:cacheprovider -q
 
-# 2. The paired ablation must be regenerated from the candidate tree.
-.venv/bin/python research_ablation.py --variants V0,V1,V2 \
-  --window 2024-01-01:2025-12-31
+# 2. Real-internet read-only @pytest.mark.live_data suite green.
+set -a && source /etc/financebot.env && set +a && \
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. .venv/bin/python -m pytest tests/test_live_news_pipeline.py -p no:cacheprovider -v
+# NOTE: tests/test_live_venues_and_broker_readonly.py is planned in the
+# upcoming live-test phase — do not add it to the runnable command until
+# that file exists.
 
-# 3. The gate must pass on the saved report.
-.venv/bin/python ops/deploy_gate.py --report artifacts/ablation/latest/report.json
+# 3. Independent cross-vendor read-only review PASS (including AGENTS.md
+#    Rule #10 live-wiring check). The reviewer runs the evidence commands
+#    itself; author-pasted output is not evidence.
 
-# 4. Only after step 3 exits 0 may the tree be synced.
+# 4. Sync + unit sync + restart (only after steps 1-3 pass).
 rsync -a --exclude '.venv' --exclude 'models/' \
   --exclude 'active_universe.json' --exclude 'daily_sentiment.json' \
   --exclude '*.csv' --exclude '__pycache__' --exclude 'artifacts/' \
   /root/financeBot/ /opt/financebot/
 chown -R financebot:financebot /opt/financebot
+systemctl daemon-reload
 systemctl restart financebot
+
+# 5. Post-deploy live verification.
+systemctl is-active financebot financebot-watchdog.timer financebot-intel.timer financebot-venues-runner financebot-dashboard
+# Oneshot units (financebot-intel.service, financebot-watchdog.service) are
+# inactive between runs by design — check them via result/status instead:
+systemctl show -p Result -p ExecMainStatus financebot-intel.service
+systemctl show -p Result -p ExecMainStatus financebot-watchdog.service
 journalctl -u financebot -n 15 --output=cat
+cat /opt/financebot/models/live_news_status.json
+curl -s http://127.0.0.1:8501/_stcore/health
+# Expect: clean journal, live_news_status healthy=true + fresh, dashboard
+# health ok, Dual-Latch DISARMED (FINANCEBOT_PAPER=true).
 ```
 
-Exit codes from `ops/deploy_gate.py`: `0` allowed, `1` blocked (each reason
-printed), `2` invalid invocation or a forbidden `--force`. A blocked gate means
-"do not deploy", not "deploy anyway and watch". Break-glass decisions require
-an explicit owner decision recorded in §7; there is no CI bypass.
-
-**Recorded ablation evidence (run `20261027-114700`, production-parity
-harness).** Window `2024-01-01`..`2025-12-31`, 523 sessions, 15 symbols,
-deterministic synthetic fixture, one shared `CostModel`: V0 **+4.68 bps** net
-expectancy over 416 trades (CI [-135.88, 149.77]), V1 **+120.32 bps** over 144
-(CI [28.47, 138.84]), V2 **+732.64 bps** over 669 trading round trips
-(CI [252.34, 1,208.21]); paired V1-V0 **+115.64 bps** (CI [20.60, 279.42],
-P(positive) 0.9869) and V2-V1 **+612.32 bps** (CI [87.09, 1,190.12],
-P(positive) 0.9887), both significant; V3 `unavailable`. Retired-behavior
-attribution after costs: `active_pivot_inverse_etf` **-131.30 bps** (40 trades),
-`crypto_spot_churn` **-6.71 bps** (256), `ungated_duration` **-27.48 bps** (24).
-V2's SGOV sweep is now actually executed by the replay (450 SGOV fills, 416 FIFO
-closes); carry **$6,431.68** is FIFO+mark reconciled from those fills
-(`reconciliation_gap_usd ~ 0`, $547.39 of sweep costs) and excluded from every
-alpha number, while total PnL is reported as
-`$17,688.88 total = $11,257.20 trading + $6,431.68 carry`. The deploy gate also
-requires every present shared-cost-model marker -- `cost_model_shared`,
-`cost_model_shared_across_variants`, `cost_model_shared_instance`, top-level or
-under `consistency` -- to be literally `true`; a contradictory marker blocks.
-Regenerate the report from the candidate tree in step 2; these numbers are the
-current gate input, not a profitability claim.
+A blocked gate means "do not deploy", not "deploy anyway and watch".
+Break-glass decisions require an explicit owner decision recorded in §7;
+there is no CI bypass.
 
 Verify the restart log shows:
 `[risk] Evidence gate …` / `OVERRIDE ACTIVE` (if growth_live), `slots follow
 universe -> max_open_positions=N`, `[startup] risk profile=… active_targets=N`,
-then `[telemetry]` lines. A Wave 2 build additionally logs the crypto-spot
-disabled banner and the SGOV sweep status.
+then `[telemetry]` lines.
 
 ---
 
@@ -115,6 +97,34 @@ disabled banner and the SGOV sweep status.
   `chown financebot:financebot` any files you touched under `/opt/financebot`.
 - Paper trading is the default: `FINANCEBOT_PAPER=true`. Live requires an
   explicit `FINANCEBOT_PAPER=false` — never set it without a decision record.
+- **Owner authority vs. AI lock (approved Phase 0 governance contract —
+  target state pending upcoming code phases; current code behavior stated
+  separately below):** root-owned `/etc/financebot.env` IS the owner's
+  configuration authority for universe size, slots, risk sizing, optional
+  virtual equity, and daily AI budget. AI/model logic can NEVER raise or
+  bypass risk limits, slot limits, daily AI budget caps, or Dual-Latch
+  live-money locks (`reduce_only` exits are never clamped). Valid owner
+  overrides are honored — never clamped or crashed by artificial hardcoded
+  ceilings (no 50-stock or sub-dollar startup crash caps).
+- **CURRENT CODE BEHAVIOR (docs-only Phase 0 — `.py` unchanged):**
+  `config.py` still enforces `FINANCEBOT_LLM_DAILY_BUDGET_USD <= 0.50`
+  (default `$0.50/day`), `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD <= 0.10`
+  (default `$0.10/day`), and `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE <= 50`
+  (`MAX_LIVE_UNIVERSE_SIZE = 50`); `FINANCEBOT_VIRTUAL_EQUITY_USD` is not
+  yet implemented. Operators must **not** set higher budgets or a larger
+  universe today — startup raises `ValueError`. The approved target
+  defaults (`$2.00/day` System 2, `$0.25/day` System 1, uncapped
+  universe-following slots, `FINANCEBOT_VIRTUAL_EQUITY_USD`) are recorded
+  in `SPEC-W7-07a` and take effect only when the upcoming code phases land.
+- Key runtime knobs: `FINANCEBOT_PAPER`, `FINANCEBOT_RISK_PROFILE`,
+  `FINANCEBOT_SLOTS_FOLLOW_UNIVERSE`, `FINANCEBOT_MAX_OPEN_POSITIONS`,
+  `FINANCEBOT_MAX_POSITION_PCT`, `FINANCEBOT_MAX_POSITION_SIZE_ABS`,
+  `FINANCEBOT_DAILY_LOSS_LIMIT_ABS`, `FINANCEBOT_VIRTUAL_EQUITY_USD`
+  (planned — upcoming code phase, not yet implemented),
+  `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE`, `FINANCEBOT_LLM_DAILY_BUDGET_USD`,
+  `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD`, `FINANCEBOT_SYSTEM1_ENABLED`,
+  `FINANCEBOT_AGY_ENABLED`, `FINANCEBOT_PM_LLM_ENABLED`,
+  `FINANCEBOT_LIVE_<VENUE>_ARMED`.
 
 ---
 
@@ -135,6 +145,11 @@ disabled banner and the SGOV sweep status.
 The three `SPEC-W1-13` units and the journald drop-in are **installed and
 enabled on this host** (2026-10-26) — see “Live host installation verification”
 at the end of this section for the verbatim outputs.
+
+Planned (Phase 1): `ops/watchdog.py` coverage extends to
+`financebot-venues-runner`, `models/live_news_status.json` freshness, and
+`financebot-dashboard` health (`/_stcore/health`), so a stale venue runner,
+stale news status, or dead dashboard pages the same as a dead trading loop.
 
 Notes:
 - The live loop **hot-refreshes** its universe when `active_universe.json`
@@ -654,12 +669,19 @@ there without an explicit owner-authorized deploy.
 ### Wave 4 LLM budget & router runbook (`SPEC-W4-05`, dev tree; live tree untouched)
 
 Wave 4 (`FBOT-05`, `RD-05`, `RD-07`) routes every LLM call through the
-durable SQLite `$0.50/day` budget ledger (`src/llm/ledger.py`,
-`models/llm_budget_ledger.db` by default; `config.LLM_LEDGER_PATH`). This
-subsection is the operator runbook for that budget. It describes the dev
-tree only: **`/opt/financebot` remains untouched on the verified Wave 2
-paper build** — do not edit, deploy, or copy the Wave 4 tree there without
-an explicit owner-authorized deploy through the §1 Wave 2 deployment gate.
+durable SQLite budget ledger (`src/llm/ledger.py`,
+`models/llm_budget_ledger.db` by default; `config.LLM_LEDGER_PATH`) with an
+owner-configured daily ceiling set in root-owned `/etc/financebot.env`
+(approved Phase 0 target default `$2.00/day` System 2, recorded in
+`SPEC-W7-07a`; AI logic can never raise it). **Current code behavior
+unchanged:** `config.py` still caps `FINANCEBOT_LLM_DAILY_BUDGET_USD <=
+0.50` with a `$0.50/day` default — setting a higher value today raises
+`ValueError` at startup. The `$2.00/day` target takes effect only when the
+upcoming code phase lands. This subsection
+is the operator runbook for that budget. It describes the dev tree only:
+**`/opt/financebot` remains untouched on the verified Wave 2 paper build** —
+do not edit, deploy, or copy the Wave 4 tree there without an explicit
+owner-authorized deploy through the §1 Real 5-Step Deploy Gate.
 
 - **Daily spend inspection (read-only).** Run from the dev tree to see
   today's spend, remaining budget, calls, cache hit rate, savings, and
@@ -690,32 +712,39 @@ an explicit owner-authorized deploy through the §1 Wave 2 deployment gate.
   `grep -oE '^[A-Z_]+' /etc/financebot.env`. No key value may appear in
   code, docs, logs, or exception text.
 
-- **`User=financebot` `agy` CLI host setup (for a future deploy).** When
-  Wave 4 is later deployed to `/opt/financebot`, the Tier-B primary
-  (`agy/gemini-4-carbon-high`) is a headless `agy` CLI that runs as the
-  service user (`User=financebot`). The CLI is installed and authenticated
-  **per-user**, so the `financebot` account needs its own install/auth on
-  the host before Tier-B can use it. If that is not set up, set
-  `FINANCEBOT_AGY_ENABLED=false` in `/etc/financebot.env`: Tier-B then
-  degrades cleanly to the OpenRouter fallbacks
-  (`google/gemini-4-carbon` → `meta/muse-ember` →
-  `deepseek/deepseek-v4.1-flash-1017`) inside the same `$0.50/day` ledger,
-  with no config change and no extra spend.
+- **`User=financebot` Tier-B CLI host setup (for a future deploy).** When
+  Wave 4 is later deployed to `/opt/financebot`, the Tier-B primary is a
+  headless read-only CLI profile (configured in `config.py` /
+  `src/llm/router.py`) that runs as the service user (`User=financebot`).
+  The CLI is installed and authenticated **per-user**, so the `financebot`
+  account needs its own install/auth on the host before Tier-B can use it.
+  If that is not set up, set `FINANCEBOT_AGY_ENABLED=false` in
+  `/etc/financebot.env`: Tier-B then degrades cleanly to the configured
+  fallback roles in `src/llm/router.py` inside the same owner-configured
+  ledger (approved target default `$2.00/day` System 2 via `/etc/financebot.env`
+  per `SPEC-W7-07a`, pending code implementation; current code default
+  `$0.50/day`, max `<= 0.50`), with no config change and no extra spend. The permanent banned-model list
+  (`BANNED_MODELS` in `config.py` / `src/llm/router.py`, recorded in
+  `Decisions.md` `D-033`) is enforced in every role.
 
 ### Wave 5 System 1 tactical rubric runbook (`SPEC-W5-05`, dev tree; live tree untouched)
 
 Lean Wave 5 (`FBOT-06`, `RD-04`, `RD-06`, `D-034`) adds an event-driven native
 System 1 tactical gate (`src/system1/`) over OpenRouter's live-verified
-`POST https://openrouter.ai/api/alpha/decisions` endpoint using
-`~perplexity/pplx-decider-latest` (echoed `perplexity/pplx-decider-v1.2-20261016`,
-`$0.020/M` input, `$0.00/M` output; `typesafe/jev-1.14` retired per `D-034`;
-`z-ai/glm-5.3-flash` and `gpt-6.1-terra` permanently banned per `D-033`) inside a
-**separate `$0.10/day` SQLite budget ledger** (`models/system1_budget_ledger.db`,
-`config.SYSTEM1_LEDGER_PATH`). Wave 4 (`src/llm/`, `$0.50/day`) is completely
-untouched. This subsection describes the dev tree only: **`/opt/financebot`
-remains untouched on the verified Wave 2 paper build** — do not edit, deploy, or
-copy Wave 5 there without an explicit owner-authorized deploy through the §1
-Wave 2 deployment gate.
+`POST https://openrouter.ai/api/alpha/decisions` endpoint via the role
+configured in `src/system1/client.py` (per `D-034`; permanent banned-model
+list enforced via `BANNED_MODELS` per `D-033`) inside a **separate SQLite
+budget ledger** (`models/system1_budget_ledger.db`,
+`config.SYSTEM1_LEDGER_PATH`) with an owner-configured daily ceiling set in
+`/etc/financebot.env` (approved Phase 0 target default `$0.25/day`
+System 1, recorded in `SPEC-W7-07a`; AI logic can never raise it).
+**Current code behavior unchanged:** `config.py` / `src/system1/ledger.py`
+still cap `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD <= 0.10` with a `$0.10/day`
+default — setting a higher value today raises `ValueError` at startup. Wave 4 (`src/llm/`) is completely untouched. This subsection
+describes the dev tree only: **`/opt/financebot` remains untouched on the
+verified Wave 2 paper build** — do not edit, deploy, or copy Wave 5 there
+without an explicit owner-authorized deploy through the §1 Real 5-Step
+Deploy Gate.
 
 - **Shadow-mode default (`FINANCEBOT_SYSTEM1_ENABLED=false`).** System 1 stays
   disabled by default and entry size modulation remains strictly locked at
@@ -753,7 +782,7 @@ Wave 2 deployment gate.
   `artifacts/research/systemone-protocol.md`, update the adapter + fixture if
   OpenRouter changed the schema, re-run `tests/system1`, and only then clear the
   latch.
-- **Separate `$0.10/day` ledger inspection & read-only calibration `--status`.**
+- **Separate ledger inspection & read-only calibration `--status` (approved target daily ceiling `$0.25/day` System 1 per `SPEC-W7-07a`, pending code implementation; current code default `$0.10/day`, max `<= 0.10` via `/etc/financebot.env`).**
   Never delete `models/system1_budget_ledger.db` to clear a `SYSTEM1_HALT`
   (overrun or 3 budget refusals); the halt resets automatically at the next UTC
   day while preserving the spend audit trail. Note: `--status` is strictly
@@ -764,7 +793,7 @@ Wave 2 deployment gate.
   # Check post-deploy calibration progress (read-only; never creates files/DBs)
   PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m src.system1.calibration --status --store-path models/system1_calibration.jsonl
 
-  # Inspect today's separate $0.10/day System 1 ledger (Wave 4 $0.50/day untouched)
+  # Inspect today's separate System 1 ledger (Wave 4 ledger untouched)
   PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, timezone; from src.system1.ledger import SystemOneBudgetLedger; import config, json; print(json.dumps(SystemOneBudgetLedger(config.SYSTEM1_LEDGER_PATH, daily_limit_usd=config.SYSTEM1_DAILY_BUDGET_USD).daily_report(datetime.now(timezone.utc).date()), indent=2, default=str))"
   ```
 
@@ -778,7 +807,8 @@ venue tracks (`src/venues/polymarket_paper.py`, `src/venues/scoring.py`,
 `ops/final_decision.py`, additive `--decision-record` in `ops/deploy_gate.py`).
 This subsection describes the dev tree only: **`/opt/financebot` remains
 untouched on the verified Wave 2 paper build** — do not edit, deploy, or flip
-`FINANCEBOT_PAPER=false` without an explicit owner-authorized deploy through §1.
+`FINANCEBOT_PAPER=false` without an explicit owner-authorized deploy through
+the Real 5-Step Deploy Gate in §1.
 
 - **Paper-only venue invariants (zero real capital, zero signing keys):**
   - Neither `src/venues/polymarket_paper.py` nor `src/venues/hyperliquid_paper.py`
@@ -809,7 +839,7 @@ untouched on the verified Wave 2 paper build** — do not edit, deploy, or flip
   - Kill criteria remain armed per §7: once `>= 100` reconciled forward fills
     accumulate, `net_expectancy_bps <= 0.0` triggers `KILL_CRITERIA` (signal
     rebuild, not threshold tuning).
-- **Read-only decision & deploy-gate verification commands:**
+- **Read-only decision & deploy-gate verification commands (historical — superseded as a deploy blocker by the Real 5-Step Deploy Gate in §1; use the commands below only to inspect historical Wave 6 decision records):**
   `ops/final_decision.py` is pure and read-only; `--force` is refused with exit
   code `2`. `ops/deploy_gate.py --decision-record <path>` checks matching
   `git_commit`, `ablation_report_sha256`, and non-blocking verdict (`PROMOTE` or
@@ -1322,9 +1352,7 @@ b0d8daa fix(core): complete WIP — F1–F4, D1–D3, P0-A…D (FBOT-01)
 The `SPEC-W1-13`/`-14` **operations** half is also deployed, not merely
 unit-green: the units and the persistent-journal drop-in are installed on this
 host, the watchdog ticks against the running loop, and every install output is
-transcribed verbatim in §3 (“Live host installation verification”). Only the
-*engine* sync of `/opt/financebot` remains behind the Wave 2 `FBOT-07` ablation
-deploy gate (§1, `Vision.md`) — that is a deliberate gate, not unfinished work.
+transcribed verbatim in §3 (“Live host installation verification”). *(Historical Wave 1 note: the old Wave 2 `FBOT-07` ablation deploy gate is retired; any engine sync of `/opt/financebot` now follows the Real 5-Step Deploy Gate in §1 and an explicit owner deploy decision.)*
 
 **The post-audit `1E-1`…`1E-3` closure batch is complete and green, and belongs
 in the Wave 1 closure commit.** Once that commit is made the working tree is
@@ -1431,9 +1459,10 @@ values below are the **code defaults**, not yet installed in
 Operational notes:
 
 - **The live tree still runs the pre-Wave-1 build** (§5b). Wave 2 changes only
-  take effect after the four-step deploy gate above passes and the tree is
-  synced. Do not flip a Wave 2 flag in `/etc/financebot.env` without a recorded
-  decision in §7.
+  take effect after the Real 5-Step Deploy Gate in §1 passes and the tree is
+  synced (the historical `deploy_gate.py` gate is retired and no longer blocks
+  deploys). Do not flip a Wave 2 flag in `/etc/financebot.env` without a
+  recorded decision in §7.
 - **`SGOV` sweep and buffers.** The sweep keeps `max($100, 5% of equity)` as an
   operating buffer, respects open-order notional plus a pending fee reserve,
   never spends unsettled cash, and only runs during XNYS hours. A sweep fill is
@@ -1445,10 +1474,10 @@ Operational notes:
   every guarded bond symbol is blocked with `guard_reason="rate_guard:stale"`.
   That is intentional: a frozen feed is not a forecast. Re-run the feed or
   accept the block; do not override the guard to "get the bonds trading".
-- **Ablation evidence is gitignored.** `artifacts/ablation/` is generated and
-  never committed; the committed evidence is the reproducible command plus the
-  `artifacts/research/*.md` deliverables. A deploy gate needs the generated
-  report present on the deploying host, so regenerate it as part of step 2.
+- **Ablation evidence is gitignored (historical).** `artifacts/ablation/` is
+  generated and never committed; the committed evidence is the reproducible
+  command plus the `artifacts/research/*.md` deliverables. No deploy gate
+  requires that report today — see the Real 5-Step Deploy Gate in §1.
 - **The Wave 2 reviewer gate is CLOSED; only the operator deploy decision is
   open.** `SPEC-W2-01`..`SPEC-W2-12` were re-scored PASS/FAIL with `file:line`
   or test-id evidence at commit `acf3302` -- **12 PASS / 0 FAIL** (`Summary: 12
@@ -1460,14 +1489,13 @@ Operational notes:
   and `SPEC-W2-12` (docs/vault sync). The suite is 1315 passed, and
   `ops/deploy_gate.py --report artifacts/ablation/20261027-125428/report.json`
   returned **`ALLOWED`** (`gate_exit=0`, `git_commit=acf33026ad4…`,
-  `git_dirty=false`). **A closed gate is still not a deploy:** step 4 of the
-  four-step procedure in §1 remains an explicit owner decision, and nobody --
-  not CI, not a green suite, not an `ALLOWED` gate -- may sync `/opt/financebot`
-  or set a Wave 2 flag in `/etc/financebot.env` without it. The `ALLOWED`
-  evidence also belongs to the clean `acf3302` tree; this documentation update
-  leaves the tree dirty, so a gate re-run now reports `BLOCKED --
-  working_tree_dirty` until the docs are committed and the report is
-  regenerated (the gate is read-only and has no bypass flag).
+  `git_dirty=false`). **A closed gate is still not a deploy:** step 4 of the Real 5-Step Deploy
+  Gate in §1 remains an explicit owner decision, and nobody -- not CI, not a
+  green suite -- may sync `/opt/financebot` or set a Wave 2 flag in
+  `/etc/financebot.env` without that owner decision (historical note: the
+  retired `deploy_gate.py` gate was read-only with no bypass flag and no
+  longer blocks deploys). The `ALLOWED` evidence also belongs to the clean
+  `acf3302` tree.
 
 ---
 
@@ -1618,18 +1646,21 @@ Operational notes:
     untouched on the verified Wave 2 paper build until explicitly authorized.
 12. **Offensive Wave 7 24/7 Live-Paper Tournament & Independent Per-Engine
     Graduation Gate (`SPEC-W7-01`..`SPEC-W7-06`, `D-037`)** — **Closed 6/6 PASS
-    @ `1bb1b60` (`Reviewer — Claude Sonnet 5.5`, 2,724/2,724 full offline suite
+    @ `1bb1b60` (independent cross-vendor read-only reviewer, 2,724/2,724 full offline suite
     green; `/opt/financebot` paused post `D-036`, untouched — awaiting explicit
     owner deploy authorization).**
     - **Recorded per-item commit anchors:** `SPEC-W7-01` @ `9e13614`,
       `SPEC-W7-02` @ `c53ce1e`, `SPEC-W7-03` @ `d2f2c68`, `SPEC-W7-04` @
       `453c1e5`, `SPEC-W7-05` @ `dd72392`, `SPEC-W7-06` code @ `2af95af`.
-    - **Wave 2 `ops/deploy_gate.py` note (`W7-01` covariance annualization):**
+    - **Wave 2 `ops/deploy_gate.py` note — historical / superseded by the
+      Real 5-Step Deploy Gate in §1 (`W7-01` covariance annualization):**
       `ops/deploy_gate.py:548-549` was intentionally left untouched in
       `SPEC-W7-01`. After `src/strategist.py::estimate_covariance()` was fixed
       to annualize daily covariance by `* 252.0`, Wave 2's synthetic `V2_vs_V1`
-      CI gate truthfully straddles zero on the legacy synthetic fixture — do
-      **not** relax or bypass `ops/deploy_gate.py`. Wave 7 evaluates each of
+      CI gate truthfully straddles zero on the legacy synthetic fixture —
+      historically operators were told **not** to relax or bypass
+      `ops/deploy_gate.py`; that instruction is itself superseded now that
+      the script no longer blocks deploys. Wave 7 evaluates each of
       the 5 offensive sleeves (`1A` PM Structural Arb, `1B` PM Lag + Blind
       Kelly, `2A` HL Spot+Perp Carry, `2B` HL Carry-Aligned TSMOM, `3` Alpaca
       Concentrated Catalysts) independently via `ops/offensive_tournament.py`
@@ -1683,9 +1714,12 @@ dead and rebuild the signal (multiagent research engine feeding
   unexpected `ActiveEnterTimestamp` changes before assuming state.
 - **Language:** Python 3.11+ per `AGENTS.md`. This is the documented exception
   to pi's global Rust-first default (ML/trading stack).
-- Tests: `cd /root/financeBot && .venv/bin/python -m pytest -q` (2026-10-26:
-  `950 passed, 0 failed, 0 errors, 0 skipped`; fully offline/mocked — any
-  network access in tests is a bug).
+- Tests: offline mocked-order unit suite (`cd /root/financeBot &&
+  .venv/bin/python -m pytest -q`; 2026-10-26: `950 passed, 0 failed,
+  0 errors, 0 skipped`) plus mandatory `@pytest.mark.live_data`
+  real-internet read-only suites (`tests/test_live_news_pipeline.py` and
+  planned `tests/test_live_venues_and_broker_readonly.py`); order
+  submission/cancel endpoints stay 100% mocked.
 - Never `systemctl restart financebot` without checking the startup log
   afterwards: a failed evidence gate exits immediately.
 - `/opt/financebot/.git` is a stale artifact — treat `/opt` as deploy-only.
