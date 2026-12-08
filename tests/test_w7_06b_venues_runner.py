@@ -1547,3 +1547,230 @@ def test_live_mode_run_once_auto_discovers_pm_and_kalshi_without_duplication(tmp
     state3 = json.loads((models / "venues_runner_state.json").read_text(encoding="utf-8"))
     assert state3["venue_errors"]["polymarket_discovery"] >= 1
     assert (models / "graduation_inputs.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W7-07k: HL verbatim + 3-strike cooldown; Kalshi empty-book skip
+# ---------------------------------------------------------------------------
+
+
+def _w707k_snapshot(coin: str, mark: float):
+    from src.intel.recorder import BookSnapshot
+
+    book = BookSnapshot(
+        venue="hyperliquid",
+        market_id=coin,
+        exchange_ts=NOW,
+        received_at=NOW,
+        bids=((mark - 1.0, 1000.0),),
+        asks=((mark + 1.0, 1000.0),),
+        checksum="c" * 64,
+        raw_hash="a" * 64,
+    )
+    return runner.HlMarketSnapshot(
+        symbol=coin,
+        exchange_ts=NOW,
+        received_at=NOW,
+        clock_skew_seconds=0.0,
+        clock_skew_flagged=False,
+        mark_price=mark,
+        mid_price=mark,
+        bid=mark - 1.0,
+        ask=mark + 1.0,
+        funding_hourly=0.25 / 8760.0,
+        funding_apr=0.25,
+        open_interest=100000.0,
+        book=book,
+    )
+
+
+def _w707k_trending_candles():
+    closes = [100.0 * (1.003) ** i for i in range(70)]
+    return [
+        {"high": close * 1.005, "low": close * 0.995, "close": close}
+        for close in closes
+    ]
+
+
+class _W707kIsolatedCollector:
+    def __init__(self):
+        self.snapshot_coins: list[str] = []
+        self.funding_coins: list[str] = []
+        self.candle_coins: list[str] = []
+
+    def discover_liquid_coins(self, min_oi_usd=5_000_000.0):
+        return ("BTC", "ETH", "SOL", "HYPE", "kPEPE")
+
+    def fetch_snapshots_isolated(self, symbols):
+        self.snapshot_coins.extend(list(symbols))
+        healthy = []
+        errors: dict[str, str] = {}
+        for coin in symbols:
+            if coin == "kPEPE":
+                errors[coin] = "RuntimeError: kPEPE book down"
+            else:
+                healthy.append(_w707k_snapshot(coin, 100.0))
+        return (tuple(healthy), errors)
+
+    def fetch_snapshots(self, symbols=("BTC",)):
+        healthy, errors = self.fetch_snapshots_isolated(
+            tuple(symbols),
+        )
+        if errors:
+            raise RuntimeError(f"isolated errors: {sorted(errors)}")
+        return healthy
+
+    def fetch_funding_history(self, coin, start_ms, end_ms):
+        self.funding_coins.append(str(coin))
+        return tuple(
+            runner.FundingHistoryPoint(
+                coin=coin,
+                time_ms=end_ms - (79 - index) * 3_600_000,
+                funding_rate=0.25 / 8760.0,
+            )
+            for index in range(80)
+        )
+
+    def fetch_spot_market_prices(self):
+        return {
+            "BTC": 99.0,
+            "ETH": 99.0,
+            "SOL": 99.0,
+            "HYPE": 99.0,
+            "kPEPE": 0.5,
+        }
+
+    def fetch_candles(self, coin, interval="1d", start_ms=None, end_ms=None):
+        self.candle_coins.append(str(coin))
+        return tuple(_w707k_trending_candles())
+
+
+def test_w7_07k_hl_verbatim_and_3_strike_1h_cooldown(tmp_path):
+    models = tmp_path / "models"
+    fake = _W707kIsolatedCollector()
+    state = runner.load_runner_state(models)
+    baseline_venue = int(state["venue_errors"]["hyperliquid"])
+    # 1/5 = 20% failures: below the 25% venue-wide bar, no venue error.
+    for hour in (0, 1, 2):
+        summary = runner.run_hl_cycle(
+            models_dir=models,
+            state=state,
+            now=NOW + timedelta(hours=hour),
+            collector=fake,
+        )
+        assert summary["status"] == "ok", summary
+        assert summary["snapshots"] == 4, summary
+        assert "kPEPE" in summary["coin_errors"]
+        assert state["hl"]["coin_failures"]["kPEPE"] == hour + 1
+        assert state["venue_errors"]["hyperliquid"] == baseline_venue
+    assert "kPEPE" in state["hl"]["coin_cooldowns"]
+    # Verbatim wire coins reach funding/candle collectors (never KPEPE).
+    assert "kPEPE" not in fake.funding_coins  # kPEPE never reached funding (no snapshot)
+    assert "kPEPE" in fake.candle_coins  # candles attempted while kPEPE active
+    assert "KPEPE" not in fake.candle_coins
+    assert "KPEPE" not in fake.snapshot_coins
+    # 4th cycle inside the hour: kPEPE is skipped, not attempted.
+    fake.snapshot_coins.clear()
+    fake.candle_coins.clear()
+    summary4 = runner.run_hl_cycle(
+        models_dir=models,
+        state=state,
+        now=NOW + timedelta(hours=2, minutes=30),
+        collector=fake,
+    )
+    assert summary4["status"] == "ok", summary4
+    assert summary4["skipped_coins"] == ["kPEPE"]
+    assert state["hl"]["skipped_coins"]["kPEPE"] == 1
+    assert "kPEPE" not in fake.snapshot_coins
+    assert "kPEPE" not in fake.candle_coins
+    assert summary4["snapshots"] == 4
+    assert state["venue_errors"]["hyperliquid"] == baseline_venue
+    # After expiry (past NOW+3h cooldown) it auto-reprobes.
+    summary5 = runner.run_hl_cycle(
+        models_dir=models,
+        state=state,
+        now=NOW + timedelta(hours=3, minutes=10),
+        collector=fake,
+    )
+    assert summary5["status"] == "ok", summary5
+    assert summary5["skipped_coins"] == []
+    assert state["hl"]["coin_failures"]["kPEPE"] == 4
+
+
+def test_w7_07k_hl_25pct_failure_rate_triggers_venue_error(tmp_path):
+    class FourCoinCollector:
+        def discover_liquid_coins(self, min_oi_usd=5_000_000.0):
+            return ("BTC", "ETH", "SOL", "kPEPE")
+
+        def fetch_snapshots_isolated(self, symbols):
+            healthy = [
+                _w707k_snapshot(coin, 100.0)
+                for coin in symbols
+                if coin != "kPEPE"
+            ]
+            return (tuple(healthy), {"kPEPE": "RuntimeError: boom"})
+
+        def fetch_funding_history(self, coin, start_ms, end_ms):
+            return tuple(
+                runner.FundingHistoryPoint(
+                    coin=coin,
+                    time_ms=end_ms - (79 - index) * 3_600_000,
+                    funding_rate=0.25 / 8760.0,
+                )
+                for index in range(80)
+            )
+
+        def fetch_spot_market_prices(self):
+            return {"BTC": 99.0, "ETH": 99.0, "SOL": 99.0, "kPEPE": 0.5}
+
+        def fetch_candles(self, coin, interval="1d", start_ms=None, end_ms=None):
+            return tuple(_w707k_trending_candles())
+
+    models = tmp_path / "models"
+    state = runner.load_runner_state(models)
+    before = int(state["venue_errors"]["hyperliquid"])
+    summary = runner.run_hl_cycle(
+        models_dir=models,
+        state=state,
+        now=NOW,
+        collector=FourCoinCollector(),
+    )
+    assert summary["status"] == "ok", summary
+    assert summary["coins"] == ["BTC", "ETH", "SOL", "kPEPE"]
+    assert summary["snapshots"] == 3
+    # 1/4 = 25% failures: venue-wide error fires once.
+    assert int(state["venue_errors"]["hyperliquid"]) == before + 1
+
+
+def test_w7_07k_kalshi_empty_book_skipped_without_venue_error(tmp_path):
+    models = tmp_path / "models"
+    state = runner.load_runner_state(models)
+    before_venue = int(state["venue_errors"]["kalshi"])
+    before_cycle = int(state["last_cycle_venue_errors"]["kalshi"])
+
+    def empty_fetcher(ticker):
+        raise ValueError("orderbook payload has no visible depth")
+
+    runner.run_pm_cycle(
+        models_dir=models,
+        state=state,
+        now=NOW,
+        kalshi_tickers=("KEL-EMPTY",),
+        kalshi_fetcher=empty_fetcher,
+    )
+    assert int(state["kalshi"]["empty_books_skipped"]) == 1
+    assert int(state["venue_errors"]["kalshi"]) == before_venue
+    assert int(state["last_cycle_venue_errors"]["kalshi"]) == before_cycle
+
+    def http_fetcher(ticker):
+        raise RuntimeError("kalshi http 503")
+
+    runner.run_pm_cycle(
+        models_dir=models,
+        state=state,
+        now=NOW + timedelta(minutes=5),
+        kalshi_tickers=("KEL-ERR",),
+        kalshi_fetcher=http_fetcher,
+    )
+    assert int(state["venue_errors"]["kalshi"]) == before_venue + 1
+    assert int(state["kalshi"]["empty_books_skipped"]) == 1

@@ -116,3 +116,122 @@ def test_latest_available_at_respects_contents_and_empty_store(tmp_path) -> None
     store = _store_with_records(tmp_path / "fs2")
     expected = datetime(2026, 1, 10, tzinfo=UTC)  # last alpaca close
     assert store.latest_available_at() == expected
+
+
+def test_w7_07k_indexed_eligible_and_hoisted_macro_parity(tmp_path) -> None:
+    store = PointInTimeFeatureStore(str(tmp_path / "fs"))
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    recs = []
+    for symbol in ("AAA", "BBB", "CCC"):
+        for i in range(5):
+            et = base + timedelta(days=i)
+            recs.append(
+                PointInTimeRecord(
+                    event_time=et,
+                    available_at=et,
+                    source="alpaca",
+                    entity_id=symbol,
+                    field="close",
+                    value=100.0 + i,
+                )
+            )
+    # Symbol-independent macro state (identical for every symbol).
+    for i, value in enumerate((4.0, 4.1, 4.2)):
+        et = base + timedelta(days=i)
+        recs.append(
+            PointInTimeRecord(
+                event_time=et,
+                available_at=et,
+                source="fred",
+                entity_id="US10Y",
+                field="yield",
+                value=value,
+            )
+        )
+    recs.append(
+        PointInTimeRecord(
+            event_time=base,
+            available_at=base,
+            source="fred",
+            entity_id="FEDFUNDS",
+            field="rate",
+            value=5.25,
+        )
+    )
+    store.upsert_records(recs)
+    as_of = base + timedelta(days=4)
+
+    # Indexed _eligible matches a naive full-scan on _by_key.
+    indexed = store._eligible(
+        entity_ids={"AAA", "BBB"}, fields={"close"}, as_of=as_of, lookback=None
+    )
+    naive = []
+    for rec in store._by_key.values():
+        if rec.available_at > as_of:
+            continue
+        if rec.entity_id not in {"AAA", "BBB"}:
+            continue
+        if rec.field != "close":
+            continue
+        naive.append(rec)
+    key = lambda r: (r.entity_id, r.field, r.event_time, r.revision_id or "")
+    assert sorted(indexed, key=key) == sorted(naive, key=key)
+    assert len(indexed) == 10
+
+    # Direct mutation / replacement of _by_key resyncs the index (no stale).
+    extra = PointInTimeRecord(
+        event_time=base + timedelta(days=4),
+        available_at=base + timedelta(days=4),
+        source="alpaca",
+        entity_id="AAA",
+        field="close",
+        value=999.0,
+        revision_id="v2",
+    )
+    from src.data import _record_key
+
+    store._by_key[_record_key(extra)] = extra
+    after_mutate = store.query_asof(
+        entity_ids=["AAA"], fields=["close"], as_of=as_of
+    )
+    assert after_mutate.loc["AAA", "close"] == 999.0
+
+    fresh_store = PointInTimeFeatureStore(str(tmp_path / "fs2"))
+    fresh_rec = PointInTimeRecord(
+        event_time=base,
+        available_at=base,
+        source="alpaca",
+        entity_id="ZZZ",
+        field="close",
+        value=42.0,
+    )
+    fresh_store._by_key = {_record_key(fresh_rec): fresh_rec}
+    assert fresh_store.query_asof(
+        entity_ids=["ZZZ"], fields=["close"], as_of=base
+    ).loc["ZZZ", "close"] == 42.0
+
+    # Hoisted macro parity: identical macro columns across symbols, one fetch.
+    calls: dict[str, int] = {}
+    original_latest = store._latest_value
+
+    def counting_latest(*, symbol, field, as_of):
+        calls[symbol] = calls.get(symbol, 0) + 1
+        return original_latest(symbol=symbol, field=field, as_of=as_of)
+
+    store._latest_value = counting_latest  # type: ignore[method-assign]
+    try:
+        snapshot = store.build_interday_snapshot(
+            universe=["AAA", "BBB", "CCC"], as_of=as_of, news_tau=timedelta(days=7)
+        )
+    finally:
+        store._latest_value = original_latest  # type: ignore[method-assign]
+    # Yields + fed funds fetched once per call (not once per symbol).
+    assert calls.get("US3M", 0) == 1
+    assert calls.get("US2Y", 0) == 1
+    assert calls.get("US5Y", 0) == 1
+    assert calls.get("US10Y", 0) == 1
+    assert calls.get("FEDFUNDS", 0) == 1
+    frame = snapshot.frame
+    assert frame.loc["AAA", "fed_funds_rate"] == frame.loc["BBB", "fed_funds_rate"]
+    assert frame.loc["AAA", "fed_funds_rate"] == frame.loc["CCC", "fed_funds_rate"]
+    assert frame.loc["AAA", "fed_funds_rate"] == 5.25

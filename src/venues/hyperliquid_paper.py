@@ -390,6 +390,20 @@ def _parse_asset_context(
     return mark_price, funding, open_interest
 
 
+def _normalize_coin_input(coin: str) -> str:
+    """Return the wire coin name for a caller-supplied coin string.
+
+    Mixed-case wire names keep their verbatim spelling (for example a
+    mixed-case listing stays as published by the venue) while a
+    purely lowercase convenience input normalizes to uppercase.
+    """
+
+    text = coin.strip()
+    if text == text.lower():
+        return text.upper()
+    return text
+
+
 def _parse_meta_and_asset_contexts(payload: Any) -> dict[str, dict[str, Any]]:
     """Return ``{coin: context}`` from either the live wire shape or fixture.
 
@@ -406,6 +420,7 @@ def _parse_meta_and_asset_contexts(payload: Any) -> dict[str, dict[str, Any]]:
             contexts = payload.get("assetCtxs")
         else:
             result: dict[str, dict[str, Any]] = {}
+            seen_folded: set[str] = set()
             if not payload:
                 raise HyperliquidPayloadError(
                     "metaAndAssetCtxs context mapping is empty"
@@ -419,11 +434,13 @@ def _parse_meta_and_asset_contexts(payload: Any) -> dict[str, dict[str, Any]]:
                     raise HyperliquidPayloadError(
                         f"metaAndAssetCtxs context for {coin!r} must be an object"
                     )
-                key = coin.strip().upper()
-                if key in result:
+                key = coin.strip()
+                folded = key.casefold()
+                if folded in seen_folded:
                     raise HyperliquidPayloadError(
                         f"duplicate asset context for {key!r}"
                     )
+                seen_folded.add(folded)
                 result[key] = dict(context)
             return result
     else:
@@ -454,6 +471,7 @@ def _parse_meta_and_asset_contexts(payload: Any) -> dict[str, dict[str, Any]]:
         )
 
     result = {}
+    seen_folded: set[str] = set()
     for index, (entry, context) in enumerate(zip(universe, contexts)):
         if not isinstance(entry, Mapping):
             raise HyperliquidPayloadError(
@@ -464,9 +482,11 @@ def _parse_meta_and_asset_contexts(payload: Any) -> dict[str, dict[str, Any]]:
             raise HyperliquidPayloadError(
                 f"metaAndAssetCtxs universe[{index}].name must be a string"
             )
-        key = name.strip().upper()
-        if key in result:
+        key = name.strip()
+        folded = key.casefold()
+        if folded in seen_folded:
             raise HyperliquidPayloadError(f"duplicate asset context for {key!r}")
+        seen_folded.add(folded)
         if not isinstance(context, Mapping):
             raise HyperliquidPayloadError(
                 f"metaAndAssetCtxs context for {key!r} must be an object"
@@ -481,7 +501,7 @@ def _parse_l2_book(
     if not isinstance(payload, Mapping):
         raise HyperliquidPayloadError(f"l2Book response for {symbol} must be an object")
     coin = payload.get("coin")
-    if not isinstance(coin, str) or coin.strip().upper() != symbol.upper():
+    if not isinstance(coin, str) or coin.strip().casefold() != symbol.strip().casefold():
         raise HyperliquidPayloadError(
             f"l2Book response coin {coin!r} does not match {symbol!r}"
         )
@@ -588,6 +608,75 @@ class HyperliquidReadOnlyCollector:
         self.clock: Callable[[], datetime] = clock or _utc_now
         self.timeout_seconds = _positive_real(timeout_seconds, "timeout_seconds")
 
+    def _snapshot_for_wire(
+        self, symbol: str, contexts: Mapping[str, Mapping[str, Any]]
+    ) -> HlMarketSnapshot:
+        """Fetch and validate one snapshot for an exact wire coin name."""
+
+        book_payload = self._info_request({"type": "l2Book", "coin": symbol})
+        received_at = self._received_at()
+        time_value, bids, asks = _parse_l2_book(book_payload, symbol)
+        exchange_ts = _milliseconds_to_datetime(time_value)
+        mark_price, funding_hourly, open_interest = _parse_asset_context(
+            contexts[symbol], f"metaAndAssetCtxs[{symbol}]"
+        )
+        bid = bids[0][0]
+        ask = asks[0][0]
+        mid_price = (bid + ask) / 2.0
+        if not bid <= mid_price <= ask:
+            raise HyperliquidPayloadError(
+                f"derived mid {mid_price!r} is outside {bid!r}/{ask!r}"
+            )
+        funding_apr = funding_hourly * _HOURS_PER_DAY * _DAYS_PER_YEAR
+        if not math.isfinite(funding_apr):
+            raise HyperliquidPayloadError("funding APR overflowed")
+        clock_skew_seconds = (received_at - exchange_ts).total_seconds()
+        clock_skew_flagged = (
+            clock_skew_seconds < 0.0
+            or clock_skew_seconds > CLOCK_SKEW_THRESHOLD_SECONDS
+        )
+
+        checksum = _canonical_hash(
+            {
+                "coin": symbol,
+                "time": time_value,
+                "bids": bids,
+                "asks": asks,
+            }
+        )
+        raw_hash = _canonical_hash(book_payload)
+        try:
+            book = BookSnapshot(
+                venue="hyperliquid",
+                market_id=symbol,
+                exchange_ts=exchange_ts,
+                received_at=received_at,
+                bids=bids,
+                asks=asks,
+                checksum=checksum,
+                raw_hash=raw_hash,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HyperliquidPayloadError(
+                f"book for {symbol!r} failed Wave 3 validation: {exc}"
+            ) from exc
+
+        return HlMarketSnapshot(
+            symbol=symbol,
+            exchange_ts=exchange_ts,
+            received_at=received_at,
+            clock_skew_seconds=clock_skew_seconds,
+            clock_skew_flagged=clock_skew_flagged,
+            mark_price=mark_price,
+            mid_price=mid_price,
+            bid=bid,
+            ask=ask,
+            funding_hourly=funding_hourly,
+            funding_apr=funding_apr,
+            open_interest=open_interest,
+            book=book,
+        )
+
     def fetch_snapshots(
         self, symbols: Sequence[str] = ("BTC", "ETH")
     ) -> tuple[HlMarketSnapshot, ...]:
@@ -600,93 +689,88 @@ class HyperliquidReadOnlyCollector:
 
         if isinstance(symbols, (str, bytes)):
             raise TypeError("symbols must be a sequence of symbol strings")
-        requested: list[str] = []
+        raw_texts: list[str] = []
         for symbol in symbols:
             if not isinstance(symbol, str) or not symbol.strip():
                 raise ValueError("symbols must contain non-empty strings")
-            key = symbol.strip().upper()
-            if key not in requested:
-                requested.append(key)
-        if not requested:
+            raw_texts.append(symbol.strip())
+        if not raw_texts:
             raise ValueError("symbols must contain at least one symbol")
+        unique_texts: list[str] = []
+        seen_folded: set[str] = set()
+        for text in raw_texts:
+            folded = text.casefold()
+            if folded not in seen_folded:
+                seen_folded.add(folded)
+                unique_texts.append(text)
 
         contexts = _parse_meta_and_asset_contexts(
             self._info_request({"type": "metaAndAssetCtxs"})
         )
-        for symbol in requested:
-            if symbol not in contexts:
+        wire_by_fold = {wire.casefold(): wire for wire in contexts}
+        resolved: list[str] = []
+        seen_wire: set[str] = set()
+        for text in unique_texts:
+            wire = wire_by_fold.get(text.casefold())
+            if wire is None:
                 raise HyperliquidPayloadError(
-                    f"metaAndAssetCtxs published no asset context for {symbol!r}"
+                    f"metaAndAssetCtxs published no asset context for {text!r}"
                 )
+            if wire not in seen_wire:
+                seen_wire.add(wire)
+                resolved.append(wire)
 
         snapshots: list[HlMarketSnapshot] = []
-        for symbol in requested:
-            book_payload = self._info_request({"type": "l2Book", "coin": symbol})
-            received_at = self._received_at()
-            time_value, bids, asks = _parse_l2_book(book_payload, symbol)
-            exchange_ts = _milliseconds_to_datetime(time_value)
-            mark_price, funding_hourly, open_interest = _parse_asset_context(
-                contexts[symbol], f"metaAndAssetCtxs[{symbol}]"
-            )
-            bid = bids[0][0]
-            ask = asks[0][0]
-            mid_price = (bid + ask) / 2.0
-            if not bid <= mid_price <= ask:
-                raise HyperliquidPayloadError(
-                    f"derived mid {mid_price!r} is outside {bid!r}/{ask!r}"
-                )
-            funding_apr = funding_hourly * _HOURS_PER_DAY * _DAYS_PER_YEAR
-            if not math.isfinite(funding_apr):
-                raise HyperliquidPayloadError("funding APR overflowed")
-            clock_skew_seconds = (received_at - exchange_ts).total_seconds()
-            clock_skew_flagged = (
-                clock_skew_seconds < 0.0
-                or clock_skew_seconds > CLOCK_SKEW_THRESHOLD_SECONDS
-            )
-
-            checksum = _canonical_hash(
-                {
-                    "coin": symbol,
-                    "time": time_value,
-                    "bids": bids,
-                    "asks": asks,
-                }
-            )
-            raw_hash = _canonical_hash(book_payload)
-            try:
-                book = BookSnapshot(
-                    venue="hyperliquid",
-                    market_id=symbol,
-                    exchange_ts=exchange_ts,
-                    received_at=received_at,
-                    bids=bids,
-                    asks=asks,
-                    checksum=checksum,
-                    raw_hash=raw_hash,
-                )
-            except (TypeError, ValueError) as exc:
-                raise HyperliquidPayloadError(
-                    f"book for {symbol!r} failed Wave 3 validation: {exc}"
-                ) from exc
-
-            snapshots.append(
-                HlMarketSnapshot(
-                    symbol=symbol,
-                    exchange_ts=exchange_ts,
-                    received_at=received_at,
-                    clock_skew_seconds=clock_skew_seconds,
-                    clock_skew_flagged=clock_skew_flagged,
-                    mark_price=mark_price,
-                    mid_price=mid_price,
-                    bid=bid,
-                    ask=ask,
-                    funding_hourly=funding_hourly,
-                    funding_apr=funding_apr,
-                    open_interest=open_interest,
-                    book=book,
-                )
-            )
+        for symbol in resolved:
+            snapshots.append(self._snapshot_for_wire(symbol, contexts))
         return tuple(snapshots)
+
+    def fetch_snapshots_isolated(
+        self, symbols: Sequence[str]
+    ) -> tuple[tuple[HlMarketSnapshot, ...], dict[str, str]]:
+        """Collect snapshots with per-coin fault isolation.
+
+        The meta read runs once and a failure there raises.  Each
+        coin's book read then runs in its own guard so one broken or
+        delisted coin never aborts the healthy coins.
+        """
+
+        if isinstance(symbols, (str, bytes)):
+            raise TypeError("symbols must be a sequence of symbol strings")
+        raw_texts: list[str] = []
+        for symbol in symbols:
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError("symbols must contain non-empty strings")
+            raw_texts.append(symbol.strip())
+        if not raw_texts:
+            raise ValueError("symbols must contain at least one symbol")
+        unique_texts: list[str] = []
+        seen_folded: set[str] = set()
+        for text in raw_texts:
+            folded = text.casefold()
+            if folded not in seen_folded:
+                seen_folded.add(folded)
+                unique_texts.append(text)
+
+        contexts = _parse_meta_and_asset_contexts(
+            self._info_request({"type": "metaAndAssetCtxs"})
+        )
+        wire_by_fold = {wire.casefold(): wire for wire in contexts}
+        healthy: list[HlMarketSnapshot] = []
+        coin_errors: dict[str, str] = {}
+        for text in unique_texts:
+            wire = wire_by_fold.get(text.casefold())
+            if wire is None:
+                coin_errors[text] = (
+                    "HyperliquidPayloadError: metaAndAssetCtxs published "
+                    f"no asset context for {text!r}"
+                )
+                continue
+            try:
+                healthy.append(self._snapshot_for_wire(wire, contexts))
+            except Exception as exc:  # noqa: BLE001 - per-coin isolation
+                coin_errors[wire] = f"{type(exc).__name__}: {exc}"
+        return (tuple(healthy), dict(coin_errors))
 
     def fetch_funding_history(
         self, coin: str, start_ms: int, end_ms: int
@@ -707,7 +791,7 @@ class HyperliquidReadOnlyCollector:
             raise ValueError("start_ms must be strictly below end_ms")
         _milliseconds_to_datetime(begin)
         _milliseconds_to_datetime(finish)
-        symbol = coin.strip().upper()
+        symbol = _normalize_coin_input(coin)
         response = self._info_request(
             {
                 "type": "fundingHistory",
@@ -729,7 +813,7 @@ class HyperliquidReadOnlyCollector:
             record_coin = record.get("coin")
             if (
                 not isinstance(record_coin, str)
-                or record_coin.strip().upper() != symbol
+                or record_coin.strip().casefold() != symbol.casefold()
             ):
                 raise HyperliquidPayloadError(
                     f"fundingHistory[{index}].coin does not match {symbol!r}"
@@ -949,7 +1033,7 @@ class HyperliquidReadOnlyCollector:
             raise ValueError("coin must be a non-empty string")
         if not isinstance(interval, str) or not interval.strip():
             raise ValueError("interval must be a non-empty string")
-        symbol = coin.strip().upper()
+        symbol = _normalize_coin_input(coin)
         if end_ms is None:
             end_value = int(self._received_at().timestamp() * 1000)
         else:
@@ -1071,7 +1155,7 @@ class FundingHistoryPoint:
     def __post_init__(self) -> None:
         if not isinstance(self.coin, str) or not self.coin.strip():
             raise ValueError("coin must be a non-empty string")
-        object.__setattr__(self, "coin", self.coin.strip().upper())
+        object.__setattr__(self, "coin", _normalize_coin_input(self.coin))
         if (
             isinstance(self.time_ms, bool)
             or not isinstance(self.time_ms, int)

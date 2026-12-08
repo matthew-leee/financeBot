@@ -1170,3 +1170,154 @@ def test_hyperliquid_hard_no_mainnet_write_ast_attr_and_url_allowlist(monkeypatc
 
     # No SQLite/database artifact is produced by this offline suite.
     assert not list((PROJECT_ROOT / "tests" / "venues").rglob("*.db"))
+
+
+# ---------------------------------------------------------------------------
+# SPEC-W7-07k: verbatim wire coins + per-coin fault isolation
+# ---------------------------------------------------------------------------
+
+
+def _w707k_meta(sample: dict) -> list:
+    return [
+        {"universe": [{"name": coin, "szDecimals": 5} for coin in sample]},
+        [dict(context) for context in sample.values()],
+    ]
+
+
+def _w707k_book(coin: str, mid: float, time_ms: int, tick: float) -> dict:
+    return {
+        "coin": coin,
+        "time": time_ms,
+        "levels": [
+            [
+                {"px": str(mid - tick), "sz": "1.0", "n": 1},
+                {"px": str(mid - 3.0 * tick), "sz": "2.0", "n": 2},
+            ],
+            [
+                {"px": str(mid + tick), "sz": "1.0", "n": 1},
+                {"px": str(mid + 3.0 * tick), "sz": "2.0", "n": 2},
+            ],
+        ],
+    }
+
+
+def test_w7_07k_verbatim_wire_coins_and_isolated_partial():
+    time_ms = 1_700_000_000_000
+    exchange_ts = _exchange_ts_from_ms(time_ms)
+    received_at = exchange_ts + timedelta(milliseconds=250)
+    sample = {
+        "BTC": {
+            "markPx": "60000",
+            "midPx": "60000",
+            "oraclePx": "60000",
+            "prevDayPx": "59000",
+            "funding": "0.0000125",
+            "openInterest": "10000",
+        },
+        "kPEPE": {
+            "markPx": "0.00001",
+            "midPx": "0.00001",
+            "oraclePx": "0.00001",
+            "prevDayPx": "0.00001",
+            "funding": "0.0000125",
+            "openInterest": "1000000000000",
+        },
+    }
+    books = {
+        "BTC": _w707k_book("BTC", 60000.0, time_ms, 0.5),
+        "kPEPE": _w707k_book("kPEPE", 0.00001, time_ms, 0.000001),
+    }
+    wire_coins: list[str] = []
+
+    def transport(url, payload, timeout):
+        assert url == hl.HYPERLIQUID_INFO_URL
+        if payload["type"] == "metaAndAssetCtxs":
+            return _w707k_meta(sample)
+        if payload["type"] == "l2Book":
+            wire_coins.append(str(payload["coin"]))
+            return books[payload["coin"]]
+        raise AssertionError(f"unexpected type {payload['type']!r}")
+
+    collector = hl.HyperliquidReadOnlyCollector(
+        transport=transport, clock=lambda: received_at
+    )
+    # Mapping-shape parser preserves verbatim keys.
+    parsed_map = hl._parse_meta_and_asset_contexts(dict(sample))
+    assert set(parsed_map) == {"BTC", "kPEPE"}
+    # Discovery preserves verbatim wire names.
+    discovered = collector.discover_liquid_coins(min_oi_usd=1000.0)
+    assert set(discovered) == {"BTC", "kPEPE"}
+    assert "kPEPE" in discovered
+    # Case-insensitive resolution: lowercase BTC + mixed-case input.
+    snaps = collector.fetch_snapshots(["btc", "KPEPE"])
+    assert [s.symbol for s in snaps] == ["BTC", "kPEPE"]
+    assert wire_coins[-2:] == ["BTC", "kPEPE"]
+    # Duplicate case variants collapse to one wire snapshot.
+    one = collector.fetch_snapshots(["KPEPE", "kpepe", "kPEPE"])
+    assert len(one) == 1 and one[0].symbol == "kPEPE"
+
+    # Isolated partial failure: KPEPE book raises, BTC still succeeds.
+    def flaky_transport(url, payload, timeout):
+        assert url == hl.HYPERLIQUID_INFO_URL
+        if payload["type"] == "metaAndAssetCtxs":
+            return _w707k_meta(sample)
+        if payload["type"] == "l2Book":
+            if payload["coin"] == "kPEPE":
+                raise RuntimeError("kPEPE book down")
+            return books[payload["coin"]]
+        raise AssertionError(f"unexpected type {payload['type']!r}")
+
+    flaky = hl.HyperliquidReadOnlyCollector(
+        transport=flaky_transport, clock=lambda: received_at
+    )
+    healthy, errors = flaky.fetch_snapshots_isolated(["BTC", "kPEPE"])
+    assert [s.symbol for s in healthy] == ["BTC"]
+    assert set(errors) == {"kPEPE"}
+    assert "RuntimeError" in errors["kPEPE"]
+    # Strict path still aborts on the same failure.
+    with pytest.raises(hl.HyperliquidEndpointError):
+        flaky.fetch_snapshots(["BTC", "kPEPE"])
+
+    # Funding history: mixed-case wire preserved, lowercase normalizes.
+    funding_seen: list[str] = []
+    start_ms = time_ms
+    end_ms = time_ms + 3_600_000
+
+    def funding_transport(url, payload, timeout):
+        funding_seen.append(str(payload["coin"]))
+        coin = str(payload["coin"])
+        return [
+            {
+                "coin": coin,
+                "time": start_ms + index * 600_000,
+                "fundingRate": "0.0000125",
+            }
+            for index in range(3)
+        ]
+
+    fcollector = hl.HyperliquidReadOnlyCollector(transport=funding_transport)
+    pts = fcollector.fetch_funding_history("kPEPE", start_ms, end_ms)
+    assert funding_seen == ["kPEPE"]
+    assert all(p.coin == "kPEPE" for p in pts)
+    pts2 = fcollector.fetch_funding_history("btc", start_ms, end_ms)
+    assert funding_seen[-1] == "BTC"
+    assert all(p.coin == "BTC" for p in pts2)
+    assert hl.FundingHistoryPoint(
+        coin="kPEPE", time_ms=start_ms, funding_rate=0.0001
+    ).coin == "kPEPE"
+    assert hl.FundingHistoryPoint(
+        coin="btc", time_ms=start_ms, funding_rate=0.0001
+    ).coin == "BTC"
+
+    # Candles: wire coin preserved / normalized the same way.
+    candle_seen: list[str] = []
+
+    def candle_transport(url, payload, timeout):
+        coin = str(payload["req"]["coin"])
+        candle_seen.append(coin)
+        return [{"coin": coin, "open": "1", "high": "1", "low": "1", "close": "1", "time": start_ms}]
+
+    ccollector = hl.HyperliquidReadOnlyCollector(transport=candle_transport)
+    ccollector.fetch_candles("kPEPE", interval="1d", start_ms=start_ms, end_ms=end_ms)
+    ccollector.fetch_candles("btc", interval="1d", start_ms=start_ms, end_ms=end_ms)
+    assert candle_seen == ["kPEPE", "BTC"]

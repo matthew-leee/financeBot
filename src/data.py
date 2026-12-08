@@ -1124,6 +1124,53 @@ def persist_live_market_snapshot(
                 pass
 
 
+class _TrackedByKey(dict):
+    """Record map that flags the store's entity index dirty on mutation."""
+
+    def __init__(self, on_change) -> None:
+        super().__init__()
+        self._on_change = on_change
+
+    def _notify(self) -> None:
+        self._on_change()
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        self._notify()
+
+    def __delitem__(self, key) -> None:
+        super().__delitem__(key)
+        self._notify()
+
+    def clear(self) -> None:
+        super().clear()
+        self._notify()
+
+    def pop(self, *args):
+        result = super().pop(*args)
+        self._notify()
+        return result
+
+    def popitem(self):
+        result = super().popitem()
+        self._notify()
+        return result
+
+    def setdefault(self, key, default=None):
+        result = super().setdefault(key, default)
+        self._notify()
+        return result
+
+    def update(self, *args, **kwargs) -> None:
+        super().update(*args, **kwargs)
+        self._notify()
+
+    def __ior__(self, other):
+        super().__ior__(other)
+        self._notify()
+        return self
+
+
 class PointInTimeFeatureStore:
     """
     Local point-in-time feature store and anti-lookahead boundary.
@@ -1133,8 +1180,84 @@ class PointInTimeFeatureStore:
     backtester may read external data directly once this exists.
     """
 
+    @property
+    def _by_key(self) -> dict[tuple, PointInTimeRecord]:
+        store = self.__dict__.get("_by_key_store")
+        if store is None:
+            legacy = self.__dict__.get("_by_key")
+            if isinstance(legacy, dict):
+                migrated = _TrackedByKey(self._mark_by_entity_dirty)
+                dict.update(migrated, legacy)
+                self.__dict__["_by_key_store"] = migrated
+                self.__dict__["_by_entity_dirty"] = True
+                return migrated
+            store = _TrackedByKey(self._mark_by_entity_dirty)
+            self.__dict__["_by_key_store"] = store
+        return store
+
+    @_by_key.setter
+    def _by_key(self, value: dict[tuple, PointInTimeRecord] | None) -> None:
+        if value is None:
+            empty = _TrackedByKey(self._mark_by_entity_dirty)
+            self.__dict__["_by_key_store"] = empty
+            self._rebuild_by_entity_index()
+            return
+        if not isinstance(value, dict):
+            raise TypeError("_by_key must be a dict")
+        new_store = _TrackedByKey(self._mark_by_entity_dirty)
+        dict.update(new_store, value)
+        self.__dict__["_by_key_store"] = new_store
+        self._rebuild_by_entity_index()
+
+    def _mark_by_entity_dirty(self) -> None:
+        self.__dict__["_by_entity_dirty"] = True
+
+    def _rebuild_by_entity_index(self) -> None:
+        index: dict[str, dict[tuple, PointInTimeRecord]] = {}
+        store = self.__dict__.get("_by_key_store")
+        if store is not None:
+            for key, rec in store.items():
+                try:
+                    eid = rec.entity_id
+                except AttributeError:
+                    continue
+                bucket = index.get(eid)
+                if bucket is None:
+                    bucket = {}
+                    index[eid] = bucket
+                bucket[key] = rec
+        self.__dict__["_by_entity"] = index
+        self.__dict__["_by_entity_dirty"] = False
+
+    def _ensure_by_entity_synced(self) -> dict[str, dict[tuple, PointInTimeRecord]]:
+        if "_by_entity" not in self.__dict__:
+            self._rebuild_by_entity_index()
+        if self.__dict__.get("_by_entity_dirty", False):
+            self._rebuild_by_entity_index()
+        else:
+            store = self.__dict__.get("_by_key_store")
+            if store is None or not isinstance(store, _TrackedByKey):
+                self._rebuild_by_entity_index()
+            else:
+                index = self.__dict__.get("_by_entity", {})
+                total = (
+                    sum(len(b) for b in index.values())
+                    if isinstance(index, dict)
+                    else 0
+                )
+                if total != len(store):
+                    self._rebuild_by_entity_index()
+        current = self.__dict__.get("_by_entity", {})
+        if not isinstance(current, dict):
+            self._rebuild_by_entity_index()
+            current = self.__dict__.get("_by_entity", {})
+        return current
+
     def __init__(self, storage_path: str | None = None) -> None:
         self.storage_path = storage_path or config.FEATURE_STORE_PATH
+        # Secondary per-entity index kept in sync with _by_key.
+        self._by_entity: dict[str, dict[tuple, PointInTimeRecord]] = {}
+        self._by_entity_dirty = False
         # Dedupe key -> record. Key = (source, entity_id, field, event_time, revision_id)
         self._by_key: dict[tuple, PointInTimeRecord] = {}
         self._news: dict[str, NewsEvent] = {}
@@ -1437,31 +1560,33 @@ class PointInTimeFeatureStore:
         floor = as_of_utc - lookback if lookback is not None else None
         out: list[PointInTimeRecord] = []
         has_daily: dict[tuple[str, str], bool] = {}
-        for rec in self._by_key.values():
-            if rec.available_at > as_of_utc:
-                continue
-            if rec.entity_id not in entity_ids:
-                continue
-            if fields is not None and rec.field not in fields:
-                continue
-            if floor is not None and rec.event_time < floor:
-                continue
-            # SPEC-W3-10 HIGH-1: intel fields carry a natural window TTL;
-            # a derivation older than its window always expires to missing,
-            # even if ``lookback`` is None or wider than the window.
-            ttl = INTEL_FIELD_MAX_AGE.get(rec.field)
-            if ttl is not None:
-                effective = ttl if lookback is None else min(lookback, ttl)
-                if rec.event_time < as_of_utc - effective:
+        by_entity = self._ensure_by_entity_synced()
+        for eid in entity_ids:
+            for rec in by_entity.get(eid, {}).values():
+                if rec.available_at > as_of_utc:
                     continue
-            intraday = _is_intraday_bar_record(rec)
-            if resolution == "intraday":
-                if intraday:
-                    out.append(rec)
-                continue
-            out.append(rec)
-            if resolution == "daily" and not intraday:
-                has_daily[(rec.entity_id, rec.field)] = True
+                if rec.entity_id not in entity_ids:
+                    continue
+                if fields is not None and rec.field not in fields:
+                    continue
+                if floor is not None and rec.event_time < floor:
+                    continue
+                # SPEC-W3-10 HIGH-1: intel fields carry a natural window TTL;
+                # a derivation older than its window always expires to missing,
+                # even if ``lookback`` is None or wider than the window.
+                ttl = INTEL_FIELD_MAX_AGE.get(rec.field)
+                if ttl is not None:
+                    effective = ttl if lookback is None else min(lookback, ttl)
+                    if rec.event_time < as_of_utc - effective:
+                        continue
+                intraday = _is_intraday_bar_record(rec)
+                if resolution == "intraday":
+                    if intraday:
+                        out.append(rec)
+                    continue
+                out.append(rec)
+                if resolution == "daily" and not intraday:
+                    has_daily[(rec.entity_id, rec.field)] = True
         if resolution == "daily" and has_daily:
             out = [
                 rec
@@ -1638,6 +1763,52 @@ class PointInTimeFeatureStore:
         )
 
         rows: dict[str, dict[str, float]] = {}
+        # Symbol-independent macro state: identical for every symbol, so it is
+        # fetched once per call outside the per-symbol loop (100% identical
+        # outputs, multi-symbol training stays fast).
+        _macro_y3m = self._latest_value(symbol="US3M", field="yield", as_of=as_of_utc)
+        _macro_y2 = self._latest_value(symbol="US2Y", field="yield", as_of=as_of_utc)
+        _macro_y5 = self._latest_value(symbol="US5Y", field="yield", as_of=as_of_utc)
+        _macro_y10 = self._latest_value(symbol="US10Y", field="yield", as_of=as_of_utc)
+        _macro_curve_10y_2y = (
+            _macro_y10 - _macro_y2
+            if _macro_y10 is not None and _macro_y2 is not None
+            else None
+        )
+        _macro_curve_10y_3m = (
+            _macro_y10 - _macro_y3m
+            if _macro_y10 is not None and _macro_y3m is not None
+            else None
+        )
+        _macro_curve_curvature = (
+            2.0 * _macro_y5 - _macro_y2 - _macro_y10
+            if _macro_y10 is not None and _macro_y2 is not None and _macro_y5 is not None
+            else None
+        )
+        _macro_cpi_index = self._series(
+            entity_id="CPI", field="index", as_of=as_of_utc, lookback=None
+        ).dropna()
+        _macro_cpi_yoy = _yoy_percent(_macro_cpi_index, 12)
+        _macro_cpi_yoy_chg: float | None = None
+        if len(_macro_cpi_index) >= 16:
+            _macro_yoy_now = _yoy_percent(_macro_cpi_index, 12, end=-1)
+            _macro_yoy_prev = _yoy_percent(_macro_cpi_index.iloc[:-3], 12, end=-1)
+            if _macro_yoy_now is not None and _macro_yoy_prev is not None:
+                _macro_cpi_yoy_chg = _macro_yoy_now - _macro_yoy_prev
+        _macro_unrate = self._series(
+            entity_id="UNEMPLOYMENT", field="rate", as_of=as_of_utc, lookback=None
+        ).dropna()
+        _macro_unemployment = (
+            float(_macro_unrate.iloc[-1]) if not _macro_unrate.empty else None
+        )
+        _macro_unemployment_chg = (
+            float(_macro_unrate.iloc[-1]) - float(_macro_unrate.iloc[-4])
+            if len(_macro_unrate) >= 4
+            else None
+        )
+        _macro_fed_funds = self._latest_value(
+            symbol="FEDFUNDS", field="rate", as_of=as_of_utc
+        )
         for symbol in universe:
             # resolution='daily': interday features (ret_20, vol_63, drawdown)
             # are DAILY statistics. Without it a store holding hourly bars made
@@ -1662,44 +1833,25 @@ class PointInTimeFeatureStore:
                 feats["drawdown_252"] = _drawdown(close, 252)
 
             # Point-in-time macro / yield curve (shared across symbols).
-            y3m = self._latest_value(symbol="US3M", field="yield", as_of=as_of_utc)
-            y2 = self._latest_value(symbol="US2Y", field="yield", as_of=as_of_utc)
-            y5 = self._latest_value(symbol="US5Y", field="yield", as_of=as_of_utc)
-            y10 = self._latest_value(symbol="US10Y", field="yield", as_of=as_of_utc)
-            if y10 is not None and y2 is not None:
-                feats["curve_10y_2y"] = y10 - y2
-            if y10 is not None and y3m is not None:
-                feats["curve_10y_3m"] = y10 - y3m
-            if y10 is not None and y2 is not None and y5 is not None:
-                feats["curve_curvature"] = 2.0 * y5 - y2 - y10
+            if _macro_curve_10y_2y is not None:
+                feats["curve_10y_2y"] = _macro_curve_10y_2y
+            if _macro_curve_10y_3m is not None:
+                feats["curve_10y_3m"] = _macro_curve_10y_3m
+            if _macro_curve_curvature is not None:
+                feats["curve_curvature"] = _macro_curve_curvature
 
             # Political-economical state: inflation, labor, policy rate.
             # All series are vintage-gated by _series (available_at <= as_of).
-            cpi_index = self._series(
-                entity_id="CPI", field="index", as_of=as_of_utc, lookback=None
-            ).dropna()
-            cpi_yoy = _yoy_percent(cpi_index, 12)
-            if cpi_yoy is not None:
-                feats["cpi_yoy"] = cpi_yoy
-            if len(cpi_index) >= 16:
-                yoy_now = _yoy_percent(cpi_index, 12, end=-1)
-                yoy_prev = _yoy_percent(cpi_index.iloc[:-3], 12, end=-1)
-                if yoy_now is not None and yoy_prev is not None:
-                    feats["cpi_yoy_chg_3m"] = yoy_now - yoy_prev
-            unrate = self._series(
-                entity_id="UNEMPLOYMENT", field="rate", as_of=as_of_utc, lookback=None
-            ).dropna()
-            if not unrate.empty:
-                feats["unemployment"] = float(unrate.iloc[-1])
-                if len(unrate) >= 4:
-                    feats["unemployment_chg_3m"] = (
-                        float(unrate.iloc[-1]) - float(unrate.iloc[-4])
-                    )
-            fed_funds = self._latest_value(
-                symbol="FEDFUNDS", field="rate", as_of=as_of_utc
-            )
-            if fed_funds is not None:
-                feats["fed_funds_rate"] = fed_funds
+            if _macro_cpi_yoy is not None:
+                feats["cpi_yoy"] = _macro_cpi_yoy
+            if _macro_cpi_yoy_chg is not None:
+                feats["cpi_yoy_chg_3m"] = _macro_cpi_yoy_chg
+            if _macro_unemployment is not None:
+                feats["unemployment"] = _macro_unemployment
+            if _macro_unemployment_chg is not None:
+                feats["unemployment_chg_3m"] = _macro_unemployment_chg
+            if _macro_fed_funds is not None:
+                feats["fed_funds_rate"] = _macro_fed_funds
 
             # SEC filing age (days since latest filing available as of as_of).
             filing_age = self._filing_age_days(symbol=symbol, as_of=as_of_utc)

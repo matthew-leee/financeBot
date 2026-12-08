@@ -1193,3 +1193,50 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 #### Required Verification & PASS Evidence (SPEC-W7-07j)
 - **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/llm/ tests/test_watchdog.py -p no:cacheprovider -q`
 - **Live Dual-Model Read-Only Test (Primary + Fallback):** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k "test_static_ast_zero_order_writes_in_live_suite or test_live_session6_tier_a_primary_and_fallback_estimate_drift_no_halt" -p no:cacheprovider -v`
+
+---
+
+### SPEC-W7-07k — Post-Deploy Live Catch: Future-Proof Hyperliquid Verbatim Coins & Per-Coin Fault Isolation, Kalshi Empty-Book Handling, Portfolio BSS Formula & Fast Symbol-Indexed Feature Store
+
+**Covers:** `FBOT-02`, `FBOT-07`, `FBOT-08`, `FBOT-10`, `FBOT-11`, `FBOT-12`, `FBOT-13`, `FBOT-14`.
+
+#### Exact File Targets & Contracts
+
+1. **Future-Proof Hyperliquid Verbatim Coin Names & Per-Coin Fault Isolation (`src/venues/hyperliquid_paper.py`, `ops/venues_paper_runner.py`):**
+   - Preserve strict AST purity in `src/venues/hyperliquid_paper.py` (zero forbidden import roots or write/signing/order tokens).
+   - **Zero hardcoded coin tables & zero `.upper()` mangling:**
+     - In `_parse_meta_and_asset_contexts()`: preserve each perp's exact verbatim wire name (`entry["name"].strip()`, e.g. `"kPEPE"`, `"BTC"`, or any future mixed-case/prefixed listing) as the key in the returned mapping.
+     - In `discover_liquid_coins()`: return the exact verbatim wire names published by `metaAndAssetCtxs`.
+     - In `fetch_snapshots()`, `fetch_snapshots_isolated()`, `fetch_funding_history()`, and `fetch_candles()`: resolve symbols case-insensitively against `metaAndAssetCtxs` (`name.casefold() -> exact_wire_name`) when contexts are fetched, and preserve mixed-case wire names verbatim (e.g. `"kPEPE"` stays `"kPEPE"` on the wire while purely lowercase convenience inputs like `"btc"` still normalize cleanly to `"BTC"`).
+   - **Per-coin fault isolation (`HyperliquidReadOnlyCollector.fetch_snapshots_isolated`):**
+     - Keep existing `fetch_snapshots()` strict and backwards-compatible for existing unit tests.
+     - Add `fetch_snapshots_isolated(self, symbols: Sequence[str]) -> tuple[tuple[HlMarketSnapshot, ...], dict[str, str]]`: fetches `metaAndAssetCtxs` once (raising on global meta failure), then fetches/parses each requested coin's `l2Book` inside per-coin `try / except Exception`, returning `(healthy_snapshots, coin_errors)` so 1 broken/delisted/new coin never aborts the other healthy coins.
+   - **Per-coin isolation & 1-hour cooldown in `ops/venues_paper_runner.py::run_hl_cycle()`:**
+     - Preserve verbatim discovered coin strings in `active_coins`, `candle_method(coin_name, ...)`, and `coin = str(snapshot.symbol).strip()` (using `.upper()` ONLY when looking up spot prices in `spot_prices`).
+     - Use `fetch_snapshots_isolated()` when supported by the collector (falling back cleanly to `fetch_snapshots()` for minimal mock collectors in unit tests).
+     - Track per-coin consecutive failures in `runner_state["hl"]["coin_failures"]`, 1-hour per-coin cooldowns after `>= 3` consecutive failures in `runner_state["hl"]["coin_cooldowns"]` (auto-reprobing once cooldown expires), and skipped coins in `runner_state["hl"]["skipped_coins"]`.
+     - Only record a venue-wide `hyperliquid` error via `_venue_error()` when `metaAndAssetCtxs` fails, zero healthy snapshots return, or `>= 25%` of attempted coins fail in the same cycle.
+2. **Kalshi Empty-Orderbook Handling (`ops/venues_paper_runner.py`):**
+   - In `run_pm_cycle()` Phase 4: when `_fetch_kalshi_snapshot()` raises `ValueError` indicating an empty book (`"no visible depth"`), increment `runner_state["kalshi"]["empty_books_skipped"]` and continue without incrementing `venue_errors` / `last_cycle_venue_errors`. Real HTTP/network/schema errors continue to increment `venue_errors` loudly.
+3. **Portfolio Brier Skill Score Alignment (`ops/offensive_tournament.py`):**
+   - In `collect_ledger()` (`scores` table aggregate): query `COUNT(*), COALESCE(SUM(paper_pnl), 0.0), COALESCE(AVG(brier_model), 0.0), COALESCE(AVG(brier_market), 0.0), COALESCE(SUM(intel_cost), 0.0)` and compute true portfolio BSS `0.0 if avg_brier_market == 0.0 else 1.0 - (avg_brier_model / avg_brier_market)` — matching `src/venues/scoring.py::aggregate_scores()` verbatim and eliminating extreme single-contract ratio distortion.
+4. **Fast Symbol-Indexed `PointInTimeFeatureStore` (`src/data.py`):**
+   - Maintain a synchronized per-entity secondary index `self._by_entity: dict[str, dict[tuple, PointInTimeRecord]]` inside `PointInTimeFeatureStore` (kept in sync on upsert/load and automatically resynced if `_by_key` is replaced or mutated directly).
+   - Update `_eligible()` to scan ONLY `self._by_entity.get(eid, {}).values()` for `eid in entity_ids` instead of scanning all records in `self._by_key.values()`.
+   - Hoist symbol-independent macro/yield/rate lookups (`US3M`, `US2Y`, `US5Y`, `US10Y`, `CPI`, `FEDFUNDS`, `HY_OAS`, `US10Y_REAL`, `UNRATE`) once per call outside the `for symbol in universe:` loop inside `build_interday_snapshot()` — 100% mathematically identical output, 50×–100× faster multi-symbol training.
+5. **Tests & `CHANGELOG.md`:**
+   - Offline unit tests proving:
+     - Hyperliquid verbatim mixed-case coin preservation (`kPEPE`), `fetch_snapshots_isolated()` partial-failure resilience, and 3-strike 1-hour per-coin cooldown in `run_hl_cycle()`.
+     - Kalshi `"no visible depth"` skipped cleanly into `empty_books_skipped` without inflating `venue_errors`, while real HTTP errors still trigger `venue_errors`.
+     - `ops/offensive_tournament.py` portfolio BSS matches `src/venues/scoring.py::aggregate_scores()` on extreme low-probability contracts.
+     - Indexed `PointInTimeFeatureStore._eligible()` and hoisted macro snapshot produce identical DataFrames to naive full-scan computation.
+   - Permanent live test upgrade in `tests/test_live_venues_and_broker_readonly.py`:
+     - Upgrade `test_live_session4_hyperliquid_discovery_spots_candles_and_hl_cycle` to pass the **FULL real list returned by `discover_liquid_coins(min_oi_usd=5_000_000.0)`** into `fetch_snapshots_isolated()`, asserting `>= 95%` of ALL live discovered coins return valid snapshots with zero batch abort, and explicitly verifying every discovered mixed-case coin succeeds live on `l2Book`, `fundingHistory`, and `candleSnapshot`.
+   - Add `SPEC-W7-07k` under `[Unreleased]` above `SPEC-W7-07j` in `CHANGELOG.md` (zero hardcoded active/routing/reviewer/worker model names).
+6. **Live Wiring Call-Site (Rule #10):**
+   - `deploy/financebot-venues-runner.service` -> `ops/venues_paper_runner.py` -> `run_hl_cycle()` (`discover_liquid_coins` + `fetch_snapshots_isolated` + per-coin cooldown) & `run_pm_cycle()` (Kalshi empty-book skip) -> `export_graduation_inputs()` -> `ops/offensive_tournament.py::build_scorecard()` (true portfolio BSS).
+   - `train_dual.py` / `run_bot.py` -> `src/data.py::PointInTimeFeatureStore.build_interday_snapshot()` (`_by_entity` indexed `_eligible` + hoisted macro lookups).
+
+#### Required Verification & PASS Evidence (SPEC-W7-07k)
+- **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/venues/test_hyperliquid_paper_and_safety.py tests/test_w7_06_tournament_and_router.py tests/test_w7_06b_venues_runner.py tests/test_w7_07e_venues_broad_wiring.py tests/test_pit_persistence.py tests/test_train_dual.py tests/test_watchdog.py -p no:cacheprovider -q`
+- **Live Full-Discovered-Universe Hyperliquid & Venues Runner Test:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k "test_static_ast_zero_order_writes_in_live_suite or test_live_session4_hyperliquid_discovery_spots_candles_and_hl_cycle or test_live_session4_end_to_end_runner_cycle_and_engine3_live_ledger_export" -p no:cacheprovider -v`

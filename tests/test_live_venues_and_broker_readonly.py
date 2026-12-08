@@ -642,6 +642,42 @@ def test_live_session4_hyperliquid_discovery_spots_candles_and_hl_cycle(
     assert float(context["sigma_ann"]) > 0.0, "sigma_ann not positive"
     assert len(context["bars"]) > 0, "tsmom bars empty"
 
+    # SPEC-W7-07k: FULL discovered universe through per-coin isolated fetch.
+    # >=95% of ALL live discovered coins must return valid snapshots with
+    # zero batch abort, and every mixed-case wire coin must succeed on
+    # l2Book, fundingHistory, and candleSnapshot with verbatim wire names.
+    full_snapshots, full_errors = collector.fetch_snapshots_isolated(symbols=coins)
+    assert len(full_snapshots) + len(full_errors) == len(coins), (
+        f"isolated coverage {len(full_snapshots)}+{len(full_errors)} != {len(coins)}"
+    )
+    success_rate = (len(full_snapshots) / len(coins)) if coins else 0.0
+    assert success_rate >= 0.95, (
+        f"Isolated success {len(full_snapshots)}/{len(coins)}={success_rate:.3f} < 0.95; "
+        f"errors={full_errors!r}"
+    )
+    assert set(s.symbol for s in full_snapshots) <= set(coins)
+    healthy_symbols = {s.symbol for s in full_snapshots}
+    mixed_case_coins = [c for c in coins if c != c.upper()]
+    for mixed_coin in mixed_case_coins:
+        assert mixed_coin in healthy_symbols, (
+            f"Mixed-case coin {mixed_coin!r} missing from isolated success; "
+            f"errors={full_errors!r}"
+        )
+        mixed_funding = collector.fetch_funding_history(
+            mixed_coin, start_ms=end_ms - 80 * 3600_000, end_ms=end_ms
+        )
+        assert len(mixed_funding) > 0, f"Live {mixed_coin} funding history empty"
+        assert all(p.coin == mixed_coin for p in mixed_funding), (
+            f"Funding coin mangled for {mixed_coin!r}"
+        )
+        mixed_candles = collector.fetch_candles(
+            mixed_coin,
+            interval="1d",
+            start_ms=end_ms - 10 * 24 * 3600_000,
+            end_ms=end_ms,
+        )
+        assert len(mixed_candles) > 0, f"Live {mixed_coin} candles empty"
+
     summary = runner.run_hl_cycle(
         models_dir=tmp_path, coins=("BTC", "ETH", "DOGE")
     )

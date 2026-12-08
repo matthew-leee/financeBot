@@ -241,6 +241,9 @@ def _fresh_state() -> dict[str, Any]:
             "last_funding_time_ms_by_coin": {},
             "open_carry_by_coin": {},
             "tsmom_seen_by_coin": {},
+            "coin_failures": {},
+            "coin_cooldowns": {},
+            "skipped_coins": {},
         },
         "pm": {
             "cycles": 0,
@@ -270,6 +273,7 @@ def _fresh_state() -> dict[str, Any]:
             "errors": 0,
             "snapshots": 0,
             "last_best_asks": {},
+            "empty_books_skipped": 0,
         },
     }
 
@@ -288,6 +292,12 @@ def _ensure_state_shape(state: dict[str, Any]) -> dict[str, Any]:
         hl.setdefault("last_funding_time_ms_by_coin", {})
         hl.setdefault("open_carry_by_coin", {})
         hl.setdefault("tsmom_seen_by_coin", {})
+        hl.setdefault("coin_failures", {})
+        hl.setdefault("coin_cooldowns", {})
+        hl.setdefault("skipped_coins", {})
+    kalshi = state.get("kalshi")
+    if isinstance(kalshi, dict):
+        kalshi.setdefault("empty_books_skipped", 0)
     pm = state.get("pm")
     if isinstance(pm, dict):
         pm.setdefault("pending_maker_orders", {})
@@ -1837,7 +1847,8 @@ def run_hl_cycle(
     }
     active_collector = collector or HyperliquidReadOnlyCollector()
     # Live broad discovery: all liquid coins when the collector supports it.
-    active_coins = tuple(str(c).upper() for c in coins)
+    # Hyperliquid wire coin names are preserved verbatim (never .upper()).
+    active_coins = tuple(str(c).strip() for c in coins)
     discover_method = getattr(active_collector, "discover_liquid_coins", None)
     if callable(discover_method) and tuple(coins) == tuple(DEFAULT_COINS):
         try:
@@ -1845,7 +1856,7 @@ def run_hl_cycle(
             cleaned: list[str] = []
             for item in discovered or ():
                 if isinstance(item, str) and item.strip():
-                    candidate = item.strip().upper()
+                    candidate = item.strip()
                     if candidate not in cleaned:
                         cleaned.append(candidate)
             if cleaned:
@@ -1873,6 +1884,40 @@ def run_hl_cycle(
                             spot_prices[key.strip().upper()] = price_value
         except Exception as exc:  # noqa: BLE001 - per-venue isolation
             _venue_error(runner_state, "hyperliquid", exc)
+    # Per-coin 1-hour cooldown (SPEC-W7-07k): coins with >=3 consecutive
+    # snapshot failures stay out for one hour, then auto-reprobe.
+    hl_section = runner_state.get("hl")
+    if not isinstance(hl_section, dict):
+        hl_section = _fresh_state()["hl"]
+        runner_state["hl"] = hl_section
+    coin_failures = hl_section.setdefault("coin_failures", {})
+    if not isinstance(coin_failures, dict):
+        coin_failures = {}
+        hl_section["coin_failures"] = coin_failures
+    coin_cooldowns = hl_section.setdefault("coin_cooldowns", {})
+    if not isinstance(coin_cooldowns, dict):
+        coin_cooldowns = {}
+        hl_section["coin_cooldowns"] = coin_cooldowns
+    skipped_counts = hl_section.setdefault("skipped_coins", {})
+    if not isinstance(skipped_counts, dict):
+        skipped_counts = {}
+        hl_section["skipped_coins"] = skipped_counts
+    attempted_coins: list[str] = []
+    skipped_this_cycle: list[str] = []
+    for coin_name in active_coins:
+        active_expiry = _parse_iso_dt(coin_cooldowns.get(coin_name))
+        if active_expiry is not None and active_expiry > moment:
+            skipped_this_cycle.append(coin_name)
+            try:
+                skipped_counts[coin_name] = int(skipped_counts.get(coin_name) or 0) + 1
+            except (TypeError, ValueError):
+                skipped_counts[coin_name] = 1
+            continue
+        if active_expiry is not None:
+            coin_cooldowns.pop(coin_name, None)
+        attempted_coins.append(coin_name)
+    summary["skipped_coins"] = list(skipped_this_cycle)
+    attempted_tuple = tuple(attempted_coins)
     # Live 2B contexts: fetch 1d candles when not explicitly supplied.
     effective_tsmom_contexts: dict[str, Any] = {}
     if tsmom_contexts is not None:
@@ -1882,7 +1927,7 @@ def run_hl_cycle(
         if callable(candle_method):
             end_ms = int(moment.timestamp() * 1000)
             start_ms = end_ms - 90 * 24 * 3_600_000
-            for coin_name in active_coins:
+            for coin_name in attempted_tuple:
                 try:
                     candles = candle_method(
                         coin_name, interval="1d", start_ms=start_ms, end_ms=end_ms
@@ -1893,19 +1938,92 @@ def run_hl_cycle(
                 context = build_tsmom_context_from_candles(candles)
                 if context is not None:
                     effective_tsmom_contexts[coin_name] = context
-    try:
-        snapshots = active_collector.fetch_snapshots(symbols=active_coins)
-    except Exception as exc:  # noqa: BLE001 - isolation is the contract
-        _venue_error(runner_state, "hyperliquid", exc)
-        summary["status"] = "error"
-        summary["error"] = f"{type(exc).__name__}: {exc}"
-        return summary
-    if not snapshots:
-        exc = ValueError("hyperliquid collector returned no snapshots")
-        _venue_error(runner_state, "hyperliquid", exc)
-        summary["status"] = "error"
-        summary["error"] = str(exc)
-        return summary
+    isolated_method = getattr(active_collector, "fetch_snapshots_isolated", None)
+    if callable(isolated_method):
+        try:
+            isolated_snapshots, isolated_errors = isolated_method(
+                symbols=attempted_tuple
+            )
+            snapshots = tuple(isolated_snapshots or ())
+            if isinstance(isolated_errors, dict):
+                coin_errors = {
+                    str(key).strip(): str(value)
+                    for key, value in isolated_errors.items()
+                }
+            else:
+                coin_errors = {}
+        except Exception as exc:  # noqa: BLE001 - isolation is the contract
+            _venue_error(runner_state, "hyperliquid", exc)
+            summary["status"] = "error"
+            summary["error"] = f"{type(exc).__name__}: {exc}"
+            return summary
+        attempted_by_fold = {c.casefold(): c for c in attempted_tuple}
+        for fail_key in coin_errors:
+            matched = attempted_by_fold.get(
+                str(fail_key).strip().casefold(), str(fail_key).strip()
+            )
+            try:
+                previous = int(coin_failures.get(matched) or 0)
+            except (TypeError, ValueError):
+                previous = 0
+            coin_failures[matched] = previous + 1
+            if coin_failures[matched] >= 3:
+                coin_cooldowns[matched] = _iso(moment + timedelta(hours=1))
+        for snap in snapshots:
+            healthy = str(snap.symbol).strip()
+            matched_h = attempted_by_fold.get(healthy.casefold(), healthy)
+            coin_failures[matched_h] = 0
+            coin_cooldowns.pop(matched_h, None)
+        summary["coin_errors"] = dict(coin_errors)
+        if not snapshots:
+            exc = ValueError("hyperliquid collector returned no snapshots")
+            _venue_error(runner_state, "hyperliquid", exc)
+            summary["status"] = "error"
+            summary["error"] = str(exc)
+            return summary
+        failed_count = len(coin_errors)
+        attempted_count = len(attempted_tuple)
+        if attempted_count > 0 and failed_count / attempted_count >= 0.25:
+            _venue_error(
+                runner_state,
+                "hyperliquid",
+                ValueError(
+                    f"hyperliquid isolated snapshots: "
+                    f"{failed_count}/{attempted_count} coins failed"
+                ),
+            )
+    else:
+        try:
+            snapshots = active_collector.fetch_snapshots(symbols=attempted_tuple)
+        except Exception as exc:  # noqa: BLE001 - isolation is the contract
+            _venue_error(runner_state, "hyperliquid", exc)
+            summary["status"] = "error"
+            summary["error"] = f"{type(exc).__name__}: {exc}"
+            return summary
+        if not snapshots:
+            exc = ValueError("hyperliquid collector returned no snapshots")
+            _venue_error(runner_state, "hyperliquid", exc)
+            summary["status"] = "error"
+            summary["error"] = str(exc)
+            return summary
+        attempted_by_fold = {c.casefold(): c for c in attempted_tuple}
+        healthy_folds = {
+            str(snap.symbol).strip().casefold() for snap in snapshots
+        }
+        for snap in snapshots:
+            healthy = str(snap.symbol).strip()
+            matched_h = attempted_by_fold.get(healthy.casefold(), healthy)
+            coin_failures[matched_h] = 0
+            coin_cooldowns.pop(matched_h, None)
+        for coin_name in attempted_tuple:
+            if coin_name.casefold() not in healthy_folds:
+                try:
+                    previous = int(coin_failures.get(coin_name) or 0)
+                except (TypeError, ValueError):
+                    previous = 0
+                coin_failures[coin_name] = previous + 1
+                if coin_failures[coin_name] >= 3:
+                    coin_cooldowns[coin_name] = _iso(moment + timedelta(hours=1))
 
     engine = HlOffensivePaperEngine(
         state_path=models / HL_DB_FILENAME,
@@ -1955,7 +2073,7 @@ def run_hl_cycle(
         end_ms = int(moment.timestamp() * 1000)
         start_ms = end_ms - FUNDING_FETCH_HOURS * 3_600_000
         for snapshot in snapshots:
-            coin = str(snapshot.symbol).upper()
+            coin = str(snapshot.symbol).strip()
             summary["snapshots"] += 1
             runner_state["hl"]["snapshots"] += 1
             try:
@@ -2128,7 +2246,7 @@ def run_hl_cycle(
                         open_record.get("negative_hours") or 0.0
                     ) >= float(SLEEVE_2A_EXIT_NEGATIVE_FUNDING_HOURS):
                         close_reason = "six_consecutive_negative_funding_hours"
-                live_spot = spot_prices.get(coin)
+                live_spot = spot_prices.get(coin.upper())
                 if live_spot is not None:
                     open_record["last_spot_price"] = float(live_spot)
                 if (
@@ -2279,7 +2397,7 @@ def run_hl_cycle(
                 # True 2A basis: a real observed spot price is mandatory when
                 # the collector exposes one; coins without a real spot market
                 # are skipped, never priced at the perp mark.
-                observed_spot = spot_prices.get(coin)
+                observed_spot = spot_prices.get(coin.upper())
                 if has_spot_method and observed_spot is None:
                     engine.store.record_telemetry(
                         sleeve=SLEEVE_2A,
@@ -2391,7 +2509,9 @@ def run_hl_cycle(
                     summary["carry_entries"] += 1
                     runner_state["hl"]["carry_entries"] += 1
             # --- Sleeve 2C: stateful shadow alt-carry (non-major liquid) --
-            if coin not in HYPERLIQUID_NATIVE_SPOT_BASES:
+            if coin.casefold() not in {
+                base.casefold() for base in HYPERLIQUID_NATIVE_SPOT_BASES
+            }:
                 try:
                     open_shadow_map = runner_state["hl"].setdefault(
                         "open_shadow_2c_by_coin", {}
@@ -3088,6 +3208,21 @@ def run_pm_cycle(
                     ticker=ticker,
                     received_at=moment,
                 )
+            except ValueError as exc:
+                if "no visible depth" in str(exc).lower():
+                    kalshi_section = runner_state.get("kalshi")
+                    if not isinstance(kalshi_section, dict):
+                        kalshi_section = _fresh_state()["kalshi"]
+                        runner_state["kalshi"] = kalshi_section
+                    try:
+                        kalshi_section["empty_books_skipped"] = (
+                            int(kalshi_section.get("empty_books_skipped") or 0) + 1
+                        )
+                    except (TypeError, ValueError):
+                        kalshi_section["empty_books_skipped"] = 1
+                    continue
+                _venue_error(runner_state, "kalshi", exc)
+                continue
             except Exception as exc:  # noqa: BLE001 - per-ticker isolation
                 _venue_error(runner_state, "kalshi", exc)
                 continue

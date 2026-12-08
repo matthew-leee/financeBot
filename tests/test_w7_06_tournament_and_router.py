@@ -806,3 +806,60 @@ def test_b3_1a_min_opps_cannot_be_lowered_below_20():
     verdict = graduation_gate.evaluate_engine("1A", metrics)
     assert verdict.verdict != "GRADUATE_LIVE"
     assert verdict.verdict == "CONTINUE_PAPER"
+
+
+def test_w7_07k_portfolio_bss_matches_aggregate_scores(tmp_path):
+    from src.venues.scoring import ContractScore, aggregate_scores
+
+    models = tmp_path / "models"
+    models.mkdir()
+    scoring_db = models / "scoring.db"
+    conn = sqlite3.connect(str(scoring_db))
+    conn.execute(
+        "CREATE TABLE scores (market_id TEXT, model_prob REAL, market_prob_at_entry REAL, outcome INTEGER, "
+        "brier_model REAL, brier_market REAL, log_loss_model REAL, log_loss_market REAL, brier_skill REAL, "
+        "paper_pnl REAL, fees REAL, intel_cost REAL, resolved_at TEXT, score_version TEXT, side TEXT)"
+    )
+    # Extreme low-probability contract: tiny brier_market makes the stored
+    # per-contract brier_skill explode, distorting a plain AVG(brier_skill).
+    rows = [
+        ("m1", 0.6, 0.99, 1, 0.16, 0.0001, 0.3, 0.01, -1599.0, 5.0, 0.1, 0.02, "2026-12-01T00:00:00+00:00", "v1", "YES"),
+        ("m2", 0.9, 0.6, 1, 0.01, 0.16, 0.1, 0.5, 0.9375, 7.0, 0.1, 0.03, "2026-12-01T00:00:00+00:00", "v1", "YES"),
+    ]
+    conn.executemany("INSERT INTO scores VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+
+    status = tournament.collect_ledger("scoring", scoring_db)
+    assert status.status == "ok"
+    extra = status.extra
+    assert int(extra["scores_count"]) == 2
+    assert float(extra["scores_avg_brier_model"]) == pytest.approx(0.085)
+    assert float(extra["scores_avg_brier_market"]) == pytest.approx(0.08005)
+    expected_bss = 1.0 - (0.085 / 0.08005)
+    assert float(extra["scores_avg_brier_skill"]) == pytest.approx(expected_bss)
+    # Plain average of stored per-contract skills would be ~-799, far off.
+    assert float(extra["scores_avg_brier_skill"]) != pytest.approx((-1599.0 + 0.9375) / 2.0, abs=1.0)
+
+    scores = tuple(
+        ContractScore(
+            market_id=row[0],
+            model_prob=row[1],
+            market_prob_at_entry=row[2],
+            outcome=row[3],
+            brier_model=row[4],
+            brier_market=row[5],
+            log_loss_model=row[6],
+            log_loss_market=row[7],
+            brier_skill=row[8],
+            paper_pnl=row[9],
+            fees=row[10],
+            intel_cost=row[11],
+            resolved_at=NOW,
+        )
+        for row in rows
+    )
+    summary = aggregate_scores(scores, bootstrap=10, seed=42)
+    assert float(extra["scores_avg_brier_skill"]) == pytest.approx(summary.brier_skill)
+    assert float(extra["scores_avg_brier_model"]) == pytest.approx(summary.mean_brier_model)
+    assert float(extra["scores_avg_brier_market"]) == pytest.approx(summary.mean_brier_market)

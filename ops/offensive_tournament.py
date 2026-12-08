@@ -248,14 +248,22 @@ def collect_ledger(key: str, path: Path | str) -> LedgerStatus:
             try:
                 agg = connection.execute(
                     "SELECT COUNT(*), COALESCE(SUM(paper_pnl),0.0), "
-                    "COALESCE(AVG(brier_skill),0.0), COALESCE(SUM(intel_cost),0.0) "
+                    "COALESCE(AVG(brier_model),0.0), COALESCE(AVG(brier_market),0.0), "
+                    "COALESCE(SUM(intel_cost),0.0) "
                     "FROM scores"
                 ).fetchone()
                 if agg is not None:
+                    avg_model = float(agg[2])
+                    avg_market = float(agg[3])
+                    portfolio_bss = (
+                        0.0 if avg_market == 0.0 else 1.0 - (avg_model / avg_market)
+                    )
                     extra["scores_count"] = int(agg[0])
                     extra["scores_sum_pnl"] = float(agg[1])
-                    extra["scores_avg_brier_skill"] = float(agg[2])
-                    extra["scores_sum_intel_cost"] = float(agg[3])
+                    extra["scores_avg_brier_model"] = avg_model
+                    extra["scores_avg_brier_market"] = avg_market
+                    extra["scores_avg_brier_skill"] = portfolio_bss
+                    extra["scores_sum_intel_cost"] = float(agg[4])
             except sqlite3.Error:
                 pass
         if "hl_positions" in tables:
