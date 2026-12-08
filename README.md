@@ -920,6 +920,12 @@ Alpaca, and staging the Wave 7B dual-latch live-adapter contract:
     formatting, closed/dust (`<= 1e-4`) stock position filtering, full-file Polymarket question lookup beyond the 50-row
     diary tail, Hyperliquid position `FUNDING`/`FEES` columns, 24h equity delta, and exact `snap_age + freshest`
     freshness math with closed-market support.
+- **V16 Dashboard Live News Query Pipeline Health (`SPEC-W7-06m`):**
+  - `src/dashboard_v16_data.py` & `dashboard_v16.py`: strictly read-only probe of `models/live_news_status.json`,
+    `data/feature_store/{news,live_headlines}.jsonl`, `models/intel_store.db` (`?mode=ro`), `models/pm_ai_estimates_cache.json`,
+    and `financebot-intel.{timer,service}` — surfacing a masthead status pill, 6th KPI cell (`LIVE NEWS PIPELINE`),
+    Operational Health Banner alerts (stale > 30m / unhealthy / empty store / collector failed), and Tab `05D` per-source
+    feed table + recent live headlines preview (documented in `DASHBOARD_MANUAL.md`).
 
 ### Wave 7 inspection & tournament commands
 

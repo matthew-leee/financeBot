@@ -711,7 +711,7 @@ there:
 | Quarantine | The forced time-out after the red button: one day, two, four, then a week |
 | Operator clear | The grown-up's signed note that ends a time-out early (`models/breaker_clear.json`) |
 | Watchdog | A separate alarm clock that checks the robot is still awake and says so |
-| Operational health banner | The red/orange/green strip at the top of the V16 dashboard that shows plain-English alerts whenever the watchdog, weekly stock-picker, or live stock price feed has a problem |
+| Operational health banner | The red/orange/green strip at the top of the V16 dashboard that shows plain-English alerts whenever the live news pipeline, watchdog, weekly stock-picker, or live stock price feed has a problem |
 | Paper trading | Full-speed practice with pretend money |
 | Regime | The weather report: sunny, stormy, or "inflation!" |
 | Reconciliation | "Robot, count your toys" vs "Store, count his toys" |

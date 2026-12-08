@@ -349,17 +349,29 @@ def collect_live_intel(
         # Ingest with as_of slightly ahead of GDELT 20m lag so freshly published
         # GDELT Context 2.0 events are evaluated cleanly without dropping them.
         ingest_as_of = now_utc + timedelta(minutes=25)
-        if intel_events:
-            ing_res = service.ingest(intel_events, as_of=ingest_as_of)
+        existing_ids = {
+            ev.event_id
+            for ev in store.events_as_of(as_of=ingest_as_of + timedelta(days=365))
+        }
+        new_events: list[Any] = []
+        seen_batch_ids: set[str] = set()
+        for ev in intel_events:
+            eid = getattr(ev, "event_id", None)
+            if not eid or eid in existing_ids or eid in seen_batch_ids:
+                continue
+            seen_batch_ids.add(eid)
+            new_events.append(ev)
+        if new_events:
+            ing_res = service.ingest(new_events, as_of=ingest_as_of)
             counts["intel_events_ingested"] = len(ing_res.ingested)
             counts["intel_events_rejected"] = len(ing_res.rejected)
-            try:
-                derive_syms = list(dict.fromkeys([*active_symbols, "MACRO"]))
-                mat = service.derive_intel_features(symbols=derive_syms, as_of=ingest_as_of)
-                pit_records.extend(mat.records)
-                counts["intel_features_derived"] = len(mat.records)
-            except Exception as mat_exc:  # noqa: BLE001
-                errors.append(f"intel_feature_derive: {type(mat_exc).__name__}: {mat_exc}")
+        try:
+            derive_syms = list(dict.fromkeys([*active_symbols, "MACRO"]))
+            mat = service.derive_intel_features(symbols=derive_syms, as_of=ingest_as_of)
+            pit_records.extend(mat.records)
+            counts["intel_features_derived"] = len(mat.records)
+        except Exception as mat_exc:  # noqa: BLE001
+            errors.append(f"intel_feature_derive: {type(mat_exc).__name__}: {mat_exc}")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"intel_store_ingest: {type(exc).__name__}: {exc}")
 

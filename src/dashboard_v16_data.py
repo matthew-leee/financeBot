@@ -35,6 +35,7 @@ __all__ = [
     "DEFAULT_SYSTEMD_UNITS",
     "ENGINE_VENUE",
     "EngineProgress",
+    "NEWS_PIPELINE_FRESH_MAX_SECONDS",
     "ONESHOT_SYSTEMD_UNITS",
     "ThresholdProgress",
     "V16DashboardSnapshot",
@@ -56,11 +57,13 @@ ENGINE_VENUE: dict[str, str] = {
     "3": "alpaca",
 }
 
-#: Read-only systemd units surfaced in the dashboard header (SPEC-W7-06g/06i).
+#: Read-only systemd units surfaced in the dashboard header (SPEC-W7-06g/06i/06m).
 DEFAULT_SYSTEMD_UNITS: tuple[str, ...] = (
     "financebot",
     "financebot-venues-runner",
     "financebot-venues",
+    "financebot-intel.timer",
+    "financebot-intel.service",
     "financebot-watchdog.timer",
     "financebot-watchdog.service",
     "financebot-curate.service",
@@ -71,6 +74,7 @@ DEFAULT_SYSTEMD_UNITS: tuple[str, ...] = (
 #: not ``is-active`` (a passing oneshot is ``inactive`` + ``Result=success``).
 ONESHOT_SYSTEMD_UNITS: frozenset[str] = frozenset(
     {
+        "financebot-intel.service",
         "financebot-watchdog.service",
         "financebot-curate.service",
         "financebot-sentiment.service",
@@ -79,6 +83,9 @@ ONESHOT_SYSTEMD_UNITS: frozenset[str] = frozenset(
 
 #: Freshness threshold (seconds) matching ``config.MAX_DATA_STALENESS_SECONDS``.
 MARKET_DATA_FRESH_MAX_SECONDS: float = 900.0
+
+#: News query pipeline freshness threshold (30 min = 3x the 10-min intel timer).
+NEWS_PIPELINE_FRESH_MAX_SECONDS: float = 1800.0
 
 
 def _finite_or_none(value: Any) -> float | None:
@@ -505,6 +512,23 @@ class V16DashboardSnapshot:
     market_data_fresh: bool = False
     market_data_fresh_count: int = 0
     market_data_symbol_count: int = 0
+    news_pipeline_status: str = "missing"
+    news_pipeline_healthy: bool = False
+    news_pipeline_fresh: bool = False
+    news_pipeline_age_seconds: float | None = None
+    news_pipeline_updated_at: str | None = None
+    news_pipeline_latest_headline_ts: str | None = None
+    news_pipeline_total_headlines: int = 0
+    news_pipeline_new_headlines: int = 0
+    news_pipeline_counts: Mapping[str, int] = field(default_factory=dict)
+    news_pipeline_errors: tuple[str, ...] = ()
+    news_pipeline_recent_headlines: tuple[dict[str, Any], ...] = ()
+    news_pipeline_pm_ai_cached: int = 0
+    news_jsonl_bytes: int = 0
+    live_headlines_bytes: int = 0
+    intel_store_status: str = "missing"
+    intel_store_events_count: int = 0
+    intel_store_rejected_count: int = 0
     operational_alerts: tuple[dict[str, str], ...] = ()
 
     def __post_init__(self) -> None:
@@ -572,6 +596,21 @@ class V16DashboardSnapshot:
         object.__setattr__(self, "live_arms", tuple(self.live_arms))
         object.__setattr__(
             self, "systemd_statuses", MappingProxyType(dict(self.systemd_statuses))
+        )
+        object.__setattr__(
+            self,
+            "news_pipeline_counts",
+            MappingProxyType(dict(self.news_pipeline_counts)),
+        )
+        object.__setattr__(
+            self,
+            "news_pipeline_errors",
+            tuple(str(e) for e in self.news_pipeline_errors),
+        )
+        object.__setattr__(
+            self,
+            "news_pipeline_recent_headlines",
+            tuple(dict(h) for h in self.news_pipeline_recent_headlines),
         )
         object.__setattr__(
             self, "operational_alerts", tuple(dict(a) for a in self.operational_alerts)
@@ -663,6 +702,20 @@ class V16DashboardSnapshot:
             "market_data_source": self.market_data_source,
             "market_data_age_seconds": self.market_data_age_seconds,
             "market_data_fresh": self.market_data_fresh,
+            "news_pipeline_status": self.news_pipeline_status,
+            "news_pipeline_healthy": self.news_pipeline_healthy,
+            "news_pipeline_fresh": self.news_pipeline_fresh,
+            "news_pipeline_age_seconds": self.news_pipeline_age_seconds,
+            "news_pipeline_updated_at": self.news_pipeline_updated_at,
+            "news_pipeline_total_headlines": self.news_pipeline_total_headlines,
+            "news_pipeline_counts": dict(self.news_pipeline_counts),
+            "news_pipeline_errors": list(self.news_pipeline_errors),
+            "news_pipeline_pm_ai_cached": self.news_pipeline_pm_ai_cached,
+            "news_jsonl_bytes": self.news_jsonl_bytes,
+            "live_headlines_bytes": self.live_headlines_bytes,
+            "intel_store_status": self.intel_store_status,
+            "intel_store_events_count": self.intel_store_events_count,
+            "intel_store_rejected_count": self.intel_store_rejected_count,
             "operational_alerts": list(self.operational_alerts),
         }
 
@@ -850,6 +903,186 @@ def _load_market_data_freshness(
     }
 
 
+def _load_intel_store_health(db_path: Path) -> tuple[str, int, int]:
+    """Read-only SQLite probe for ``models/intel_store.db`` (?mode=ro)."""
+    if not db_path.is_file():
+        return "missing", 0, 0
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        events_cnt = 0
+        rejected_cnt = 0
+        if "events" in tables:
+            row = conn.execute("SELECT COUNT(*) FROM events").fetchone()
+            events_cnt = int(row[0]) if row else 0
+        if "rejected" in tables:
+            row = conn.execute("SELECT COUNT(*) FROM rejected").fetchone()
+            rejected_cnt = int(row[0]) if row else 0
+        return "ok", events_cnt, rejected_cnt
+    except sqlite3.Error:
+        return "corrupt", 0, 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _load_recent_headlines_tail(
+    path: Path, *, limit: int = 10
+) -> tuple[dict[str, Any], ...]:
+    """Read-only tail of ``live_headlines.jsonl`` sorted newest-first."""
+    if not path.is_file():
+        return ()
+    rows: list[dict[str, Any]] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ()
+    for line in text.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        title = str(obj.get("title") or "").strip()
+        if not title:
+            continue
+        rows.append(
+            {
+                "timestamp": str(obj.get("timestamp") or obj.get("available_at") or ""),
+                "source": str(obj.get("source") or "unknown"),
+                "title": title,
+                "symbols": list(obj.get("symbols") or []),
+                "url": str(obj.get("url") or ""),
+            }
+        )
+    rows.sort(key=lambda r: r.get("timestamp", ""), reverse=True)
+    return tuple(rows[: max(1, int(limit))])
+
+
+def _load_news_pipeline_health(
+    base: Path,
+    models_dir: Path,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    """Read-only probe for the 24/7 live news query pipeline (SPEC-W7-06m)."""
+    status_path = models_dir / "live_news_status.json"
+    raw_status, raw_doc, _ = _read_json_file(status_path)
+
+    fs_dir = base / "data" / "feature_store"
+    news_path = fs_dir / "news.jsonl"
+    headlines_path = fs_dir / "live_headlines.jsonl"
+    try:
+        news_bytes = int(news_path.stat().st_size) if news_path.is_file() else 0
+    except OSError:
+        news_bytes = 0
+    try:
+        headlines_bytes = (
+            int(headlines_path.stat().st_size) if headlines_path.is_file() else 0
+        )
+    except OSError:
+        headlines_bytes = 0
+
+    recent_headlines = _load_recent_headlines_tail(headlines_path, limit=10)
+    intel_status, intel_events, intel_rejected = _load_intel_store_health(
+        models_dir / "intel_store.db"
+    )
+
+    pm_cache_status, pm_cache_doc, _ = _read_json_file(
+        models_dir / "pm_ai_estimates_cache.json"
+    )
+    pm_ai_cached = (
+        len(pm_cache_doc)
+        if pm_cache_status == "ok" and isinstance(pm_cache_doc, dict)
+        else 0
+    )
+
+    base_payload: dict[str, Any] = {
+        "status": raw_status,
+        "healthy": False,
+        "raw_healthy": False,
+        "fresh": False,
+        "age_seconds": None,
+        "updated_at": None,
+        "latest_headline_ts": None,
+        "total_headlines_stored": 0,
+        "new_headlines_this_run": 0,
+        "counts": {},
+        "errors": (),
+        "recent_headlines": recent_headlines,
+        "pm_ai_cached": pm_ai_cached,
+        "news_jsonl_bytes": news_bytes,
+        "live_headlines_bytes": headlines_bytes,
+        "intel_store_status": intel_status,
+        "intel_store_events_count": intel_events,
+        "intel_store_rejected_count": intel_rejected,
+    }
+
+    if raw_status != "ok" or not isinstance(raw_doc, dict):
+        return base_payload
+
+    updated_raw = raw_doc.get("updated_at")
+    updated_dt = _parse_iso_utc(updated_raw)
+    if updated_dt is None:
+        base_payload["status"] = "corrupt"
+        return base_payload
+
+    age_seconds = round(max(0.0, (now - updated_dt).total_seconds()), 1)
+    fresh = bool(age_seconds <= NEWS_PIPELINE_FRESH_MAX_SECONDS)
+    raw_healthy = raw_doc.get("healthy") is True
+
+    raw_counts = raw_doc.get("counts")
+    counts: dict[str, int] = {}
+    if isinstance(raw_counts, dict):
+        for k, v in raw_counts.items():
+            counts[str(k)] = _as_int(v, 0)
+
+    raw_errors = raw_doc.get("errors")
+    errors: tuple[str, ...] = (
+        tuple(str(e) for e in raw_errors if e)
+        if isinstance(raw_errors, (list, tuple))
+        else ()
+    )
+
+    latest_hl = raw_doc.get("latest_headline_ts")
+    latest_hl_str = str(latest_hl) if isinstance(latest_hl, str) and latest_hl else None
+
+    overall_healthy = bool(raw_healthy and fresh and news_bytes > 0)
+    base_payload.update(
+        {
+            "status": "ok",
+            "healthy": overall_healthy,
+            "raw_healthy": raw_healthy,
+            "fresh": fresh,
+            "age_seconds": age_seconds,
+            "updated_at": str(updated_raw),
+            "latest_headline_ts": latest_hl_str,
+            "total_headlines_stored": _as_int(
+                raw_doc.get("total_headlines_stored"), 0
+            ),
+            "new_headlines_this_run": _as_int(
+                raw_doc.get("new_headlines_this_run"), 0
+            ),
+            "counts": counts,
+            "errors": errors,
+        }
+    )
+    return base_payload
+
+
 def build_operational_alerts(
     *,
     systemd_statuses: Mapping[str, str],
@@ -857,8 +1090,9 @@ def build_operational_alerts(
     risk_state_name: str | None,
     market_data: Mapping[str, Any],
     last_cycle_venue_errors: Mapping[str, Any],
+    news_pipeline: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, str], ...]:
-    """Plain-English operational alerts so nothing fails silently (SPEC-W7-06i)."""
+    """Plain-English operational alerts so nothing fails silently (SPEC-W7-06i/06m)."""
     alerts: list[dict[str, str]] = []
     if check_systemd:
         if systemd_statuses.get("financebot") not in (None, "active"):
@@ -868,6 +1102,24 @@ def build_operational_alerts(
                     "code": "bot_not_active",
                     "title": "Main stock bot is not running",
                     "detail": f"financebot status is {systemd_statuses.get('financebot', 'unknown')}.",
+                }
+            )
+        if systemd_statuses.get("financebot-intel.timer") not in (None, "active"):
+            alerts.append(
+                {
+                    "severity": "warning",
+                    "code": "intel_timer_not_active",
+                    "title": "10-minute live news timer is not active",
+                    "detail": f"financebot-intel.timer status is {systemd_statuses.get('financebot-intel.timer', 'unknown')}.",
+                }
+            )
+        if systemd_statuses.get("financebot-intel.service") == "failed":
+            alerts.append(
+                {
+                    "severity": "critical",
+                    "code": "intel_collector_failed",
+                    "title": "Live news collector failed on its last run",
+                    "detail": "Check financebot-intel.service logs and Tab 05D for per-source feed errors.",
                 }
             )
         if systemd_statuses.get("financebot-watchdog.service") == "failed":
@@ -951,6 +1203,73 @@ def build_operational_alerts(
                 "detail": f"Errors on last cycle -> {summary}.",
             }
         )
+    if news_pipeline is not None:
+        np_status = str(news_pipeline.get("status") or "missing")
+        if np_status == "corrupt":
+            alerts.append(
+                {
+                    "severity": "critical",
+                    "code": "news_pipeline_corrupt",
+                    "title": "Live news status report is unreadable",
+                    "detail": "models/live_news_status.json is corrupt or missing updated_at.",
+                }
+            )
+        elif np_status == "missing" and check_systemd:
+            alerts.append(
+                {
+                    "severity": "critical",
+                    "code": "news_pipeline_missing",
+                    "title": "Live news pipeline has not reported yet",
+                    "detail": "models/live_news_status.json is missing; run financebot-intel.service.",
+                }
+            )
+        elif np_status == "ok":
+            if news_pipeline.get("raw_healthy") is False:
+                errs = news_pipeline.get("errors") or ()
+                err_txt = "; ".join(str(e) for e in list(errs)[:2]) if errs else "one or more required feeds returned 0 items"
+                alerts.append(
+                    {
+                        "severity": "critical",
+                        "code": "news_pipeline_unhealthy",
+                        "title": "Live news query pipeline is unhealthy",
+                        "detail": f"Last collector pass failed health checks: {err_txt}.",
+                    }
+                )
+            elif news_pipeline.get("errors"):
+                errs = news_pipeline.get("errors") or ()
+                err_txt = "; ".join(str(e) for e in list(errs)[:2])
+                alerts.append(
+                    {
+                        "severity": "warning",
+                        "code": "news_pipeline_errors",
+                        "title": f"Live news collector reported {len(list(errs))} error(s)",
+                        "detail": f"Latest collector pass logged errors: {err_txt}.",
+                    }
+                )
+            if int(news_pipeline.get("news_jsonl_bytes") or 0) <= 0:
+                alerts.append(
+                    {
+                        "severity": "critical",
+                        "code": "news_store_empty",
+                        "title": "Live news store (news.jsonl) is empty",
+                        "detail": "data/feature_store/news.jsonl is 0 bytes; trading startup will block until repopulated.",
+                    }
+                )
+            if not news_pipeline.get("fresh"):
+                np_age = news_pipeline.get("age_seconds")
+                np_age_txt = (
+                    f"{np_age / 3600.0:.1f}h old"
+                    if isinstance(np_age, (int, float)) and np_age >= 3600
+                    else (f"{int(np_age // 60)}m old" if isinstance(np_age, (int, float)) else "unknown age")
+                )
+                alerts.append(
+                    {
+                        "severity": "warning",
+                        "code": "news_pipeline_stale",
+                        "title": f"Live news feed is stale ({np_age_txt})",
+                        "detail": "Expected a fresh collector pass every 10 minutes (alert threshold: 30 min).",
+                    }
+                )
     return tuple(alerts)
 
 
@@ -1738,12 +2057,16 @@ def load_v16_dashboard_snapshot(
     market_data = _load_market_data_freshness(
         base, models_dir, now=now_utc
     )
+    news_pipeline = _load_news_pipeline_health(
+        base, models_dir, now=now_utc
+    )
     operational_alerts = build_operational_alerts(
         systemd_statuses=systemd,
         check_systemd=bool(check_systemd),
         risk_state_name=risk_name,
         market_data=market_data,
         last_cycle_venue_errors=last_cycle_venue_errors,
+        news_pipeline=news_pipeline,
     )
 
     return V16DashboardSnapshot(
@@ -1828,5 +2151,22 @@ def load_v16_dashboard_snapshot(
         market_data_fresh=bool(market_data["fresh"]),
         market_data_fresh_count=int(market_data["fresh_count"]),
         market_data_symbol_count=int(market_data["symbol_count"]),
+        news_pipeline_status=str(news_pipeline["status"]),
+        news_pipeline_healthy=bool(news_pipeline["healthy"]),
+        news_pipeline_fresh=bool(news_pipeline["fresh"]),
+        news_pipeline_age_seconds=news_pipeline["age_seconds"],
+        news_pipeline_updated_at=news_pipeline["updated_at"],
+        news_pipeline_latest_headline_ts=news_pipeline["latest_headline_ts"],
+        news_pipeline_total_headlines=int(news_pipeline["total_headlines_stored"]),
+        news_pipeline_new_headlines=int(news_pipeline["new_headlines_this_run"]),
+        news_pipeline_counts=dict(news_pipeline["counts"]),
+        news_pipeline_errors=tuple(news_pipeline["errors"]),
+        news_pipeline_recent_headlines=tuple(news_pipeline["recent_headlines"]),
+        news_pipeline_pm_ai_cached=int(news_pipeline["pm_ai_cached"]),
+        news_jsonl_bytes=int(news_pipeline["news_jsonl_bytes"]),
+        live_headlines_bytes=int(news_pipeline["live_headlines_bytes"]),
+        intel_store_status=str(news_pipeline["intel_store_status"]),
+        intel_store_events_count=int(news_pipeline["intel_store_events_count"]),
+        intel_store_rejected_count=int(news_pipeline["intel_store_rejected_count"]),
         operational_alerts=operational_alerts,
     )

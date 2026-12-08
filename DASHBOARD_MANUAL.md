@@ -41,29 +41,31 @@ This is the vertical strip on the left side of your screen.
 - **Should you change it?** **No** — leave it at `/opt/financebot`. That's where the live bot lives.
 
 ### 4. Checkbox: `CHECK LIVE SYSTEMD` (checked by default)
-- **What it does:** Tells the dashboard to knock on the server's door and ask, *"Hey, are all 7 background robot programs awake and healthy right now?"*
-- **Should you leave it checked?** **Yes!** Without it, the dashboard can't warn you if a background helper stops or fails.
+- **What it does:** Tells the dashboard to knock on the server's door and ask, *"Hey, are all 9 background robot programs awake and healthy right now?"*
+- **Should you leave it checked?** **Yes!** Without it, the dashboard can't warn you if a background helper (including the 10-minute live news collector) stops or fails.
 
 ### 5. Checkbox: `SHOW RELOAD NOTE` (unchecked by default)
 - **What it does:** Simply shows a tiny reminder sentence telling you that reloading your browser fetches fresh data. Purely cosmetic.
 
 ### 6. Panel: `SYSTEMD DAEMONS`
-Think of your server as a kitchen with **7 staff members** working in the background. Each row shows one worker and a colored square next to their status:
+Think of your server as a kitchen with **9 staff members** working in the background. Each row shows one worker and a colored square next to their status:
 - **Green `■ ACTIVE`** — An always-on worker who is awake and running right now.
 - **Green `■ OK`** — A scheduled worker (who only wakes up on a timer) whose **last shift succeeded** with zero errors.
 - **Red `■ FAILED`** — **Problem!** That worker crashed or reported a failure on their last shift.
 - **Gray `■ UNKNOWN`** — Couldn't check that worker (usually only happens offline).
 
-Here are all 7 workers:
+Here are all 9 workers:
 | Worker name | Who they are (ELI5) | Healthy status |
 |---|---|---|
 | `financebot` | The main US stock-trading robot (runs every ~2.5 minutes). | `ACTIVE` |
 | `financebot-venues-runner` | The side-arena robot that watches Hyperliquid, Polymarket, and Kalshi 24/7 and logs paper trades. | `ACTIVE` |
 | `financebot-venues` | The scorekeeper who grades all the side-arena notebooks and checks if any notebook got corrupted. | `ACTIVE` |
+| `financebot-intel.timer` | The kitchen alarm clock that rings every **10 minutes** to go fetch fresh live news and economic data. | `ACTIVE` |
+| `financebot-intel.service` | **The live news collector's report card.** Pulls real-time GDELT world news, Alpaca Wall Street headlines, SEC filings, geopolitical risk, US economic numbers, and government press releases. | `OK` |
 | `financebot-watchdog.timer` | The kitchen alarm clock that rings every 5 minutes to tell the safety inspector to do a checkup. | `ACTIVE` |
 | `financebot-watchdog.service` | **The safety inspector's actual report card.** Checks if the main stock robot is awake, reading fresh prices, and talking to the broker. | `OK` |
-| `financebot-curate.service` | The Sunday-night librarian who reads news and picks which 32 stocks are allowed on the shelf for the week. | `OK` |
-| `financebot-sentiment.service` | The weekday-morning mood reader who checks the news and scores how happy or gloomy each stock looks. | `OK` |
+| `financebot-curate.service` | The Sunday-night librarian who reads live news and picks which 32 stocks are allowed on the shelf for the week. | `OK` |
+| `financebot-sentiment.service` | The weekday-morning mood reader who reads live news and scores how happy or gloomy each stock looks. | `OK` |
 
 ### 7. Panel: `QUICK DECODER`
 A mini cheat sheet for the 6 weirdest abbreviations on the site:
@@ -82,17 +84,18 @@ No matter which of the 5 tabs you click, this top section stays right above them
 
 ### 1. The Masthead Banner (`FINANCEBOT V16`)
 - **`FEED #01 // WAVE 7 MULTI-VENUE PAPER CONTROL ROOM`** & **`FINANCE.LICKJAI.DATE // READ-ONLY TELEMETRY`**: Just the retro-styled title banner.
-- **The 4 little badge pills:**
+- **The 5 little badge pills:**
   - **`PAPER-ONLY · $0 AT RISK`** (Yellow = safe!) — Confirms zero real money is connected. If this ever turns **Red (`ALERT · X ARMED`)**, stop and inspect Tab 05 immediately.
   - **`PROFILE: OFFENSIVE_MICRO`** — The safety rulebook being used (sets hard ceilings on how big any single order can be and how much the bot is allowed to lose in 24 hours before shutting itself down).
+  - **`NEWS: HEALTHY · 4m ago`** (Green = live news flowing! Orange = **`STALE`** over 30 minutes old! Red = **`UNHEALTHY`**, **`EMPTY STORE`**, **`CORRUPT`**, or **`MISSING`**!) — Your 1-second check that real live news is being collected on schedule.
   - **`DIR: /opt/financebot`** — Which folder the numbers came from.
   - **`SNAP: Dec 07, 22:28 UTC`** — The exact time (in UTC / London winter time) when this snapshot was read.
 
 ### 2. The Operational Health Banner (Your #1 Traffic Light!)
 Right under the masthead is a full-width strip that tells you in plain English if anything is broken:
-- **Green strip: `OPERATIONAL HEALTH // ALL CHECKS PASSING` (`HEALTHY`)** — Everything is running smoothly! All 7 workers are healthy, stock prices are fresh, no emergency stops, and no recent venue errors.
-- **Orange strip: `OPERATIONAL HEALTH ALERTS (N)` (`ATTENTION`)** — Something needs a look (for example, new buys are temporarily paused, stock prices went stale, the weekly stock-picker failed, or a side venue hit an error on its last loop). Each alert explains *what* happened in plain English.
-- **Red strip: `OPERATIONAL HEALTH ALERTS (N)` (`ACTION NEEDED`)** — Urgent issue (the main stock bot stopped, the 5-minute health inspector failed, or an emergency stop triggered).
+- **Green strip: `OPERATIONAL HEALTH // ALL CHECKS PASSING` (`HEALTHY`)** — Everything is running smoothly! All 9 workers are healthy, live news is fresh (under 30 minutes old) with all required feeds delivering articles, stock prices are fresh, no emergency stops, and no recent venue errors.
+- **Orange strip: `OPERATIONAL HEALTH ALERTS (N)` (`ATTENTION`)** — Something needs a look (for example, the live news feed is older than 30 minutes, the 10-minute news timer stopped, new buys are temporarily paused, stock prices went stale, the weekly stock-picker failed, or a side venue hit an error on its last loop). Each alert explains *what* happened in plain English.
+- **Red strip: `OPERATIONAL HEALTH ALERTS (N)` (`ACTION NEEDED`)** — Urgent issue (the live news collector failed, the live news store is empty/unhealthy/unreadable, the main stock bot stopped, the 5-minute health inspector failed, or an emergency stop triggered).
 
 ### 3. The 3 Big Hero Cards (`01 / 03`, `02 / 03`, `03 / 03`)
 
@@ -117,8 +120,8 @@ Right under the masthead is a full-width strip that tells you in plain English i
   - **Orange `FREEZE_NEW_ENTRIES`** — Safety mode: new buys are paused (it can only sell/reduce what it already owns). Often happens temporarily if prices go stale or after a bumpy drop.
   - **Red `KILL_PROCESS`** — Emergency stop! Everything is halted until a human inspects and clears it.
 
-### 4. The 5-Box Scoreboard Strip (KPI Tape Strip)
-Five quick-glance boxes sitting side by side:
+### 4. The 6-Box Scoreboard Strip (KPI Tape Strip)
+Six quick-glance boxes sitting side by side:
 
 1. **`ALPACA PAPER EQUITY`**
    - **Big number:** e.g. `$99,403.19` — Total pretend money in your US stock practice account (started around `$100,000`).
@@ -135,6 +138,9 @@ Five quick-glance boxes sitting side by side:
 5. **`AI SPEND TODAY (C_INTEL)`**
    - **Big number:** e.g. `$0.0077 / $0.50` — How much real money your AI helpers (like DeepSeek and Muse Ember) spent reading news and picking stocks **today**, compared to your hard daily spending cap (`$0.50/day`).
    - **Subtitle:** e.g. `1.5% of cap · total $0.0077` — Percentage of today's cap used, plus total AI spend across all recorded days.
+6. **`LIVE NEWS PIPELINE`**
+   - **Big text:** e.g. `HEALTHY · 81 HL` (green), `STALE` (orange), or `UNHEALTHY` / `EMPTY STORE` / `MISSING` (red).
+   - **Subtitle:** e.g. `4m ago · GDELT 12 · Alpaca 50` — How long ago the 10-minute news collector finished its last run and how many live articles came back from GDELT and Alpaca News. Open **Tab 05D** to inspect every feed and read the latest real headlines.
 
 ### 5. Collapsible Box: `DECODER // PLAIN-ENGLISH JARGON GLOSSARY`
 Click this bar to open a built-in dictionary right inside the dashboard (3 columns: *Engines & Venues*, *Metrics & Math*, *Safety & Risk*). Click again to fold it away.
@@ -368,7 +374,7 @@ Inside each card:
 
 ## Part 7: Tab `05 // SAFETY & LEDGERS` (The Locks, Notebooks & Engine Room)
 
-This is your **audit room** — where you verify the locks are closed, every database file is healthy, and all 7 server helpers are running.
+This is your **audit room** — where you verify the locks are closed, every database file is healthy, all 9 server helpers are running, and every live news feed is actively delivering real headlines.
 
 ### 1. Big Safety Poster (Top of Tab 05)
 - **Yellow Banner (`ALL 5 ENGINES DISARMED // $0 AT RISK`) + Green `DUAL-LATCH: LOCKED`:** Everything is locked safely in pretend-money mode.
@@ -394,9 +400,26 @@ Every database ("notebook") on disk, opened strictly read-only (`?mode=ro`):
 - **Collapsible Box: `SCORECARD SHA-256 FINGERPRINT`** — Digital fingerprint of the entire ledger health report.
 
 ### 4. Section `05C // DAEMONS` — `BACKGROUND SERVICES & SCHEDULED JOBS (SYSTEMD)`
-A full-width table showing the exact same 7 server workers from the left sidebar (`financebot`, `financebot-venues-runner`, `financebot-venues`, `financebot-watchdog.timer`, `financebot-watchdog.service`, `financebot-curate.service`, `financebot-sentiment.service`) with big **`ACTIVE`** / **`OK`** (green) or **`FAILED`** (red) stamps and their plain-English job descriptions.
+A full-width table showing the exact same 9 server workers from the left sidebar (`financebot`, `financebot-venues-runner`, `financebot-venues`, `financebot-intel.timer`, `financebot-intel.service`, `financebot-watchdog.timer`, `financebot-watchdog.service`, `financebot-curate.service`, `financebot-sentiment.service`) with big **`ACTIVE`** / **`OK`** (green) or **`FAILED`** (red) stamps and their plain-English job descriptions.
 
-### 5. Page Footer
+### 5. Section `05D // LIVE NEWS PIPELINE` — `REAL-TIME NEWS QUERY PIPELINE HEALTH`
+This section lets you prove in 5 seconds that your AI helpers are reading **real live news** (never empty lists or stale files):
+- **4-Box Summary Strip:**
+  1. **`PIPELINE STATUS`:** Green **`HEALTHY`** ONLY when the last collector run passed all required feeds, happened less than **30 minutes ago**, and wrote real data into `news.jsonl` (not 0 bytes). Turns orange (**`STALE`**) if over 30 minutes old, or red (**`UNHEALTHY`** / **`EMPTY STORE`** / **`CORRUPT`** / **`MISSING`**) if anything broke.
+  2. **`LAST COLLECTED`:** How many minutes ago the 10-minute news collector (`financebot-intel.service`) last finished, plus the exact UTC timestamp.
+  3. **`STORED HEADLINES`:** Total deduplicated real headlines saved on disk (and how many were added on the last pass), plus the file sizes of `news.jsonl` and `live_headlines.jsonl`.
+  4. **`AI & INTEL STORE`:** Shows `OK` and how many quality-filtered events are stored in `models/intel_store.db` (opened strictly read-only), how many spam/junk items were filtered out, and how many live Polymarket markets have been scored with real news by the AI (`PM AI cached`).
+- **Red Error Box (only shown when something fails):** Lists the exact plain error messages from any news feed that failed on the last pass.
+- **6-Source News Table (`NEWS / DATA SOURCE`, `STATUS`, `ITEMS LAST RUN`, `WHAT IT FETCHES`):**
+  - **Real-Time GDELT (Context 2.0):** Live global macro, policy, and world events (required — red `FAILED · 0` if empty).
+  - **Alpaca Live News:** Live Wall Street & crypto breaking headlines (required — red `FAILED · 0` if empty).
+  - **SEC EDGAR 8-K Filings:** Official US company announcements (`OK` when filings arrive; gray `QUIET · 0` is normal overnight or on weekends).
+  - **Geopolitical Risk Index (GPR):** Daily global conflict & tension index (required — red `FAILED · 0` if empty).
+  - **US Economic Data (FRED):** Interest rates, inflation, and credit spreads.
+  - **Gov Policy Feeds (Fed / BLS / SEC):** Official central-bank and government press releases (required — red `FAILED · 0` if empty).
+- **Collapsible Box: `RECENT LIVE HEADLINES (LATEST 10)`:** Click to read the 10 newest real headlines on disk (timestamp, source, and headline text) so you can confirm live news with your own eyes.
+
+### 6. Page Footer
 `FINANCEBOT V16 // READ-ONLY COMMAND CENTER (ProtectSystem=strict · ?mode=ro) · ZERO WRITES · ZERO LIVE ORDERS · ZERO FABRICATED EVIDENCE`
 Reminds you that Linux itself locks this dashboard app into a read-only sandbox so it physically cannot alter your trading files.
 
@@ -407,15 +430,16 @@ Reminds you that Linux itself locks this dashboard app into a read-only sandbox 
 You don't need to study every chart every day! Here is all you need to glance at in **under 1 minute**:
 
 1. **Look at the Operational Health Banner at the top:**
-   - Green **`ALL CHECKS PASSING`**? You're 90% done — everything is healthy!
+   - Green **`ALL CHECKS PASSING`**? You're 90% done — everything (including live news) is healthy!
    - Orange or Red? Read the plain-English bullet right inside the banner; it tells you exactly what went wrong.
 2. **Check Card `01 / 03` (Yellow box):**
    - Still says **`DISARMED`** (`DUAL-LATCH: LOCKED`)? Good — zero real money at risk.
-3. **Glance at the 5-Box Scoreboard Strip:**
+3. **Glance at the 6-Box Scoreboard Strip:**
    - `ALPACA PAPER EQUITY`: See your 24-hour gain/loss.
    - `RISK STATE`: Should say **`NORMAL`** (if `FREEZE_NEW_ENTRIES`, check Tab 04's `STOCK PRICE FRESHNESS`).
    - `AI SPEND TODAY`: Should be tiny (pennies out of `$0.50`).
+   - `LIVE NEWS PIPELINE`: Should say green **`HEALTHY`** and be under 15–30 minutes old (if orange or red, open **Tab 05D** to see which feed failed).
 4. **Glance at the Left Sidebar (`SYSTEMD DAEMONS`):**
-   - All 7 lights green (`ACTIVE` or `OK`)? Everything on the server is humming.
+   - All 9 lights green (`ACTIVE` or `OK`)? Everything on the server is humming.
 5. **Once a week, check Tab `01 // GRADUATION DYNO`:**
    - Watch the progress bars creep toward `100%` over the next 2–3 weeks as the robots gather real live practice evidence (`14–21 days`, `500 HL ticks`, settled Polymarket bets, and completed round trips). Until an engine proves itself there, **let it keep practicing safely with pretend money!**

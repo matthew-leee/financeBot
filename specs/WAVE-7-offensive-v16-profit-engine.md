@@ -562,3 +562,35 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
    - `tests/test_live_news_pipeline.py` hits REAL live endpoints (real-time GDELT, Alpaca News, SEC 8-K, GPR `.xls`, FRED, Policy RSS, 4-Gate Filter, live `IntelDigestor` on real articles with throwaway `$0.05`-capped ledger, `generate_sentiment` prompt with real headlines, `curate_universe` corpus with real headlines, and `ops/intel_collector.py` end-to-end) and FAILS loudly if any live source fails to fetch, filter, or digest.
    - **Offline PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06l_live_news_wiring.py tests/intel/test_gdelt.py tests/intel/test_filter.py tests/intel/test_gpr.py tests/test_startup_contract.py tests/test_universe_curator.py tests/test_w7_06b_venues_runner.py -p no:cacheprovider -q`
    - **Mandatory Live-Internet PASS Command:** `set -a && source /etc/financebot.env && set +a && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_news_pipeline.py -p no:cacheprovider -v`
+
+---
+
+### `SPEC-W7-06m` — V16 Dashboard & Documentation: Live News Query Pipeline Health Indicator
+
+**Covers:** `FBOT-02`, `FBOT-05`, `FBOT-11`.
+
+#### Exact File Targets & Contracts
+1. **Read-Only Data Layer & Operational Alerts (`src/dashboard_v16_data.py`):**
+   - Add `financebot-intel.timer` (continuous timer checked via `is-active`) and `financebot-intel.service` (oneshot service added to `ONESHOT_SYSTEMD_UNITS`, checked via `systemctl show`) to `DEFAULT_SYSTEMD_UNITS`.
+   - Define `NEWS_PIPELINE_FRESH_MAX_SECONDS: float = 1800.0` (30 minutes = 3× the 10-minute `financebot-intel.timer` cadence).
+   - Add strictly read-only `_load_news_pipeline_health(base, models_dir, *, now)`:
+     - Reads `models/live_news_status.json` (fail-closed: `"missing"` / `"corrupt"` / `"ok"`).
+     - Verifies freshness (`age_seconds <= NEWS_PIPELINE_FRESH_MAX_SECONDS`), non-empty `data/feature_store/news.jsonl` (`news_jsonl_bytes > 0`) and `data/feature_store/live_headlines.jsonl` (`live_headlines_bytes`), reads up to the latest 10 headlines from `live_headlines.jsonl`, reads `models/pm_ai_estimates_cache.json` cached count, and probes `models/intel_store.db` strictly read-only (`?mode=ro`) for `events` / `rejected` counts.
+     - Computes `healthy = (status == "ok" and raw_healthy is True and fresh is True and news_jsonl_bytes > 0)` (never fabricates healthy status when missing, stale, empty, or corrupt).
+   - Surface immutable fields on `V16DashboardSnapshot` (`news_pipeline_status`, `news_pipeline_healthy`, `news_pipeline_fresh`, `news_pipeline_age_seconds`, `news_pipeline_updated_at`, `news_pipeline_latest_headline_ts`, `news_pipeline_total_headlines`, `news_pipeline_new_headlines`, `news_pipeline_counts`, `news_pipeline_errors`, `news_pipeline_recent_headlines`, `news_pipeline_pm_ai_cached`, `news_jsonl_bytes`, `live_headlines_bytes`, `intel_store_status`, `intel_store_events_count`, `intel_store_rejected_count`) and include summary keys in `to_dict()`.
+   - Extend `build_operational_alerts(..., news_pipeline=None)` (backwards compatible) to raise plain-English operational alerts when `financebot-intel.timer` is not active, `financebot-intel.service` failed, `live_news_status.json` is missing (when `check_systemd=True`), corrupt, `healthy=False`, stale (> 30m), `news.jsonl` is 0 bytes, or `errors` is non-empty.
+   - Make `ops/intel_collector.py` skip already-stored immutable `event_id`s before `service.ingest(...)` so repeat 10-minute collector passes with fresh `retrieved_at` timestamps never hit `IntelStoreConflictError`.
+2. **V16 Dashboard UI (`dashboard_v16.py`):**
+   - Add `financebot-intel.timer` and `financebot-intel.service` to `_SYSTEMD_EXPLAINERS`.
+   - Surface a top Masthead status pill (`NEWS: HEALTHY · Xm` in green or `NEWS: STALE / UNHEALTHY / MISSING` in orange/red) AND a 6th KPI Tape Strip cell (`LIVE NEWS PIPELINE`) with headline count, age, and GDELT/Alpaca summary.
+   - Add Section `05D // LIVE NEWS PIPELINE` inside Tab 05 (`Safety & Ledgers`) displaying:
+     - 4-box health summary strip (`PIPELINE STATUS`, `LAST COLLECTED`, `STORED HEADLINES`, `AI & INTEL STORE`).
+     - Per-source 6-feed table (`Real-Time GDELT`, `Alpaca Live News`, `SEC EDGAR 8-K`, `Geopolitical Risk (GPR)`, `US Economic Data (FRED)`, `Fed / BLS / SEC Policy RSS`) with status stamps and counts.
+     - Explicit error banner when any feed errors exist, plus collapsible `RECENT LIVE HEADLINES (LATEST 10)` table.
+   - Add a plain-English `Live News Query Pipeline` entry to `JARGON_GLOSSARY`.
+3. **Dashboard & Operational Documentation (`DASHBOARD_MANUAL.md`, `README.md`, `README_SIMPLE.md`, `CHANGELOG.md`, `OPERATIONS.md`):**
+   - Update `DASHBOARD_MANUAL.md` (9 background workers, Masthead badge, Operational Health Banner news alerts, 6-box KPI strip, Section `05D // LIVE NEWS PIPELINE`, and 60-Second Daily Check Routine) in plain everyday English.
+   - Document the new dashboard news-pipeline health indicator in `README.md`, `README_SIMPLE.md`, `OPERATIONS.md`, and `CHANGELOG.md`.
+4. **Tests (`NEW tests/test_w7_06m_dashboard_news_health.py`):**
+   - Verify healthy/fresh, stale (>30m), unhealthy (`healthy=False`), 0-byte `news.jsonl`, corrupt JSON, missing files, `financebot-intel.{timer,service}` classification + operational alerts, `?mode=ro` read-only `intel_store.db` access, zero file mutations, and zero write/order AST tokens in `dashboard_v16.py` / `src/dashboard_v16_data.py`.
+   - **PASS Command:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_w7_06m_dashboard_news_health.py tests/test_w7_06g_dashboard_v16.py tests/test_w7_06i_curator_and_dashboard_health.py tests/test_w7_06j_dashboard_audit_fixes.py -p no:cacheprovider -q`

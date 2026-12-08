@@ -230,6 +230,8 @@ _SYSTEMD_EXPLAINERS: dict[str, str] = {
     "financebot": "Main Alpaca dual-horizon equities trading loop (paper mode).",
     "financebot-venues-runner": "Background paper runner for Hyperliquid, Polymarket & Kalshi.",
     "financebot-venues": "Venue health monitor & connectivity watchdog.",
+    "financebot-intel.timer": "10-minute timer that triggers the live news & economic data collector.",
+    "financebot-intel.service": "Actual pass/fail verdict of the latest 10-minute live news collection pass.",
     "financebot-watchdog.timer": "5-minute timer schedule that triggers the health check.",
     "financebot-watchdog.service": "Actual pass/fail verdict of the latest 5-minute health check.",
     "financebot-curate.service": "Weekly Sunday stock-picker (universe curation + AI macro check).",
@@ -321,6 +323,10 @@ JARGON_GLOSSARY: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             (
                 "Canonical Receipt SHA-256",
                 "Tamper-evident cryptographic hash proving the exact inputs and graduation verdicts have not been altered.",
+            ),
+            (
+                "Live News Query Pipeline",
+                "24/7 background collector running every 10 minutes to fetch real-time GDELT, Alpaca News, SEC 8-K filings, Geopolitical Risk (GPR), FRED macro data, and Fed/BLS/SEC policy feeds for all AI decision engines.",
             ),
         ),
     ),
@@ -578,6 +584,60 @@ def _format_table_counts(counts: dict[str, object]) -> str:
     parts = [f"{k}:{v}" for k, v in counts.items()]
     summary = " · ".join(parts)
     return summary[:150] + ("…" if len(summary) > 150 else "")
+
+
+def _format_age_short(age_seconds: object) -> str:
+    if not isinstance(age_seconds, (int, float)) or isinstance(age_seconds, bool):
+        return "unknown"
+    sec = max(0.0, float(age_seconds))
+    if sec < 90.0:
+        return f"{int(round(sec))}s ago"
+    if sec < 3600.0:
+        return f"{int(round(sec / 60.0))}m ago"
+    return f"{sec / 3600.0:.1f}h ago"
+
+
+def _format_bytes_short(num_bytes: object) -> str:
+    try:
+        n = int(num_bytes)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "0 B"
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    return f"{n / (1024.0 * 1024.0):.1f} MB"
+
+
+def _news_pipeline_badge_state(snapshot: object) -> tuple[str, str, str, str]:
+    """Return ``(label, subtitle, accent_color, tooltip)`` for the live news pipeline."""
+    status = str(getattr(snapshot, "news_pipeline_status", "missing") or "missing")
+    healthy = bool(getattr(snapshot, "news_pipeline_healthy", False))
+    fresh = bool(getattr(snapshot, "news_pipeline_fresh", False))
+    age_sec = getattr(snapshot, "news_pipeline_age_seconds", None)
+    age_txt = _format_age_short(age_sec)
+    counts = dict(getattr(snapshot, "news_pipeline_counts", {}) or {})
+    errors = tuple(getattr(snapshot, "news_pipeline_errors", ()) or ())
+    news_bytes = int(getattr(snapshot, "news_jsonl_bytes", 0) or 0)
+    gdelt_n = int(counts.get("gdelt", 0))
+    alpaca_n = int(counts.get("alpaca_news", 0))
+    tip = (
+        "Health of the 24/7 live news query pipeline (Real-Time GDELT, Alpaca News, "
+        "SEC 8-K, Geopolitical Risk, FRED, Fed/BLS/SEC Policy RSS). Runs every 10 minutes; "
+        "open Tab 05D for per-source counts and recent headlines."
+    )
+    if status == "corrupt":
+        return ("CORRUPT", "status file unreadable", PALETTE["red"], tip)
+    if status == "missing":
+        return ("MISSING", "no collector run yet", PALETTE["red"], tip)
+    if healthy:
+        return ("HEALTHY", f"{age_txt} · GDELT {gdelt_n} · Alpaca {alpaca_n}", PALETTE["green"], tip)
+    if news_bytes <= 0:
+        return ("EMPTY STORE", f"news.jsonl 0 B · {age_txt}", PALETTE["red"], tip)
+    if not fresh:
+        return ("STALE", f"{age_txt} (limit 30m)", PALETTE["orange"], tip)
+    err_note = f"{len(errors)} feed error(s)" if errors else "required feed returned 0"
+    return ("UNHEALTHY", f"{err_note} · {age_txt}", PALETTE["red"], tip)
 
 
 def _retro_chart_layout(title: str, *, height: int = 330) -> dict[str, object]:
@@ -1869,6 +1929,13 @@ def render() -> None:
     # ------------------------------------------------------------------
     # Masthead Poster (Card 01 Homage)
     # ------------------------------------------------------------------
+    news_label, news_sub, news_col, news_tip = _news_pipeline_badge_state(snapshot)
+    news_age_short = _format_age_short(getattr(snapshot, "news_pipeline_age_seconds", None))
+    news_pill_text = (
+        f"NEWS: {news_label} · {news_age_short}"
+        if getattr(snapshot, "news_pipeline_age_seconds", None) is not None
+        else f"NEWS: {news_label}"
+    )
     masthead_pills = (
         _pill_html(
             "PAPER-ONLY · $0 AT RISK" if armed_count == 0 else f"ALERT · {armed_count} ARMED",
@@ -1877,6 +1944,7 @@ def render() -> None:
             bg=PALETTE["yellow"] if armed_count == 0 else PALETTE["red"],
         )
         + _pill_html("PROFILE: OFFENSIVE_MICRO", border=PALETTE["cyan"], color=PALETTE["cyan"])
+        + _pill_html(news_pill_text, border=news_col, color=news_col)
         + _pill_html(f"DIR: {snapshot.base_dir}", border=PALETTE["cream"], color=PALETTE["cream"])
         + _pill_html(f"SNAP: {friendly_time}", border=PALETTE["ash"], color=PALETTE["parchment"])
     )
@@ -2071,6 +2139,15 @@ def render() -> None:
                     f"{spend_pct * 100.0:.1f}% of cap · total {_format_usd_precise(snapshot.c_intel_usd)}",
                     PALETTE["green"] if spend_pct < 0.8 else PALETTE["red"],
                     "Today's real OpenRouter/LLM spend from llm_budget_ledger.db vs the daily spending cap.",
+                ),
+                (
+                    "LIVE NEWS PIPELINE",
+                    f"{news_label} · {int(getattr(snapshot, 'news_pipeline_total_headlines', 0))} HL"
+                    if news_label == "HEALTHY"
+                    else news_label,
+                    news_sub,
+                    news_col,
+                    news_tip,
                 ),
             ]
         ),
@@ -3224,6 +3301,128 @@ def render() -> None:
                 '<div class="vhs-empty">SYSTEMD CHECKS DISABLED — ENABLE "CHECK LIVE SYSTEMD" IN SIDEBAR.</div>',
                 unsafe_allow_html=True,
             )
+
+        st.markdown(
+            _section_band_html(
+                "05D // LIVE NEWS PIPELINE",
+                "REAL-TIME NEWS QUERY PIPELINE HEALTH",
+                "Monitors the 10-minute background news collector (Real-Time GDELT, Alpaca News, SEC 8-K, Geopolitical Risk, FRED, and Policy RSS) feeding sentiment, stock curation, and Polymarket AI.",
+                accent=news_col,
+            ),
+            unsafe_allow_html=True,
+        )
+        np_counts = dict(getattr(snapshot, "news_pipeline_counts", {}) or {})
+        np_errors = tuple(getattr(snapshot, "news_pipeline_errors", ()) or ())
+        np_total = int(getattr(snapshot, "news_pipeline_total_headlines", 0) or 0)
+        np_new = int(getattr(snapshot, "news_pipeline_new_headlines", 0) or 0)
+        np_updated = _format_timestamp(getattr(snapshot, "news_pipeline_updated_at", None))
+        np_pm_cached = int(getattr(snapshot, "news_pipeline_pm_ai_cached", 0) or 0)
+        np_news_bytes = _format_bytes_short(getattr(snapshot, "news_jsonl_bytes", 0))
+        np_hl_bytes = _format_bytes_short(getattr(snapshot, "live_headlines_bytes", 0))
+        intel_st = str(getattr(snapshot, "intel_store_status", "missing") or "missing").upper()
+        intel_ev = int(getattr(snapshot, "intel_store_events_count", 0) or 0)
+        intel_rej = int(getattr(snapshot, "intel_store_rejected_count", 0) or 0)
+
+        st.markdown(
+            _tape_strip_html(
+                [
+                    (
+                        "PIPELINE STATUS",
+                        news_label,
+                        f"{len(np_errors)} error(s) on last pass",
+                        news_col,
+                        "Healthy ONLY when live_news_status.json reports healthy=true, is under 30 minutes old, and news.jsonl is non-empty.",
+                    ),
+                    (
+                        "LAST COLLECTED",
+                        news_age_short,
+                        np_updated,
+                        PALETTE["green"] if getattr(snapshot, "news_pipeline_fresh", False) else PALETTE["orange"],
+                        "Time elapsed since the last completed financebot-intel.service pass (10-minute cadence; 30-minute alert limit).",
+                    ),
+                    (
+                        "STORED HEADLINES",
+                        f"{np_total:,} (+{np_new:,})",
+                        f"news.jsonl {np_news_bytes} · headlines {np_hl_bytes}",
+                        PALETTE["cyan"] if np_total > 0 else PALETTE["red"],
+                        "Deduplicated real headlines saved on disk for the trading bot startup check, mood scorer, weekly stock picker, and Polymarket AI.",
+                    ),
+                    (
+                        "AI & INTEL STORE",
+                        f"{intel_st} · {intel_ev:,} EV",
+                        f"{intel_rej:,} filtered · PM AI cached: {np_pm_cached:,}",
+                        PALETTE["green"] if intel_st == "OK" else PALETTE["orange"],
+                        "Read-only count of quality-filtered events in models/intel_store.db plus cached Polymarket AI+news probability estimates.",
+                    ),
+                ]
+            ),
+            unsafe_allow_html=True,
+        )
+
+        if np_errors:
+            err_lines = "".join(
+                f'<div style="margin-top:4px;font-family:\'IBM Plex Mono\',monospace;font-size:11.5px;color:#F3EED9;">• {html.escape(e)}</div>'
+                for e in np_errors[:8]
+            )
+            st.markdown(
+                '<div style="background:#2A0F0E;border:1.5px solid #E62B1E;padding:10px 14px;margin:10px 0;">'
+                '<div style="font-family:\'IBM Plex Mono\',monospace;font-size:11px;font-weight:700;color:#E62B1E;">'
+                f'NEWS COLLECTOR ERRORS ({len(np_errors)})</div>{err_lines}</div>',
+                unsafe_allow_html=True,
+            )
+
+        feed_specs = (
+            ("Real-Time GDELT (Context 2.0)", "gdelt", True, "Real-time global macro, policy, and geopolitical breaking articles."),
+            ("Alpaca Live News", "alpaca_news", True, "Real-time Wall Street & crypto headlines for active tickers."),
+            ("SEC EDGAR 8-K Filings", "sec_8k", False, "Official US corporate material-event filings (may be 0 overnight/weekends)."),
+            ("Geopolitical Risk Index (GPR)", "gpr", True, "Daily Caldara-Iacoviello global conflict & geopolitical tension readings."),
+            ("US Economic Data (FRED)", "fred", False, "Treasury yields, CPI inflation, Fed funds rate, and high-yield credit spreads."),
+            ("Gov Policy Feeds (Fed / BLS / SEC)", "policy_rss", True, "Official central-bank, labor-statistics, and regulatory press releases."),
+        )
+        feed_rows: list[list[str]] = []
+        has_status_doc = getattr(snapshot, "news_pipeline_status", "missing") == "ok"
+        for feed_name, feed_key, required, desc in feed_specs:
+            cnt = int(np_counts.get(feed_key, 0))
+            if not has_status_doc:
+                st_badge = _stamp_html("UNKNOWN", bg=PALETTE["rule"], fg=PALETTE["cream"])
+            elif cnt > 0:
+                st_badge = _stamp_html("OK", bg=PALETTE["green"], fg=PALETTE["black"])
+            elif required:
+                st_badge = _stamp_html("FAILED · 0", bg=PALETTE["red"], fg=PALETTE["cream"])
+            else:
+                st_badge = _stamp_html("QUIET · 0", bg=PALETTE["rule"], fg=PALETTE["cream"])
+            feed_rows.append([feed_name, st_badge, f"{cnt:,}" if has_status_doc else "—", desc])
+
+        st.markdown(
+            _table_html(
+                ["NEWS / DATA SOURCE", "STATUS", "ITEMS LAST RUN", "WHAT IT FETCHES"],
+                feed_rows,
+                raw_cols={1},
+                right_cols={2},
+            ),
+            unsafe_allow_html=True,
+        )
+
+        recent_hl = tuple(getattr(snapshot, "news_pipeline_recent_headlines", ()) or ())
+        with st.expander(f"RECENT LIVE HEADLINES (LATEST {len(recent_hl)})", expanded=False):
+            if recent_hl:
+                hl_rows = [
+                    [
+                        _format_timestamp(h.get("timestamp")),
+                        str(h.get("source") or "unknown"),
+                        str(h.get("title") or "")[:140],
+                    ]
+                    for h in recent_hl
+                ]
+                st.markdown(
+                    _table_html(["PUBLISHED", "SOURCE", "HEADLINE"], hl_rows),
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="vhs-empty">NO LIVE HEADLINES RECORDED ON DISK YET.</div>',
+                    unsafe_allow_html=True,
+                )
 
     st.markdown(
         '<div class="vhs-footer">'

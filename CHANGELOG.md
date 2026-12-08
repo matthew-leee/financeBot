@@ -7,6 +7,10 @@ releases start being cut. Until then each entry maps to a push to `master`.
 ## [Unreleased]
 
 ### Added
+- **`SPEC-W7-06m` — V16 Dashboard & Documentation: Live News Query Pipeline Health Indicator:**
+  - Extended read-only `src/dashboard_v16_data.py` with `_load_news_pipeline_health()` (`models/live_news_status.json`, `data/feature_store/{news,live_headlines}.jsonl`, `models/intel_store.db` via `?mode=ro`, `models/pm_ai_estimates_cache.json`), `NEWS_PIPELINE_FRESH_MAX_SECONDS = 1800.0` (30 min), `financebot-intel.{timer,service}` systemd monitoring, and plain-English Operational Health Banner alerts for stale, unhealthy, empty, corrupt, missing, or failed news collection.
+  - Updated `dashboard_v16.py` with a top Masthead `NEWS` status pill, 6th KPI cell (`LIVE NEWS PIPELINE`), Tab `05D // LIVE NEWS PIPELINE` (4-box summary strip, 6-source feed status table, explicit error box, and collapsible latest-10 live headlines table), and glossary/daemon explainers.
+  - Updated `DASHBOARD_MANUAL.md`, `README.md`, `README_SIMPLE.md`, and `OPERATIONS.md` to document the live news pipeline health indicator and 9 background workers.
 - **`SPEC-W7-06l` — Live Real-Time News & Intel Activation (Real-Time GDELT, GPR `.xls`, Alpaca News, Required Live News Startup Contract & Mandatory Live-Internet Verification Suite):**
   - Updated `AGENTS.md` Rule #8, `Vision.md` (+ vault mirror), `docs/agent-guides/03-engineering-standards.md`, and `tests/conftest.py` (`@pytest.mark.live_data`): tests still never submit live or paper orders, AND every live news/filings/macro pipeline now requires passing a real-internet read-only verification test (`tests/test_live_news_pipeline.py`) that fails loudly on any live fetch/filter/digest error.
   - Fixed real-time GDELT (`src/intel/connectors/gdelt.py`): falls back seamlessly from DOC 2.0 HTTP 429 on cloud subnets to GDELT's official real-time Context 2.0 API (`/api/v2/context/context`, minutes-fresh, not 15-min bulk CSV), banning Tier-3 clickbait while passing legitimate live English articles cleanly through the 4-Gate Filter.
