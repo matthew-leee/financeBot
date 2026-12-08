@@ -255,10 +255,10 @@ def test_reserve_reduces_remaining_exact_decimal(tmp_path):
     assert DAY == clock().date()
 
     initial = ledger.day_totals(DAY)
-    assert initial.limit_usd == Decimal("0.50")
+    assert initial.limit_usd == Decimal("2.00")
     assert initial.spent_usd == ZERO
     assert initial.reserved_usd == ZERO
-    assert initial.remaining_usd == Decimal("0.50")
+    assert initial.remaining_usd == Decimal("2.00")
 
     first = ledger.reserve(
         call_id="call-1",
@@ -274,7 +274,7 @@ def test_reserve_reduces_remaining_exact_decimal(tmp_path):
     totals = ledger.day_totals(DAY)
     assert totals.spent_usd == ZERO
     assert totals.reserved_usd == Decimal("0.125")
-    assert totals.remaining_usd == Decimal("0.375")
+    assert totals.remaining_usd == Decimal("1.875")
     assert totals.call_count == 1
 
     second = ledger.reserve(
@@ -286,7 +286,7 @@ def test_reserve_reduces_remaining_exact_decimal(tmp_path):
     assert second.reserved_usd == Decimal("0.20")
     totals = ledger.day_totals(DAY)
     assert totals.reserved_usd == Decimal("0.325")
-    assert totals.remaining_usd == Decimal("0.175")
+    assert totals.remaining_usd == Decimal("1.675")
 
     with pytest.raises(ValueError, match="duplicate call_id"):
         ledger.reserve(
@@ -334,7 +334,7 @@ def test_reconcile_releases_difference_and_respects_provider_cost(tmp_path):
     totals = ledger.day_totals(DAY)
     assert totals.spent_usd == expected
     assert totals.reserved_usd == ZERO
-    assert totals.remaining_usd == Decimal("0.50") - expected
+    assert totals.remaining_usd == Decimal("2.00") - expected
 
     second = ledger.reserve(
         call_id="reconcile-2",
@@ -456,7 +456,7 @@ def test_day_cannot_exceed_fifty_cent_limit_property(tmp_path):
 
 _CONCURRENT_SPEC = _spec("test/concurrent", price_in="0", price_out="0")
 _CONCURRENT_USAGE = Usage(
-    prompt_tokens=1, completion_tokens=1, provider_cost_usd=Decimal("0.05")
+    prompt_tokens=1, completion_tokens=1, provider_cost_usd=Decimal("0.20")
 )
 
 
@@ -469,7 +469,7 @@ def _process_worker(path: str, index: int, barrier, queue) -> None:
                 call_id=f"process-{index}",
                 role="digestor",
                 model_id=_CONCURRENT_SPEC.model_id,
-                max_cost_usd=Decimal("0.05"),
+                max_cost_usd=Decimal("0.20"),
             )
         except BudgetExceededError:
             queue.put(0)
@@ -493,7 +493,7 @@ def test_concurrent_threads_and_processes_never_overspend(tmp_path):
                 call_id=f"thread-{index}",
                 role="digestor",
                 model_id=_CONCURRENT_SPEC.model_id,
-                max_cost_usd=Decimal("0.05"),
+                max_cost_usd=Decimal("0.20"),
             )
         except BudgetExceededError:
             return 0
@@ -588,7 +588,7 @@ def test_overrun_clamps_remaining_and_trips_halt_intel(tmp_path, caplog):
             max_cost_usd=Decimal("0.01"),
         )
 
-    # Actual > reservation trips HALT even when the total stays under $0.50.
+    # Actual > reservation trips HALT even when the total stays under $2.00.
     caplog.clear()
     second_ledger = _ledger(tmp_path, name="overrun-small.db")
     second_reservation = second_ledger.reserve(
@@ -608,8 +608,8 @@ def test_overrun_clamps_remaining_and_trips_halt_intel(tmp_path, caplog):
     )
     assert second.overrun is True
     assert second_ledger.day_totals(DAY).mode is DegradationMode.HALT_INTEL
-    assert second_ledger.day_totals(DAY).remaining_usd == Decimal("0.498")
-    assert "remaining_usd=0.498" in caplog.text
+    assert second_ledger.day_totals(DAY).remaining_usd == Decimal("1.998")
+    assert "remaining_usd=1.998" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +658,7 @@ def test_release_on_error_and_orphan_expiry(tmp_path):
     assert expired == 1
     totals = ledger.day_totals(DAY)
     assert totals.reserved_usd == Decimal("0.20")
-    assert totals.remaining_usd == Decimal("0.30")
+    assert totals.remaining_usd == Decimal("1.80")
     assert ledger.expire_orphans(older_than=timedelta(hours=1)) == 0
 
     with sqlite3.connect(ledger.path) as conn:
@@ -1623,7 +1623,10 @@ def test_repair_budget_refusal_degrades_without_model_switch(tmp_path):
         max_output_tokens=400,
     )
     router = _router(route)
-    ledger = _ledger(tmp_path)
+    # SPEC-W7-07b: pin the small test ceiling explicitly so the repair-refusal
+    # path (first call leaves too little for the repair) is still exercised
+    # under the new $2.00 default.
+    ledger = _ledger(tmp_path, limit=Decimal("0.50"))
     fallback_calls: list[Any] = []
 
     def handler(req, aliases):
@@ -1701,7 +1704,7 @@ def test_estimate_max_cost_formula_and_antigravity_zero(tmp_path):
 
     ledger = _ledger(tmp_path)
     with pytest.raises(ValueError, match="daily_limit_usd"):
-        BudgetLedger(tmp_path / "bad-limit.db", daily_limit_usd=Decimal("0.500001"))
+        BudgetLedger(tmp_path / "bad-limit.db", daily_limit_usd=Decimal("50.000001"))
     with pytest.raises(ValueError, match="daily_limit_usd"):
         BudgetLedger(tmp_path / "float-limit.db", daily_limit_usd=0.5)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="durable file path"):
@@ -2002,7 +2005,7 @@ def test_exact_decimal_arithmetic_refuses_tiny_reserve_and_preserves_digits(
         call_id="exact-full",
         role="digestor",
         model_id=spec.model_id,
-        max_cost_usd=Decimal("0.50"),
+        max_cost_usd=Decimal("2.00"),
     )
     with pytest.raises(BudgetExceededError):
         ledger.reserve(

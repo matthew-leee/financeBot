@@ -345,7 +345,7 @@ def test_offensive_runtime_profile_and_hard_ceiling_intact():
     assert profile["system2_usd"] == Decimal("0.10")
     assert profile["system1_usd"] == Decimal("0.05")
     assert profile["total_usd"] == Decimal("0.15") == OFFENSIVE_RUNTIME_DAILY_USD
-    assert DAILY_LIMIT_USD == Decimal("0.50")  # Wave 4 hard ceiling unchanged
+    assert DAILY_LIMIT_USD == Decimal("2.00")  # SPEC-W7-07b hard ceiling
 
 
 def test_equity_soft_cap_scaling():

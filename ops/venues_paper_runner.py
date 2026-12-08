@@ -2841,7 +2841,7 @@ def build_live_pm_blind_estimator(
             },
         )
         try:
-            ledger = BudgetLedger(ledger_path, daily_limit_usd=_Decimal("0.50"))
+            ledger = BudgetLedger(ledger_path, daily_limit_usd=config.LLM_DAILY_BUDGET_USD)
             est_max = estimate_max_cost_usd(messages, 1024, spec)
             resv = ledger.reserve(
                 role="pm_forecaster",

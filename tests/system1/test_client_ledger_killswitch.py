@@ -118,7 +118,7 @@ def test_verified_protocol_fixture_parses_cleanly(tmp_path):
     assert fixture["endpoint"] == SYSTEMONE_ENDPOINT
     assert SYSTEMONE_ALLOWED_ENDPOINTS == frozenset({SYSTEMONE_ENDPOINT})
     assert SYSTEM1_LEDGER_SCHEMA_VERSION == 1
-    assert SYSTEM1_DAILY_LIMIT_USD == Decimal("0.10")
+    assert SYSTEM1_DAILY_LIMIT_USD == Decimal("0.25")
     assert SYSTEM1_RESERVATION_SAFETY_MULTIPLIER == Decimal("1.10")
     assert SYSTEM1_HALT_REFUSAL_THRESHOLD == 3
     assert SYSTEM1_PRICE_IN_PER_M_USD == Decimal("0.020")
@@ -280,12 +280,12 @@ def test_secret_never_leaks_in_errors(tmp_path, caplog):
     assert SECRET not in caplog.text
 
 
-def test_ledger_enforces_ten_cent_ceiling_and_reconciles_provider_cost(tmp_path):
-    for bad in (Decimal("0"), Decimal("-0.01"), Decimal("0.11"), Decimal("0.50"), 0.10, True, "0.10", Decimal("NaN"), Decimal("Infinity")):
+def test_ledger_enforces_twenty_five_cent_ceiling_and_reconciles_provider_cost(tmp_path):
+    for bad in (Decimal("0"), Decimal("-0.01"), Decimal("25.01"), Decimal("50"), 0.25, True, "0.25", Decimal("NaN"), Decimal("Infinity")):
         with pytest.raises(ValueError, match="daily_limit_usd"):
             SystemOneBudgetLedger(tmp_path / "bad.db", daily_limit_usd=bad, clock=_clock)  # type: ignore[arg-type]
     ledger = _ledger(tmp_path)
-    assert ledger.daily_limit_usd == Decimal("0.10")
+    assert ledger.daily_limit_usd == Decimal("0.25")
     expected = (Decimal(628) * Decimal("0.020") / Decimal("1000000")) * Decimal("1.10")
     assert ledger.estimate_max_cost_usd(1000) == expected
     # max(computed, provider): provider wins when larger.
@@ -298,7 +298,7 @@ def test_ledger_enforces_ten_cent_ceiling_and_reconciles_provider_cost(tmp_path)
     actual = ledger.reconcile(res, usage=usage, resolved_model="perplexity/pplx-decider-v1.2-20261016")
     assert actual == Decimal("0.001")
     totals = ledger.day_totals()
-    assert totals.spent_usd == Decimal("0.001") and totals.remaining_usd == Decimal("0.099")
+    assert totals.spent_usd == Decimal("0.001") and totals.remaining_usd == Decimal("0.249")
     report = ledger.daily_report()
     assert report["spent_usd"] == Decimal("0.001") and report["call_count"] == 1
 
@@ -322,12 +322,12 @@ def test_ledger_concurrent_threads_never_overspend(tmp_path):
     with ThreadPoolExecutor(max_workers=10) as pool:
         list(pool.map(attempt, range(20)))
     totals = ledger.day_totals()
-    assert totals.spent_usd + totals.reserved_usd <= Decimal("0.10")
+    assert totals.spent_usd + totals.reserved_usd <= Decimal("0.25")
     assert totals.reserved_usd == per_reserve * len(successes)
     assert 1 <= len(successes) < 20
     for res in successes:
         ledger.reconcile(res, usage=SystemOneUsage(input_tokens=10, output_tokens=1))
-    assert ledger.day_totals().spent_usd <= Decimal("0.10")
+    assert ledger.day_totals().spent_usd <= Decimal("0.25")
 
 
 def test_ledger_release_on_error_and_orphan_expiry(tmp_path):
@@ -359,24 +359,24 @@ def test_ledger_overrun_and_three_refusals_trip_system1_halt_without_touching_wa
     before = wave4_path.read_bytes() if wave4_path.exists() else None
     ledger = _ledger(tmp_path)
     res = ledger.reserve(model_id=SYSTEMONE_DEFAULT_MODEL, rubric_id="r", idempotency_key="over1", payload_bytes=100)
-    actual = ledger.reconcile(res, usage=SystemOneUsage(input_tokens=10, output_tokens=1, provider_cost_usd=Decimal("0.20")))
-    assert actual == Decimal("0.20")
+    actual = ledger.reconcile(res, usage=SystemOneUsage(input_tokens=10, output_tokens=1, provider_cost_usd=Decimal("0.30")))
+    assert actual == Decimal("0.30")
     totals = ledger.day_totals()
-    assert totals.spent_usd == Decimal("0.20") and totals.remaining_usd == Decimal("0")
+    assert totals.spent_usd == Decimal("0.30") and totals.remaining_usd == Decimal("0")
     assert totals.mode is SystemOneMode.SYSTEM1_HALT and ledger.is_halted()
     assert "[system1] OVERRUN" in caplog.text
     # Three refusals trip halt on a fresh ledger.
     ledger2 = _ledger(tmp_path, "refusals.db")
     for i in range(3):
         with pytest.raises(SystemOneBudgetExceededError):
-            ledger2.reserve(model_id=SYSTEMONE_DEFAULT_MODEL, rubric_id="r", idempotency_key=f"big{i}", payload_bytes=10_000_000)
+            ledger2.reserve(model_id=SYSTEMONE_DEFAULT_MODEL, rubric_id="r", idempotency_key=f"big{i}", payload_bytes=25_000_000)
     assert ledger2.is_halted() and ledger2.day_totals().refusal_count == 3
     assert ledger2.day_totals().mode is SystemOneMode.SYSTEM1_HALT
     with pytest.raises(SystemOneBudgetExceededError):
         ledger2.reserve(model_id=SYSTEMONE_DEFAULT_MODEL, rubric_id="r", idempotency_key="big3", payload_bytes=100)
     # Wave 4 untouched: distinct paths/limits, no Wave 4 file created/modified.
     assert config.SYSTEM1_LEDGER_PATH != config.LLM_LEDGER_PATH
-    assert config.SYSTEM1_DAILY_BUDGET_USD == Decimal("0.10") != config.LLM_DAILY_BUDGET_USD
+    assert config.SYSTEM1_DAILY_BUDGET_USD == Decimal("0.25") != config.LLM_DAILY_BUDGET_USD
     after = wave4_path.read_bytes() if wave4_path.exists() else None
     assert before == after
     src = (Path(__file__).resolve().parents[2] / "src" / "system1" / "ledger.py").read_text(encoding="utf-8")
@@ -441,24 +441,24 @@ def test_config_system1_defaults_and_fail_closed_guards(monkeypatch):
     assert config.SYSTEM1_KILL_SWITCH is False
     assert config.SYSTEM1_ENDPOINT == "https://openrouter.ai/api/alpha/decisions"
     assert config.SYSTEM1_MODEL == "~perplexity/pplx-decider-latest"
-    assert config.SYSTEM1_DAILY_BUDGET_USD == Decimal("0.10")
+    assert config.SYSTEM1_DAILY_BUDGET_USD == Decimal("0.25")
     assert isinstance(config.SYSTEM1_DAILY_BUDGET_USD, Decimal)
     assert config.SYSTEM1_LEDGER_PATH == "models/system1_budget_ledger.db"
     assert config.SYSTEM1_KILL_FILE_PATH == "models/system1_kill"
     assert config.SYSTEM1_MAX_CALLS_PER_SYMBOL_PER_HOUR >= 1
     assert config.SYSTEM1_MAX_CALLS_PER_DAY >= 1
-    assert config.parse_system1_daily_budget_usd("0.10") == Decimal("0.10")
+    assert config.parse_system1_daily_budget_usd("0.25") == Decimal("0.25")
     assert config.parse_system1_daily_budget_usd(Decimal("0.05")) == Decimal("0.05")
-    for bad in ("0.11", "0", "-1", "abc", None, True, "NaN", "Infinity"):
+    for bad in ("25.01", "0", "-1", "abc", None, True, "NaN", "Infinity"):
         with pytest.raises(ValueError):
             config.parse_system1_daily_budget_usd(bad)  # type: ignore[arg-type]
     # Env-driven fail-closed guards via reload.
-    monkeypatch.setenv("FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD", "0.11")
+    monkeypatch.setenv("FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD", "25.01")
     with pytest.raises(ValueError):
         importlib.reload(config)
     monkeypatch.delenv("FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD")
     importlib.reload(config)
-    assert config.SYSTEM1_DAILY_BUDGET_USD == Decimal("0.10")
+    assert config.SYSTEM1_DAILY_BUDGET_USD == Decimal("0.25")
     monkeypatch.setenv("FINANCEBOT_SYSTEM1_MODEL", "z-ai/glm-5.3-flash")
     with pytest.raises(ValueError):
         importlib.reload(config)

@@ -492,7 +492,8 @@ def test_open_order_failure_reports_incomplete(monkeypatch) -> None:
 def test_run_dual_wires_resolved_policy_into_risk_limits() -> None:
     source = inspect.getsource(run_bot.run_dual)
     assert "resolve_risk_policy()" in source
-    assert "RiskLimits.from_policy(policy" in source
+    assert "RiskLimits.from_policy" in source
+    assert "universe_size" in source
     assert "verify_promotion_evidence(policy.profile)" in source
 
 
@@ -1218,9 +1219,12 @@ def test_offensive_micro_profile_caps(offensive_policy) -> None:
     assert resolve_daily_loss_threshold(policy, 20_000.0) == pytest.approx(-600.0)
 
 
-def test_offensive_micro_env_cannot_raise_hard_caps(
+def test_offensive_micro_owner_overrides_honored_except_daily_loss_ceiling(
     monkeypatch, offensive_policy
 ) -> None:
+    # SPEC-W7-07b: valid owner /etc/financebot.env overrides are honored
+    # directly on normal startup; only the -6% daily-loss ceiling still
+    # clamps (never loosened past -6%).
     monkeypatch.setenv("FINANCEBOT_MAX_POSITION_PCT", "0.99")
     monkeypatch.setenv("FINANCEBOT_MAX_POSITION_SIZE_ABS", "99999")
     monkeypatch.setenv("FINANCEBOT_MAX_GROSS_EXPOSURE_PCT", "1.0")
@@ -1233,12 +1237,12 @@ def test_offensive_micro_env_cannot_raise_hard_caps(
         risk_state_path=tempfile.mktemp(), clear_path=tempfile.mktemp()
     )
 
-    assert policy.max_position_pct == 0.25
-    assert policy.max_position_size_abs == 1250.00
+    assert policy.max_position_pct == 0.99
+    assert policy.max_position_size_abs == 99999.00
     assert policy.max_gross_exposure_pct == 1.00
-    assert policy.daily_loss_pct == 0.06
-    assert policy.daily_loss_limit_abs == 600.00
-    assert policy.max_open_positions == 6
+    assert policy.daily_loss_pct == 0.06  # hard -6% ceiling
+    assert policy.daily_loss_limit_abs == 99999.00
+    assert policy.max_open_positions == 99
 
 
 def test_policy_is_frozen_against_ai_or_caller_escalation(offensive_policy) -> None:

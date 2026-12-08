@@ -260,8 +260,8 @@ def test_curator_routes_via_llm_service_and_enforces_liquidity_and_sector_caps(t
     quant = {s: _stats(500_000_000) for s in selected}
     quant["NVDA"] = _stats(1_000_000)  # below liquidity floor
     monkeypatch.setattr(curate_universe, "_quant_screen", lambda c: dict(quant))
-    monkeypatch.setattr(curate_universe, "_macro_brief", lambda: {"regime": "neutral"})
-    monkeypatch.setattr(curate_universe, "_news_corpus", lambda c: {"policy": [], "symbols": {}})
+    monkeypatch.setattr(curate_universe, "_macro_brief", lambda *a, **k: {"regime": "neutral"})
+    monkeypatch.setattr(curate_universe, "_news_corpus", lambda c, **k: {"policy": [], "symbols": {}})
     fake = FakeService(_result("curator", {"selected": [
         {"symbol": s, "sector": "x", "rationale": f"why {s}"} for s in selected
     ]}))
@@ -282,8 +282,8 @@ def test_curator_preserves_prior_file_on_failure(tmp_path, monkeypatch):
     import curate_universe
 
     monkeypatch.setattr(curate_universe, "_quant_screen", lambda c: {})
-    monkeypatch.setattr(curate_universe, "_macro_brief", lambda: {})
-    monkeypatch.setattr(curate_universe, "_news_corpus", lambda c: {"policy": [], "symbols": {}})
+    monkeypatch.setattr(curate_universe, "_macro_brief", lambda *a, **k: {})
+    monkeypatch.setattr(curate_universe, "_news_corpus", lambda c, **k: {"policy": [], "symbols": {}})
     prior_path = tmp_path / "active_universe.json"
     prior = {"version": 1, "as_of": "2026-12-01T00:00:00Z", "symbols": ["SPY"]}
     prior_path.write_text(json.dumps(prior), encoding="utf-8")
@@ -422,17 +422,19 @@ def test_interday_strategist_module_remains_pure_math_no_llm_imports():
 # Pinned 8: config budget clamp / rejection
 # ---------------------------------------------------------------------------
 
-def test_config_daily_budget_clamped_or_rejected_above_fifty_cents():
+def test_config_daily_budget_rejected_above_fifty_dollars():
     from config import parse_llm_daily_budget_usd
 
     assert parse_llm_daily_budget_usd("0.50") == Decimal("0.50")
     assert parse_llm_daily_budget_usd(Decimal("0.25")) == Decimal("0.25")
     assert parse_llm_daily_budget_usd(0.5) == Decimal("0.5")
-    for bad in ("0.51", "1", "0", "-0.10", "abc", "", None, float("inf"), float("nan")):
+    assert parse_llm_daily_budget_usd("2.00") == Decimal("2.00")
+    assert parse_llm_daily_budget_usd("50.00") == Decimal("50.00")
+    for bad in ("50.01", "100", "0", "-0.10", "abc", "", None, float("inf"), float("nan")):
         with pytest.raises(ValueError):
             parse_llm_daily_budget_usd(bad)
     assert isinstance(config.LLM_DAILY_BUDGET_USD, Decimal)
-    assert config.LLM_DAILY_BUDGET_USD <= Decimal("0.50")
+    assert config.LLM_DAILY_BUDGET_USD == Decimal("2.00")
     assert config.LLM_MODEL == "deepseek/deepseek-v4.1-flash-1017"
     assert "glm-5.3-flash" not in config.LLM_MODEL
     assert config.MAX_STRATEGIST_CALLS_PER_DAY >= 1

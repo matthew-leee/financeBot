@@ -555,6 +555,8 @@ class RiskLimits:
     max_position_pct: float | None = None
     max_open_positions: int = config.MAX_OPEN_POSITIONS
     drawdown_ladder: DrawdownLadder | None = None
+    # SPEC-W7-07b T1.2: Option 2A virtual bankroll (backwards compatible).
+    virtual_equity_usd: float | None = None
 
     @classmethod
     def from_config(cls) -> "RiskLimits":
@@ -583,6 +585,7 @@ class RiskLimits:
         policy: "RiskPolicy",
         *,
         equity: float | None = None,
+        universe_size: int | None = None,
     ) -> "RiskLimits":
         """Resolve the risk machine's limits from an immutable risk POLICY.
 
@@ -616,6 +619,12 @@ class RiskLimits:
             reduce_drawdown = float(config.RISK_REDUCE_DRAWDOWN)
             liquidate_drawdown = float(config.RISK_LIQUIDATE_DRAWDOWN)
             kill_drawdown = float(config.RISK_KILL_DRAWDOWN)
+        # SPEC-W7-07b T1.2: uncapped universe-following slots (explicit owner
+        # FINANCEBOT_MAX_OPEN_POSITIONS wins via resolve_effective_slots).
+        if universe_size is not None:
+            effective_slots = resolve_effective_slots(policy, universe_size)
+        else:
+            effective_slots = int(policy.max_open_positions)
         return cls(
             max_symbol_weight=symbol_weight,
             max_gross_exposure=gross,
@@ -631,8 +640,9 @@ class RiskLimits:
             daily_loss_limit=resolve_daily_loss_threshold(policy, equity),
             max_position_size_abs=float(policy.max_position_size_abs),
             max_position_pct=policy.max_position_pct,
-            max_open_positions=int(policy.max_open_positions),
+            max_open_positions=effective_slots,
             drawdown_ladder=ladder,
+            virtual_equity_usd=getattr(policy, "virtual_equity_usd", None),
         )
 
     def position_cap(self, equity: float | None) -> float:
@@ -647,15 +657,11 @@ class RiskLimits:
         pct = self.max_position_pct
         if pct is None:
             return abs_cap
-        if equity is None:
+        # SPEC-W7-07b T1.2: Option 2A effective equity (virtual bankroll).
+        effective = resolve_effective_equity(self, equity)
+        if effective is None:
             return abs_cap
-        try:
-            value = float(equity)
-        except (TypeError, ValueError):
-            return abs_cap
-        if not math.isfinite(value) or value <= 0.0:
-            return abs_cap
-        return min(abs_cap, value * float(pct))
+        return min(abs_cap, effective * float(pct))
 
     def ladder_action(
         self,
@@ -1002,7 +1008,7 @@ BREAKER_STEP_DOWN_PROFILE = "soak"
 # offensive tier steps down to soak exactly like the larger live tiers: a
 # breaker trip may never re-arm a bigger profile on the next boot.
 _QUARANTINE_STEP_DOWN_PROFILES: frozenset[str] = frozenset(
-    {"growth_live", "small_live", "offensive_micro"}
+    {"growth_live", "small_live", "offensive_micro", "offensive_paper"}
 )
 # Trips at/above this count inside one window need an explicit operator clear.
 BREAKER_OPERATOR_CLEAR_TRIP_COUNT = 3
@@ -2710,6 +2716,11 @@ class DrawdownLadder:
         return DrawdownAction.NONE
 
 
+# SPEC-W7-07b T1.2: hard ceilings that no owner override may loosen past.
+HARD_MAX_DAILY_LOSS_PCT: float = 0.06
+_MAX_OPEN_POSITIONS_SANITY_CAP: int = 5000
+
+
 @dataclasses.dataclass(frozen=True)
 class RiskPolicy:
     """Immutable resolved risk policy for a single process lifetime."""
@@ -2724,6 +2735,10 @@ class RiskPolicy:
     # Additive per-profile drawdown ladder (SPEC-W7-01). ``None`` keeps the
     # legacy fixed ladder exactly as it was.
     drawdown_ladder: DrawdownLadder | None = None
+    # SPEC-W7-07b T1.2: Option 2A virtual bankroll + explicit-slot flag
+    # (backwards compatible).
+    virtual_equity_usd: float | None = None
+    max_open_positions_explicit: bool = False
 
 
 # Code-defined profiles. "research" resolves to the exact legacy $5 / -$10 / 3
@@ -2801,6 +2816,19 @@ _RISK_PROFILES: dict[str, RiskPolicy] = {
         # 50 is the hard ceiling the pool itself can never exceed.
         max_open_positions=50,
     ),
+    # SPEC-W7-07b T1.2: Option 2A paper-only profile. % -of-equity sizing on
+    # the full paper balance (15% per stock, 100% gross, -6% 24h breaker);
+    # paper-only (fails closed when config.PAPER is False).
+    "offensive_paper": RiskPolicy(
+        profile="offensive_paper",
+        max_position_pct=0.15,
+        max_gross_exposure_pct=1.00,
+        daily_loss_pct=0.06,
+        max_position_size_abs=25000.00,
+        daily_loss_limit_abs=10000.00,
+        max_open_positions=500,
+        drawdown_ladder=DrawdownLadder(),
+    ),
 }
 
 
@@ -2872,6 +2900,153 @@ def _parse_int_override(name: str, profile_value: int) -> int:
     return value
 
 
+# ---------------------------------------------------------------------------
+# SPEC-W7-07b T1.2: owner-authority parsers (normal, non-quarantined startup).
+# Valid /etc/financebot.env overrides are honored directly (never clamped
+# down to profile defaults), but invalid values still fail closed and the
+# -6% daily-loss ceiling is never loosened.
+# ---------------------------------------------------------------------------
+
+
+def _parse_virtual_equity_override(
+    name: str = "FINANCEBOT_VIRTUAL_EQUITY_USD",
+) -> float | None:
+    """Parse the optional virtual bankroll; unset/empty -> None."""
+    raw = _env_raw(name)
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RiskConfigurationError(f"{name} is not a number: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise RiskConfigurationError(
+            f"{name} must be finite and > 0 (got {raw!r})."
+        )
+    return value
+
+
+def _parse_pct_override_owner(name: str, profile_value: float | None) -> float | None:
+    """Parse a (0, 1] owner override; invalid -> error, valid honored directly."""
+    raw = _env_raw(name)
+    if raw is None:
+        return profile_value
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RiskConfigurationError(f"{name} is not a number: {raw!r}") from exc
+    if not math.isfinite(value) or not (0.0 < value <= 1.0):
+        raise RiskConfigurationError(f"{name} must be a fraction in (0, 1], got {raw!r}.")
+    return value
+
+
+def _parse_daily_loss_pct_owner(name: str, profile_value: float | None) -> float | None:
+    """Parse the daily-loss pct owner override, capped at the -6% hard ceiling."""
+    raw = _env_raw(name)
+    if raw is None:
+        # No override: the profile value itself must never exceed the hard cap
+        # (defense in depth against a future profile edit).
+        if profile_value is not None and profile_value > HARD_MAX_DAILY_LOSS_PCT:
+            return HARD_MAX_DAILY_LOSS_PCT
+        return profile_value
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RiskConfigurationError(f"{name} is not a number: {raw!r}") from exc
+    if not math.isfinite(value) or not (0.0 < value <= 1.0):
+        raise RiskConfigurationError(f"{name} must be a fraction in (0, 1], got {raw!r}.")
+    if value > HARD_MAX_DAILY_LOSS_PCT:
+        print(
+            f"[risk] WARNING: {name}={value} exceeds hard ceiling "
+            f"{HARD_MAX_DAILY_LOSS_PCT}; clamping to {HARD_MAX_DAILY_LOSS_PCT}."
+        )
+        return HARD_MAX_DAILY_LOSS_PCT
+    return value
+
+
+def _parse_abs_override_owner(name: str, profile_value: float) -> float:
+    """Parse a positive owner override; invalid -> error, valid honored directly."""
+    raw = _env_raw(name)
+    if raw is None:
+        return profile_value
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RiskConfigurationError(f"{name} is not a number: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise RiskConfigurationError(f"{name} must be a positive magnitude, got {raw!r}.")
+    return value
+
+
+def _parse_int_override_owner(name: str, profile_value: int) -> int:
+    """Parse a 1..5000 owner int override; invalid -> error, valid honored directly."""
+    raw = _env_raw(name)
+    if raw is None:
+        return profile_value
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RiskConfigurationError(f"{name} is not an integer: {raw!r}") from exc
+    if value < 1 or value > _MAX_OPEN_POSITIONS_SANITY_CAP:
+        raise RiskConfigurationError(
+            f"{name} must be in 1..{_MAX_OPEN_POSITIONS_SANITY_CAP} (got {raw!r})."
+        )
+    return value
+
+
+def resolve_effective_equity(
+    policy: RiskPolicy | RiskLimits, equity: float | None
+) -> float | None:
+    """Option 2A effective equity; fail closed (None) on invalid real equity.
+
+    When ``virtual_equity_usd`` is set and positive/finite, returns
+    ``min(real, virtual)`` so a paper balance can be sized down to a smaller
+    virtual bankroll and can never exceed actual account equity. Otherwise
+    returns the real equity.
+    """
+    if equity is None or isinstance(equity, bool):
+        return None
+    try:
+        real_eq = float(equity)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(real_eq) or real_eq <= 0:
+        return None
+    virt = getattr(policy, "virtual_equity_usd", None)
+    if virt is not None:
+        try:
+            virt_f = float(virt)
+        except (TypeError, ValueError):
+            virt_f = None
+        if virt_f is not None and math.isfinite(virt_f) and virt_f > 0:
+            return min(real_eq, virt_f)
+    return real_eq
+
+
+def resolve_effective_slots(
+    policy: RiskPolicy,
+    universe_size: int | None = None,
+    *,
+    slots_follow_universe: bool | None = None,
+) -> int:
+    """Effective slot count; explicit owner slots win, else follow universe."""
+    if bool(getattr(policy, "max_open_positions_explicit", False)):
+        return int(policy.max_open_positions)
+    follow = (
+        bool(config.SLOTS_FOLLOW_UNIVERSE)
+        if slots_follow_universe is None
+        else bool(slots_follow_universe)
+    )
+    if follow and universe_size is not None:
+        try:
+            size = int(universe_size)
+        except (TypeError, ValueError):
+            size = 0
+        if size >= 1:
+            return size
+    return int(policy.max_open_positions)
+
+
 def resolve_risk_policy(
     *,
     risk_state_path: str | None = None,
@@ -2881,12 +3056,15 @@ def resolve_risk_policy(
     """
     Resolve the immutable risk policy ONCE at startup.
 
-    Selects ``FINANCEBOT_RISK_PROFILE`` (default ``research``) then applies any
-    tightening environment overrides. Unknown profiles and invalid/non-finite/
-    out-of-range overrides raise :class:`RiskConfigurationError` and must stop
-    startup before broker initialization. Overrides may only tighten a profile:
-    invalid values are rejected; merely-loosening values are clamped down to the
-    profile ceiling with a warning.
+    Selects ``FINANCEBOT_RISK_PROFILE`` (default ``research``) then applies
+    owner ``/etc/financebot.env`` overrides. Unknown profiles and invalid/
+    non-finite/out-of-range overrides raise :class:`RiskConfigurationError`
+    and must stop startup before broker initialization.
+
+    SPEC-W7-07b T1.2: normal (non-quarantined) startup honors valid owner
+    overrides directly (no clamping down to profile defaults); the -6%
+    daily-loss ceiling is never loosened past ``HARD_MAX_DAILY_LOSS_PCT``.
+    Quarantine step-down (SPEC-W1-14) still tightens-only clamps to ``soak``.
 
     SPEC-W1-14: the durable circuit-breaker quarantine is consulted here, i.e.
     on every boot, **before** any broker exists:
@@ -2903,11 +3081,16 @@ def resolve_risk_policy(
     """
     name = _env_raw("FINANCEBOT_RISK_PROFILE") or "research"
     name = name.lower()
+    original_name = name
     base = _RISK_PROFILES.get(name)
     if base is None:
         raise RiskConfigurationError(
             f"Unknown risk profile {name!r}. Choose one of "
             f"{sorted(_RISK_PROFILES)}."
+        )
+    if name == "offensive_paper" and not bool(getattr(config, "PAPER", True)):
+        raise RiskConfigurationError(
+            "Profile 'offensive_paper' is paper-only (FINANCEBOT_PAPER must be true)."
         )
 
     status = load_breaker_status(
@@ -2946,29 +3129,74 @@ def resolve_risk_policy(
                 f"running requested profile '{name}' (already at/below soak sizing)."
             )
 
+    # SPEC-W1-14 / SPEC-W7-07b: ANY active breaker quarantine (whether stepped
+    # down to soak OR already requesting soak/research/micro_live) enforces
+    # tighten-only clamping to base so normal-operation env overrides can never
+    # weaken a durable breaker quarantine.
+    quarantined_tighten_only = bool(status["quarantined"])
+    virtual_equity_usd = _parse_virtual_equity_override()
+    slots_raw = _env_raw("FINANCEBOT_MAX_OPEN_POSITIONS")
+    slots_explicit = slots_raw is not None
+    if quarantined_tighten_only:
+        # SPEC-W1-14: tighten-only clamping to base still applies.
+        daily_loss_pct_val = _parse_pct_override(
+            "FINANCEBOT_DAILY_LOSS_LIMIT_PCT", base.daily_loss_pct
+        )
+        if daily_loss_pct_val is not None and daily_loss_pct_val > HARD_MAX_DAILY_LOSS_PCT:
+            print(
+                f"[risk] WARNING: FINANCEBOT_DAILY_LOSS_LIMIT_PCT={daily_loss_pct_val} "
+                f"exceeds hard ceiling {HARD_MAX_DAILY_LOSS_PCT}; "
+                f"clamping to {HARD_MAX_DAILY_LOSS_PCT}."
+            )
+            daily_loss_pct_val = HARD_MAX_DAILY_LOSS_PCT
+        return RiskPolicy(
+            profile=base.profile,
+            max_position_pct=_parse_pct_override(
+                "FINANCEBOT_MAX_POSITION_PCT", base.max_position_pct
+            ),
+            max_gross_exposure_pct=_parse_pct_override(
+                "FINANCEBOT_MAX_GROSS_EXPOSURE_PCT", base.max_gross_exposure_pct
+            ),
+            daily_loss_pct=daily_loss_pct_val,
+            max_position_size_abs=_parse_abs_override(
+                "FINANCEBOT_MAX_POSITION_SIZE_ABS", base.max_position_size_abs
+            ),
+            daily_loss_limit_abs=_parse_abs_override(
+                "FINANCEBOT_DAILY_LOSS_LIMIT_ABS", base.daily_loss_limit_abs
+            ),
+            max_open_positions=_parse_int_override(
+                "FINANCEBOT_MAX_OPEN_POSITIONS", base.max_open_positions
+            ),
+            # The drawdown ladder is CODE-DEFINED data, never an env/AI field: it
+            # travels with the selected profile verbatim.
+            drawdown_ladder=base.drawdown_ladder,
+            virtual_equity_usd=virtual_equity_usd,
+            max_open_positions_explicit=slots_explicit,
+        )
+    # Normal (non-quarantined) startup: honor valid owner overrides directly.
     return RiskPolicy(
         profile=base.profile,
-        max_position_pct=_parse_pct_override(
+        max_position_pct=_parse_pct_override_owner(
             "FINANCEBOT_MAX_POSITION_PCT", base.max_position_pct
         ),
-        max_gross_exposure_pct=_parse_pct_override(
+        max_gross_exposure_pct=_parse_pct_override_owner(
             "FINANCEBOT_MAX_GROSS_EXPOSURE_PCT", base.max_gross_exposure_pct
         ),
-        daily_loss_pct=_parse_pct_override(
+        daily_loss_pct=_parse_daily_loss_pct_owner(
             "FINANCEBOT_DAILY_LOSS_LIMIT_PCT", base.daily_loss_pct
         ),
-        max_position_size_abs=_parse_abs_override(
+        max_position_size_abs=_parse_abs_override_owner(
             "FINANCEBOT_MAX_POSITION_SIZE_ABS", base.max_position_size_abs
         ),
-        daily_loss_limit_abs=_parse_abs_override(
+        daily_loss_limit_abs=_parse_abs_override_owner(
             "FINANCEBOT_DAILY_LOSS_LIMIT_ABS", base.daily_loss_limit_abs
         ),
-        max_open_positions=_parse_int_override(
+        max_open_positions=_parse_int_override_owner(
             "FINANCEBOT_MAX_OPEN_POSITIONS", base.max_open_positions
         ),
-        # The drawdown ladder is CODE-DEFINED data, never an env/AI field: it
-        # travels with the selected profile verbatim.
         drawdown_ladder=base.drawdown_ladder,
+        virtual_equity_usd=virtual_equity_usd,
+        max_open_positions_explicit=slots_explicit,
     )
 
 
@@ -2981,13 +3209,16 @@ def resolve_position_cap(policy: RiskPolicy, equity: float | None) -> float:
     When ``max_position_pct`` is None the cap is the absolute magnitude. When
     equity is unavailable/invalid we fall back to the absolute magnitude (the
     pre-trade gate independently blocks exposure increases on unknown equity).
+    Spec W7-07b: Option 2A effective equity (virtual bankroll) scales the pct
+    leg; exits are never clamped elsewhere.
     """
     abs_cap = float(policy.max_position_size_abs)
     if policy.max_position_pct is None:
         return abs_cap
-    if equity is None or not math.isfinite(float(equity)) or float(equity) <= 0:
+    effective = resolve_effective_equity(policy, equity)
+    if effective is None:
         return abs_cap
-    return min(abs_cap, float(equity) * policy.max_position_pct)
+    return min(abs_cap, effective * float(policy.max_position_pct))
 
 
 def resolve_daily_loss_threshold(
@@ -3002,17 +3233,15 @@ def resolve_daily_loss_threshold(
     When ``daily_loss_pct`` is None the threshold is ``-daily_loss_limit_abs``.
     The result is always negative (stricter-limit = negative min of positive
     magnitudes -- never max() on negatives).
+    Spec W7-07b: Option 2A effective equity scales the pct leg.
     """
     abs_limit = float(policy.daily_loss_limit_abs)
     if policy.daily_loss_pct is None:
         return -abs_limit
-    if (
-        anchor_equity is None
-        or not math.isfinite(float(anchor_equity))
-        or float(anchor_equity) <= 0
-    ):
+    effective = resolve_effective_equity(policy, anchor_equity)
+    if effective is None:
         return -abs_limit
-    return -min(abs_limit, float(anchor_equity) * policy.daily_loss_pct)
+    return -min(abs_limit, effective * float(policy.daily_loss_pct))
 
 
 # ===========================================================================

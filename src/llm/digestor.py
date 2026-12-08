@@ -65,7 +65,7 @@ def build_default_llm_service(
             parent.mkdir(parents=True, exist_ok=True)
         except Exception:  # noqa: BLE001 -- ledger init fails closed below
             pass
-    cap = daily_budget_usd if daily_budget_usd is not None else getattr(config, "LLM_DAILY_BUDGET_USD", Decimal("0.50"))
+    cap = daily_budget_usd if daily_budget_usd is not None else getattr(config, "LLM_DAILY_BUDGET_USD", Decimal("2.00"))
     if not isinstance(cap, Decimal):
         cap = Decimal(str(cap))
     enabled = bool(getattr(config, "AGY_ENABLED", True)) if agy_enabled is None else bool(agy_enabled)

@@ -57,8 +57,9 @@ _SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9./-]{0,14}$")
 
 # Absolute bounds on the active-target cap. The cap may only ever TIGHTEN the
 # hard-coded ceiling; values outside this range are configuration errors.
+# SPEC-W7-07b T1.1: raised from 50 to 5,000 to unlock owner-sized universes.
 _CAP_MIN = 1
-_CAP_MAX = 50
+_CAP_MAX = 5000
 
 
 class UniverseError(Exception):
@@ -122,6 +123,8 @@ def _resolve_strict(strict: bool | None) -> bool:
 def _resolve_cap(cap: int | None) -> int:
     """explicit arg > FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE > config.MAX_LIVE_UNIVERSE_SIZE."""
     if cap is not None:
+        if isinstance(cap, bool):
+            raise UniverseError(f"Invalid universe cap: {cap!r}")
         value = cap
     else:
         env = os.environ.get("FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE")
@@ -134,16 +137,16 @@ def _resolve_cap(cap: int | None) -> int:
                 ) from exc
         else:
             value = config.MAX_LIVE_UNIVERSE_SIZE
-    try:
-        value = int(value)
-    except (TypeError, ValueError) as exc:
-        raise UniverseError(f"Invalid universe cap: {value!r}") from exc
+    if isinstance(value, bool) or not isinstance(value, int):
+        # Reject floats (even integral ones), strings, and any non-int type.
+        raise UniverseError(f"Invalid universe cap: {value!r}")
     if not (_CAP_MIN <= value <= _CAP_MAX):
         raise UniverseError(
             f"Universe cap {value} out of range {_CAP_MIN}..{_CAP_MAX}."
         )
-    # The env/arg may only tighten the hard-coded ceiling.
-    return min(value, config.MAX_LIVE_UNIVERSE_SIZE)
+    # SPEC-W7-07b T1.1: explicit env/arg overrides up to 5,000 are honored
+    # directly (legacy min(value, config default) clamp removed).
+    return value
 
 
 def _resolve_max_age_hours(max_age_hours: float | None) -> float:

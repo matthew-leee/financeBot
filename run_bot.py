@@ -40,6 +40,7 @@ def run_dual() -> None:
         PromotionEvidenceError,
         RiskLimits,
         RiskStateMachine,
+        resolve_effective_slots,
         resolve_risk_policy,
         verify_promotion_evidence,
     )
@@ -62,11 +63,27 @@ def run_dual() -> None:
     except PromotionEvidenceError as exc:
         print(f"[startup] ABORT -- {exc}")
         raise SystemExit(1)
+    # SPEC-W7-07b T1.2: uncapped universe-following slots (explicit owner
+    # FINANCEBOT_MAX_OPEN_POSITIONS wins via resolve_effective_slots).
+    import dataclasses as _dataclasses
+
+    _universe_size = len(config.CORE_UNIVERSE)
+    effective_slots = resolve_effective_slots(policy, _universe_size)
+    if effective_slots != int(policy.max_open_positions):
+        policy = _dataclasses.replace(policy, max_open_positions=effective_slots)
     print(
         f"[startup] Risk profile '{policy.profile}': order cap "
         f"{policy.max_position_size_abs:.2f}, daily loss "
         f"-{policy.daily_loss_limit_abs:.2f}, slots {policy.max_open_positions}."
     )
+    if effective_slots == _universe_size and not bool(
+        getattr(policy, "max_open_positions_explicit", False)
+    ):
+        print(
+            f"[startup] slots follow universe -> max_open_positions={effective_slots}"
+        )
+    if getattr(policy, "virtual_equity_usd", None) is not None:
+        print(f"[startup] virtual equity configured: {policy.virtual_equity_usd}")
 
     feature_store = PointInTimeFeatureStore(config.FEATURE_STORE_PATH)
 
@@ -149,7 +166,9 @@ def run_dual() -> None:
     )
     portfolio_manager = PortfolioManager(broker=broker)
     risk_machine = RiskStateMachine(
-        limits=RiskLimits.from_policy(policy, equity=boot_equity)
+        limits=RiskLimits.from_policy(
+            policy, equity=boot_equity, universe_size=len(config.CORE_UNIVERSE)
+        )
     )
     executor = TacticalExecutor(
         strategist=strategist,

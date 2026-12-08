@@ -97,30 +97,30 @@ then `[telemetry]` lines.
   `chown financebot:financebot` any files you touched under `/opt/financebot`.
 - Paper trading is the default: `FINANCEBOT_PAPER=true`. Live requires an
   explicit `FINANCEBOT_PAPER=false` — never set it without a decision record.
-- **Owner authority vs. AI lock (approved Phase 0 governance contract —
-  target state pending upcoming code phases; current code behavior stated
-  separately below):** root-owned `/etc/financebot.env` IS the owner's
+- **Owner authority vs. AI lock (approved Phase 0 governance contract per
+  `SPEC-W7-07a`, landed in dev by Stage 1 `SPEC-W7-07b`):** root-owned `/etc/financebot.env` IS the owner's
   configuration authority for universe size, slots, risk sizing, optional
   virtual equity, and daily AI budget. AI/model logic can NEVER raise or
   bypass risk limits, slot limits, daily AI budget caps, or Dual-Latch
   live-money locks (`reduce_only` exits are never clamped). Valid owner
   overrides are honored — never clamped or crashed by artificial hardcoded
   ceilings (no 50-stock or sub-dollar startup crash caps).
-- **CURRENT CODE BEHAVIOR (docs-only Phase 0 — `.py` unchanged):**
-  `config.py` still enforces `FINANCEBOT_LLM_DAILY_BUDGET_USD <= 0.50`
-  (default `$0.50/day`), `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD <= 0.10`
-  (default `$0.10/day`), and `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE <= 50`
-  (`MAX_LIVE_UNIVERSE_SIZE = 50`); `FINANCEBOT_VIRTUAL_EQUITY_USD` is not
-  yet implemented. Operators must **not** set higher budgets or a larger
-  universe today — startup raises `ValueError`. The approved target
-  defaults (`$2.00/day` System 2, `$0.25/day` System 1, uncapped
-  universe-following slots, `FINANCEBOT_VIRTUAL_EQUITY_USD`) are recorded
-  in `SPEC-W7-07a` and take effect only when the upcoming code phases land.
+- **CURRENT CODE BEHAVIOR (dev `/root/financeBot`, Stage 1 `SPEC-W7-07b`
+  landed; `/opt/financebot` stays on its verified live build until an
+  owner-authorized deploy):**
+  `config.py` enforces `FINANCEBOT_LLM_DAILY_BUDGET_USD <= 50.00`
+  (default `$2.00/day`), `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD <= 25.00`
+  (default `$0.25/day`), and `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE <= 5000`
+  (`MAX_LIVE_UNIVERSE_SIZE = 500` default); `FINANCEBOT_VIRTUAL_EQUITY_USD`
+  is implemented (Option 2A virtual bankroll).
+  `FINANCEBOT_SLOTS_FOLLOW_UNIVERSE` defaults to `true` (uncapped
+  universe-following slots, bounded naturally by min order notional, max
+  symbol weight, and `<= 100%` gross exposure). Values above the sanity
+  caps still raise `ValueError` at startup.
 - Key runtime knobs: `FINANCEBOT_PAPER`, `FINANCEBOT_RISK_PROFILE`,
   `FINANCEBOT_SLOTS_FOLLOW_UNIVERSE`, `FINANCEBOT_MAX_OPEN_POSITIONS`,
   `FINANCEBOT_MAX_POSITION_PCT`, `FINANCEBOT_MAX_POSITION_SIZE_ABS`,
-  `FINANCEBOT_DAILY_LOSS_LIMIT_ABS`, `FINANCEBOT_VIRTUAL_EQUITY_USD`
-  (planned — upcoming code phase, not yet implemented),
+  `FINANCEBOT_DAILY_LOSS_LIMIT_ABS`, `FINANCEBOT_VIRTUAL_EQUITY_USD`,
   `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE`, `FINANCEBOT_LLM_DAILY_BUDGET_USD`,
   `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD`, `FINANCEBOT_SYSTEM1_ENABLED`,
   `FINANCEBOT_AGY_ENABLED`, `FINANCEBOT_PM_LLM_ENABLED`,
@@ -672,12 +672,11 @@ Wave 4 (`FBOT-05`, `RD-05`, `RD-07`) routes every LLM call through the
 durable SQLite budget ledger (`src/llm/ledger.py`,
 `models/llm_budget_ledger.db` by default; `config.LLM_LEDGER_PATH`) with an
 owner-configured daily ceiling set in root-owned `/etc/financebot.env`
-(approved Phase 0 target default `$2.00/day` System 2, recorded in
-`SPEC-W7-07a`; AI logic can never raise it). **Current code behavior
-unchanged:** `config.py` still caps `FINANCEBOT_LLM_DAILY_BUDGET_USD <=
-0.50` with a `$0.50/day` default — setting a higher value today raises
-`ValueError` at startup. The `$2.00/day` target takes effect only when the
-upcoming code phase lands. This subsection
+(default `$2.00/day` System 2 per `SPEC-W7-07b` Stage 1, landed in dev
+`/root/financeBot`; AI logic can never raise it). **Current code behavior
+(dev tree):** `config.py` caps `FINANCEBOT_LLM_DAILY_BUDGET_USD <=
+50.00` with a `$2.00/day` default — higher values raise
+`ValueError` at startup. This subsection
 is the operator runbook for that budget. It describes the dev tree only:
 **`/opt/financebot` remains untouched on the verified Wave 2 paper build** —
 do not edit, deploy, or copy the Wave 4 tree there without an explicit
@@ -721,9 +720,8 @@ owner-authorized deploy through the §1 Real 5-Step Deploy Gate.
   If that is not set up, set `FINANCEBOT_AGY_ENABLED=false` in
   `/etc/financebot.env`: Tier-B then degrades cleanly to the configured
   fallback roles in `src/llm/router.py` inside the same owner-configured
-  ledger (approved target default `$2.00/day` System 2 via `/etc/financebot.env`
-  per `SPEC-W7-07a`, pending code implementation; current code default
-  `$0.50/day`, max `<= 0.50`), with no config change and no extra spend. The permanent banned-model list
+  ledger (default `$2.00/day` System 2 via `/etc/financebot.env`
+  per `SPEC-W7-07b` Stage 1, landed in dev `/root/financeBot`; max `<= 50.00`), with no config change and no extra spend. The permanent banned-model list
   (`BANNED_MODELS` in `config.py` / `src/llm/router.py`, recorded in
   `Decisions.md` `D-033`) is enforced in every role.
 
@@ -736,11 +734,11 @@ configured in `src/system1/client.py` (per `D-034`; permanent banned-model
 list enforced via `BANNED_MODELS` per `D-033`) inside a **separate SQLite
 budget ledger** (`models/system1_budget_ledger.db`,
 `config.SYSTEM1_LEDGER_PATH`) with an owner-configured daily ceiling set in
-`/etc/financebot.env` (approved Phase 0 target default `$0.25/day`
-System 1, recorded in `SPEC-W7-07a`; AI logic can never raise it).
-**Current code behavior unchanged:** `config.py` / `src/system1/ledger.py`
-still cap `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD <= 0.10` with a `$0.10/day`
-default — setting a higher value today raises `ValueError` at startup. Wave 4 (`src/llm/`) is completely untouched. This subsection
+`/etc/financebot.env` (default `$0.25/day`
+System 1 per `SPEC-W7-07b` Stage 1, landed in dev `/root/financeBot`; AI logic can never raise it).
+**Current code behavior (dev tree):** `config.py` / `src/system1/ledger.py`
+cap `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD <= 25.00` with a `$0.25/day`
+default — higher values raise `ValueError` at startup. Wave 4 (`src/llm/`) ledger structure is untouched. This subsection
 describes the dev tree only: **`/opt/financebot` remains untouched on the
 verified Wave 2 paper build** — do not edit, deploy, or copy Wave 5 there
 without an explicit owner-authorized deploy through the §1 Real 5-Step
@@ -782,7 +780,7 @@ Deploy Gate.
   `artifacts/research/systemone-protocol.md`, update the adapter + fixture if
   OpenRouter changed the schema, re-run `tests/system1`, and only then clear the
   latch.
-- **Separate ledger inspection & read-only calibration `--status` (approved target daily ceiling `$0.25/day` System 1 per `SPEC-W7-07a`, pending code implementation; current code default `$0.10/day`, max `<= 0.10` via `/etc/financebot.env`).**
+- **Separate ledger inspection & read-only calibration `--status` (daily ceiling `$0.25/day` System 1 per `SPEC-W7-07b` Stage 1, landed in dev `/root/financeBot`; max `<= 25.00` via `/etc/financebot.env`).**
   Never delete `models/system1_budget_ledger.db` to clear a `SYSTEM1_HALT`
   (overrun or 3 budget refusals); the halt resets automatically at the next UTC
   day while preserving the spend audit trail. Note: `--status` is strictly

@@ -95,6 +95,8 @@ from src.guardrails import (
     check_circuit_breaker,
     clamp_position_size,
     resolve_daily_loss_threshold,
+    resolve_effective_equity,
+    resolve_effective_slots,
     resolve_position_cap,
     resolve_risk_policy,
 )
@@ -2500,8 +2502,13 @@ class _ProjectedLedger:
         if self.policy.max_gross_exposure_pct is not None:
             if equity is None or not math.isfinite(equity) or equity <= 0:
                 return False, "gross_unknown_equity"
+            # SPEC-W7-07b T1.2: gross ceiling scales with Option 2A effective
+            # equity (virtual bankroll); fail closed when it is unknown.
+            effective = resolve_effective_equity(self.policy, equity)
+            if effective is None:
+                return False, "gross_unknown_equity"
             projected_gross = self._total_worst() + order_notional
-            if projected_gross > equity * self.policy.max_gross_exposure_pct + 1e-6:
+            if projected_gross > effective * self.policy.max_gross_exposure_pct + 1e-6:
                 return False, "gross_exposure"
 
         return True, "ok"
@@ -3081,10 +3088,11 @@ def _maybe_refresh_universe(
         return policy, active_targets, active_target_keys, False
 
     new_keys = {_norm_key(sym) for sym in new_targets}
-    if config.SLOTS_FOLLOW_UNIVERSE:
-        import dataclasses
+    import dataclasses
 
-        policy = dataclasses.replace(policy, max_open_positions=len(new_targets))
+    effective_slots = resolve_effective_slots(policy, len(new_targets))
+    if effective_slots != int(policy.max_open_positions):
+        policy = dataclasses.replace(policy, max_open_positions=effective_slots)
     old_keys = set(active_target_keys)
     added = sorted(new_keys - old_keys)
     removed = sorted(old_keys - new_keys)
@@ -4797,10 +4805,15 @@ def run() -> None:
         sys.exit(1)
 
     # Slots = pool size: the book can express the whole curated universe.
-    if config.SLOTS_FOLLOW_UNIVERSE:
-        import dataclasses
+    # SPEC-W7-07b T1.2: explicit owner FINANCEBOT_MAX_OPEN_POSITIONS wins.
+    import dataclasses
 
-        policy = dataclasses.replace(policy, max_open_positions=len(active_targets))
+    effective_slots = resolve_effective_slots(policy, len(active_targets))
+    if effective_slots != int(policy.max_open_positions):
+        policy = dataclasses.replace(policy, max_open_positions=effective_slots)
+    if effective_slots == len(active_targets) and not bool(
+        getattr(policy, "max_open_positions_explicit", False)
+    ):
         print(f"[startup] slots follow universe -> max_open_positions={len(active_targets)}")
 
     active_target_keys = {_norm_key(sym) for sym in active_targets}

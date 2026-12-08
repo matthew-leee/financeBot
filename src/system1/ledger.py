@@ -16,7 +16,8 @@ from typing import Any, Iterator
 
 logger = logging.getLogger(__name__)
 SYSTEM1_LEDGER_SCHEMA_VERSION = 1
-SYSTEM1_DAILY_LIMIT_USD = Decimal("0.10")
+SYSTEM1_DAILY_LIMIT_USD = Decimal("0.25")
+SYSTEM1_MAX_DAILY_LIMIT_USD = Decimal("25.00")
 SYSTEM1_RESERVATION_SAFETY_MULTIPLIER = Decimal("1.10")
 SYSTEM1_HALT_REFUSAL_THRESHOLD = 3
 SYSTEM1_PRICE_IN_PER_M_USD = Decimal("0.020")
@@ -126,8 +127,8 @@ class SystemOneBudgetLedger:
             raise ValueError(f"daily_limit_usd must be Decimal (got {type(daily_limit_usd).__name__})")
         if not daily_limit_usd.is_finite() or daily_limit_usd <= 0:
             raise ValueError(f"daily_limit_usd must be finite and > 0 (got {daily_limit_usd!r})")
-        if daily_limit_usd > SYSTEM1_DAILY_LIMIT_USD:
-            raise ValueError("daily_limit_usd must not exceed the hard $0.10/day ceiling")
+        if daily_limit_usd > SYSTEM1_MAX_DAILY_LIMIT_USD:
+            raise ValueError("daily_limit_usd must not exceed the hard $25.00/day ceiling")
         if not isinstance(db_path, (str, Path)):
             raise ValueError("path must be a str or Path")
         raw = os.fspath(db_path)
@@ -419,4 +420,4 @@ class SystemOneBudgetLedger:
         return {"day": t.day.isoformat(), "limit_usd": t.limit_usd, "spent_usd": t.spent_usd, "reserved_usd": t.reserved_usd, "remaining_usd": t.remaining_usd, "call_count": t.call_count, "refusal_count": t.refusal_count, "budget_refusals": t.refusal_count, "mode": t.mode, "calls_by_status": by_status, "input_tokens": int(tok[0]) if tok else 0, "output_tokens": int(tok[1]) if tok else 0}
 
 
-__all__ = ["SYSTEM1_LEDGER_SCHEMA_VERSION", "SYSTEM1_DAILY_LIMIT_USD", "SYSTEM1_RESERVATION_SAFETY_MULTIPLIER", "SYSTEM1_HALT_REFUSAL_THRESHOLD", "SYSTEM1_PRICE_IN_PER_M_USD", "SYSTEM1_PRICE_OUT_PER_M_USD", "SystemOneLedgerError", "SystemOneBudgetExceededError", "SystemOneMode", "SystemOneUsage", "SystemOneReservation", "SystemOneDayTotals", "SystemOneBudgetLedger"]
+__all__ = ["SYSTEM1_LEDGER_SCHEMA_VERSION", "SYSTEM1_DAILY_LIMIT_USD", "SYSTEM1_MAX_DAILY_LIMIT_USD", "SYSTEM1_RESERVATION_SAFETY_MULTIPLIER", "SYSTEM1_HALT_REFUSAL_THRESHOLD", "SYSTEM1_PRICE_IN_PER_M_USD", "SYSTEM1_PRICE_OUT_PER_M_USD", "SystemOneLedgerError", "SystemOneBudgetExceededError", "SystemOneMode", "SystemOneUsage", "SystemOneReservation", "SystemOneDayTotals", "SystemOneBudgetLedger"]

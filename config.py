@@ -202,7 +202,41 @@ UNIVERSE_MAX_AGE_HOURS: float = 96.0
 
 # Hard ceiling on the number of *active target* symbols the live loop will trade.
 # Held positions and hedges remain visible regardless of this cap.
-MAX_LIVE_UNIVERSE_SIZE: int = 50
+# SPEC-W7-07b T1.1: the owner /etc/financebot.env value is honored up to a
+# 5,000 sanity cap (instead of the legacy 50 cage); invalid values fail
+# closed at import.
+MAX_LIVE_UNIVERSE_SANITY_CAP: int = 5000
+
+
+def parse_max_live_universe_size(raw: str | int | None) -> int:
+    """Parse the owner universe-size knob; fail closed outside 1..5000."""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"Max live universe size must be an integer (got {raw!r})")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"Max live universe size must be an integer (got {raw!r})")
+        try:
+            value = int(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"Max live universe size must be an integer (got {raw!r})"
+            ) from exc
+    else:
+        raise ValueError(f"Max live universe size must be an integer (got {raw!r})")
+    if not (1 <= value <= MAX_LIVE_UNIVERSE_SANITY_CAP):
+        raise ValueError(
+            f"Max live universe size must be in 1..{MAX_LIVE_UNIVERSE_SANITY_CAP} "
+            f"(got {raw!r})"
+        )
+    return value
+
+
+MAX_LIVE_UNIVERSE_SIZE: int = parse_max_live_universe_size(
+    os.environ.get("FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE", "500")
+)
 
 # Probability thresholds applied to the model output (class prob of "up").
 # Deterministic: same prob in => same action out.
@@ -296,24 +330,27 @@ if "glm-5.3-flash" in LLM_MODEL.lower():
 LLM_API_KEY_ENV: str = os.environ.get("FINANCEBOT_LLM_API_KEY_ENV", "OPENAI_API_KEY")
 
 
+LLM_DAILY_BUDGET_MAX_USD: Decimal = Decimal("50.00")
+
+
 def parse_llm_daily_budget_usd(raw: str | Decimal | float | None) -> Decimal:
-    """Parse the Wave 4 daily LLM budget; fail closed above $0.50."""
+    """Parse the Wave 4 daily LLM budget; fail closed above $50.00."""
     if raw is None or isinstance(raw, bool):
         raise ValueError(f"LLM daily budget must be a number (got {raw!r})")
     try:
         value = raw if isinstance(raw, Decimal) else Decimal(str(raw).strip())
     except (InvalidOperation, ValueError, TypeError, AttributeError) as exc:
         raise ValueError(f"LLM daily budget must be a number (got {raw!r})") from exc
-    if not value.is_finite() or value <= 0 or value > Decimal("0.50"):
+    if not value.is_finite() or value <= 0 or value > LLM_DAILY_BUDGET_MAX_USD:
         raise ValueError(
-            f"LLM daily budget must be > 0 and <= 0.50 USD (got {raw!r})"
+            f"LLM daily budget must be > 0 and <= {LLM_DAILY_BUDGET_MAX_USD} USD (got {raw!r})"
         )
     return value
 
 
-# Hard $0.50/day OpenRouter ceiling (SPEC-W4-04); invalid values fail closed.
+# Owner-configured daily ceiling (SPEC-W7-07b T1.3); invalid values fail closed.
 LLM_DAILY_BUDGET_USD: Decimal = parse_llm_daily_budget_usd(
-    os.environ.get("FINANCEBOT_LLM_DAILY_BUDGET_USD", "0.50")
+    os.environ.get("FINANCEBOT_LLM_DAILY_BUDGET_USD", "2.00")
 )
 LLM_LEDGER_PATH: str = os.environ.get(
     "FINANCEBOT_LLM_LEDGER_PATH", "models/llm_budget_ledger.db"
@@ -332,18 +369,24 @@ LLM_TIMEOUT_SECONDS: float = 90.0
 LLM_MAX_TOKENS: int = int(os.environ.get("FINANCEBOT_LLM_MAX_TOKENS", "8000"))
 
 # --- System 1 (SPEC-W5-01 / D-034) ------------------------------------------
-# Native Decisions client over POST /api/alpha/decisions with a single allowed
-# model and a dedicated $0.10/day ledger, isolated from the $0.50/day above.
+# Native Decisions client over POST /api/alpha/decisions with a dedicated
+# ledger, isolated from System 2 above.
+# Owner-configured daily ceiling (SPEC-W7-07b T1.3); invalid values fail closed.
+SYSTEM1_DAILY_BUDGET_MAX_USD: Decimal = Decimal("25.00")
+
+
 def parse_system1_daily_budget_usd(raw: str | Decimal | float | None) -> Decimal:
-    """Parse the System 1 daily budget; fail closed above $0.10."""
+    """Parse the System 1 daily budget; fail closed above $25.00."""
     if raw is None or isinstance(raw, bool):
         raise ValueError(f"System 1 daily budget must be a number (got {raw!r})")
     try:
         value = raw if isinstance(raw, Decimal) else Decimal(str(raw).strip())
     except (InvalidOperation, ValueError, TypeError, AttributeError) as exc:
         raise ValueError(f"System 1 daily budget must be a number (got {raw!r})") from exc
-    if not value.is_finite() or value <= 0 or value > Decimal("0.10"):
-        raise ValueError(f"System 1 daily budget must be > 0 and <= 0.10 USD (got {raw!r})")
+    if not value.is_finite() or value <= 0 or value > SYSTEM1_DAILY_BUDGET_MAX_USD:
+        raise ValueError(
+            f"System 1 daily budget must be > 0 and <= {SYSTEM1_DAILY_BUDGET_MAX_USD} USD (got {raw!r})"
+        )
     return value
 
 
@@ -367,7 +410,7 @@ SYSTEM1_MODEL: str = validate_system1_model_config(
     os.environ.get("FINANCEBOT_SYSTEM1_MODEL", "~perplexity/pplx-decider-latest")
 )
 SYSTEM1_DAILY_BUDGET_USD: Decimal = parse_system1_daily_budget_usd(
-    os.environ.get("FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD", "0.10")
+    os.environ.get("FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD", "0.25")
 )
 SYSTEM1_LEDGER_PATH: str = os.environ.get(
     "FINANCEBOT_SYSTEM1_LEDGER_PATH", "models/system1_budget_ledger.db"
@@ -435,9 +478,10 @@ STRATEGIST_REENTRY_NEGOTIATION: bool = _env_flag(
 )
 
 # Slots = active universe size: when true, the resolved policy's
-# max_open_positions is replaced by the startup universe count (bounded by
-# the 50 hard cap). The book can then express the whole curated pool.
-SLOTS_FOLLOW_UNIVERSE: bool = _env_flag("FINANCEBOT_SLOTS_FOLLOW_UNIVERSE", False)
+# max_open_positions is replaced by the startup universe count (bounded
+# naturally by min order notional, max symbol weight, and <= 100% gross
+# exposure). The book can then express the whole curated pool.
+SLOTS_FOLLOW_UNIVERSE: bool = _env_flag("FINANCEBOT_SLOTS_FOLLOW_UNIVERSE", True)
 
 # Max LLM round-trips per generation: initial call + self-correction retries
 # before falling back to regex salvage (then keeping yesterday's report).
@@ -664,6 +708,9 @@ SWEEP_SETTLEMENT_LAG_DAYS: int = 1
 # orders are scaled down and rate-limited per symbol so intraday rebalancing
 # cannot churn unsettled funds. Reductions/exits are NEVER dampened.
 CASH_ACCOUNT_TURNOVER_DAMPING: bool = _env_flag("FINANCEBOT_CASH_ACCOUNT_DAMPING", True)
+FORCE_CASH_ACCOUNT_TURNOVER_DAMPING: bool = _env_flag(
+    "FINANCEBOT_FORCE_CASH_ACCOUNT_DAMPING", False
+)
 
 # Fraction of the desired increase traded per pass while damping is active.
 TURNOVER_DAMPING_FACTOR: float = 0.25

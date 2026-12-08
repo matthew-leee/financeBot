@@ -553,6 +553,7 @@ def test_post_gate_entry_refusals_overwrite_the_breakdown(tmp_path, capsys) -> N
 
     # (a) Cash-account turnover cooldown: a recent increase for this symbol.
     broker = _TelemetryBroker(equity=1_000.0)
+    broker.is_cash_account = lambda: True  # cash account exercises turnover damping
     broker.set_positions([])
     executor, _, _ = _executor(tmp_path, broker, matrix, _Store())
     executor._last_increase_ts["AAA"] = NOW  # noqa: SLF001

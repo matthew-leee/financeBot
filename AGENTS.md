@@ -41,7 +41,7 @@ still apply — these guides add project gates and never narrow them.
    sizing (Option 2A `%`-of-equity sizing on the full paper balance, or
    optional `FINANCEBOT_VIRTUAL_EQUITY_USD` / `FINANCEBOT_MAX_OPEN_POSITIONS`),
    and daily AI budget are honored, never clamped or crashed by artificial
-   hardcoded ceilings. (Approved Phase 0 governance contract per `SPEC-W7-07a`; current `.py` code still holds legacy caps — budgets `<= $0.50` / `<= $0.10`, universe `<= 50`, no virtual-equity knob — until the upcoming code phases land.) The rolling-24h `-6%` daily-loss breaker persists
+   hardcoded ceilings. (Approved Phase 0 governance contract per `SPEC-W7-07a`; Stage 1 (`SPEC-W7-07b`) has landed these controls in dev `/root/financeBot` — $2.00/day System 2 / $0.25/day System 1 owner defaults, uncapped universe-following slots, and `FINANCEBOT_VIRTUAL_EQUITY_USD` — while `/opt/financebot` stays on its verified live build until an owner-authorized deploy.) The rolling-24h `-6%` daily-loss breaker persists
    durable quarantine and calls `sys.exit(1)`. Real money stays `$0` at risk
    behind the Dual-Latch lock (`FINANCEBOT_PAPER=true` default). Use batched
    multi-symbol API calls with adaptive rate-limit header / HTTP 429

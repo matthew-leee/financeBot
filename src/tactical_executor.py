@@ -730,6 +730,7 @@ def convert_weight_delta_to_order_intent(
     bar_volume: float | None = None,
     max_position_notional: float | None = None,
     size_multiplier: float = 1.0,
+    effective_equity: float | None = None,
 ) -> OrderIntent | None:
     """Convert a desired weight change into a hard-capped order intent.
 
@@ -824,7 +825,20 @@ def convert_weight_delta_to_order_intent(
             )
             return None
 
-    desired_notional = abs(delta_weight) * equity
+    # SPEC-W7-07b T1.2: entries size against the Option 2A effective equity
+    # (virtual bankroll) when provided; exits ALWAYS use actual equity.
+    if reduce_only:
+        desired_notional = abs(delta_weight) * equity
+    else:
+        sizing_equity = equity
+        if effective_equity is not None and not isinstance(effective_equity, bool):
+            try:
+                eff = float(effective_equity)
+            except (TypeError, ValueError):
+                eff = None
+            if eff is not None and math.isfinite(eff) and eff > 0:
+                sizing_equity = eff
+        desired_notional = abs(delta_weight) * sizing_equity
     # The resolved risk-policy cap (offensive_micro: min(0.25*equity, $1250))
     # supersedes the raw legacy $5 default; ``None`` keeps the legacy config
     # value for direct/unit callers.
@@ -1048,11 +1062,32 @@ class TacticalExecutor:
             0.0, float(store_persist_interval_seconds)
         )
         self._last_store_persist_at: datetime | None = None
+        # SPEC-W7-07b T1.2: cached cash-account probe (None = unknown).
+        self._cached_is_cash_account: bool | None = None
         # SPEC-W2-02 I2: the dual engine is a separate startup path from
         # ``src.execution.run()``, so it must state the crypto spot posture too.
         # ``log_crypto_execution_posture`` is once-per-process, so constructing
         # several executors (tests, research harnesses) cannot spam the log.
         config.log_crypto_execution_posture()
+
+    def _should_apply_turnover_dampening(self) -> bool:
+        """Cash-account-only turnover damping gate (SPEC-W7-07b T1.2)."""
+        if not bool(getattr(config, "CASH_ACCOUNT_TURNOVER_DAMPING", True)):
+            return False
+        if bool(getattr(config, "FORCE_CASH_ACCOUNT_TURNOVER_DAMPING", False)) or bool(
+            config._env_flag("FINANCEBOT_FORCE_CASH_ACCOUNT_DAMPING", False)
+        ):
+            return True
+        if self._cached_is_cash_account is None:
+            try:
+                is_cash_fn = getattr(self.broker, "is_cash_account", None)
+                if callable(is_cash_fn):
+                    result = is_cash_fn()
+                    if result is True or result is False:
+                        self._cached_is_cash_account = bool(result)
+            except Exception:  # noqa: BLE001 -- unknown account type: no damping.
+                self._cached_is_cash_account = None
+        return self._cached_is_cash_account is True
 
     # -- live model-role contract (SPEC-W1-07 D3) ---------------------------
 
@@ -3006,7 +3041,7 @@ class TacticalExecutor:
                 allowed_delta,
                 last_increase_at=self._last_increase_ts.get(symbol),
                 now=now,
-                enabled=bool(getattr(config, "CASH_ACCOUNT_TURNOVER_DAMPING", True)),
+                enabled=self._should_apply_turnover_dampening(),
             )
             if blocked:
                 # I5: a cooldown is a refusal, not a silent skip.
@@ -3050,6 +3085,17 @@ class TacticalExecutor:
                 position_cap = float(position_cap_fn(getattr(snapshot, "equity", None)))
             except (TypeError, ValueError):
                 position_cap = None
+        # SPEC-W7-07b T1.2: Option 2A effective equity for entries.
+        eff_equity: float | None = None
+        if limits is not None:
+            try:
+                from src.guardrails import resolve_effective_equity
+
+                eff_equity = resolve_effective_equity(
+                    limits, getattr(snapshot, "equity", None)
+                )
+            except Exception:  # noqa: BLE001 -- sizing falls back to real equity.
+                eff_equity = None
         intent = convert_weight_delta_to_order_intent(
             symbol=symbol,
             delta_weight=allowed_delta,
@@ -3068,6 +3114,7 @@ class TacticalExecutor:
                 getattr(risk_decision, "kelly_multiplier", 1.0)
             )
             * float(getattr(risk_decision, "directional_cap_multiplier", 1.0)),
+            effective_equity=eff_equity,
         )
         if intent is None:
             if increases_exposure:

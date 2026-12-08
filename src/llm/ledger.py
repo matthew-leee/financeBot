@@ -46,7 +46,8 @@ from src.llm.prompts import cache_savings_usd
 logger = logging.getLogger(__name__)
 
 LEDGER_SCHEMA_VERSION = 1
-DAILY_LIMIT_USD = Decimal("0.50")
+DAILY_LIMIT_USD = Decimal("2.00")
+MAX_DAILY_LIMIT_USD = Decimal("50.00")
 RESERVATION_SAFETY_MULTIPLIER = Decimal("1.10")
 HALT_REFUSAL_THRESHOLD = 3
 
@@ -408,9 +409,9 @@ def _parse_mode(value: Any) -> DegradationMode:
 def _from_limit_text(value: Any, field_name: str) -> Decimal:
     """Parse a stored day limit and enforce the hard ceiling."""
     limit = _from_text(value, field_name)
-    if limit <= 0 or limit > DAILY_LIMIT_USD:
+    if limit <= 0 or limit > MAX_DAILY_LIMIT_USD:
         raise LedgerCorruptError(
-            f"{field_name} must be > 0 and <= {DAILY_LIMIT_USD} "
+            f"{field_name} must be > 0 and <= {MAX_DAILY_LIMIT_USD} "
             f"(got {value!r})"
         )
     return limit
@@ -582,9 +583,9 @@ class BudgetLedger:
         limit = _require_finite_decimal(daily_limit_usd, "daily_limit_usd")
         if limit <= 0:
             raise ValueError("daily_limit_usd must be > 0")
-        if limit > DAILY_LIMIT_USD:
+        if limit > MAX_DAILY_LIMIT_USD:
             raise ValueError(
-                "daily_limit_usd must not exceed the hard $0.50/day ceiling"
+                "daily_limit_usd must not exceed the hard $50.00/day ceiling"
             )
         if not isinstance(path, (str, Path)):
             raise ValueError("path must be a str or Path")
@@ -1977,6 +1978,7 @@ def evaluate_ai_roi_demotion(
 __all__ = [
     "LEDGER_SCHEMA_VERSION",
     "DAILY_LIMIT_USD",
+    "MAX_DAILY_LIMIT_USD",
     "RESERVATION_SAFETY_MULTIPLIER",
     "HALT_REFUSAL_THRESHOLD",
     "OFFENSIVE_SYSTEM2_DAILY_USD",

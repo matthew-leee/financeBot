@@ -122,7 +122,8 @@ def test_over_cap_strict_file_raises(tmp_path):
 
 def test_cap_out_of_range_is_config_error(tmp_path, monkeypatch):
     path = _write(tmp_path / "u.json", symbols=["SPY"])
-    monkeypatch.setenv("FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE", "99")
+    # SPEC-W7-07b: 99 is now a valid owner size (cap raised 50 -> 5000).
+    monkeypatch.setenv("FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE", "5001")
     with pytest.raises(UniverseError):
         load_active_universe(path, strict=False, now=_NOW)
 

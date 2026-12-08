@@ -92,13 +92,15 @@ def test_override_can_tighten_profile(monkeypatch):
     assert resolve_position_cap(policy, 10_000.0) == 50.0  # min(50, 200)
 
 
-def test_loosening_override_is_clamped(monkeypatch):
+def test_owner_loosening_override_is_honored(monkeypatch):
+    # SPEC-W7-07b: normal (non-quarantined) startup honors valid owner
+    # /etc/financebot.env overrides directly (no clamping to profile).
     monkeypatch.setenv("FINANCEBOT_RISK_PROFILE", "micro_live")
     monkeypatch.setenv("FINANCEBOT_MAX_POSITION_SIZE_ABS", "500")  # > 100 profile
     monkeypatch.setenv("FINANCEBOT_MAX_POSITION_PCT", "0.9")       # > 0.02 profile
     policy = resolve_risk_policy()
-    assert policy.max_position_size_abs == 100.0
-    assert policy.max_position_pct == 0.02
+    assert policy.max_position_size_abs == 500.0
+    assert policy.max_position_pct == 0.9
 
 
 @pytest.mark.parametrize(
@@ -169,16 +171,17 @@ def test_growth_live_threshold_negative_for_all_equities(monkeypatch):
         assert resolve_position_cap(policy, equity) > 0
 
 
-def test_growth_live_overrides_may_only_tighten(monkeypatch):
+def test_growth_live_owner_overrides_honored(monkeypatch):
+    # SPEC-W7-07b: owner overrides honored directly on normal startup.
     monkeypatch.setenv("FINANCEBOT_RISK_PROFILE", "growth_live")
-    # Loosening abs cap clamps to profile ceiling with a warning.
     monkeypatch.setenv("FINANCEBOT_MAX_POSITION_SIZE_ABS", "999999")
     policy = resolve_risk_policy()
-    assert policy.max_position_size_abs == 5000.00
-    # Loosening position count clamps too.
+    assert policy.max_position_size_abs == 999999.0
+    # Explicit owner slot count honored (was clamped to 8 pre-W7-07b).
     monkeypatch.setenv("FINANCEBOT_MAX_OPEN_POSITIONS", "50")
     policy = resolve_risk_policy()
-    assert policy.max_open_positions == 8
+    assert policy.max_open_positions == 50
+    assert policy.max_open_positions_explicit is True
     # Tightening works.
     monkeypatch.setenv("FINANCEBOT_MAX_POSITION_SIZE_ABS", "1000")
     policy = resolve_risk_policy()
