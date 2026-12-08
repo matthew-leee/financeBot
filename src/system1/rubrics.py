@@ -614,11 +614,14 @@ class SystemOneEntryGate:
         kill_switch: object | None = None,
         triggers_provider: object | None = None,
         model_id: str = "~perplexity/pplx-decider-latest",
+        calibrator: object | None = None,
     ) -> None:
         self.client = client
         self.kill_switch = kill_switch
         self.triggers_provider = triggers_provider
         self.model_id = model_id
+        self.calibrator = calibrator
+        self._catalyst_cache: dict[tuple[str, str], RubricVerdict] = {}
 
     def _provider_triggers(self, context: Mapping[str, Any]) -> tuple[Trigger, ...]:
         provider = self.triggers_provider
@@ -727,6 +730,77 @@ class SystemOneEntryGate:
         if verdicts:
             return verdicts[0]
         return _abstain_verdict("macro_regime_alignment", "no_applicable_rubric")
+
+    def evaluate_catalyst(
+        self,
+        *,
+        rubric_id: str,
+        state: Mapping[str, Any],
+        event_id: str | None = None,
+        now: object = None,
+    ) -> RubricVerdict:
+        """Evaluate one catalyst rubric with kill-switch + verdict caching.
+
+        Kill-switch first (zero API calls), then in-memory cache by
+        ``(rubric_id, event_id.strip())`` when ``event_id`` is a non-empty
+        string.  Only real model verdicts are cached -- transient
+        ``client_error:*`` and ``kill_switch`` abstentions are never cached
+        so a later pass can retry.
+        """
+        del now  # accepted for call-site symmetry; verdicts are PIT state-driven
+        if _kill_engaged(self.kill_switch):
+            return _abstain_verdict(rubric_id, "kill_switch", event_id=event_id)
+        cache_key: tuple[str, str] | None = None
+        if isinstance(event_id, str) and event_id.strip():
+            cache_key = (rubric_id, event_id.strip())
+            cached = self._catalyst_cache.get(cache_key)
+            if isinstance(cached, RubricVerdict):
+                return cached
+        verdict = evaluate_rubric(
+            rubric_id,
+            state,
+            client=self.client,
+            kill_switch=self.kill_switch,
+            model_id=self.model_id,
+        )
+        if cache_key is not None:
+            reason = str(getattr(verdict, "reason", "") or "")
+            if reason != "kill_switch" and not reason.startswith("client_error:"):
+                # Bounded cache: evict oldest entries past 2048.
+                while len(self._catalyst_cache) >= 2048:
+                    oldest = next(iter(self._catalyst_cache))
+                    del self._catalyst_cache[oldest]
+                self._catalyst_cache[cache_key] = verdict
+        return verdict
+
+    def entry_size_multiplier(
+        self,
+        verdict: RubricVerdict | None,
+        *,
+        now: object,
+        is_exit: bool = False,
+    ) -> float:
+        """Calibrated entry-size multiplier, fail-closed to ``1.0``."""
+        if bool(is_exit) or self.calibrator is None or verdict is None:
+            return 1.0
+        if getattr(verdict, "action", None) != "allow":
+            return 1.0
+        try:
+            raw = self.calibrator.entry_size_multiplier(  # type: ignore[attr-defined]
+                rubric_id=getattr(verdict, "rubric_id", None),
+                p_best=getattr(verdict, "p_best", 0.0),
+                now=now,
+                is_exit=is_exit,
+                model_id=getattr(verdict, "model_id", None) or self.model_id,
+            )
+        except Exception:
+            return 1.0
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 1.0
+        value = float(raw)
+        if not math.isfinite(value):
+            return 1.0
+        return float(min(1.5, max(0.5, value)))
 
 
 __all__ = [

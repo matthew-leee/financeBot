@@ -808,3 +808,457 @@ def test_live_session4_pm_ai_forecaster_and_rule_auditor_capped(
     )
     assert float(final_totals.spent_usd) >= 0.0
     assert math.isfinite(float(final_totals.spent_usd))
+
+
+# ---------------------------------------------------------------------------
+# Session 5 (SPEC-W7-07f): System 1, catalyst verdicts, capital router, AGY
+# ---------------------------------------------------------------------------
+
+
+def test_live_session5_system1_decisions_api_ledger_and_killswitch(
+    tmp_path: Path,
+) -> None:
+    """Stage 5: live SystemOneClient decisions + $0.05 ledger + kill switch."""
+    import math
+    from decimal import Decimal
+
+    from src.system1.client import (
+        SystemOneClient,
+        resolve_openrouter_api_key,
+    )
+    from src.system1.kill_switch import SystemOneKillSwitch
+    from src.system1.ledger import SystemOneBudgetLedger
+    from src.system1.rubrics import build_rubric_request
+
+    now = datetime.now(timezone.utc)
+    ledger_path = tmp_path / "system1_budget_ledger.db"
+    ledger = SystemOneBudgetLedger(ledger_path, daily_limit_usd=Decimal("0.05"))
+    kill = SystemOneKillSwitch(
+        kill_file_path=tmp_path / "system1_kill",
+        ledger=ledger,
+        enabled=True,
+        env_kill_switch=False,
+    )
+    assert kill.is_engaged() is False, "Kill switch engaged before live call"
+    client = SystemOneClient(ledger=ledger, kill_switch=kill)
+    request = build_rubric_request(
+        "catalyst_direction",
+        {
+            "symbol": "AAPL",
+            "event_id": "live-session5-probe",
+            "source_url": "https://www.sec.gov/",
+            "event_time": now.isoformat(),
+            "available_at": now.isoformat(),
+            "title": "Live read-only probe",
+            "body": "Earnings-related 8-K evidence for direction classification.",
+            "items": ["2.02"],
+        },
+    )
+    response = client.decide(request)
+    assert response.choice in ("bullish_catalyst", "bearish_catalyst", "abstain"), (
+        f"Live choice invalid: {response.choice!r}"
+    )
+    assert set(response.choice_probabilities) == set(request.choices), (
+        f"Probability keys mismatch: {response.choice_probabilities!r}"
+    )
+    for value in response.choice_probabilities.values():
+        assert math.isfinite(float(value)) and 0.0 <= float(value) <= 1.0, (
+            f"Non-finite probability: {value!r}"
+        )
+    assert abs(sum(response.choice_probabilities.values()) - 1.0) <= 0.02, (
+        f"Probabilities do not sum to ~1.0: {response.choice_probabilities!r}"
+    )
+    assert response.usage.input_tokens >= 0 and response.usage.output_tokens >= 0
+    totals = ledger.day_totals()
+    assert totals.call_count >= 1, f"No ledger call recorded: {totals!r}"
+    assert float(totals.spent_usd) < 0.05, f"Capped spend exceeded: {totals!r}"
+    assert float(totals.spent_usd) >= 0.0
+    assert ledger_path.is_file()
+    assert kill.is_engaged() is False, "Kill switch tripped on a valid live response"
+    # Zero secret leakage: the resolved key must not appear in the
+    # response payload or in the ledger bytes.
+    api_key = resolve_openrouter_api_key()
+    assert api_key and api_key not in str(response.raw)
+    assert api_key not in str(response)
+    assert api_key.encode() not in ledger_path.read_bytes()
+
+
+def test_live_session5_tactical_executor_system1_gate_and_catalysts_readonly(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Stage 5: production gate + live Alpaca snapshots + live SEC 8-K verdicts."""
+    import math
+    import sqlite3
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    import config
+    import run_bot
+    from src.broker import Broker
+    from src.data import FeatureSnapshot
+    from src.intel.connectors.sec_edgar import fetch_8k_events
+    from src.system1.calibration import ReliabilityCalibrator
+    from src.system1.triggers import TriggerController
+
+    now = datetime.now(timezone.utc)
+
+    # Real live read-only Alpaca market snapshots (zero orders).
+    broker = Broker()
+    snapshots = broker.get_market_snapshots(["AAPL"])
+    assert "AAPL" in snapshots, f"No live AAPL snapshot: {snapshots!r}"
+    aapl_snap = snapshots["AAPL"]
+    minute_bar = aapl_snap.get("minute_bar") or {}
+    live_price = float(minute_bar.get("close") or 0.0)
+    assert math.isfinite(live_price) and live_price > 0.0, (
+        f"Live AAPL price invalid: {aapl_snap!r}"
+    )
+    quote = aapl_snap.get("quote") or {}
+    if quote:
+        assert float(quote["bid"]) > 0.0 and float(quote["ask"]) >= float(quote["bid"])
+
+    # Real live SEC EDGAR material 8-K filings (read-only GET).
+    sec_result = fetch_8k_events(
+        cik="0000320193",
+        entity_id="equity:US:AAPL",
+        delay_seconds=0.15,
+        retrieved_at=now,
+    )
+    assert len(sec_result.events) >= 1, (
+        f"No live SEC 8-K events: errors={sec_result.errors!r}"
+    )
+    relevant = [
+        event
+        for event in sec_result.events
+        if set(event.raw.get("items", ())) & {"2.02", "1.01", "2.01", "5.02"}
+    ]
+    assert len(relevant) >= 1, (
+        f"No live PEAD/material 8-K among {len(sec_result.events)} events"
+    )
+    relevant = sorted(relevant, key=lambda e: e.available_at, reverse=True)[:2]
+    for event in relevant:
+        assert event.source == "sec_8k"
+        assert event.available_at <= now
+        assert event.url and event.url.startswith("https://www.sec.gov/")
+
+    # Persist the real filings into a throwaway intel DB under tmp_path.
+    intel_db = tmp_path / "intel_store.db"
+    con = sqlite3.connect(str(intel_db))
+    con.execute(
+        "CREATE TABLE events (event_id TEXT, source TEXT, event_time TEXT, "
+        "available_at TEXT, entity_ids TEXT, title TEXT, body TEXT, raw TEXT, url TEXT)"
+    )
+    for event in relevant:
+        con.execute(
+            "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                event.event_id,
+                event.source,
+                event.event_time.isoformat(),
+                event.available_at.isoformat(),
+                json.dumps(list(event.entity_ids)),
+                event.title,
+                event.body,
+                json.dumps(dict(event.raw)),
+                event.url,
+            ),
+        )
+    con.commit()
+    con.close()
+
+    # Real production gate via run_bot.build_system1_gate ($0.05 tmp ledger).
+    monkeypatch.setattr(config, "SYSTEM1_ENABLED", True, raising=False)
+    ledger_path = tmp_path / "system1_budget_ledger.db"
+    gate = run_bot.build_system1_gate(
+        enabled=True,
+        ledger_path=str(ledger_path),
+        kill_file_path=str(tmp_path / "system1_kill"),
+        daily_budget_usd=Decimal("0.05"),
+    )
+    assert gate is not None, "build_system1_gate returned None on live credentials"
+    assert isinstance(gate.triggers_provider, TriggerController)
+    assert isinstance(gate.calibrator, ReliabilityCalibrator)
+    assert str(ledger_path).startswith(str(tmp_path))
+    # Disabled factory creates nothing.
+    disabled_ledger = tmp_path / "disabled_ledger.db"
+    assert run_bot.build_system1_gate(
+        enabled=False, ledger_path=str(disabled_ledger)
+    ) is None
+    assert not disabled_ledger.exists()
+
+    class _LivePriceStore:
+        def build_intraday_snapshot(self, *, symbols, as_of, lookback_minutes):
+            rows = {
+                sym: {
+                    "last_price": live_price,
+                    "price_age_seconds": 0.0,
+                    "bid": float(quote.get("bid", live_price * 0.9995)) if quote else live_price * 0.9995,
+                    "ask": float(quote.get("ask", live_price * 1.0005)) if quote else live_price * 1.0005,
+                    "quote_age_seconds": 0.0,
+                    "spread_bps": 5.0,
+                    "vwap_distance": 0.0,
+                    "order_flow_imbalance": 0.0,
+                    "volume_percentile": 0.5,
+                    "atr_14": 2.0,
+                }
+                for sym in symbols
+            }
+            return FeatureSnapshot(
+                frame=pd.DataFrame.from_dict(rows, orient="index"),
+                as_of=as_of,
+                horizon="intraday",
+                lineage={},
+            )
+
+    class _ValidRegistry:
+        def verify(self, required_roles):
+            return None
+
+    from src.fifo import FIFOInventory
+    from src.guardrails import RiskLimits, RiskStateMachine
+    from src.portfolio_manager import PortfolioManager
+    from src.tactical_executor import TacticalExecutor
+    from tests.conftest import MockBroker
+
+    mock_broker = MockBroker(equity=10000.0, cash=10000.0)
+    executor = TacticalExecutor(
+        strategist=SimpleNamespace(config=SimpleNamespace(core_universe=("AAPL",))),
+        portfolio_manager=PortfolioManager(
+            broker=mock_broker,
+            fifo_inventory=FIFOInventory(),
+            state_path=str(tmp_path / "pstate.json"),
+            orders_log_path=str(tmp_path / "orders.csv"),
+            fills_log_path=str(tmp_path / "fills.csv"),
+        ),
+        feature_store=_LivePriceStore(),
+        risk_machine=RiskStateMachine(
+            limits=RiskLimits.from_config(), state_path=str(tmp_path / "risk.json")
+        ),
+        broker=mock_broker,
+        model_registry=_ValidRegistry(),
+        equity_curve_path=str(tmp_path / "equity_curve.jsonl"),
+        system1_gate=gate,
+        intel_db_path=str(intel_db),
+        digest_briefs_path=str(tmp_path / "briefs.json"),
+        sec_market_caps_path=str(tmp_path / "caps.json"),
+    )
+    inputs = executor._read_catalyst_inputs(now=now)
+    printed = capsys.readouterr().out
+    payloads = list(inputs["pead_payloads"]) + list(inputs["material_8k_payloads"])
+    assert len(payloads) >= 1, f"No live catalyst payloads: {inputs!r}"
+    assert any(p.get("s1_verdict") is not None for p in payloads), (
+        f"No live System 1 verdict attached: {payloads!r} printed={printed!r}"
+    )
+    assert "system1 verdict rubric=" in printed, f"No verdict log: {printed!r}"
+    for payload in payloads:
+        verdict = payload.get("s1_verdict")
+        if verdict is None:
+            continue
+        assert math.isfinite(float(verdict.p_best)) and 0.0 <= float(verdict.p_best) <= 1.0
+    ledger_totals = gate.client._ledger.day_totals()
+    assert ledger_totals.call_count >= 1
+    assert float(ledger_totals.spent_usd) < 0.05, (
+        f"Capped spend exceeded: {ledger_totals!r}"
+    )
+
+    # Halted kill switch: zero new model calls, abstain verdict.
+    calls_before = ledger_totals.call_count
+    gate.kill_switch.engage("live-session5-halt-test")
+    halted = gate.evaluate_catalyst(
+        rubric_id="catalyst_direction",
+        state={"symbol": "AAPL", "event_id": "halted-probe"},
+        event_id="halted-probe",
+        now=now,
+    )
+    assert halted.action == "abstain" and halted.reason == "kill_switch"
+    assert gate.client._ledger.day_totals().call_count == calls_before
+
+    # Disabled executor: fail-closed logs, no verdicts, zero extra calls.
+    executor_off = TacticalExecutor(
+        strategist=SimpleNamespace(config=SimpleNamespace(core_universe=("AAPL",))),
+        portfolio_manager=PortfolioManager(
+            broker=mock_broker,
+            fifo_inventory=FIFOInventory(),
+            state_path=str(tmp_path / "pstate2.json"),
+            orders_log_path=str(tmp_path / "orders2.csv"),
+            fills_log_path=str(tmp_path / "fills2.csv"),
+        ),
+        feature_store=_LivePriceStore(),
+        risk_machine=RiskStateMachine(
+            limits=RiskLimits.from_config(), state_path=str(tmp_path / "risk2.json")
+        ),
+        broker=mock_broker,
+        model_registry=_ValidRegistry(),
+        equity_curve_path=str(tmp_path / "equity_curve2.jsonl"),
+        system1_gate=None,
+        intel_db_path=str(intel_db),
+        digest_briefs_path=str(tmp_path / "briefs.json"),
+        sec_market_caps_path=str(tmp_path / "caps.json"),
+    )
+    inputs_off = executor_off._read_catalyst_inputs(now=now)
+    printed_off = capsys.readouterr().out
+    assert all(
+        p.get("s1_verdict") is None
+        for p in list(inputs_off["pead_payloads"]) + list(inputs_off["material_8k_payloads"])
+    )
+    assert "System 1 disabled or unavailable; failing closed" in printed_off
+
+
+def test_live_session5_capital_router_wired_in_venues_runner(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Stage 5: bounded live run_once with routed capital allocation."""
+    import math
+
+    from src.account_sync import AccountActivitySync
+    from src.accounting import AccountingLedger
+    from src.capital_router import VENUE_CAPS
+    from src.venues.hyperliquid_paper import HyperliquidReadOnlyCollector
+
+    import ops.venues_paper_runner as runner
+
+    monkeypatch.setenv("FINANCEBOT_PM_LLM_ENABLED", "false")
+    monkeypatch.delenv("FINANCEBOT_VIRTUAL_EQUITY_USD", raising=False)
+
+    # Sync the real live Alpaca paper ledger into tmp_path (read-only sync).
+    sync = AccountActivitySync.from_env(paper=True, min_delay_seconds=0.1)
+    scope = sync.resolve_scope_without_ledger()
+    ledger_path = tmp_path / f"account_ledger.paper-{scope.account_id}.db"
+    ledger = AccountingLedger(
+        ledger_path,
+        scope,
+        sync.account_cash(),
+        datetime.now(timezone.utc),
+        empty_start_confirmed=True,
+    )
+    sync.attach_ledger(ledger)
+    sync_result = sync.sync_once(page_size=100)
+    assert sync_result.complete is True
+
+    class _ThreeCoinCollector(HyperliquidReadOnlyCollector):
+        def discover_liquid_coins(self, min_oi_usd=5_000_000.0):
+            real = super().discover_liquid_coins(min_oi_usd=min_oi_usd)
+            assert len(real) >= 3, f"Real HL discovery <3: {real!r}"
+            return tuple(real[:3])
+
+    result = runner.run_once(
+        models_dir=tmp_path,
+        max_pm_markets=3,
+        max_kalshi_markets=3,
+        hl_collector=_ThreeCoinCollector(),
+    )
+    assert result["hl"]["status"] == "ok", f"run_once HL failed: {result!r}"
+    assert result["pm"]["status"] == "ok", f"run_once PM failed: {result!r}"
+    assert "capital_allocation" in result, f"Missing capital_allocation: {sorted(result)!r}"
+    allocation = result["capital_allocation"]
+    assert allocation["equity_source"] == "alpaca_ledger", (
+        f"Live ledger did not drive allocation: {allocation!r}"
+    )
+    assert float(allocation["equity_usd"]) >= runner.MIN_EQUITY_USD
+    assert abs(sum(allocation["weights"].values()) - 1.0) < 1e-9, (
+        f"Weights do not sum to 1.0: {allocation['weights']!r}"
+    )
+    for venue, total in allocation["venue_totals"].items():
+        assert float(total) <= VENUE_CAPS[venue] + 1e-9, (
+            f"Venue {venue} total {total!r} exceeds cap {VENUE_CAPS[venue]!r}"
+        )
+        assert math.isfinite(float(total))
+    assert float(allocation["allocations_usd"]["hl_carry"]) > 0.0 or (
+        "hl_carry" in allocation["demoted_sleeves"]
+    ), f"HL carry bankroll not routed: {allocation!r}"
+    assert float(allocation["allocations_usd"]["polymarket"]) > 0.0, (
+        f"PM bankroll not routed: {allocation!r}"
+    )
+
+    state_doc = json.loads(
+        (tmp_path / "venues_runner_state.json").read_text(encoding="utf-8")
+    )
+    assert state_doc["capital_allocation"] == allocation
+    grad_doc = json.loads(
+        (tmp_path / "graduation_inputs.json").read_text(encoding="utf-8")
+    )
+    assert grad_doc["capital_allocation"] == allocation
+    assert grad_doc["capital_allocation"]["equity_usd"] == pytest.approx(
+        float(allocation["equity_usd"])
+    )
+
+
+def test_live_session5_agy_client_permission_fastcheck(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Stage 5: AgyClient fails fast on missing/non-executable binary."""
+    import os
+    import shutil
+    import subprocess
+
+    from src.llm.agy_client import AgyClient
+    from src.llm.models import AgyClientError, ChatRequest
+
+    def _request() -> ChatRequest:
+        return ChatRequest(
+            model_id="agy/gemini-4-carbon-high",
+            messages=(
+                {"role": "system", "content": "stable prefix"},
+                {"role": "user", "content": "volatile data"},
+            ),
+            max_tokens=256,
+            temperature=0.0,
+            response_format={"type": "json_object"},
+            json_schema={"type": "object"},
+            logprobs=False,
+            cache_control=(0,),
+            idempotency_key="live-session5-agy",
+            reasoning_effort=None,
+            timeout_seconds=90.0,
+        )
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("subprocess.run must not be spawned for a bad binary")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+
+    # Missing explicit path: fail fast, zero subprocess spawn.
+    missing = AgyClient(agy_bin=str(tmp_path / "agy-missing"))
+    with pytest.raises(AgyClientError) as excinfo:
+        missing.chat(_request())
+    assert "agy binary not found" in str(excinfo.value)
+    assert excinfo.value.retryable is True
+
+    # Non-executable file: fail fast via os.access, zero subprocess spawn.
+    noexec = tmp_path / "agy-noexec"
+    noexec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    noexec.chmod(0o644)
+    assert os.path.isfile(str(noexec)) and not os.access(str(noexec), os.X_OK)
+    client_noexec = AgyClient(agy_bin=str(noexec))
+    with pytest.raises(AgyClientError) as excinfo2:
+        client_noexec.chat(_request())
+    assert "agy binary not executable" in str(excinfo2.value)
+
+    # Bare missing command name: shutil.which fast-check.
+    bare = AgyClient(agy_bin="agy-definitely-missing-session5-xyz")
+    with pytest.raises(AgyClientError) as excinfo3:
+        bare.chat(_request())
+    assert "agy binary not found" in str(excinfo3.value)
+
+    # Real executable on PATH resolves cleanly (no subprocess spawned here).
+    real_agy = shutil.which("agy")
+    assert real_agy is not None, "Real agy binary not on PATH for live fast-check"
+    assert os.path.isfile(real_agy) and os.access(real_agy, os.X_OK)
+    default_client = AgyClient(agy_bin="agy")
+    assert default_client._resolve_and_check_executable() == real_agy
+
+    # Real 0o755 executable script under tmp_path: end-to-end round-trip
+    # with the real subprocess.run (fail-fast block above already proved
+    # no spawn for bad binaries).
+    monkeypatch.undo()
+    script = tmp_path / "agy-real-script"
+    script.write_text(
+        '#!/bin/sh\nprintf "%s" \'{"result": {"live_probe": true}}\'\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    assert os.path.isfile(str(script)) and os.access(str(script), os.X_OK)
+    real_client = AgyClient(agy_bin=str(script), timeout_seconds=30)
+    response = real_client.chat(_request())
+    assert json.loads(response.content) == {"live_probe": True}

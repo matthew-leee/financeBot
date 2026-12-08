@@ -46,6 +46,18 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ops.offensive_tournament import build_scorecard  # noqa: E402
+from src.capital_router import (  # noqa: E402
+    MIN_EQUITY_USD,
+    SLEEVE_ALPACA,
+    SLEEVE_HL_CARRY,
+    SLEEVE_HL_TSMOM,
+    SLEEVE_KALSHI,
+    SLEEVE_POLYMARKET,
+    SLEEVE_RESERVE,
+    VENUE_CAPS,
+    allocate_capital,
+    venue_totals,
+)
 from src.intel.recorder import BookSnapshot  # noqa: E402
 from src.venues.hl_offensive_engine import (  # noqa: E402
     SLEEVE_2A,
@@ -114,6 +126,7 @@ __all__ = [
     "main",
     "match_polymarket_kalshi_candidates",
     "poll_resolved_polymarket_positions",
+    "resolve_venue_capital_allocation",
     "run_hl_cycle",
     "run_loop",
     "run_once",
@@ -1622,6 +1635,177 @@ def _refresh_hl_sleeve_aggregates(engine: HlOffensivePaperEngine, moment: dateti
         )
 
 
+def _is_real_broker_credentials() -> bool:
+    """True only for non-dummy Alpaca credentials (never logs secrets)."""
+    key_id = (os.environ.get("APCA_API_KEY_ID") or "").strip()
+    secret = (os.environ.get("APCA_API_SECRET_KEY") or "").strip()
+    if not key_id or not secret:
+        return False
+    lowered = f"{key_id} {secret}".lower()
+    if any(token in lowered for token in ("test-key", "test-secret", "test-dummy", "dummy", "test")):
+        return False
+    return len(key_id) >= 8 and len(secret) >= 8
+
+
+def resolve_venue_capital_allocation(
+    *,
+    models_dir: str | Path,
+    state: dict[str, Any] | None = None,
+    now: datetime | None = None,
+    equity_usd: Any = None,
+    g_hat_28d: Mapping[str, Any] | None = None,
+    drawdowns: Mapping[str, Any] | None = None,
+    capacities: Mapping[str, Any] | None = None,
+    regime_throttle: float = 1.0,
+    alpaca_graduated: bool = False,
+    allow_live_broker_equity: bool = False,
+) -> dict[str, Any]:
+    """Discover paper equity and run the live capital router (fail-closed).
+
+    Equity order: explicit ``equity_usd`` -> owner
+    ``FINANCEBOT_VIRTUAL_EQUITY_USD`` -> read-only Alpaca paper ledger ->
+    state files -> optional live broker equity -> baseline paper bankroll.
+    Invalid explicit/env equity raises ``ValueError`` via
+    :func:`src.capital_router.allocate_capital`.
+    """
+    del state  # reserved for future state-derived tilts; router inputs are explicit
+    models = Path(models_dir)
+    moment = now or _utc_now()
+    resolved_equity: Any = None
+    equity_source: str = ""
+
+    if equity_usd is not None:
+        resolved_equity = equity_usd
+        equity_source = "explicit"
+    else:
+        _virtual_raw = os.environ.get("FINANCEBOT_VIRTUAL_EQUITY_USD")
+        if _virtual_raw is not None and str(_virtual_raw).strip() != "":
+            try:
+                resolved_equity = float(str(_virtual_raw).strip())
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"FINANCEBOT_VIRTUAL_EQUITY_USD must be a number (got {_virtual_raw!r})"
+                ) from exc
+            equity_source = "virtual_equity_env"
+
+    if resolved_equity is None:
+        # Read-only Alpaca paper ledger discovery.
+        try:
+            from src.accounting import AccountingLedger
+
+            _candidates: list[Path] = []
+            _candidates.extend(sorted(models.glob("account_ledger.paper-*.db")))
+            _candidates.append(models / "account_ledger.paper.db")
+            _candidates.append(models / "account_ledger.db")
+            for _candidate in _candidates:
+                if not _candidate.is_file():
+                    continue
+                try:
+                    with AccountingLedger.open_readonly(_candidate) as _ledger:
+                        _balances = _ledger.balances()
+                except Exception:  # noqa: BLE001 -- try next ledger candidate
+                    continue
+                if not isinstance(_balances, Mapping):
+                    continue
+                _equity_basis = _finite_or_none(_balances.get("equity_basis"))
+                _cash = _finite_or_none(_balances.get("cash"))
+                _value = _equity_basis if (_equity_basis is not None and _equity_basis > 0.0) else _cash
+                if _value is not None and _value >= MIN_EQUITY_USD:
+                    resolved_equity = float(_value)
+                    equity_source = "alpaca_ledger"
+                    break
+        except Exception:  # noqa: BLE001 -- ledger discovery is best-effort
+            pass
+
+    if resolved_equity is None:
+        # State-file discovery (read-only JSON, corrupt files skipped).
+        _state_candidates: list[tuple[Path, tuple[str, ...]]] = [
+            (models / "portfolio_state.json", ("equity",)),
+            (models / "risk_state.json", ("__risk_equity__",)),
+            (models / "bot_state.json", ("anchor_equity",)),
+        ]
+        for _path, _keys in _state_candidates:
+            if not _path.is_file():
+                continue
+            try:
+                _doc = json.loads(_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(_doc, Mapping):
+                continue
+            _value: float | None = None
+            if _keys == ("__risk_equity__",):
+                _anchor = _doc.get("equity_anchor")
+                if isinstance(_anchor, Mapping):
+                    _value = _finite_or_none(_anchor.get("equity"))
+                if _value is None:
+                    for _hwm_key in ("hwm", "high_water_mark", "hwm_equity"):
+                        _value = _finite_or_none(_doc.get(_hwm_key))
+                        if _value is not None:
+                            break
+            else:
+                for _key in _keys:
+                    _value = _finite_or_none(_doc.get(_key))
+                    if _value is not None:
+                        break
+            if _value is not None and _value >= MIN_EQUITY_USD:
+                resolved_equity = float(_value)
+                equity_source = "state_file"
+                break
+
+    if resolved_equity is None and bool(allow_live_broker_equity) and _is_real_broker_credentials():
+        try:
+            from src.broker import Broker
+
+            _broker_equity = Broker().get_equity()
+            _value = _finite_or_none(_broker_equity)
+            if _value is not None and _value >= MIN_EQUITY_USD:
+                resolved_equity = float(_value)
+                equity_source = "alpaca_broker"
+        except Exception:  # noqa: BLE001 -- fall through to transparent default
+            pass
+
+    if resolved_equity is None:
+        resolved_equity = float(PM_EQUITY_USD + HL_CAPITAL_USD)
+        equity_source = "default_paper_bankroll"
+
+    if drawdowns is None:
+        _detail = _readonly_hl_detail(models)
+        _effective_drawdowns: dict[str, float] = {}
+        _dd_2a = _finite_or_none(_detail.get("max_drawdown_2a"))
+        if _dd_2a is not None and _dd_2a > 0.0:
+            _effective_drawdowns[SLEEVE_HL_CARRY] = -abs(_dd_2a)
+        _dd_2b = _finite_or_none(_detail.get("max_drawdown_2b"))
+        if _dd_2b is not None and _dd_2b > 0.0:
+            _effective_drawdowns[SLEEVE_HL_TSMOM] = -abs(_dd_2b)
+        effective_drawdowns: Mapping[str, Any] | None = _effective_drawdowns
+    else:
+        effective_drawdowns = drawdowns
+
+    allocation = allocate_capital(
+        resolved_equity,
+        g_hat_28d=g_hat_28d,
+        drawdowns=effective_drawdowns,
+        capacities=capacities,
+        regime_throttle=regime_throttle,
+        alpaca_graduated=alpaca_graduated,
+    )
+    return {
+        "computed_at": _iso(moment),
+        "equity_usd": float(allocation.equity_usd),
+        "equity_source": equity_source,
+        "tier": str(allocation.tier),
+        "weights": {str(k): float(v) for k, v in dict(allocation.weights).items()},
+        "allocations_usd": {str(k): float(v) for k, v in dict(allocation.allocations_usd).items()},
+        "venue_totals": {str(k): float(v) for k, v in venue_totals(allocation.weights).items()},
+        "demoted_sleeves": [str(s) for s in allocation.demoted_sleeves],
+        "alpaca_paper_active": bool(allocation.alpaca_paper_active),
+        "alpaca_live_active": bool(allocation.alpaca_live_active),
+        "sgov_idle_cash_enabled": bool(allocation.sgov_idle_cash_enabled),
+        "regime_throttle": float(allocation.regime_throttle),
+    }
+
+
 def run_hl_cycle(
     *,
     models_dir: str | Path,
@@ -1631,6 +1815,7 @@ def run_hl_cycle(
     coins: tuple[str, ...] = DEFAULT_COINS,
     hl_capital_usd: float = HL_CAPITAL_USD,
     carry_notional_usd: float = CARRY_NOTIONAL_USD,
+    hl_tsmom_capital_usd: float | None = None,
     tsmom_contexts: Mapping[str, Mapping[str, Any]] | None = None,
     hl_min_oi_usd: float | None = None,
 ) -> dict[str, Any]:
@@ -1727,6 +1912,45 @@ def run_hl_cycle(
         hl_capital_usd=hl_capital_usd,
         clock=lambda: moment,
     )
+    # SPEC-W7-07f T5.2: routed per-sleeve capital overrides the engine's
+    # default 50/50 split so a demoted sleeve is sized at $0.00 (never
+    # at the fallback default). Invalid values fail closed with no new
+    # entries (treated as $0 below via the coerced guards).
+    try:
+        _carry_notional_value = float(carry_notional_usd)
+        if not math.isfinite(_carry_notional_value) or _carry_notional_value < 0.0:
+            _carry_notional_value = 0.0
+    except (TypeError, ValueError):
+        _carry_notional_value = 0.0
+    try:
+        _hl_capital_value = float(hl_capital_usd)
+        if not math.isfinite(_hl_capital_value) or _hl_capital_value < 0.0:
+            _hl_capital_value = 0.0
+    except (TypeError, ValueError):
+        _hl_capital_value = 0.0
+    if hl_tsmom_capital_usd is not None:
+        try:
+            _tsmom_value = float(hl_tsmom_capital_usd)
+            if not math.isfinite(_tsmom_value) or _tsmom_value < 0.0:
+                _tsmom_value = 0.0
+        except (TypeError, ValueError):
+            _tsmom_value = 0.0
+        engine.sleeve_2b_capital_usd = _tsmom_value
+        engine.sleeve_2a_capital_usd = max(0.0, _hl_capital_value - _tsmom_value)
+        engine.store.record_sleeve_state(
+            sleeve=SLEEVE_2A,
+            capital_usd=engine.sleeve_2a_capital_usd,
+            live_eligible=True,
+            live_weight=0.5,
+            updated_at=moment,
+        )
+        engine.store.record_sleeve_state(
+            sleeve=SLEEVE_2B,
+            capital_usd=engine.sleeve_2b_capital_usd,
+            live_eligible=True,
+            live_weight=0.5,
+            updated_at=moment,
+        )
     try:
         end_ms = int(moment.timestamp() * 1000)
         start_ms = end_ms - FUNDING_FETCH_HOURS * 3_600_000
@@ -2045,9 +2269,13 @@ def run_hl_cycle(
                             ),
                         },
                     )
-            elif ema_72h is not None and float(
-                ema_72h
-            ) >= float(SLEEVE_2A_ENTRY_FUNDING_APR):
+            elif (
+                ema_72h is not None
+                and float(ema_72h) >= float(SLEEVE_2A_ENTRY_FUNDING_APR)
+                # SPEC-W7-07f T5.2: demoted hl_carry ($0 notional) opens
+                # zero new entries; exits/management above still run.
+                and _carry_notional_value > 0.0
+            ):
                 # True 2A basis: a real observed spot price is mandatory when
                 # the collector exposes one; coins without a real spot market
                 # are skipped, never priced at the perp mark.
@@ -2371,8 +2599,14 @@ def run_hl_cycle(
                 except Exception as exc:  # noqa: BLE001 - shadow is non-fatal
                     _venue_error(runner_state, "hyperliquid", exc)
             # --- Sleeve 2B: carry-aligned TSMOM (deduplicated) -------------
+            # SPEC-W7-07f T5.2: demoted hl_tsmom ($0 capital) opens zero
+            # new entries; eligible capital still plans normally.
+            _tsmom_allowed = _hl_capital_value > 0.0 and (
+                hl_tsmom_capital_usd is None
+                or getattr(engine, "sleeve_2b_capital_usd", 0.0) > 0.0
+            )
             context = effective_tsmom_contexts.get(coin)
-            if context is not None:
+            if context is not None and _tsmom_allowed:
                 summary["tsmom_checked"] += 1
                 runner_state["hl"]["tsmom_checked"] += 1
                 fingerprint = _tsmom_fingerprint(coin, mark, context)
@@ -2628,6 +2862,21 @@ def run_pm_cycle(
         scoring_db_path=models / SCORING_DB_FILENAME,
         positions_db_path=models / PM_POSITIONS_DB_FILENAME,
     )
+    # SPEC-W7-07f T5.2: demoted polymarket ($0 equity/notional) opens zero
+    # new 1B positions; resolutions/scoring below still run. Invalid values
+    # fail closed like engine.on_book does (no new positions).
+    try:
+        _pm_equity_value = float(pm_equity_usd)
+        if not math.isfinite(_pm_equity_value) or _pm_equity_value < 0.0:
+            _pm_equity_value = 0.0
+    except (TypeError, ValueError):
+        _pm_equity_value = 0.0
+    try:
+        _pm_notional_value = float(pm_requested_notional_usd)
+        if not math.isfinite(_pm_notional_value) or _pm_notional_value < 0.0:
+            _pm_notional_value = 0.0
+    except (TypeError, ValueError):
+        _pm_notional_value = 0.0
     try:
         try:
             learned_kappa = learn_kappa_from_resolved(
@@ -2753,6 +3002,8 @@ def run_pm_cycle(
                 for position in engine.open_positions
             )
             if open_market:
+                continue
+            if _pm_equity_value <= 0.0 or _pm_notional_value <= 0.0:
                 continue
             blind_params = (pm_blind_estimates or {}).get(market.market_id)
             positions = engine.on_book(
@@ -3178,7 +3429,11 @@ def _finite_or_none(value: Any) -> float | None:
         except ValueError:
             return None
     else:
-        return None
+        # Decimal (accounting balances) and other finite numeric types.
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
     import math
 
     return number if math.isfinite(number) else None
@@ -3372,8 +3627,21 @@ def export_graduation_inputs(
     fill_integrity = (maker_through / maker_checked) if maker_checked > 0 else None
     unrecovered = int(pm_section.get("unrecovered_leg_failures", 0) or 0)
 
+    # SPEC-W7-07f T5.2: routed capital allocation (state first, else compute).
+    _capital_allocation: Any = runner_state.get("capital_allocation")
+    if not isinstance(_capital_allocation, Mapping):
+        _capital_allocation = resolve_venue_capital_allocation(
+            models_dir=models, state=runner_state, now=moment
+        )
     hl_detail = _readonly_hl_detail(models)
     capital_2a = HL_CAPITAL_USD / 2.0
+    try:
+        _allocs_for_2a = _capital_allocation.get("allocations_usd") if isinstance(_capital_allocation, Mapping) else None
+        _routed_carry = _finite_or_none(_allocs_for_2a.get("hl_carry")) if isinstance(_allocs_for_2a, Mapping) else None
+        if _routed_carry is not None and _routed_carry > 0.0:
+            capital_2a = float(_routed_carry)
+    except Exception:  # noqa: BLE001 -- keep legacy fallback on corrupt snapshot
+        capital_2a = HL_CAPITAL_USD / 2.0
     open_carry = hl_section.get("open_carry_by_coin")
     accrued_open_net = 0.0
     if isinstance(open_carry, Mapping):
@@ -3486,6 +3754,7 @@ def export_graduation_inputs(
         "engines": engines,
         "generated_at": _iso(moment),
         "notes": notes,
+        "capital_allocation": dict(_capital_allocation) if isinstance(_capital_allocation, Mapping) else _capital_allocation,
         "source": {
             "venues_runner_state": RUNNER_STATE_FILENAME,
             "scorecard_sha256": scorecard.scorecard_sha256,
@@ -4182,6 +4451,12 @@ def run_once(
     kalshi_markets_meta: Any | None = None,
     pm_rule_auditor: Any | None = None,
     hl_min_oi_usd: float | None = None,
+    equity_usd: Any = None,
+    router_g_hat_28d: Mapping[str, Any] | None = None,
+    router_drawdowns: Mapping[str, Any] | None = None,
+    router_capacities: Mapping[str, Any] | None = None,
+    regime_throttle: float = 1.0,
+    alpaca_graduated: bool = False,
     **_run_extra: Any,
 ) -> dict[str, Any]:
     """Run one HL cycle, one PM/Kalshi cycle, then export graduation inputs."""
@@ -4223,6 +4498,47 @@ def run_once(
         "polymarket": 0,
         "kalshi": 0,
     }
+
+    # SPEC-W7-07f T5.2: live capital router before any venue cycle, so
+    # invalid explicit/env equity fails closed immediately (ValueError).
+    if equity_usd is None and "equity_usd" in _run_extra:
+        equity_usd = _run_extra.get("equity_usd")
+    if router_g_hat_28d is None:
+        router_g_hat_28d = _run_extra.get("g_hat_28d", _run_extra.get("router_g_hat"))
+    if router_drawdowns is None:
+        router_drawdowns = _run_extra.get("drawdowns", _run_extra.get("router_drawdown_pct"))
+    if router_capacities is None:
+        router_capacities = _run_extra.get("capacities", _run_extra.get("router_capacities"))
+    if "regime_throttle" in _run_extra and regime_throttle == 1.0:
+        regime_throttle = _run_extra.get("regime_throttle", regime_throttle)  # type: ignore[assignment]
+    if "alpaca_graduated" in _run_extra and alpaca_graduated is False:
+        alpaca_graduated = bool(_run_extra.get("alpaca_graduated"))
+    capital_allocation = resolve_venue_capital_allocation(
+        models_dir=models,
+        state=state,
+        now=moment,
+        equity_usd=equity_usd,
+        g_hat_28d=router_g_hat_28d,
+        drawdowns=router_drawdowns,
+        capacities=router_capacities,
+        regime_throttle=regime_throttle,
+        alpaca_graduated=alpaca_graduated,
+        # Live cycles may discover real broker equity; fixture cycles
+        # must stay fully offline (ledger/state/default only).
+        allow_live_broker_equity=not dry_run_fixtures,
+    )
+    state["capital_allocation"] = capital_allocation
+    _allocs = capital_allocation.get("allocations_usd") if isinstance(capital_allocation.get("allocations_usd"), Mapping) else {}
+    routed_hl_carry = float(_allocs.get("hl_carry", 0.0) or 0.0)
+    routed_hl_tsmom = float(_allocs.get("hl_tsmom", 0.0) or 0.0)
+    routed_hl_capital = routed_hl_carry + routed_hl_tsmom
+    routed_carry_notional = (
+        min(float(CARRY_NOTIONAL_USD), routed_hl_carry) if routed_hl_carry > 0.0 else 0.0
+    )
+    routed_pm_equity = float(_allocs.get("polymarket", 0.0) or 0.0)
+    routed_pm_notional = (
+        min(float(PM_REQUESTED_NOTIONAL_USD), routed_pm_equity) if routed_pm_equity > 0.0 else 0.0
+    )
 
     # SPEC-W7-06d / SPEC-W7-06l: live Gamma + Kalshi discovery (fail-closed, isolated).
     if not dry_run_fixtures and not disable_discovery:
@@ -4301,6 +4617,9 @@ def run_once(
         except Exception:  # noqa: BLE001 - auditor is optional live wiring
             pm_rule_auditor = None
     try:
+        # SPEC-W7-07f T5.2: always pass routed capital (including $0.0
+        # for demoted sleeves) so a drawdown demotion cannot silently
+        # fall back to the default HL_CAPITAL_USD / CARRY_NOTIONAL_USD.
         hl_summary = run_hl_cycle(
             models_dir=models,
             state=state,
@@ -4308,6 +4627,9 @@ def run_once(
             now=moment,
             tsmom_contexts=pick("tsmom_contexts", tsmom_contexts),
             hl_min_oi_usd=hl_min_oi_usd,
+            hl_capital_usd=routed_hl_capital,
+            carry_notional_usd=routed_carry_notional,
+            hl_tsmom_capital_usd=routed_hl_tsmom,
         )
     except Exception as exc:  # noqa: BLE001 - venue isolation at orchestration
         _venue_error(state, "hyperliquid", exc)
@@ -4317,6 +4639,9 @@ def run_once(
             "error": f"{type(exc).__name__}: {exc}",
         }
     try:
+        # SPEC-W7-07f T5.2: always pass routed PM capital (including $0.0
+        # for a demoted sleeve) so demotion cannot silently fall back
+        # to the default PM_EQUITY_USD / PM_REQUESTED_NOTIONAL_USD.
         pm_summary = run_pm_cycle(
             models_dir=models,
             state=state,
@@ -4337,6 +4662,8 @@ def run_once(
             poll_resolutions=not dry_run_fixtures,
             kalshi_markets_meta=kalshi_markets_meta,
             pm_rule_auditor=pm_rule_auditor,
+            pm_equity_usd=routed_pm_equity,
+            pm_requested_notional_usd=routed_pm_notional,
         )
     except Exception as exc:  # noqa: BLE001 - venue isolation at orchestration
         _venue_error(state, "polymarket", exc)
@@ -4386,6 +4713,7 @@ def run_once(
         "pm": pm_summary,
         "graduation_inputs": str(models / GRADUATION_FILENAME),
         "graduation": graduation,
+        "capital_allocation": capital_allocation,
     }
 
 

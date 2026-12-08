@@ -443,7 +443,9 @@ def test_config_system1_defaults_and_fail_closed_guards(monkeypatch):
     assert config.SYSTEM1_MODEL == "~perplexity/pplx-decider-latest"
     assert config.SYSTEM1_DAILY_BUDGET_USD == Decimal("0.25")
     assert isinstance(config.SYSTEM1_DAILY_BUDGET_USD, Decimal)
-    assert config.SYSTEM1_LEDGER_PATH == "models/system1_budget_ledger.db"
+    # _isolated_runtime_state points this at a tmp_path file; verify the
+    # basename only here so isolation is not weakened.
+    assert Path(config.SYSTEM1_LEDGER_PATH).name == "system1_budget_ledger.db"
     assert config.SYSTEM1_KILL_FILE_PATH == "models/system1_kill"
     assert config.SYSTEM1_MAX_CALLS_PER_SYMBOL_PER_HOUR >= 1
     assert config.SYSTEM1_MAX_CALLS_PER_DAY >= 1
@@ -465,6 +467,12 @@ def test_config_system1_defaults_and_fail_closed_guards(monkeypatch):
     monkeypatch.delenv("FINANCEBOT_SYSTEM1_MODEL")
     importlib.reload(config)
     assert config.SYSTEM1_MODEL == "~perplexity/pplx-decider-latest"
+    # Clean reload restores the exact real default (no isolation leakage:
+    # conftest's monkeypatch restores its tmp_path value on teardown and
+    # re-patches it for the next test).
+    monkeypatch.delenv("FINANCEBOT_SYSTEM1_LEDGER_PATH", raising=False)
+    importlib.reload(config)
+    assert config.SYSTEM1_LEDGER_PATH == "models/system1_budget_ledger.db"
     # Key resolution never leaks / fails closed without a key.
     assert resolve_openrouter_api_key({"OPENROUTER_API_KEY": "k"}) == "k"
     with pytest.raises(SystemOneError):

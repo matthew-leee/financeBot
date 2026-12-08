@@ -77,6 +77,11 @@ def resolve_openrouter_api_key(env: Mapping[str, str] | None = None) -> str:
     fallback = src.get(fallback_name)
     if isinstance(fallback, str) and fallback.strip():
         return fallback.strip()
+    # Explicit OPENAI_API_KEY fallback when the configured name differs.
+    if fallback_name != "OPENAI_API_KEY":
+        explicit = src.get("OPENAI_API_KEY")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
     raise SystemOneError("OpenRouter API key not configured: set OPENROUTER_API_KEY (preferred) or the configured fallback environment variable")
 
 

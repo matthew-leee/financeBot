@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -144,8 +146,24 @@ class AgyClient:
             raise ValueError("agy_bin must be a string or None")
         self._agy_bin = agy_bin or "agy"
         self._runner = runner or subprocess.run
+        self._uses_default_runner = runner is None
         self._clock = clock or time.monotonic
         self._timeout_seconds = timeout_seconds
+
+    def _resolve_and_check_executable(self) -> str:
+        """Resolve the agy binary and fail fast when missing/non-executable."""
+        if os.sep in self._agy_bin or "/" in self._agy_bin:
+            if not os.path.exists(self._agy_bin):
+                raise AgyClientError(f"agy binary not found: {self._agy_bin}", retryable=True)
+            if not (os.path.isfile(self._agy_bin) and os.access(self._agy_bin, os.X_OK)):
+                raise AgyClientError(f"agy binary not executable: {self._agy_bin}", retryable=True)
+            return self._agy_bin
+        resolved = shutil.which(self._agy_bin)
+        if not resolved:
+            raise AgyClientError(f"agy binary not found: {self._agy_bin}", retryable=True)
+        if not (os.path.isfile(resolved) and os.access(resolved, os.X_OK)):
+            raise AgyClientError(f"agy binary not executable: {resolved}", retryable=True)
+        return resolved
 
     def chat(
         self,
@@ -167,6 +185,12 @@ class AgyClient:
             model_arg = req.model_id
         prompt_text = _format_prompt(req.messages)
 
+        # Fast-check (default runner only) before any temp file/subprocess.
+        if self._uses_default_runner:
+            agy_executable = self._resolve_and_check_executable()
+        else:
+            agy_executable = self._agy_bin
+
         with tempfile.TemporaryDirectory() as tmpdir:
             schema_path = str(Path(tmpdir) / "schema.json")
             try:
@@ -178,7 +202,7 @@ class AgyClient:
                     retryable=False,
                 ) from exc
             cmd = [
-                self._agy_bin,
+                agy_executable,
                 "-p",
                 prompt_text,
                 "--model",

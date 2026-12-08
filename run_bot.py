@@ -110,6 +110,108 @@ def _build_catalyst_scanner():
         return None
 
 
+def build_system1_gate(
+    *,
+    feature_store=None,
+    enabled=None,
+    kill_switch_env=None,
+    ledger_path=None,
+    kill_file_path=None,
+    daily_budget_usd=None,
+    model_id=None,
+    calibration_store_path=None,
+    client=None,
+    clock=None,
+    events_loader=None,
+):
+    """Build the production System 1 entry gate (SPEC-W7-07f T5.1).
+
+    Returns ``None`` cleanly when System 1 is disabled (zero DB files
+    created, zero API calls).  When enabled, assembles the budget ledger,
+    kill switch, client, trigger controller and reliability calibrator
+    under exception isolation: any failure logs only the exception type
+    (never secrets) and fails closed to ``None``.
+    """
+    is_enabled = bool(getattr(config, "SYSTEM1_ENABLED", False)) if enabled is None else bool(enabled)
+    if not is_enabled:
+        return None
+    try:
+        from src.system1.calibration import ReliabilityCalibrator
+        from src.system1.client import SystemOneClient
+        from src.system1.kill_switch import SystemOneKillSwitch
+        from src.system1.ledger import SystemOneBudgetLedger
+        from src.system1.rubrics import SystemOneEntryGate
+        from src.system1.triggers import TriggerController
+
+        effective_ledger_path = ledger_path if ledger_path is not None else config.SYSTEM1_LEDGER_PATH
+        effective_kill_file_path = kill_file_path if kill_file_path is not None else config.SYSTEM1_KILL_FILE_PATH
+        effective_model_id = model_id if model_id is not None else config.SYSTEM1_MODEL
+        effective_kill_switch_env = (
+            bool(getattr(config, "SYSTEM1_KILL_SWITCH", False))
+            if kill_switch_env is None
+            else bool(kill_switch_env)
+        )
+        if daily_budget_usd is None:
+            effective_budget = config.SYSTEM1_DAILY_BUDGET_USD
+        else:
+            effective_budget = config.parse_system1_daily_budget_usd(daily_budget_usd)
+
+        ledger_kwargs = {"daily_limit_usd": effective_budget}
+        if clock is not None:
+            ledger_kwargs["clock"] = clock
+        ledger = SystemOneBudgetLedger(effective_ledger_path, **ledger_kwargs)
+
+        kill_kwargs = {
+            "kill_file_path": effective_kill_file_path,
+            "ledger": ledger,
+            "enabled": True,
+            "env_kill_switch": effective_kill_switch_env,
+        }
+        if clock is not None:
+            kill_kwargs["clock"] = clock
+        kill_switch = SystemOneKillSwitch(**kill_kwargs)
+
+        if client is not None:
+            s1_client = client
+        else:
+            client_kwargs = {"ledger": ledger, "kill_switch": kill_switch}
+            if clock is not None:
+                client_kwargs["clock"] = clock
+            s1_client = SystemOneClient(**client_kwargs)
+
+        trigger_controller = TriggerController(
+            store=feature_store,
+            events_loader=events_loader,
+            max_calls_per_symbol_per_hour=int(
+                getattr(config, "SYSTEM1_MAX_CALLS_PER_SYMBOL_PER_HOUR", 3)
+            ),
+            max_calls_per_day=int(getattr(config, "SYSTEM1_MAX_CALLS_PER_DAY", 100)),
+        )
+        # SPEC-W7-07f T5.2: default to the operator calibration store
+        # (read-only; creates nothing when missing, auto-loads when present).
+        effective_calibration_store_path = (
+            calibration_store_path
+            if calibration_store_path is not None
+            else getattr(
+                config, "SYSTEM1_CALIBRATION_STORE_PATH", "models/system1_calibration.jsonl"
+            )
+        )
+        calibrator = ReliabilityCalibrator(
+            store_path=effective_calibration_store_path,
+            model_id=effective_model_id,
+        )
+        return SystemOneEntryGate(
+            client=s1_client,
+            kill_switch=kill_switch,
+            triggers_provider=trigger_controller,
+            calibrator=calibrator,
+            model_id=effective_model_id,
+        )
+    except Exception as exc:  # noqa: BLE001 -- fail closed, never crash boot
+        print(f"[startup] WARNING: System 1 gate unavailable; failing closed: {type(exc).__name__}")
+        return None
+
+
 def run_dual() -> None:
     """Boot the dual-horizon engine: strategist -> executor -> portfolio manager."""
     # Imported lazily so the legacy path never pays for the new engine''s deps.
@@ -281,12 +383,14 @@ def run_dual() -> None:
                 f"[startup] WARNING: initial account ledger sync failed; "
                 f"periodic sync will retry: {exc}"
             )
+    system1_gate = build_system1_gate(feature_store=feature_store)
     executor = TacticalExecutor(
         strategist=strategist,
         portfolio_manager=portfolio_manager,
         feature_store=feature_store,
         risk_machine=risk_machine,
         broker=broker,
+        system1_gate=system1_gate,
         loop_interval_seconds=config.LOOP_INTERVAL_SECONDS,
         allocation_refresh_interval=timedelta(seconds=config.ALLOCATION_STALE_SECONDS),
         live_market_data_refresh=True,

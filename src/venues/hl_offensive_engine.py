@@ -2280,7 +2280,10 @@ class HlOffensivePaperEngine:
         hl_capital_usd: float,
         clock: Any | None = None,
     ) -> None:
-        self.hl_capital_usd = _positive(hl_capital_usd, "hl_capital_usd")
+        # SPEC-W7-07f T5.2: a fully demoted HL venue legitimately carries
+        # 0 capital; the runner skips new entries while still managing
+        # exits, so 0 must construct (negative still fails closed).
+        self.hl_capital_usd = _nonnegative(hl_capital_usd, "hl_capital_usd")
         self.sleeve_2a_capital_usd = LIVE_WEIGHT_2A * self.hl_capital_usd
         self.sleeve_2b_capital_usd = LIVE_WEIGHT_2B * self.hl_capital_usd
         self.shadow_config = ShadowAltCarryConfig()

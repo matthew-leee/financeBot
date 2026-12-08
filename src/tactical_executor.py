@@ -3332,15 +3332,29 @@ class TacticalExecutor:
             if db.exists() and db.stat().st_size > 0:
                 con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
                 try:
+                    _event_columns: list[str] = []
+                    try:
+                        _event_columns = [
+                            str(_col[1])
+                            for _col in con.execute("PRAGMA table_info(events)").fetchall()
+                        ]
+                    except sqlite3.Error:
+                        _event_columns = []
+                    _has_url = "url" in _event_columns
+                    _select_cols = (
+                        "event_id, source, event_time, available_at, entity_ids, title, body, raw, url"
+                        if _has_url
+                        else "event_id, source, event_time, available_at, entity_ids, title, body, raw"
+                    )
                     if effective_now is not None:
                         cur = con.execute(
-                            "SELECT event_id, source, event_time, available_at, entity_ids, title, body, raw "
+                            f"SELECT {_select_cols} "
                             "FROM events WHERE available_at <= ? ORDER BY available_at DESC LIMIT 200",
                             (effective_now.isoformat(timespec="microseconds"),),
                         )
                     else:
                         cur = con.execute(
-                            "SELECT event_id, source, event_time, available_at, entity_ids, title, body, raw "
+                            f"SELECT {_select_cols} "
                             "FROM events ORDER BY available_at DESC LIMIT 200"
                         )
                     fetched = list(cur.fetchall())
@@ -3348,7 +3362,16 @@ class TacticalExecutor:
                     fetched = []
                 finally:
                     con.close()
-            for event_id, source, event_time, available_at, entity_ids, title, body, raw_text in fetched:
+            for _fetched_row in fetched:
+                event_id = _fetched_row[0]
+                source = _fetched_row[1]
+                event_time = _fetched_row[2]
+                available_at = _fetched_row[3]
+                entity_ids = _fetched_row[4]
+                title = _fetched_row[5]
+                body = _fetched_row[6]
+                raw_text = _fetched_row[7]
+                url_value = _fetched_row[8] if len(_fetched_row) > 8 else None
                 avail_dt = _parse_dt(available_at)
                 if effective_now is not None and (avail_dt is None or avail_dt > effective_now):
                     continue
@@ -3428,6 +3451,10 @@ class TacticalExecutor:
                             "source": source,
                             "available_at": available_at,
                             "available_dt": avail_dt,
+                            "event_time": event_time,
+                            "title": title,
+                            "body": body,
+                            "url": url_value,
                             "items": items,
                             "raw": raw_dict,
                             "filing": filing_dict,
@@ -3632,6 +3659,17 @@ class TacticalExecutor:
             # Real PEAD payloads (Item 2.02).
             pead_payloads: list[dict] = []
             material_8k_payloads: list[dict] = []
+            s1_active = (
+                self.system1_gate is not None
+                and bool(getattr(config, "SYSTEM1_ENABLED", False))
+                and callable(getattr(self.system1_gate, "evaluate_catalyst", None))
+            )
+
+            def _verdict_field(_verdict: object, _field: str, _default: object = None) -> object:
+                if isinstance(_verdict, dict):
+                    return _verdict.get(_field, _default)
+                return getattr(_verdict, _field, _default)
+
             for _sym in candidate_symbols:
                 for _r in rows_by_symbol.get(_sym, []):
                     if _r.get("source") != "sec_8k" or _r.get("filing") is None:
@@ -3644,7 +3682,51 @@ class TacticalExecutor:
                             if _k in _raw_dict:
                                 _pead[_k] = _raw_dict[_k]
                         if _pead.get("s1_verdict") is None:
-                            print(f"[executor] catalyst pead {_sym}: awaiting System 1 verdict (Stage 5); failing closed")
+                            if s1_active:
+                                _source_url_pead = (
+                                    _r.get("url")
+                                    or _raw_dict.get("url")
+                                    or _raw_dict.get("source_url")
+                                    or _raw_dict.get("filing_url")
+                                    or _raw_dict.get("document_url")
+                                )
+                                _state_pead: dict[str, object] = {
+                                    "symbol": _sym,
+                                    "event_id": _r.get("event_id"),
+                                    "available_at": _r.get("available_at"),
+                                    "items": list(_r.get("items") or ()),
+                                }
+                                for _state_key, _state_val in (
+                                    ("event_time", _r.get("event_time") or _raw_dict.get("event_time")),
+                                    ("title", _r.get("title") or _raw_dict.get("title")),
+                                    ("body", _r.get("body") or _raw_dict.get("body")),
+                                    ("source_url", _source_url_pead),
+                                    ("gap_pct", _pead.get("gap_pct")),
+                                    ("rvol", _pead.get("rvol")),
+                                    ("opening_stabilized", _pead.get("opening_stabilized")),
+                                ):
+                                    if _state_val is not None:
+                                        _state_pead[_state_key] = _state_val
+                                try:
+                                    _verdict = self.system1_gate.evaluate_catalyst(  # type: ignore[attr-defined]
+                                        rubric_id="catalyst_direction",
+                                        state=_state_pead,
+                                        event_id=_r.get("event_id"),
+                                        now=as_of_for_store,
+                                    )
+                                except Exception as _exc:  # noqa: BLE001 -- fail closed, type only
+                                    print(f"[executor] catalyst pead {_sym}: System 1 verdict failed: {type(_exc).__name__}")
+                                    _verdict = None
+                                if _verdict is not None:
+                                    _pead["s1_verdict"] = _verdict
+                                    print(
+                                        f"[executor] catalyst pead {_sym}: system1 verdict "
+                                        f"rubric=catalyst_direction decision={_verdict_field(_verdict, 'decision')} "
+                                        f"p_best={float(_verdict_field(_verdict, 'p_best', 0.0) or 0.0):.3f} "
+                                        f"reason={_verdict_field(_verdict, 'reason')}"
+                                    )
+                            else:
+                                print(f"[executor] catalyst pead {_sym}: System 1 disabled or unavailable; failing closed")
                         pead_payloads.append(_pead)
                     if _items_set & {"1.01", "2.01", "5.02"}:
                         _digest = briefs_by_event_id.get(str(_r.get("event_id")))
@@ -3657,7 +3739,46 @@ class TacticalExecutor:
                             "s1_verdict": _raw_dict.get("s1_verdict"),
                         }
                         if _material.get("s1_verdict") is None:
-                            print(f"[executor] catalyst material_8k {_sym}: awaiting System 1 verdict (Stage 5); failing closed")
+                            _source_url = (
+                                _r.get("url")
+                                or _raw_dict.get("url")
+                                or _raw_dict.get("source_url")
+                                or _raw_dict.get("filing_url")
+                                or _raw_dict.get("document_url")
+                            )
+                            _event_time = _r.get("event_time") or _r.get("available_at")
+                            if s1_active:
+                                _state_material: dict[str, object] = {
+                                    "event_id": _r.get("event_id"),
+                                    "source_url": _source_url,
+                                    "event_time": _event_time,
+                                    "available_at": _r.get("available_at"),
+                                    "symbol": _sym,
+                                    "items": list(_r.get("items") or ()),
+                                    "title": _r.get("title") or _raw_dict.get("title"),
+                                    "body": _r.get("body") or _raw_dict.get("body"),
+                                    "digest": _digest,
+                                }
+                                try:
+                                    _verdict = self.system1_gate.evaluate_catalyst(  # type: ignore[attr-defined]
+                                        rubric_id="catalyst_authenticity",
+                                        state=_state_material,
+                                        event_id=_r.get("event_id"),
+                                        now=as_of_for_store,
+                                    )
+                                except Exception as _exc:  # noqa: BLE001 -- fail closed, type only
+                                    print(f"[executor] catalyst material_8k {_sym}: System 1 verdict failed: {type(_exc).__name__}")
+                                    _verdict = None
+                                if _verdict is not None:
+                                    _material["s1_verdict"] = _verdict
+                                    print(
+                                        f"[executor] catalyst material_8k {_sym}: system1 verdict "
+                                        f"rubric=catalyst_authenticity decision={_verdict_field(_verdict, 'decision')} "
+                                        f"p_best={float(_verdict_field(_verdict, 'p_best', 0.0) or 0.0):.3f} "
+                                        f"reason={_verdict_field(_verdict, 'reason')}"
+                                    )
+                            else:
+                                print(f"[executor] catalyst material_8k {_sym}: System 1 disabled or unavailable; failing closed")
                         material_8k_payloads.append(_material)
 
             out["form4_payloads"] = tuple(form4_payloads)

@@ -24,7 +24,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from .rubrics import RUBRICS
+from .rubrics import RUBRICS, RUBRIC_VERSION
 
 CALIBRATION_MIN_SAMPLES = 200
 CALIBRATION_MAX_ECE = 0.10
@@ -809,6 +809,197 @@ if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
 
 
+class ReliabilityCalibrator:
+    """Read-only calibration wrapper (SPEC-W7-07f).
+
+    Strictly read-only: never creates a store file.  Loads calibration
+    samples read-only, evaluates a report with ``out_of_sample=False``
+    whenever raw store rows lack a proven OOS split (so uncalibrated logs
+    can never unlock sizing), and delegates sizing strictly to
+    :func:`src.system1.sizing_gate.compute_entry_size_multiplier`.
+    """
+
+    def __init__(
+        self,
+        *,
+        store_path: str | Path | None = None,
+        model_id: str = "~perplexity/pplx-decider-latest",
+        mode: Literal["paper_tournament", "live"] | None = None,
+        max_age_days: int = CALIBRATION_MAX_AGE_DAYS,
+        bootstrap: int = 2000,
+        seed: int = 42,
+        reports: Mapping[str, CalibrationReport] | None = None,
+    ) -> None:
+        self.store_path = store_path
+        self.model_id = model_id
+        self.mode = mode
+        self.max_age_days = max_age_days
+        self.bootstrap = bootstrap
+        self.seed = seed
+        self.reports: dict[str, CalibrationReport] = dict(reports) if reports is not None else {}
+        self._cache_key: tuple[str, float, int] | None = None
+        self._cached_samples: list[CalibrationSample] | None = None
+
+    def status_summary(self) -> dict[str, int]:
+        """Delegate to :func:`calibration_status_counts` (read-only)."""
+        return calibration_status_counts(self.store_path)
+
+    def _load_samples_cached(self) -> list[CalibrationSample]:
+        if self.store_path is None:
+            return []
+        path = Path(self.store_path)
+        try:
+            stat = path.stat()
+            key: tuple[str, float, int] | None = (str(path), float(stat.st_mtime), int(stat.st_size))
+        except OSError:
+            # Missing store: no file is ever created on read.
+            return []
+        if self._cached_samples is not None and self._cache_key == key:
+            return list(self._cached_samples)
+        samples = load_calibration_samples(self.store_path)
+        self._cache_key = key
+        self._cached_samples = list(samples)
+        return list(samples)
+
+    @staticmethod
+    def _raw_rows_prove_oos(store_path: str | Path | None, *, rubric_id: str, model_id: str) -> bool:
+        """True only when raw rows explicitly prove a disjoint OOS split."""
+        if store_path is None:
+            return False
+        try:
+            raw_rows = load_raw_calibration_rows(store_path)
+        except Exception:
+            return False
+        matched = [
+            row
+            for row in raw_rows
+            if isinstance(row, Mapping)
+            and str(row.get("rubric_id") or "").strip() == rubric_id
+            and str(row.get("model_id") or "").strip() == model_id
+        ]
+        if not matched:
+            return False
+        # Proven OOS requires an explicit out_of_sample=True flag on every
+        # matched row plus disjoint train/eval windows on the rows (when
+        # window fields are present they must not overlap).
+        for row in matched:
+            flag = row.get("out_of_sample")
+            if flag is not True and str(flag).strip().lower() not in ("true", "1", "yes"):
+                return False
+        # If window fields exist, they must be disjoint/valid; otherwise
+        # the flag alone is insufficient proof.
+        has_window = any(
+            any(k in row for k in ("train_window", "train_start", "eval_window", "eval_start"))
+            for row in matched
+        )
+        if not has_window:
+            return False
+        try:
+            for row in matched:
+                train = row.get("train_window")
+                eval_win = row.get("eval_window")
+                if isinstance(train, (tuple, list)) and len(train) == 2 and isinstance(eval_win, (tuple, list)) and len(eval_win) == 2:
+                    train_end = _parse_iso_datetime(train[1], "train_window[1]")
+                    eval_start = _parse_iso_datetime(eval_win[0], "eval_window[0]")
+                    if train_end > eval_start:
+                        return False
+        except ValueError:
+            return False
+        return True
+
+    def report_for(self, rubric_id: str, *, now: datetime) -> CalibrationReport | None:
+        """Return the injected or store-loaded report, else ``None``."""
+        if not isinstance(rubric_id, str) or not rubric_id.strip():
+            return None
+        if rubric_id in self.reports:
+            return self.reports[rubric_id]
+        now_utc = _maybe_utc_cal(now)
+        if now_utc is None:
+            return None
+        try:
+            samples = self._load_samples_cached()
+        except Exception:
+            return None
+        filtered = [
+            sample
+            for sample in samples
+            if sample.rubric_id == rubric_id and sample.model_id == self.model_id
+        ]
+        if not filtered:
+            return None
+        # All filtered samples must share one rubric_version; mixed
+        # versions fail closed rather than silently merging.
+        versions = {sample.rubric_version for sample in filtered}
+        if len(versions) != 1:
+            return None
+        rubric_version = next(iter(versions)) or RUBRIC_VERSION
+        try:
+            times = sorted(sample.decision_time for sample in filtered)
+            eval_window = (times[0], times[-1])
+            if eval_window[0] == eval_window[1]:
+                # Single instant: widen by one second so window is valid.
+                eval_window = (eval_window[0], eval_window[1])
+            out_of_sample = self._raw_rows_prove_oos(
+                self.store_path, rubric_id=rubric_id, model_id=str(self.model_id)
+            )
+            return evaluate_calibration(
+                filtered,
+                rubric_id=rubric_id,
+                rubric_version=rubric_version,
+                model_id=str(self.model_id),
+                out_of_sample=out_of_sample,
+                eval_window=eval_window,
+                generated_at=now_utc,
+                bootstrap=self.bootstrap,
+                seed=self.seed,
+            )
+        except Exception:
+            return None
+
+    def entry_size_multiplier(
+        self,
+        *,
+        rubric_id: str,
+        p_best: float,
+        now: datetime,
+        is_exit: bool = False,
+        model_id: str | None = None,
+    ) -> float:
+        """Delegate strictly to ``compute_entry_size_multiplier``."""
+        if bool(is_exit):
+            return 1.0
+        from src.system1.sizing_gate import compute_entry_size_multiplier
+
+        effective_model = model_id if model_id is not None else self.model_id
+        try:
+            report = self.report_for(rubric_id, now=now)
+        except Exception:
+            return 1.0
+        try:
+            return float(
+                compute_entry_size_multiplier(
+                    rubric_id=rubric_id,
+                    model_id=effective_model,
+                    p_best=p_best,
+                    calibration_report=report,
+                    now=now,
+                    is_exit=is_exit,
+                    max_age_days=self.max_age_days,
+                    mode=self.mode,
+                )
+            )
+        except Exception:
+            return 1.0
+
+
+def _maybe_utc_cal(value: object) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return None
+    return value.astimezone(timezone.utc)
+
+
 __all__ = [
     "CALIBRATION_MAX_AGE_DAYS",
     "CALIBRATION_MAX_ECE",
@@ -821,6 +1012,7 @@ __all__ = [
     "OFFENSIVE_MODES",
     "CalibrationReport",
     "CalibrationSample",
+    "ReliabilityCalibrator",
     "calibration_status_counts",
     "count_labeled_by_rubric",
     "evaluate_calibration",

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -465,10 +465,218 @@ def collect_triggers(
     )
 
 
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _breakdown_value(breakdown: object, key: str) -> object:
+    if isinstance(breakdown, Mapping):
+        return breakdown.get(key)
+    return getattr(breakdown, key, None)
+
+
+def _extract_candidate_edges(symbol: object, breakdown: object) -> dict[str, tuple[float, float]] | None:
+    """Extract ``{symbol: (expected, hurdle)}`` from a breakdown, fail closed."""
+    if symbol is None or breakdown is None:
+        return None
+    symbol_text = str(symbol).strip()
+    if not symbol_text:
+        return None
+    expected: float | None = None
+    for key in ("expected_edge_bps", "gross_edge_bps", "directional_edge_bps"):
+        expected = _finite_number(_breakdown_value(breakdown, key))
+        if expected is not None:
+            break
+    hurdle: float | None = None
+    for key in ("required_hurdle_bps", "required_edge_bps", "total_cost_bps"):
+        hurdle = _finite_number(_breakdown_value(breakdown, key))
+        if hurdle is not None:
+            break
+    if expected is None or hurdle is None:
+        return None
+    return {symbol_text: (expected, hurdle)}
+
+
+class TriggerController:
+    """Stateful event-driven trigger controller.
+
+    Owns bounded ``last_run`` / ``last_seen_event_ids`` /
+    ``recent_call_timestamps`` state and wraps the pure deterministic
+    :func:`collect_triggers` helper so it plugs directly into
+    ``SystemOneEntryGate(triggers_provider=...)``.  No timers, no polling:
+    with no material gate-passed event, no threshold crossing and no thesis
+    invalidation the result is empty (zero model calls).
+    """
+
+    def __init__(
+        self,
+        *,
+        store: object | None = None,
+        events_loader: Callable[[datetime], Sequence[object]] | None = None,
+        max_calls_per_symbol_per_hour: int = 3,
+        max_calls_per_day: int = 100,
+        threshold_band_pct: float = 0.20,
+        max_seen_event_ids: int = 5000,
+    ) -> None:
+        self.store = store
+        self.events_loader = events_loader
+        self.max_calls_per_symbol_per_hour = int(max_calls_per_symbol_per_hour)
+        self.max_calls_per_day = int(max_calls_per_day)
+        self.threshold_band_pct = float(threshold_band_pct)
+        self.max_seen_event_ids = int(max_seen_event_ids)
+        self.last_run: datetime | None = None
+        self.last_seen_event_ids: set[str] = set()
+        self.recent_call_timestamps: dict[str, list[datetime]] = {}
+
+    @staticmethod
+    def _empty() -> TriggerCollectionResult:
+        return TriggerCollectionResult((), (), {r.value: 0 for r in TriggerReason})
+
+    def _prune_timestamps(self, now_utc: datetime) -> None:
+        cutoff = now_utc - timedelta(hours=24)
+        for key in list(self.recent_call_timestamps.keys()):
+            kept = [
+                stamp
+                for stamp in self.recent_call_timestamps[key]
+                if isinstance(stamp, datetime)
+                and stamp.tzinfo is not None
+                and stamp.utcoffset() is not None
+                and cutoff < stamp.astimezone(timezone.utc) <= now_utc
+            ]
+            if kept:
+                self.recent_call_timestamps[key] = kept
+            else:
+                del self.recent_call_timestamps[key]
+
+    def collect_triggers(
+        self,
+        *,
+        symbol: object = None,
+        target: object = None,
+        allocation: object = None,
+        breakdown: object = None,
+        now: datetime | None = None,
+        current_weight: float = 0.0,
+        desired_delta_weight: float = 0.0,
+        events: Sequence[object] | None = None,
+        positions: object = None,
+        candidate_edges: Mapping[str, tuple[float, float]] | None = None,
+        regime_flips: AbstractSet[str] = (),
+        stop_breaches: AbstractSet[str] = (),
+        manual_triggers: Sequence[Trigger] = (),
+    ) -> TriggerCollectionResult:
+        del target, current_weight, desired_delta_weight  # context only
+        now_utc = _maybe_utc(now) if now is not None else None
+        if now_utc is None:
+            return self._empty()
+        self._prune_timestamps(now_utc)
+
+        if candidate_edges is None and symbol is not None and breakdown is not None:
+            candidate_edges = _extract_candidate_edges(symbol, breakdown)
+
+        events_from_source = False
+        loaded_events: Sequence[object]
+        if events is not None:
+            try:
+                loaded_events = tuple(events)
+            except TypeError:
+                loaded_events = ()
+        elif callable(self.events_loader):
+            events_from_source = True
+            try:
+                loaded_events = tuple(self.events_loader(now_utc) or ())
+            except Exception:
+                loaded_events = ()
+        elif self.store is not None and callable(getattr(self.store, "events_as_of", None)):
+            events_from_source = True
+            try:
+                loaded_events = tuple(self.store.events_as_of(now_utc) or ())
+            except Exception:
+                loaded_events = ()
+        else:
+            loaded_events = ()
+
+        try:
+            result = collect_triggers(
+                events=loaded_events,
+                positions=positions,
+                allocation=allocation,
+                now=now_utc,
+                last_run=self.last_run,
+                last_seen_event_ids=set(self.last_seen_event_ids),
+                candidate_edges=candidate_edges,
+                regime_flips=regime_flips or (),
+                stop_breaches=stop_breaches or (),
+                manual_triggers=tuple(manual_triggers or ()),
+                recent_call_timestamps={
+                    key: list(value) for key, value in self.recent_call_timestamps.items()
+                },
+                max_calls_per_symbol_per_hour=self.max_calls_per_symbol_per_hour,
+                max_calls_per_day=self.max_calls_per_day,
+                threshold_band_pct=self.threshold_band_pct,
+            )
+        except Exception:
+            return self._empty()
+
+        # Update state only from accepted triggers.
+        for trigger in result.triggers:
+            norm_sym = _norm_symbol(trigger.symbol)
+            if norm_sym:
+                stamps = self.recent_call_timestamps.setdefault(norm_sym, [])
+                stamps.append(now_utc)
+            if isinstance(trigger.event_id, str) and trigger.event_id.strip():
+                self.last_seen_event_ids.add(trigger.event_id.strip())
+        if self.max_seen_event_ids >= 0 and len(self.last_seen_event_ids) > self.max_seen_event_ids:
+            excess = sorted(self.last_seen_event_ids)[: len(self.last_seen_event_ids) - self.max_seen_event_ids]
+            for event_id in excess:
+                self.last_seen_event_ids.discard(event_id)
+        self._prune_timestamps(now_utc)
+        if events_from_source:
+            self.last_run = now_utc
+        return result
+
+    def __call__(
+        self,
+        *,
+        symbol: object = None,
+        target: object = None,
+        allocation: object = None,
+        breakdown: object = None,
+        now: datetime | None = None,
+        current_weight: float = 0.0,
+        desired_delta_weight: float = 0.0,
+        events: Sequence[object] | None = None,
+        positions: object = None,
+        candidate_edges: Mapping[str, tuple[float, float]] | None = None,
+        regime_flips: AbstractSet[str] = (),
+        stop_breaches: AbstractSet[str] = (),
+        manual_triggers: Sequence[Trigger] = (),
+    ) -> TriggerCollectionResult:
+        return self.collect_triggers(
+            symbol=symbol,
+            target=target,
+            allocation=allocation,
+            breakdown=breakdown,
+            now=now,
+            current_weight=current_weight,
+            desired_delta_weight=desired_delta_weight,
+            events=events,
+            positions=positions,
+            candidate_edges=candidate_edges,
+            regime_flips=regime_flips,
+            stop_breaches=stop_breaches,
+            manual_triggers=manual_triggers,
+        )
+
+
 __all__ = [
     "TRIGGER_VERSION",
     "Trigger",
     "TriggerCollectionResult",
+    "TriggerController",
     "TriggerReason",
     "collect_triggers",
     "_gate_passed",

@@ -2000,8 +2000,8 @@ def test_real_collector_form4_to_executor_catalyst_e2e(tmp_path, capsys):
     )
 
     # Real 8-K Item 2.02 / 1.01 without System 1 verdicts: explicit fail-closed.
-    assert "[executor] catalyst pead AAPL: awaiting System 1 verdict (Stage 5); failing closed" in printed
-    assert "[executor] catalyst material_8k AAPL: awaiting System 1 verdict (Stage 5); failing closed" in printed
+    assert "[executor] catalyst pead AAPL: System 1 disabled or unavailable; failing closed" in printed
+    assert "[executor] catalyst material_8k AAPL: System 1 disabled or unavailable; failing closed" in printed
     assert all(p.get("s1_verdict") is None for p in inputs["pead_payloads"])
     assert all(p.get("s1_verdict") is None for p in inputs["material_8k_payloads"])
     candidates = CatalystScanner().scan(
