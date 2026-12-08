@@ -427,18 +427,44 @@ SYSTEM1_MAX_CALLS_PER_DAY: int = max(
 
 # --- Weekly universe curator (political-economical research engine) ---------
 # Target active-pool size; the curator selects from FULL_CANDIDATE_UNIVERSE.
-UNIVERSE_CURATOR_TARGET_SIZE: int = int(
-    os.environ.get("FINANCEBOT_CURATOR_TARGET_SIZE", "32")
+UNIVERSE_CURATOR_TARGET_SIZE: int = parse_max_live_universe_size(
+    os.environ.get("FINANCEBOT_CURATOR_TARGET_SIZE", "120")
 )
 # Deterministic liquidity floor (avg daily dollar volume, USD). Applied by
 # CODE after the LLM proposes -- never delegated to the model.
 CURATOR_LIQUIDITY_FLOOR_USD: float = float(
-    os.environ.get("FINANCEBOT_CURATOR_LIQUIDITY_FLOOR_USD", "50000000")
+    os.environ.get("FINANCEBOT_CURATOR_LIQUIDITY_FLOOR_USD", "5000000")
 )
 # Max names per sector group in the final pool (forces breadth).
-CURATOR_MAX_PER_SECTOR: int = int(os.environ.get("FINANCEBOT_CURATOR_MAX_PER_SECTOR", "6"))
+CURATOR_MAX_PER_SECTOR: int = int(os.environ.get("FINANCEBOT_CURATOR_MAX_PER_SECTOR", "25"))
 # News lookback window for the research corpus (days).
 CURATOR_NEWS_LOOKBACK_DAYS: int = 7
+# --- SPEC-W7-07d T3.2 discovery knobs ---
+CURATOR_MIN_PRICE_USD: float = float(os.environ.get("FINANCEBOT_CURATOR_MIN_PRICE_USD", "5.0"))
+CURATOR_MAX_SPREAD_BPS: float = float(os.environ.get("FINANCEBOT_CURATOR_MAX_SPREAD_BPS", "50.0"))
+CURATOR_DISCOVERY_BATCH_SIZE: int = max(
+    1, int(os.environ.get("FINANCEBOT_CURATOR_DISCOVERY_BATCH_SIZE", "100"))
+)
+CURATOR_DISCOVERY_MAX_CANDIDATES: int = max(
+    50, int(os.environ.get("FINANCEBOT_CURATOR_DISCOVERY_MAX_CANDIDATES", "600"))
+)
+CURATOR_LIQUIDITY_TOP_QUARTILE_MIN_USD: float = float(
+    os.environ.get("FINANCEBOT_CURATOR_LIQUIDITY_TOP_QUARTILE_MIN_USD", "5000000")
+)
+CURATOR_HOT_TRENDING_MAX_PRICE_USD: float = float(
+    os.environ.get("FINANCEBOT_CURATOR_HOT_TRENDING_MAX_PRICE_USD", "1000")
+)
+CURATOR_CAPTURE_SNAPSHOT_SYMBOLS: int = int(
+    os.environ.get("FINANCEBOT_CURATOR_CAPTURE_SNAPSHOT_SYMBOLS", "10")
+)
+CURATOR_DISCOVERY_MAX_ITEMS: int = int(os.environ.get("FINANCEBOT_CURATOR_DISCOVERY_MAX_ITEMS", "1000"))
+CURATOR_DISCOVERY_MAX_PAGES: int = int(os.environ.get("FINANCEBOT_CURATOR_DISCOVERY_MAX_PAGES", "5"))
+CURATOR_HOT_TRENDING_CAPTION_LIMIT: int = int(
+    os.environ.get("FINANCEBOT_CURATOR_HOT_TRENDING_CAPTION_LIMIT", "500")
+)
+CURATOR_MAX_DISCOVERED_CANDIDATES: int = int(
+    os.environ.get("FINANCEBOT_CURATOR_MAX_DISCOVERED_CANDIDATES", "500")
+)
 
 # --- Stale-conviction exit (on-call long-horizon strategist) ----------------
 # A held TARGET position that is old AND conviction-dead becomes purge-

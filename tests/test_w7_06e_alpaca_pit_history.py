@@ -879,7 +879,7 @@ def test_universe_screening_rejects_low_price_and_illiquid_names():
         days=400,
         bars_fetcher=fetcher,
         sec_transport=transport,
-        market_caps={"BIG": 50_000_000_000.0},
+        market_caps={"BIG": 10_000_000_000_000.0},  # above $5T (SPEC-W7-07d)
         now=datetime(2026, 3, 1, tzinfo=UTC),
         sleep_fn=lambda _seconds: None,
     )

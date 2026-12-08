@@ -659,7 +659,7 @@ def test_alpaca_universe_band_rejects_out_of_band_market_cap():
             event,
             universe={
                 "MID1": {
-                    "market_cap_usd": 20_000_000_000.0,  # above $10B
+                    "market_cap_usd": 10_000_000_000_000.0,  # above $5T (SPEC-W7-07d)
                     "price": 100.0,
                     "adv_usd": 8_000_000.0,
                     "quoted_spread_bps": 8.0,

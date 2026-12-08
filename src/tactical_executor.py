@@ -93,6 +93,7 @@ import os
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 
 import pandas as pd
@@ -985,6 +986,15 @@ class TacticalExecutor:
         store_persist_interval_seconds: float = 900.0,
         account_sync: object | None = None,
         account_sync_interval_seconds: float = 900.0,
+        risk_policy: object | None = None,
+        enable_universe_hot_reload: bool = False,
+        sentiment_path: str | None = None,
+        catalyst_scanner: object | None = None,
+        catalyst_input_provider: object | None = None,
+        universe_path: str | None = None,
+        intel_db_path: str | Path | None = None,
+        digest_briefs_path: str | Path | None = None,
+        sec_market_caps_path: str | Path | None = None,
     ) -> None:
         self.strategist = strategist
         # SECURITY/SAFETY: verify the live model-role contract FIRST -- before
@@ -1077,6 +1087,31 @@ class TacticalExecutor:
         except (TypeError, ValueError):
             self.account_sync_interval_seconds = 900.0
         self._last_account_sync_at: datetime | None = None
+        # SPEC-W7-07d T3.3: live universe hot-reload + sentiment veto +
+        # live CatalystScanner wiring (all default-off for hermetic tests).
+        self._risk_policy: object | None = risk_policy
+        self.enable_universe_hot_reload: bool = bool(enable_universe_hot_reload)
+        self.sentiment_path: str | None = sentiment_path
+        self.catalyst_scanner: object | None = catalyst_scanner
+        self.catalyst_input_provider: object | None = catalyst_input_provider
+        self.universe_path: str | None = universe_path
+        self._intel_db_path: str = (
+            str(intel_db_path) if intel_db_path is not None else "models/intel_store.db"
+        )
+        self._digest_briefs_path: str = (
+            str(digest_briefs_path)
+            if digest_briefs_path is not None
+            else "models/intel_digest_briefs.json"
+        )
+        self._sec_market_caps_path: str = (
+            str(sec_market_caps_path)
+            if sec_market_caps_path is not None
+            else "models/sec_market_caps.json"
+        )
+        self._active_universe_stamp: tuple[int, int] | None = None
+        self._active_catalyst_meta: dict[str, dict] = {}
+        self._sentiment_cache: dict = {}
+        self._sentiment_cache_mtime_ns: int | None = None
         # SPEC-W2-02 I2: the dual engine is a separate startup path from
         # ``src.execution.run()``, so it must state the crypto spot posture too.
         # ``log_crypto_execution_posture`` is once-per-process, so constructing
@@ -1275,7 +1310,21 @@ class TacticalExecutor:
         # ``_maybe_sync_account_ledger`` (no crash, no fabricated cash).
         self._maybe_sync_account_ledger(now=effective_now)
 
+        # SPEC-W7-07d T3.3: hot-reload the universe ONCE, AFTER the
+        # kill-process check and BEFORE the single allocation refresh, so a
+        # killed process never mutates state. When the universe grew and live
+        # refresh is on, refresh market data again so newly added symbols get
+        # fresh quotes on this very pass. ``refresh_allocation_if_due`` runs
+        # exactly ONCE below.
+        _reloaded = self._maybe_hot_reload_universe(
+            equity=getattr(snapshot, "equity", None)
+        )
+        if _reloaded and self.live_market_data_refresh:
+            self._refresh_live_market_data(snapshot=snapshot, now=effective_now)
         allocation = self.refresh_allocation_if_due(now=effective_now)
+        allocation = self._evaluate_live_catalysts(
+            allocation, snapshot=snapshot, now=effective_now
+        )
         symbols = self.build_processing_universe(allocation)
 
         # SPEC-W2-05 I1/I4: unfilled BUY commitments from EARLIER passes still
@@ -1362,6 +1411,9 @@ class TacticalExecutor:
             except Exception:  # noqa: BLE001
                 pass
         for sym in getattr(config, "CORE_UNIVERSE", ()) or ():
+            _add(sym)
+        _strat_cfg = getattr(self.strategist, "config", None)
+        for sym in getattr(_strat_cfg, "core_universe", ()) or ():
             _add(sym)
         for sym in getattr(config, "HEDGE_UNIVERSE", ()) or ():
             _add(sym)
@@ -2678,6 +2730,944 @@ class TacticalExecutor:
             return ts.replace(tzinfo=timezone.utc)
         return ts.astimezone(timezone.utc)
 
+    def _maybe_hot_reload_universe(self, *, equity: float | None = None) -> bool:
+        """Hot-reload ``active_universe.json`` when it changed (T3.3).
+
+        Detects ``(mtime_ns, size)`` change, resolves the new universe,
+        updates ``strategist.config.core_universe``, invalidates the cached
+        allocation, and updates ``risk_machine.limits`` live via
+        ``resolve_effective_slots`` + ``RiskLimits.from_policy``. Never
+        mutates a frozen ``StrategistConfig``/``RiskPolicy`` in place:
+        uses ``dataclasses.replace``. ``live_equity`` comes ONLY from real
+        equity (``equity`` arg or ``broker.get_equity()``), never from
+        ``VIRTUAL_EQUITY_USD``. Fail-conservative on corrupt/invalid file:
+        the stamp is consumed so a broken file is not retried endlessly,
+        the previous universe and limits stay untouched, and ``False``
+        is returned.
+        """
+        if not self.enable_universe_hot_reload:
+            return False
+        try:
+            import dataclasses
+            import os
+
+            injected_path = getattr(self, "universe_path", None)
+            path = (
+                str(injected_path).strip()
+                if injected_path
+                else os.environ.get("FINANCEBOT_UNIVERSE_FILE", "").strip()
+                or str(getattr(config, "ACTIVE_UNIVERSE_PATH", "active_universe.json"))
+            )
+            if not path or not os.path.exists(path):
+                return False
+            st = os.stat(path)
+            stamp = (int(st.st_mtime_ns), int(st.st_size))
+            if (
+                self._active_universe_stamp is not None
+                and stamp == self._active_universe_stamp
+            ):
+                return False
+            # Load through the validating file loader (the same loader
+            # ``resolve_live_universe()`` delegates to when the file is
+            # present) using the explicit path so an injected
+            # ``universe_path`` is honored. Corrupt/invalid files raise
+            # ``UniverseError`` here rather than silently falling back.
+            from src.universe import UniverseError, load_active_universe
+
+            try:
+                symbols = list(load_active_universe(path))
+            except UniverseError as exc:
+                self._active_universe_stamp = stamp
+                print(
+                    f"[universe] WARNING: hot-reload rejected ({exc}); "
+                    "keeping previous universe and limits."
+                )
+                return False
+            if not symbols:
+                self._active_universe_stamp = stamp
+                print(
+                    "[universe] WARNING: hot-reload rejected (empty universe); "
+                    "keeping previous universe and limits."
+                )
+                return False
+            new_symbols = tuple(symbols)
+            strat_cfg = getattr(self.strategist, "config", None)
+            if strat_cfg is not None:
+                if dataclasses.is_dataclass(strat_cfg):
+                    try:
+                        self.strategist.config = dataclasses.replace(
+                            strat_cfg, core_universe=new_symbols
+                        )
+                    except Exception:  # noqa: BLE001 -- keep previous config
+                        pass
+                else:
+                    try:
+                        strat_cfg.core_universe = new_symbols  # type: ignore[misc]
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._allocation = None
+            new_slots = len(new_symbols)
+            if self._risk_policy is not None:
+                try:
+                    from src.guardrails import RiskLimits, resolve_effective_slots
+
+                    new_slots = resolve_effective_slots(
+                        self._risk_policy, len(new_symbols)
+                    )
+                    if dataclasses.is_dataclass(self._risk_policy) and int(
+                        getattr(self._risk_policy, "max_open_positions", -1)
+                    ) != int(new_slots):
+                        try:
+                            self._risk_policy = dataclasses.replace(
+                                self._risk_policy,
+                                max_open_positions=int(new_slots),
+                            )
+                        except Exception:  # noqa: BLE001 -- keep previous policy
+                            pass
+                    live_equity: float | None = None
+                    if equity is not None and not isinstance(equity, bool):
+                        try:
+                            _eq = float(equity)
+                            if _eq > 0 and math.isfinite(_eq):
+                                live_equity = _eq
+                        except (TypeError, ValueError):
+                            live_equity = None
+                    if live_equity is None:
+                        try:
+                            _broker_eq = self.broker.get_equity()
+                        except Exception:  # noqa: BLE001
+                            _broker_eq = None
+                        if _broker_eq is not None and not isinstance(_broker_eq, bool):
+                            try:
+                                _b = float(_broker_eq)
+                                if _b > 0 and math.isfinite(_b):
+                                    live_equity = _b
+                            except (TypeError, ValueError):
+                                live_equity = None
+                    new_limits = RiskLimits.from_policy(
+                        self._risk_policy,
+                        equity=live_equity,
+                        universe_size=len(new_symbols),
+                    )
+                    try:
+                        self.risk_machine.limits = new_limits  # type: ignore[attr-defined]
+                    except Exception:  # noqa: BLE001 -- keep existing limits
+                        pass
+                except Exception as exc:  # noqa: BLE001 -- keep existing limits
+                    print(f"[universe] WARNING: could not rebuild risk limits after hot-reload: {exc}")
+            print(
+                f"[universe] REFRESHED -> {len(new_symbols)} targets "
+                f"(slots={new_slots})"
+            )
+            self._active_universe_stamp = stamp
+            return True
+        except Exception:  # noqa: BLE001 -- fail-conservative, keep old universe
+            return False
+
+    def _evaluate_live_catalysts(
+        self, allocation: AllocationMatrix, *, snapshot: object, now: datetime
+    ) -> AllocationMatrix:
+        """Live catalyst scan -> merge into the pass allocation (T3.3).
+
+        Calls the REAL ``CatalystScanner.scan`` / 
+        ``InterdayStrategist.allocate_offensive_catalysts`` signatures,
+        returns the merged ``AllocationMatrix`` (or the input allocation
+        unchanged when there is nothing to merge), and records catalyst
+        metadata for allocated candidates. Never breaks the pass; never
+        fabricates prices/timestamps. ``RiskLimits`` are never mutated.
+        """
+        if self.catalyst_scanner is None or allocation is None:
+            return allocation
+        try:
+            if self.catalyst_input_provider is not None:
+                provider = self.catalyst_input_provider
+                try:
+                    import inspect as _inspect
+
+                    _params = _inspect.signature(provider).parameters
+                    _accepts_now = "now" in _params or any(
+                        p.kind == _inspect.Parameter.VAR_KEYWORD
+                        for p in _params.values()
+                    )
+                    _accepts_snapshot = "snapshot" in _params or any(
+                        p.kind == _inspect.Parameter.VAR_KEYWORD
+                        for p in _params.values()
+                    )
+                    if _accepts_now or _accepts_snapshot:
+                        _kwargs: dict[str, object] = {}
+                        if _accepts_now and "now" in _params:
+                            _kwargs["now"] = now
+                        elif _accepts_now:
+                            _kwargs["now"] = now
+                        if _accepts_snapshot and "snapshot" in _params:
+                            _kwargs["snapshot"] = snapshot
+                        elif _accepts_snapshot:
+                            _kwargs["snapshot"] = snapshot
+                        inputs = provider(**_kwargs)  # type: ignore[operator]
+                    else:
+                        inputs = provider()  # type: ignore[operator]
+                except (TypeError, ValueError):
+                    try:
+                        inputs = provider(now=now, snapshot=snapshot)  # type: ignore[operator]
+                    except TypeError:
+                        inputs = provider()  # type: ignore[operator]
+            else:
+                inputs = self._read_catalyst_inputs(now=now, snapshot=snapshot)
+            if not isinstance(inputs, dict):
+                return allocation
+            scan_fn = getattr(self.catalyst_scanner, "scan", None)
+            if not callable(scan_fn):
+                return allocation
+            candidates = scan_fn(
+                decision_time=now,
+                form4_payloads=inputs.get("form4_payloads", ()),
+                pead_payloads=inputs.get("pead_payloads", ()),
+                material_8k_payloads=inputs.get("material_8k_payloads", ()),
+                universe_snapshots=inputs.get("universe_snapshots"),
+            )
+            candidates = tuple(candidates or ())
+            if not candidates:
+                return allocation
+            # Real equity ONLY (snapshot equity or broker equity); never
+            # fabricate from VIRTUAL_EQUITY_USD. Honor Option 2A effective
+            # equity sizing.
+            live_equity: float | None = None
+            _eq_raw = getattr(snapshot, "equity", None)
+            if _eq_raw is not None and not isinstance(_eq_raw, bool):
+                try:
+                    _eq = float(_eq_raw)
+                    if _eq > 0 and math.isfinite(_eq):
+                        live_equity = _eq
+                except (TypeError, ValueError):
+                    live_equity = None
+            if live_equity is None:
+                try:
+                    _broker_eq = self.broker.get_equity()
+                except Exception:  # noqa: BLE001
+                    _broker_eq = None
+                if _broker_eq is not None and not isinstance(_broker_eq, bool):
+                    try:
+                        _b = float(_broker_eq)
+                        if _b > 0 and math.isfinite(_b):
+                            live_equity = _b
+                    except (TypeError, ValueError):
+                        live_equity = None
+            if live_equity is None or live_equity <= 0:
+                return allocation
+            try:
+                from src.guardrails import resolve_effective_equity
+
+                effective_equity = resolve_effective_equity(
+                    self.risk_machine.limits, live_equity
+                )
+            except Exception:  # noqa: BLE001 -- fall back to real equity
+                effective_equity = live_equity
+            if effective_equity is None or effective_equity <= 0:
+                return allocation
+            # Expected returns: prefer allocation rows; fill candidates from
+            # their scores (score = insider-cluster ratio) deterministically.
+            expected_returns: dict[str, float] = {}
+            for _sym, _row in (getattr(allocation, "rows", None) or {}).items():
+                _er = getattr(_row, "expected_return", None)
+                if _er is not None and not isinstance(_er, bool):
+                    try:
+                        _er_f = float(_er)
+                        if math.isfinite(_er_f):
+                            expected_returns[str(_sym).strip().upper()] = _er_f
+                    except (TypeError, ValueError):
+                        continue
+            for _cand in candidates:
+                _sym = str(getattr(_cand, "symbol", "") or "").strip().upper()
+                if not _sym or _sym in expected_returns:
+                    continue
+                try:
+                    _score = float(getattr(_cand, "score", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    _score = 0.0
+                # Map the catalyst score to a positive horizon expected
+                # return: ratio-like scores (insider dollars / mcap) are
+                # small fractions; scale deterministically and floor so the
+                # allocator's edge-aware sizing sees a positive signal.
+                expected_returns[_sym] = max(0.01, min(0.50, _score))
+            # Annualized covariance: provider-supplied override wins;
+            # otherwise estimate from the feature store's return panel.
+            covariance = inputs.get("covariance")
+            if covariance is None or (hasattr(covariance, "empty") and covariance.empty):  # type: ignore[attr-defined]
+                try:
+                    _symbols: list[str] = []
+                    for _cand in candidates:
+                        _sym = str(getattr(_cand, "symbol", "") or "").strip().upper()
+                        if _sym and _sym not in _symbols:
+                            _symbols.append(_sym)
+                    _panel = self.feature_store.return_panel(
+                        universe=_symbols, as_of=now, lookback_days=400
+                    )
+                    _est = getattr(self.strategist, "estimate_covariance", None)
+                    if callable(_est) and _panel is not None and not _panel.empty:
+                        covariance = _est(
+                            _panel,
+                            halflife_days=int(
+                                getattr(
+                                    getattr(self.strategist, "config", None),
+                                    "covariance_halflife_days",
+                                    63,
+                                )
+                            ),
+                            shrinkage=float(
+                                getattr(
+                                    getattr(self.strategist, "config", None),
+                                    "covariance_shrinkage",
+                                    0.1,
+                                )
+                            ),
+                        )
+                except Exception:  # noqa: BLE001 -- fall through to no-merge
+                    covariance = None
+            alloc_fn = getattr(
+                self.strategist, "allocate_offensive_catalysts", None
+            )
+            if not callable(alloc_fn):
+                return allocation
+            cat_alloc = alloc_fn(
+                equity=effective_equity,
+                candidates=candidates,
+                expected_returns=expected_returns,
+                covariance=covariance,
+                as_of=now,
+            )
+            weights = dict(getattr(cat_alloc, "catalyst_weights", None) or {})
+            if not weights:
+                return allocation
+            # Merge non-zero catalyst weights into a FRESH AllocationMatrix.
+            from src.strategist import TargetAllocation
+
+            _limits = getattr(self.risk_machine, "limits", None)
+            max_gross = float(getattr(_limits, "max_gross_exposure", 1.0) or 1.0)
+            max_symbol_cap = float(
+                getattr(_limits, "max_symbol_weight", 0.25) or 0.25
+            )
+            _by_symbol = {
+                str(k).strip().upper(): v for k, v in weights.items()
+            }
+            merged_rows: dict[str, object] = dict(allocation.rows)
+            # Map candidate by symbol for hold/metadata.
+            _cand_by_sym: dict[str, object] = {}
+            for _cand in candidates:
+                _sym = str(getattr(_cand, "symbol", "") or "").strip().upper()
+                if _sym and _sym not in _cand_by_sym:
+                    _cand_by_sym[_sym] = _cand
+            # Prior gross to keep the merged book within max_gross_exposure.
+            prior_gross = sum(
+                abs(float(getattr(_r, "target_weight", 0.0) or 0.0))
+                for _r in merged_rows.values()
+            )
+            # Apply catalyst weights, trimming deterministically if the
+            # merged gross would exceed max_gross_exposure.
+            ordered_cats = sorted(_by_symbol.items())
+            room = max(0.0, max_gross - prior_gross)
+            cat_total = sum(abs(v) for _, v in ordered_cats)
+            scale = 1.0
+            if cat_total > room and cat_total > 0:
+                scale = room / cat_total
+            for _sym, _w in ordered_cats:
+                if _w == 0.0:
+                    continue
+                scaled = _w * scale
+                if scaled == 0.0:
+                    continue
+                cand = _cand_by_sym.get(_sym)
+                hold_days_max = int(getattr(cand, "hold_days_max", 60) or 60)
+                slot_er = expected_returns.get(_sym)
+                merged_rows[_sym] = TargetAllocation(
+                    symbol=_sym,
+                    target_weight=float(scaled),
+                    min_weight=0.0,
+                    max_weight=min(max_symbol_cap, max(float(scaled), float(scaled) * 1.001 if scaled > 0 else float(scaled))),
+                    direction_bias="long",
+                    volatility_ceiling=float(
+                        getattr(
+                            merged_rows.get(_sym),
+                            "volatility_ceiling",
+                            float(getattr(_limits, "max_symbol_weight", 0.25) or 0.25),
+                        )
+                        or 0.25
+                    ),
+                    rebalance_priority=float(getattr(cand, "score", 0.0) or 0.0) if cand is not None else 0.0,
+                    horizon_days=max(1, hold_days_max),
+                    as_of=now,
+                    expected_return=float(slot_er) if slot_er is not None else None,
+                )
+                # Record catalyst metadata (real entry price only).
+                meta: dict[str, object] = {
+                    "entry_time": now,
+                    "peak_price": None,
+                    "hold_days_max": hold_days_max,
+                    "trailing_stop_atr_mult": float(
+                        getattr(cand, "trailing_stop_atr_mult", 2.5) or 2.5
+                    )
+                    if cand is not None
+                    else 2.5,
+                }
+                # Entry price: candidate metadata close / payload price /
+                # universe snapshot price -- never fabricated.
+                entry_price = None
+                if cand is not None:
+                    _meta = getattr(cand, "metadata", None) or {}
+                    if isinstance(_meta, dict):
+                        for _k in ("close", "price", "entry_price"):
+                            _raw = _meta.get(_k)
+                            if _raw is not None and not isinstance(_raw, bool):
+                                try:
+                                    _v = float(_raw)
+                                    if _v > 0 and math.isfinite(_v):
+                                        entry_price = _v
+                                        break
+                                except (TypeError, ValueError):
+                                    continue
+                if entry_price is None:
+                    try:
+                        _intraday = self.feature_store.build_intraday_snapshot(
+                            symbols=[_sym],
+                            as_of=now,
+                            lookback_minutes=getattr(config, "INTRADAY_LOOKBACK_MINUTES", 120),
+                        )
+                        if _sym in _intraday.frame.index:
+                            _lp = _intraday.frame.loc[_sym].get("last_price", None)
+                            if _lp is not None and not isinstance(_lp, bool):
+                                _v = float(_lp)
+                                if _v > 0 and math.isfinite(_v):
+                                    entry_price = _v
+                    except Exception:  # noqa: BLE001 -- no price, no metadata
+                        entry_price = None
+                if entry_price is not None:
+                    meta["entry_price"] = entry_price
+                    meta["peak_price"] = entry_price
+                # ATR from provider inputs or candidate metadata if present.
+                _atr = inputs.get("atr_14")
+                if isinstance(_atr, dict) and _sym in _atr:
+                    _raw = _atr[_sym]
+                    if _raw is not None and not isinstance(_raw, bool):
+                        try:
+                            _v = float(_raw)
+                            if _v > 0 and math.isfinite(_v):
+                                meta["atr_14"] = _v
+                        except (TypeError, ValueError):
+                            pass
+                if cand is not None:
+                    _cmeta = getattr(cand, "metadata", None) or {}
+                    if isinstance(_cmeta, dict):
+                        for _k in ("atr_14", "atr"):
+                            if _k in _cmeta and meta.get("atr_14") is None:
+                                _raw = _cmeta[_k]
+                                if _raw is not None and not isinstance(_raw, bool):
+                                    try:
+                                        _v = float(_raw)
+                                        if _v > 0 and math.isfinite(_v):
+                                            meta["atr_14"] = _v
+                                    except (TypeError, ValueError):
+                                        pass
+                        if "thesis_integrity" in _cmeta:
+                            meta["thesis_integrity"] = _cmeta["thesis_integrity"]
+                if inputs.get("thesis_integrity") is not None:
+                    meta["thesis_integrity"] = inputs["thesis_integrity"]
+                if _sym not in self._active_catalyst_meta:
+                    self._active_catalyst_meta[_sym] = meta
+                else:
+                    existing = self._active_catalyst_meta[_sym]
+                    # Preserve the exit ladder: never overwrite entry_time,
+                    # entry_price, peak_price, hold_days_max, or
+                    # trailing_stop_atr_mult on a recurring candidate.
+                    _new_atr = meta.get("atr_14")
+                    if _new_atr is not None and not isinstance(_new_atr, bool):
+                        try:
+                            _v = float(_new_atr)
+                            if _v > 0 and math.isfinite(_v):
+                                existing["atr_14"] = _v
+                        except (TypeError, ValueError):
+                            pass
+                    if "thesis_integrity" in meta:
+                        existing["thesis_integrity"] = meta["thesis_integrity"]
+            from src.strategist import AllocationMatrix as _AM
+
+            return _AM(
+                as_of=allocation.as_of,
+                rows=merged_rows,
+                covariance_version=allocation.covariance_version,
+                feature_snapshot_id=allocation.feature_snapshot_id,
+                regime=allocation.regime,
+                diagnostics=dict(allocation.diagnostics or {}),
+            )
+        except Exception as exc:  # noqa: BLE001 -- catalysts never break the pass
+            print(f"[executor] WARNING: live catalyst evaluation failed: {type(exc).__name__}: {exc}")
+            return allocation
+
+    def _read_catalyst_inputs(self, *, now: datetime | None = None, snapshot: object = None) -> dict:
+        """Read live PIT catalyst evidence strictly read-only (T3.3).
+
+        Reads the intel store via a read-only SQLite connection
+        (``?mode=ro``) over the real ``events`` schema and the digest
+        briefs file (both the ``{"briefs": [...]}`` dict format written by
+        ``ops/intel_collector.py`` and the legacy list format), then builds
+        real Form 4 / PEAD / material 8-K scan payloads and real universe
+        snapshots from observed data only. Missing or non-finite fields are
+        omitted so ``CatalystUniverseFilter.evaluate()`` fails closed per
+        symbol -- never fabricated prices/timestamps.
+        """
+        out: dict = {
+            "form4_payloads": (),
+            "pead_payloads": (),
+            "material_8k_payloads": (),
+            "universe_snapshots": None,
+            "signals": [],
+            "briefs": [],
+        }
+        try:
+            import json
+            import sqlite3
+            from pathlib import Path as _Path
+
+            def _finite(value: object, *, positive: bool = False, nonnegative: bool = False) -> float | None:
+                if value is None or isinstance(value, bool) or isinstance(value, str):
+                    return None
+                try:
+                    number = float(value)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    return None
+                if not math.isfinite(number):
+                    return None
+                if positive and number <= 0.0:
+                    return None
+                if nonnegative and number < 0.0:
+                    return None
+                return number
+
+            def _parse_dt(value: object) -> datetime | None:
+                if isinstance(value, datetime):
+                    if value.tzinfo is None or value.utcoffset() is None:
+                        return None
+                    return value.astimezone(timezone.utc)
+                if isinstance(value, str):
+                    text = value.strip()
+                    if not text:
+                        return None
+                    if text.endswith("Z"):
+                        text = text[:-1] + "+00:00"
+                    try:
+                        parsed = datetime.fromisoformat(text)
+                    except ValueError:
+                        return None
+                    if parsed.tzinfo is None or parsed.utcoffset() is None:
+                        return None
+                    return parsed.astimezone(timezone.utc)
+                return None
+
+            def _parse_items(raw_dict: dict) -> tuple[str, ...]:
+                for key in ("items", "item", "itemCodes", "item_codes", "8k_items", "eight_k_items"):
+                    if key in raw_dict and raw_dict.get(key) is not None:
+                        value = raw_dict.get(key)
+                        if isinstance(value, (list, tuple, set, frozenset)):
+                            return tuple(str(item).strip() for item in value if item is not None and str(item).strip())
+                        if isinstance(value, str):
+                            if "," in value:
+                                return tuple(part.strip() for part in value.split(",") if part.strip())
+                            return (value.strip(),) if value.strip() else ()
+                        if isinstance(value, bool):
+                            return ()
+                        text = str(value).strip()
+                        return (text,) if text else ()
+                return ()
+
+            def _ticker_from_entity(entity: str) -> str | None:
+                text = str(entity or "").strip()
+                if not text:
+                    return None
+                if ":" in text:
+                    text = text.rsplit(":", 1)[-1].strip()
+                return text.upper() if text else None
+
+            effective_now: datetime | None = None
+            if now is not None:
+                if isinstance(now, datetime):
+                    effective_now = self._to_utc(now)
+                else:
+                    effective_now = _parse_dt(now)
+
+            # Digest briefs indexed by event_id.
+            briefs_by_event_id: dict[str, object] = {}
+            briefs_path = _Path(getattr(self, "_digest_briefs_path", "models/intel_digest_briefs.json") or "models/intel_digest_briefs.json")
+            if briefs_path.exists() and briefs_path.stat().st_size > 0:
+                try:
+                    _briefs_raw = json.loads(briefs_path.read_text(encoding="utf-8"))
+                    if isinstance(_briefs_raw, dict):
+                        loaded = _briefs_raw.get("briefs") if isinstance(_briefs_raw.get("briefs"), list) else []
+                    elif isinstance(_briefs_raw, list):
+                        loaded = _briefs_raw
+                    else:
+                        loaded = []
+                    out["briefs"] = list(loaded)[:20]
+                    for _brief in loaded:
+                        if isinstance(_brief, dict) and _brief.get("event_id"):
+                            briefs_by_event_id[str(_brief["event_id"])] = _brief
+                except Exception:  # noqa: BLE001
+                    pass
+
+            # Real SEC market caps written by ops/intel_collector.py (read-only).
+            sec_market_caps: dict[str, dict] = {}
+            _caps_path = _Path(getattr(self, "_sec_market_caps_path", "models/sec_market_caps.json") or "models/sec_market_caps.json")
+            if _caps_path.exists() and _caps_path.stat().st_size > 0:
+                try:
+                    _caps_raw = json.loads(_caps_path.read_text(encoding="utf-8"))
+                    if isinstance(_caps_raw, dict):
+                        for _k, _v in _caps_raw.items():
+                            if isinstance(_v, dict):
+                                sec_market_caps[str(_k).strip().upper()] = _v
+                except Exception:  # noqa: BLE001
+                    sec_market_caps = {}
+
+            rows_by_symbol: dict[str, list[dict]] = {}
+            filings_by_symbol: dict[str, list[dict]] = {}
+
+            db = _Path(getattr(self, "_intel_db_path", "models/intel_store.db") or "models/intel_store.db")
+            fetched: list[tuple] = []
+            if db.exists() and db.stat().st_size > 0:
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    if effective_now is not None:
+                        cur = con.execute(
+                            "SELECT event_id, source, event_time, available_at, entity_ids, title, body, raw "
+                            "FROM events WHERE available_at <= ? ORDER BY available_at DESC LIMIT 200",
+                            (effective_now.isoformat(timespec="microseconds"),),
+                        )
+                    else:
+                        cur = con.execute(
+                            "SELECT event_id, source, event_time, available_at, entity_ids, title, body, raw "
+                            "FROM events ORDER BY available_at DESC LIMIT 200"
+                        )
+                    fetched = list(cur.fetchall())
+                except sqlite3.Error:
+                    fetched = []
+                finally:
+                    con.close()
+            for event_id, source, event_time, available_at, entity_ids, title, body, raw_text in fetched:
+                avail_dt = _parse_dt(available_at)
+                if effective_now is not None and (avail_dt is None or avail_dt > effective_now):
+                    continue
+                out["signals"].append(
+                    {
+                        "event_id": event_id,
+                        "source": source,
+                        "event_time": event_time,
+                        "available_at": available_at,
+                        "title": title,
+                        "body": body,
+                        "entity_ids": entity_ids,
+                    }
+                )
+                if source not in ("sec_form4", "sec_8k"):
+                    continue
+                # Parse entity_ids JSON (["equity:US:SYM", ...] -> "SYM").
+                parsed_entities: list[str] = []
+                if isinstance(entity_ids, str):
+                    try:
+                        decoded = json.loads(entity_ids)
+                        if isinstance(decoded, (list, tuple)):
+                            parsed_entities = [str(item) for item in decoded]
+                    except Exception:  # noqa: BLE001
+                        parsed_entities = []
+                elif isinstance(entity_ids, (list, tuple)):
+                    parsed_entities = [str(item) for item in entity_ids]
+                # Parse raw JSON dict.
+                raw_dict: dict = {}
+                if isinstance(raw_text, dict):
+                    raw_dict = dict(raw_text)
+                elif isinstance(raw_text, str) and raw_text.strip():
+                    try:
+                        decoded_raw = json.loads(raw_text)
+                        if isinstance(decoded_raw, dict):
+                            raw_dict = dict(decoded_raw)
+                    except Exception:  # noqa: BLE001
+                        raw_dict = {}
+                symbols: list[str] = []
+                for _entity in parsed_entities:
+                    _sym = _ticker_from_entity(_entity)
+                    if _sym and _sym not in symbols:
+                        symbols.append(_sym)
+                if not symbols:
+                    for _key in ("symbol", "ticker", "entity_id"):
+                        _fallback = raw_dict.get(_key)
+                        if isinstance(_fallback, str) and _fallback.strip():
+                            _sym = _ticker_from_entity(_fallback)
+                            if _sym:
+                                symbols = [_sym]
+                            break
+                if not symbols:
+                    continue
+                items = _parse_items(raw_dict) if source == "sec_8k" else ()
+                filing_dict: dict | None = None
+                if source == "sec_8k":
+                    filing_dict = {"available_at": available_at, "items": list(items), "event_id": event_id}
+                    for _extra in (
+                        "accession",
+                        "accession_number",
+                        "accessionNumber",
+                        "form",
+                        "pead_gap_z",
+                        "gap_z",
+                        "gap_sigma",
+                        "gap_std",
+                        "gap_history",
+                        "prior_gaps",
+                        "gap_volatility",
+                    ):
+                        if _extra in raw_dict:
+                            filing_dict[_extra] = raw_dict[_extra]
+                for _sym in symbols:
+                    rows_by_symbol.setdefault(_sym, []).append(
+                        {
+                            "event_id": event_id,
+                            "source": source,
+                            "available_at": available_at,
+                            "available_dt": avail_dt,
+                            "items": items,
+                            "raw": raw_dict,
+                            "filing": filing_dict,
+                        }
+                    )
+                    if filing_dict is not None:
+                        filings_by_symbol.setdefault(_sym, []).append(filing_dict)
+
+            candidate_symbols = sorted(rows_by_symbol.keys())
+            as_of_for_store = effective_now or datetime.now(timezone.utc)
+
+            # Real intraday price / spread from the feature store.
+            intraday_price: dict[str, float] = {}
+            intraday_spread: dict[str, float] = {}
+            if candidate_symbols:
+                try:
+                    _snap_obj = self.feature_store.build_intraday_snapshot(
+                        symbols=candidate_symbols,
+                        as_of=as_of_for_store,
+                        lookback_minutes=int(getattr(config, "INTRADAY_LOOKBACK_MINUTES", 120) or 120),
+                    )
+                    _frame = getattr(_snap_obj, "frame", None)
+                    if _frame is not None and hasattr(_frame, "index"):
+                        for _sym in candidate_symbols:
+                            if _sym not in _frame.index:
+                                continue
+                            _row = _frame.loc[_sym]
+                            if hasattr(_row, "get"):
+                                _lp = _finite(_row.get("last_price", None), positive=True)
+                                if _lp is not None:
+                                    intraday_price[_sym] = _lp
+                                _sp = _finite(_row.get("spread_bps", None), nonnegative=True)
+                                if _sp is not None:
+                                    intraday_spread[_sym] = _sp
+                except Exception:  # noqa: BLE001 -- no intraday data: fall back to raw/close_panel
+                    pass
+
+            # Real daily closes from the feature store (long or wide panel).
+            closes_by_symbol: dict[str, list[float]] = {}
+            if candidate_symbols:
+                try:
+                    _panel = self.feature_store.close_panel(universe=candidate_symbols, end=as_of_for_store, lookback_days=400)
+                    if _panel is not None and hasattr(_panel, "empty") and not _panel.empty:
+                        _cols_raw = getattr(_panel, "columns", [])
+                        _columns = list(_cols_raw) if _cols_raw is not None else []
+                        if "symbol" in _columns and "close" in _columns:
+                            try:
+                                _panel_sorted = _panel.sort_values(["symbol", "timestamp"]) if "timestamp" in _columns else _panel
+                            except Exception:  # noqa: BLE001
+                                _panel_sorted = _panel
+                            for _sym in candidate_symbols:
+                                _sub = _panel_sorted[_panel_sorted["symbol"] == _sym]
+                                _vals: list[float] = []
+                                for _v in _sub["close"].tolist():
+                                    _f = _finite(_v, positive=True)
+                                    if _f is not None:
+                                        _vals.append(_f)
+                                if _vals:
+                                    closes_by_symbol[_sym] = _vals
+                        else:
+                            for _sym in candidate_symbols:
+                                if _sym in _columns:
+                                    _vals = []
+                                    for _v in _panel[_sym].tolist():
+                                        _f = _finite(_v, positive=True)
+                                        if _f is not None:
+                                            _vals.append(_f)
+                                    if _vals:
+                                        closes_by_symbol[_sym] = _vals
+                except Exception:  # noqa: BLE001 -- no close panel: fall back to raw
+                    pass
+
+            # Real universe snapshots per candidate symbol (observed fields only).
+            universe_snapshots: dict[str, dict] = {}
+            for _sym in candidate_symbols:
+                _rows = rows_by_symbol.get(_sym, [])
+                _snaps: dict[str, object] = {"symbol": _sym}
+                _closes = closes_by_symbol.get(_sym) or []
+                _price_val: float | None = intraday_price.get(_sym)
+                if _price_val is None and _closes:
+                    _price_val = _closes[-1]
+                if _price_val is None:
+                    for _r in _rows:
+                        for _k in ("price", "close"):
+                            _v = _finite((_r.get("raw") or {}).get(_k), positive=True)
+                            if _v is not None:
+                                _price_val = _v
+                                break
+                        if _price_val is not None:
+                            break
+                if _price_val is not None:
+                    _snaps["price"] = _price_val
+                _sma_val: float | None = None
+                if len(_closes) >= 20:
+                    _sma_val = sum(_closes[-20:]) / 20.0
+                if _sma_val is None:
+                    for _r in _rows:
+                        _v = _finite((_r.get("raw") or {}).get("sma_20"), positive=True)
+                        if _v is not None:
+                            _sma_val = _v
+                            break
+                if _sma_val is not None:
+                    _snaps["sma_20"] = _sma_val
+                _adv_val: float | None = None
+                for _r in _rows:
+                    for _k in ("adv_usd", "avg_dollar_volume_usd"):
+                        _v = _finite((_r.get("raw") or {}).get(_k), positive=True)
+                        if _v is not None:
+                            _adv_val = _v
+                            break
+                    if _adv_val is not None:
+                        break
+                if _adv_val is None and len(_closes) >= 20:
+                    try:
+                        _series_fn = getattr(self.feature_store, "_series", None)
+                        if callable(_series_fn):
+                            _vol_series = _series_fn(
+                                entity_id=_sym,
+                                field="volume",
+                                as_of=as_of_for_store,
+                                lookback=timedelta(days=400),
+                                resolution="daily",
+                            )
+                            _vols: list[float] = []
+                            for _v in _vol_series.dropna().tolist():
+                                _f = _finite(_v, nonnegative=True)
+                                if _f is not None:
+                                    _vols.append(_f)
+                            if len(_vols) >= 20:
+                                _dollar = [c * v for c, v in zip(_closes[-20:], _vols[-20:])]
+                                if _dollar:
+                                    _adv_val = sum(_dollar) / len(_dollar)
+                    except Exception:  # noqa: BLE001 -- no volume series: omit adv (fail closed)
+                        pass
+                if _adv_val is not None:
+                    _snaps["adv_usd"] = _adv_val
+                _spread_val: float | None = intraday_spread.get(_sym)
+                if _spread_val is None:
+                    for _r in _rows:
+                        for _k in ("quoted_spread_bps", "spread_bps"):
+                            _v = _finite((_r.get("raw") or {}).get(_k), nonnegative=True)
+                            if _v is not None:
+                                _spread_val = _v
+                                break
+                        if _spread_val is not None:
+                            break
+                if _spread_val is not None:
+                    _snaps["quoted_spread_bps"] = _spread_val
+                _mcap_val: float | None = None
+                _sec_entry = sec_market_caps.get(_sym) if isinstance(sec_market_caps, dict) else None
+                _shares_out: float | None = None
+                if isinstance(_sec_entry, dict):
+                    _shares_out = _finite(_sec_entry.get("shares_outstanding"), positive=True)
+                if _shares_out is not None and _price_val is not None and _price_val > 0:
+                    _mcap_val = float(_shares_out * _price_val)
+                else:
+                    for _r in _rows:
+                        for _k in ("market_cap_usd", "market_cap"):
+                            _v = _finite((_r.get("raw") or {}).get(_k), positive=True)
+                            if _v is not None:
+                                _mcap_val = _v
+                                break
+                        if _mcap_val is not None:
+                            break
+                    if _mcap_val is None and isinstance(_sec_entry, dict):
+                        _mcap_val = _finite(_sec_entry.get("market_cap_usd"), positive=True)
+                if _mcap_val is not None:
+                    _snaps["market_cap_usd"] = _mcap_val
+                universe_snapshots[_sym] = _snaps
+
+            # Real Form 4 payloads (only when purchases are non-empty).
+            form4_payloads: list[dict] = []
+            for _sym in candidate_symbols:
+                _rows = rows_by_symbol.get(_sym, [])
+                if not any(_r.get("source") == "sec_form4" for _r in _rows):
+                    continue
+                _purchases: list[dict] = []
+                for _r in _rows:
+                    if _r.get("source") != "sec_form4":
+                        continue
+                    _raw_purchases = (_r.get("raw") or {}).get("purchases")
+                    if isinstance(_raw_purchases, (list, tuple)):
+                        for _p in _raw_purchases:
+                            if isinstance(_p, dict):
+                                _purchases.append(dict(_p))
+                if not _purchases:
+                    continue
+                _payload: dict[str, object] = {
+                    "symbol": _sym,
+                    "purchases": tuple(_purchases),
+                    "filings": tuple(filings_by_symbol.get(_sym, [])),
+                }
+                _snap = universe_snapshots.get(_sym, {})
+                if "price" in _snap:
+                    _payload["close"] = _snap["price"]
+                if "sma_20" in _snap:
+                    _payload["sma_20"] = _snap["sma_20"]
+                if "market_cap_usd" in _snap:
+                    _payload["market_cap_usd"] = _snap["market_cap_usd"]
+                form4_payloads.append(_payload)
+
+            # Real PEAD payloads (Item 2.02).
+            pead_payloads: list[dict] = []
+            material_8k_payloads: list[dict] = []
+            for _sym in candidate_symbols:
+                for _r in rows_by_symbol.get(_sym, []):
+                    if _r.get("source") != "sec_8k" or _r.get("filing") is None:
+                        continue
+                    _items_set = set(_r.get("items") or ())
+                    _raw_dict = _r.get("raw") or {}
+                    if "2.02" in _items_set:
+                        _pead: dict[str, object] = {"symbol": _sym, "filing": _r["filing"]}
+                        for _k in ("gap_pct", "rvol", "opening_stabilized", "s1_verdict"):
+                            if _k in _raw_dict:
+                                _pead[_k] = _raw_dict[_k]
+                        if _pead.get("s1_verdict") is None:
+                            print(f"[executor] catalyst pead {_sym}: awaiting System 1 verdict (Stage 5); failing closed")
+                        pead_payloads.append(_pead)
+                    if _items_set & {"1.01", "2.01", "5.02"}:
+                        _digest = briefs_by_event_id.get(str(_r.get("event_id")))
+                        if _digest is None:
+                            _digest = _raw_dict.get("digest")
+                        _material: dict[str, object] = {
+                            "symbol": _sym,
+                            "filing": _r["filing"],
+                            "digest": _digest,
+                            "s1_verdict": _raw_dict.get("s1_verdict"),
+                        }
+                        if _material.get("s1_verdict") is None:
+                            print(f"[executor] catalyst material_8k {_sym}: awaiting System 1 verdict (Stage 5); failing closed")
+                        material_8k_payloads.append(_material)
+
+            out["form4_payloads"] = tuple(form4_payloads)
+            out["pead_payloads"] = tuple(pead_payloads)
+            out["material_8k_payloads"] = tuple(material_8k_payloads)
+            out["universe_snapshots"] = universe_snapshots or None
+        except Exception as exc:  # noqa: BLE001
+            print(f"[executor] WARNING: catalyst input read failed: {type(exc).__name__}: {exc}")
+        return out
+
     def refresh_allocation_if_due(self, *, now: datetime) -> AllocationMatrix:
         """Refresh the daily allocation when missing or stale."""
         needs_refresh = self._allocation is None
@@ -2698,6 +3688,9 @@ class TacticalExecutor:
         on the next pass and churn the treasury position.
         """
         symbols: set[str] = set(config.CORE_UNIVERSE) | set(config.HEDGE_UNIVERSE)
+        _strat_cfg = getattr(self.strategist, "config", None)
+        for sym in getattr(_strat_cfg, "core_universe", ()) or ():
+            symbols.add(sym)
         if allocation is not None:
             symbols |= allocation.symbols()
         symbols |= self.portfolio_manager.current_position_symbols()
@@ -2773,6 +3766,226 @@ class TacticalExecutor:
             abs(target_weight) > abs(current_weight) + _EPS
             or current_weight * target_weight < -_EPS
         )
+
+        # T3.3: held-catalyst exit ladder (trailing ATR / -12% / time / thesis).
+        # Only for held symbols with active catalyst metadata; resolves the
+        # real current price (never fabricated) and calls the REAL
+        # ``evaluate_catalyst_exit`` signature. A triggered exit is an
+        # unclamped ``reduce_only=True`` full exit: entry edge gates and the
+        # daily sentiment veto are bypassed (``increases_exposure=False``).
+        catalyst_exit_triggered = False
+        if self.catalyst_scanner is not None and symbol in getattr(
+            self, "_active_catalyst_meta", {}
+        ):
+            _held_qty = _held_position_quantity(snapshot, symbol)
+            _held = abs(current_weight) > _EPS or (_held_qty is not None and _held_qty != 0.0)
+            if _held:
+                try:
+                    _exit_fn = getattr(
+                        self.strategist, "evaluate_catalyst_exit", None
+                    )
+                    if callable(_exit_fn):
+                        _meta = self._active_catalyst_meta[symbol]
+                        # Real current price from the intraday snapshot,
+                        # falling back to the position mark (never fabricated).
+                        _current_price = None
+                        try:
+                            _intra = self.feature_store.build_intraday_snapshot(
+                                symbols=[symbol],
+                                as_of=now,
+                                lookback_minutes=config.INTRADAY_LOOKBACK_MINUTES,
+                            )
+                            if symbol in _intra.frame.index:
+                                _lp = _intra.frame.loc[symbol].get("last_price", None)
+                                if _lp is not None and not isinstance(_lp, bool):
+                                    _v = float(_lp)
+                                    if _v > 0 and math.isfinite(_v):
+                                        _current_price = _v
+                        except Exception:  # noqa: BLE001
+                            _current_price = None
+                        if _current_price is None:
+                            _mark, _ = _liquidation_reference_price(
+                                snapshot=snapshot,
+                                symbol=symbol,
+                                latest_price=None,
+                            )
+                            if _mark is not None:
+                                _current_price = float(_mark)
+                        _entry_price = _meta.get("entry_price")
+                        _peak_price = _meta.get("peak_price")
+                        _hold_max = _meta.get("hold_days_max")
+                        _trail = _meta.get("trailing_stop_atr_mult")
+                        _atr = _meta.get("atr_14")
+                        _entry_f = (
+                            float(_entry_price)
+                            if isinstance(_entry_price, (int, float))
+                            and not isinstance(_entry_price, bool)
+                            and math.isfinite(float(_entry_price))
+                            and float(_entry_price) > 0
+                            else None
+                        )
+                        if _entry_f is not None and _current_price is not None:
+                            _prior_peak = _peak_price
+                            try:
+                                _prior_peak_f = (
+                                    float(_prior_peak)
+                                    if isinstance(_prior_peak, (int, float))
+                                    and not isinstance(_prior_peak, bool)
+                                    and math.isfinite(float(_prior_peak))
+                                    and float(_prior_peak) > 0
+                                    else _entry_f
+                                )
+                            except (TypeError, ValueError):
+                                _prior_peak_f = _entry_f
+                            _peak_f = max(_prior_peak_f, float(_current_price))
+                            _meta["peak_price"] = _peak_f
+                            # Days held from the entry timestamp (or an
+                            # explicit days_held if recorded in meta).
+                            if _meta.get("days_held") is not None:
+                                try:
+                                    _days_held = max(
+                                        0.0, float(_meta["days_held"])  # type: ignore[arg-type]
+                                    )
+                                except (TypeError, ValueError):
+                                    _days_held = None
+                                if _days_held is None or not math.isfinite(_days_held):
+                                    _days_held = None
+                            else:
+                                _days_held = None
+                            if _days_held is None:
+                                _entry_time = _meta.get("entry_time")
+                                if isinstance(_entry_time, datetime):
+                                    _et = (
+                                        _entry_time.replace(tzinfo=timezone.utc)
+                                        if _entry_time.tzinfo is None
+                                        else _entry_time.astimezone(timezone.utc)
+                                    )
+                                    _days_held = max(
+                                        0.0,
+                                        (self._to_utc(now) - _et).total_seconds()
+                                        / 86400.0,
+                                    )
+                                else:
+                                    _days_held = None
+                            # ATR from meta, else the causal feature-store ATR
+                            # (never fabricated when missing/non-positive).
+                            _atr_f = (
+                                float(_atr)
+                                if isinstance(_atr, (int, float))
+                                and not isinstance(_atr, bool)
+                                and math.isfinite(float(_atr))
+                                and float(_atr) > 0
+                                else None
+                            )
+                            if _atr_f is None:
+                                try:
+                                    _intra2 = self.feature_store.build_intraday_snapshot(
+                                        symbols=[symbol],
+                                        as_of=now,
+                                        lookback_minutes=config.INTRADAY_LOOKBACK_MINUTES,
+                                    )
+                                    if symbol in _intra2.frame.index:
+                                        _feat = _intra2.frame.loc[symbol]
+                                        for _k in ("atr_14", "atr", "atr_bps"):
+                                            if _k in _feat:
+                                                _v = _feat.get(_k)
+                                                if _v is None or isinstance(_v, bool):
+                                                    continue
+                                                try:
+                                                    _v = float(_v)
+                                                except (TypeError, ValueError):
+                                                    continue
+                                                if math.isfinite(_v) and _v > 0:
+                                                    # atr_bps is a fraction of
+                                                    # price, not a price ATR.
+                                                    if _k == "atr_bps":
+                                                        _atr_f = _v * float(_current_price)
+                                                    else:
+                                                        _atr_f = _v
+                                                    break
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            if _atr_f is None:
+                                print(f"[executor] catalyst exit check skipped for {symbol}: missing real price/ATR telemetry")
+                            _hold_f = (
+                                float(_hold_max)
+                                if isinstance(_hold_max, (int, float))
+                                and not isinstance(_hold_max, bool)
+                                and math.isfinite(float(_hold_max))
+                                and float(_hold_max) > 0
+                                else None
+                            )
+                            _trail_f = (
+                                float(_trail)
+                                if isinstance(_trail, (int, float))
+                                and not isinstance(_trail, bool)
+                                and math.isfinite(float(_trail))
+                                and float(_trail) > 0
+                                else None
+                            )
+                            if (
+                                _atr_f is not None
+                                and _days_held is not None
+                                and _hold_f is not None
+                                and _trail_f is not None
+                            ):
+                                exit_decision = _exit_fn(
+                                    symbol=symbol,
+                                    entry_price=_entry_f,
+                                    current_price=float(_current_price),
+                                    peak_price=_peak_f,
+                                    atr_14=_atr_f,
+                                    days_held=float(_days_held),
+                                    hold_days_max=_hold_f,
+                                    trailing_stop_atr_mult=_trail_f,
+                                    thesis_integrity=_meta.get("thesis_integrity"),
+                                )
+                                _should = getattr(
+                                    exit_decision, "should_exit", False
+                                )
+                                if isinstance(_should, bool) and _should:
+                                    _reasons = getattr(
+                                        exit_decision, "reasons", ()
+                                    )
+                                    print(
+                                        f"[executor] catalyst exit {symbol}: "
+                                        f"reasons={_reasons}"
+                                    )
+                                    target_weight = 0.0
+                                    min_weight = 0.0
+                                    max_weight = 0.0
+                                    increases_exposure = False
+                                    catalyst_exit_triggered = True
+                                    desired_delta_weight = (
+                                        target_weight - current_weight
+                                    )
+                                    flush_to_flat = abs(current_weight) > _EPS
+                        else:
+                            print(f"[executor] catalyst exit check skipped for {symbol}: missing real price/ATR telemetry")
+                except Exception:  # noqa: BLE001 -- catalyst exit never blocks pass
+                    pass
+
+        # T3.3: daily sentiment veto (exposure-increasing entries only;
+        # reduce_only exits are never blocked).
+        if increases_exposure and self.sentiment_path:
+            try:
+                import os as _os
+
+                from src.sentiment import is_trade_allowed, load_sentiment
+
+                _mtime = None
+                try:
+                    _mtime = _os.stat(str(self.sentiment_path)).st_mtime_ns
+                except OSError:
+                    _mtime = None
+                if _mtime != self._sentiment_cache_mtime_ns:
+                    self._sentiment_cache = load_sentiment(str(self.sentiment_path))
+                    self._sentiment_cache_mtime_ns = _mtime
+                if not is_trade_allowed(self._sentiment_cache, symbol):
+                    print(f"[executor] skip entry {symbol}: daily sentiment veto")
+                    return None
+            except Exception:  # noqa: BLE001 -- sentiment must not crash pass
+                pass
 
         # SPEC-W7-01 item 3 / FBOT-03(b): the retired 1-hour Alpaca spot-crypto
         # churn stays OFF unless the operator explicitly re-arms it. The flag
@@ -3254,6 +4467,8 @@ class TacticalExecutor:
         # a reduction must not extend it (that would slow the next de-risk).
         if increases_exposure:
             self._last_increase_ts[symbol] = now
+        if catalyst_exit_triggered:
+            self._active_catalyst_meta.pop(symbol, None)
         return intent
 
     # -- entry gates (SPEC-W1-08 horizon/as_of/edge, SPEC-W1-10 telemetry) ---

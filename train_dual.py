@@ -36,10 +36,66 @@ import pandas as pd
 import config
 
 
-def _date_grid(store, *, end, lookback_days: int, step_days: int) -> list[pd.Timestamp]:
+def _resolve_training_universe(store=None, universe=None) -> list[str]:
+    """Active training universe (T3.3).
+
+    Trains over ``active_universe.json`` when present/populated, else defaults
+    cleanly to ``config.CORE_UNIVERSE + config.HEDGE_UNIVERSE``.
+
+    When ``store`` is provided and none of the resolved active-universe
+    symbols have stored close records (e.g. a test seeded ``AAA`` into a
+    temp store while an unrelated ``active_universe.json`` existed in cwd),
+    falls back cleanly to ``config.CORE_UNIVERSE + config.HEDGE_UNIVERSE``.
+    """
+    import os
+    from datetime import datetime, timezone
+
+    if universe is not None:
+        return list(universe)
+    fallback = list(config.CORE_UNIVERSE) + [
+        s for s in config.HEDGE_UNIVERSE if s not in config.CORE_UNIVERSE
+    ]
+    path = os.environ.get("FINANCEBOT_UNIVERSE_FILE", "").strip() or str(
+        getattr(config, "ACTIVE_UNIVERSE_PATH", "active_universe.json")
+    )
+    try:
+        if not path or not os.path.exists(path):
+            return fallback
+        from src.universe import resolve_live_universe
+
+        symbols = list(resolve_live_universe())
+        if not symbols:
+            return fallback
+        resolved = list(symbols)
+        for symbol in config.HEDGE_UNIVERSE:
+            if symbol not in resolved:
+                resolved.append(symbol)
+        if store is not None:
+            try:
+                end = datetime.now(timezone.utc)
+                panel = store.close_panel(
+                    universe=symbols, end=end, lookback_days=400
+                )
+                if panel is None or panel.empty:
+                    return fallback
+                if "symbol" in panel.columns:
+                    seen_symbols = set(panel["symbol"].unique())
+                    if not (set(symbols) & seen_symbols):
+                        return fallback
+                elif len(panel) == 0:
+                    return fallback
+            except Exception:  # noqa: BLE001 -- no usable close records -> fallback
+                return fallback
+        return resolved
+    except Exception:  # noqa: BLE001 -- fall back to config universe
+        pass
+    return fallback
+
+
+def _date_grid(store, *, end, lookback_days: int, step_days: int, universe=None) -> list[pd.Timestamp]:
     """Business-day as_of grid derived from actual stored close history."""
     panel = store.close_panel(
-        universe=list(config.CORE_UNIVERSE) + list(config.HEDGE_UNIVERSE),
+        universe=_resolve_training_universe(store=store, universe=universe),
         end=end,
         lookback_days=lookback_days,
     )
@@ -55,6 +111,7 @@ def build_panel(
     lookback_days: int = 400,
     date_step_days: int = 3,
     horizon: int = 5,
+    universe=None,
 ) -> tuple[pd.DataFrame, list[str]]:
     """
     Assemble the leakage-safe training panel.
@@ -68,12 +125,11 @@ def build_panel(
     from src.validation import build_forward_return_labels
 
     end = _to_utc(pd.Timestamp.now().to_pydatetime())
-    universe = list(config.CORE_UNIVERSE) + [
-        s for s in config.HEDGE_UNIVERSE if s not in config.CORE_UNIVERSE
-    ]
+    universe = _resolve_training_universe(store=store, universe=universe)
 
     grid = _date_grid(
-        store, end=end, lookback_days=lookback_days, step_days=date_step_days
+        store, end=end, lookback_days=lookback_days, step_days=date_step_days,
+        universe=universe,
     )
     if len(grid) < 10:
         raise RuntimeError(

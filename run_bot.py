@@ -71,6 +71,45 @@ def _build_live_account_sync(broker) -> object | None:
         return None
 
 
+def _resolve_dual_universe() -> tuple[str, ...]:
+    """Resolve the live dual-engine universe (T3.3).
+
+    Loads ``active_universe.json`` via ``src.universe.resolve_live_universe()``
+    when ``FINANCEBOT_UNIVERSE_FILE`` or ``config.ACTIVE_UNIVERSE_PATH``
+    exists on disk; otherwise falls back cleanly to
+    ``tuple(config.CORE_UNIVERSE)`` (missing/stale/empty file never raises
+    here -- startup-contract / non-strict paths keep existing behaviour).
+    """
+    import os
+
+    env_file = os.environ.get("FINANCEBOT_UNIVERSE_FILE", "").strip()
+    default_path = str(getattr(config, "ACTIVE_UNIVERSE_PATH", "active_universe.json"))
+    candidates = [env_file] if env_file else [default_path]
+    if not any(os.path.exists(p) for p in candidates if p):
+        return tuple(config.CORE_UNIVERSE)
+    try:
+        from src.universe import resolve_live_universe
+
+        symbols = list(resolve_live_universe())
+        if symbols:
+            return tuple(symbols)
+    except Exception as exc:  # noqa: BLE001 -- paper fallback, never crash here
+        print(f"[startup] WARNING: dual universe resolution failed: {exc}; "
+              "using config.CORE_UNIVERSE.")
+    return tuple(config.CORE_UNIVERSE)
+
+
+def _build_catalyst_scanner():
+    """Build the live ``CatalystScanner`` for ``run_dual()`` (T3.3)."""
+    try:
+        from src.catalyst_scanner import CatalystScanner
+
+        return CatalystScanner()
+    except Exception as exc:  # noqa: BLE001 -- executor runs without catalysts if unavailable
+        print(f"[startup] WARNING: could not build CatalystScanner: {exc}")
+        return None
+
+
 def run_dual() -> None:
     """Boot the dual-horizon engine: strategist -> executor -> portfolio manager."""
     # Imported lazily so the legacy path never pays for the new engine''s deps.
@@ -107,7 +146,8 @@ def run_dual() -> None:
     # FINANCEBOT_MAX_OPEN_POSITIONS wins via resolve_effective_slots).
     import dataclasses as _dataclasses
 
-    _universe_size = len(config.CORE_UNIVERSE)
+    active_core_universe = _resolve_dual_universe()
+    _universe_size = len(active_core_universe)
     effective_slots = resolve_effective_slots(policy, _universe_size)
     if effective_slots != int(policy.max_open_positions):
         policy = _dataclasses.replace(policy, max_open_positions=effective_slots)
@@ -164,7 +204,7 @@ def run_dual() -> None:
         contract = verify_live_startup_contract(
             feature_store=feature_store,
             model_registry=model_registry,
-            symbols=list(config.CORE_UNIVERSE) + list(config.HEDGE_UNIVERSE),
+            symbols=list(active_core_universe) + list(config.HEDGE_UNIVERSE),
             as_of=datetime.now(timezone.utc),
             allow_closed_market_equity_close=True,
             hourly_bar_grace_seconds=3600,
@@ -199,15 +239,31 @@ def run_dual() -> None:
     # the pre-trade exposure gate still refuses risk increases on unknown
     # equity.
     boot_equity = broker.get_equity()
+    # T3.3: always pass the active universe through. The signature check
+    # keeps legacy test doubles exposing a zero-arg ``from_config()``
+    # working (production ``from_config`` accepts ``core_universe``).
+    try:
+        import inspect as _inspect
+
+        _params = _inspect.signature(StrategistConfig.from_config).parameters
+        _supports_core = "core_universe" in _params or any(
+            p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params.values()
+        )
+    except (TypeError, ValueError):
+        _supports_core = True
+    if _supports_core:
+        strategist_cfg = StrategistConfig.from_config(core_universe=active_core_universe)
+    else:
+        strategist_cfg = StrategistConfig.from_config()  # type: ignore[call-arg]
     strategist = InterdayStrategist(
-        config=StrategistConfig.from_config(),
+        config=strategist_cfg,
         feature_store=feature_store,
         model_registry=model_registry,
     )
     portfolio_manager = PortfolioManager(broker=broker)
     risk_machine = RiskStateMachine(
         limits=RiskLimits.from_policy(
-            policy, equity=boot_equity, universe_size=len(config.CORE_UNIVERSE)
+            policy, equity=boot_equity, universe_size=len(active_core_universe)
         )
     )
     # SPEC-W7-07c T2.2: live scoped-ledger sync. Startup sync runs inside
@@ -236,6 +292,10 @@ def run_dual() -> None:
         live_market_data_refresh=True,
         account_sync=account_sync,
         account_sync_interval_seconds=config.ACCOUNT_SYNC_INTERVAL_SECONDS,
+        risk_policy=policy,
+        enable_universe_hot_reload=True,
+        sentiment_path=config.DAILY_SENTIMENT_PATH,
+        catalyst_scanner=_build_catalyst_scanner(),
     )
     if startup_sync_at is not None:
         executor._last_account_sync_at = startup_sync_at

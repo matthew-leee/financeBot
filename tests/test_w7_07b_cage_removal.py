@@ -648,7 +648,7 @@ def test_live_wiring_run_dual():
     assert "resolve_effective_slots" in source
     assert "RiskLimits.from_policy" in source
     assert "universe_size" in source
-    assert "CORE_UNIVERSE" in source
+    assert "_resolve_dual_universe" in source or "CORE_UNIVERSE" in source
 
 
 def test_live_wiring_execution():

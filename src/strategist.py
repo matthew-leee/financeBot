@@ -215,10 +215,10 @@ class StrategistConfig:
             )
 
     @classmethod
-    def from_config(cls) -> "StrategistConfig":
+    def from_config(cls, *, core_universe=None) -> "StrategistConfig":
         """Build a StrategistConfig from the central config module constants."""
         return cls(
-            core_universe=config.CORE_UNIVERSE,
+            core_universe=tuple(core_universe) if core_universe is not None else config.CORE_UNIVERSE,
             hedge_universe=config.HEDGE_UNIVERSE,
             max_gross_exposure=config.MAX_GROSS_EXPOSURE,
             max_net_exposure=config.MAX_NET_EXPOSURE,

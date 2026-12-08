@@ -688,25 +688,76 @@ class SecEdgarConnector(MacroConnectorBase):
 INTRADAY_INGEST_DAYS: float = 7.0
 
 
-def _memoized_bar_provider() -> Callable[[str], Any]:
+def _memoized_bar_provider(symbols=None, lookback_days=None, batch_fetcher=None) -> Callable[[str], Any]:
     """
     Fetch each symbol's bars at most ONCE per build pass.
 
     ``_daily_bar_records`` and ``_intraday_bar_records`` need the same vendor
     payload; without memoization one build issued two rate-limited HTTP calls
     per symbol. Failures are cached and re-raised so a broken provider is not
-    hammered and every consumer still reports the error.
+    hammered and every consumer still reports the error. When ``symbols`` is
+    given, prefetches via ``fetch_bars_batch`` (T3.3, zero blind per-ticker
+    sleeps; monkeypatched ``fetch_bars`` compatibility preserved).
     """
     cache: dict[str, Any] = {}
+    prefetched: bool = False
 
     def get(symbol: str):
+        nonlocal prefetched
         if symbol not in cache:
-            from src.data import fetch_bars
+            import src.data as data_mod
 
-            try:
-                cache[symbol] = fetch_bars(symbol)
-            except Exception as exc:  # noqa: BLE001 -- re-raised for consumers
-                cache[symbol] = exc
+            if batch_fetcher is not None:
+                _bf = batch_fetcher
+            elif (
+                symbols is not None
+                and getattr(data_mod, "fetch_bars", None)
+                is getattr(data_mod, "_DEFAULT_FETCH_BARS", object())
+                and hasattr(data_mod, "fetch_bars_batch")
+            ):
+                _bf = data_mod.fetch_bars_batch
+            else:
+                _bf = None
+            if _bf is not None and symbols is not None and not prefetched:
+                prefetched = True
+                _syms = list(symbols)
+                try:
+                    _lb = int(lookback_days) if lookback_days is not None else int(getattr(config, "TRAIN_LOOKBACK_DAYS", 400))
+                except Exception:  # noqa: BLE001
+                    _lb = 400
+                try:
+                    _frames = None
+                    if callable(_bf):
+                        _batch_kwargs: dict[str, Any] = {}
+                        try:
+                            import inspect as _inspect
+
+                            _sig = _inspect.signature(_bf)
+                            _params = _sig.parameters
+                            if "timeframe" in _params or any(
+                                p.kind == _inspect.Parameter.VAR_KEYWORD
+                                for p in _params.values()
+                            ):
+                                _batch_kwargs["timeframe"] = "1Hour"
+                        except (TypeError, ValueError):
+                            _batch_kwargs["timeframe"] = "1Hour"
+                        try:
+                            _frames = _bf(_syms, _lb, **_batch_kwargs)
+                        except TypeError:
+                            if "timeframe" in _batch_kwargs:
+                                _frames = _bf(_syms, _lb)
+                            else:
+                                raise
+                    if isinstance(_frames, dict):
+                        for _s, _df in _frames.items():
+                            cache[str(_s)] = _df
+                except Exception:  # noqa: BLE001 -- fall back per-symbol below
+                    pass
+            if symbol not in cache:
+                try:
+                    cache[symbol] = data_mod.fetch_bars(symbol)
+                except Exception as exc:  # noqa: BLE001 -- re-raised for consumers
+                    cache[symbol] = exc
         value = cache[symbol]
         if isinstance(value, Exception):
             raise value
@@ -1025,7 +1076,7 @@ def populate_feature_store(
     #    tactical executor a fresh, completed bar to price orders off. Both live
     #    in the same store under distinct revision ids, and the shared provider
     #    keeps this to ONE vendor fetch per symbol.
-    bar_provider = _memoized_bar_provider()
+    bar_provider = _memoized_bar_provider(symbols=symbols, lookback_days=lookback_days)
     bar_records, bar_errors = _daily_bar_records(
         symbols=symbols, start=start, end=now, bars_provider=bar_provider
     )

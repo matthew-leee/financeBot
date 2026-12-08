@@ -24,9 +24,41 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 import config
 from src.data import PointInTimeFeatureStore
+
+
+def _resolve_build_universe() -> list[str]:
+    """Active build universe (T3.3).
+
+    Resolves ``active_universe.json`` (via
+    ``src.universe.resolve_live_universe()``) when ``FINANCEBOT_UNIVERSE_FILE``
+    or ``config.ACTIVE_UNIVERSE_PATH`` exists on disk, else
+    ``list(config.CORE_UNIVERSE)``, then appends any
+    ``config.HEDGE_UNIVERSE`` symbols not already present (deduplicating
+    against the resolved list).
+    """
+    env_file = os.environ.get("FINANCEBOT_UNIVERSE_FILE", "").strip()
+    default_path = str(getattr(config, "ACTIVE_UNIVERSE_PATH", "active_universe.json"))
+    candidates = [env_file] if env_file else [default_path]
+    universe: list[str]
+    if any(os.path.exists(p) for p in candidates if p):
+        try:
+            from src.universe import resolve_live_universe
+
+            universe = list(resolve_live_universe())
+            if not universe:
+                universe = list(config.CORE_UNIVERSE)
+        except Exception:  # noqa: BLE001 -- fall back to config universe
+            universe = list(config.CORE_UNIVERSE)
+    else:
+        universe = list(config.CORE_UNIVERSE)
+    for symbol in config.HEDGE_UNIVERSE:
+        if symbol not in universe:
+            universe.append(symbol)
+    return universe
 
 
 def main() -> int:
@@ -54,11 +86,17 @@ def main() -> int:
     # Lazy import so credential validation happens first.
     from src.macro import populate_feature_store
 
-    universe = list(config.CORE_UNIVERSE) + [
-        s for s in config.HEDGE_UNIVERSE if s not in config.CORE_UNIVERSE
-    ]
+    universe = _resolve_build_universe()
 
     store = PointInTimeFeatureStore(config.FEATURE_STORE_PATH)
+    # Preserve existing intel:*/news.jsonl records on disk (payloads already
+    # materialized by ops/intel_collector.py) so this build never wipes them.
+    try:
+        store_dir = Path(config.FEATURE_STORE_PATH)
+        if (store_dir / "records.jsonl").exists() or (store_dir / "news.jsonl").exists():
+            store.load_from_disk()
+    except Exception:  # noqa: BLE001 -- never crash the build on hydration
+        pass
     print(
         f"[build] Populating feature store at {config.FEATURE_STORE_PATH} "
         f"for {len(universe)} symbols, lookback {args.lookback_days}d ..."

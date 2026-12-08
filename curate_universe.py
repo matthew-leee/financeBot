@@ -29,11 +29,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import config
-from src.universe import FULL_CANDIDATE_UNIVERSE, normalize_symbols
+from src.universe import (
+    EQUITY_CANDIDATES,
+    FULL_CANDIDATE_UNIVERSE,
+    discover_us_equity_candidates,
+    normalize_symbols,
+)
 
 # ---------------------------------------------------------------------------
 # Sector grouping for breadth enforcement (LLM order kept; code enforces caps)
@@ -75,22 +83,241 @@ def _finite(x) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Layer 0: candidate discovery (dynamic US equities + active catalysts)
+# ---------------------------------------------------------------------------
+
+_CLEAN_TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,5}$")
+
+
+def _clean_ticker(raw: object) -> str | None:
+    text = str(raw or "").strip().upper()
+    return text if _CLEAN_TICKER_RE.match(text) else None
+
+
+def _banned_inverse_symbols() -> set[str]:
+    try:
+        from src.catalyst_scanner import INVERSE_ETF_BAN
+
+        banned = {str(sym).strip().upper() for sym in INVERSE_ETF_BAN}
+    except Exception:  # noqa: BLE001 -- optional import, never fatal
+        banned = set()
+    banned.update(
+        str(sym).strip().upper()
+        for sym in getattr(config, "INVERSE_SAFE_LIST", ())
+    )
+    return banned
+
+
+def _extract_active_catalyst_tickers(
+    *, news_jsonl_path=None, intel_db_path=None
+) -> list[str]:
+    """Recent catalyst tickers from live headlines + SEC 8-K / Form 4 store.
+
+    Exception-isolated: missing/corrupt files simply contribute no candidates.
+    """
+    tickers: list[str] = []
+    seen: set[str] = set()
+    banned = _banned_inverse_symbols()
+
+    def _add(raw: object) -> None:
+        sym = _clean_ticker(raw)
+        if sym and sym not in seen and sym not in banned:
+            seen.add(sym)
+            tickers.append(sym)
+
+    now_utc = datetime.now(timezone.utc)
+    lookback_days = max(
+        1, int(getattr(config, "CURATOR_NEWS_LOOKBACK_DAYS", 7) or 7)
+    )
+    cutoff = now_utc - timedelta(days=lookback_days)
+
+    feature_store = Path(
+        getattr(config, "FEATURE_STORE_PATH", "data/feature_store")
+    )
+    news_path = (
+        Path(news_jsonl_path)
+        if news_jsonl_path
+        else feature_store / "live_headlines.jsonl"
+    )
+    if not news_jsonl_path and (
+        not news_path.exists() or news_path.stat().st_size <= 0
+    ):
+        news_path = feature_store / "news.jsonl"
+
+    try:
+        if news_path.exists() and news_path.stat().st_size > 0:
+            for line in reversed(
+                news_path.read_text(encoding="utf-8").splitlines()
+            ):
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                stamp = record.get("available_at") or record.get("timestamp")
+                if isinstance(stamp, str):
+                    try:
+                        when = datetime.fromisoformat(
+                            stamp.strip().replace("Z", "+00:00")
+                        )
+                        if when.tzinfo is None:
+                            when = when.replace(tzinfo=timezone.utc)
+                        when = when.astimezone(timezone.utc)
+                    except ValueError:
+                        when = None
+                    if when is not None and (
+                        when < cutoff or when > now_utc + timedelta(hours=1)
+                    ):
+                        continue
+                for raw in record.get("symbols") or record.get("tickers") or ():
+                    _add(raw)
+    except Exception:  # noqa: BLE001 -- catalyst extraction is best-effort
+        pass
+
+    db_path = (
+        Path(intel_db_path)
+        if intel_db_path
+        else Path("models") / "intel_store.db"
+    )
+    try:
+        if db_path.exists():
+            conn = sqlite3.connect(
+                f"file:{db_path}?mode=ro", uri=True, timeout=1.0
+            )
+            try:
+                rows = conn.execute(
+                    "SELECT entity_ids, available_at FROM events "
+                    "WHERE source IN ('sec_8k', 'sec_form4') "
+                    "ORDER BY available_at DESC LIMIT 1000"
+                ).fetchall()
+            finally:
+                conn.close()
+            for entity_ids, available_at in rows:
+                if isinstance(available_at, str):
+                    try:
+                        when = datetime.fromisoformat(
+                            available_at.strip().replace("Z", "+00:00")
+                        )
+                        if when.tzinfo is None:
+                            when = when.replace(tzinfo=timezone.utc)
+                        when = when.astimezone(timezone.utc)
+                    except ValueError:
+                        when = None
+                    if when is not None and when < cutoff:
+                        continue
+                try:
+                    parsed = json.loads(entity_ids)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(parsed, list):
+                    continue
+                for entity_id in parsed:
+                    text = str(entity_id)
+                    if text.startswith("equity:US:"):
+                        _add(text[len("equity:US:") :])
+    except Exception:  # noqa: BLE001 -- catalyst extraction is best-effort
+        pass
+
+    return tickers
+
+
+def discover_candidates(
+    *,
+    trading_client=None,
+    news_jsonl_path=None,
+    intel_db_path=None,
+    static_fallback: bool = False,
+) -> list[str]:
+    """Priority-ordered candidates: catalysts, core universe, dynamic equities."""
+    catalysts = _extract_active_catalyst_tickers(
+        news_jsonl_path=news_jsonl_path,
+        intel_db_path=intel_db_path,
+    )
+
+    discovered: list[str]
+    if static_fallback:
+        discovered = list(EQUITY_CANDIDATES)
+    else:
+        has_credentials = bool(
+            os.environ.get("APCA_API_KEY_ID")
+            and os.environ.get("APCA_API_SECRET_KEY")
+        )
+        if trading_client is None and not has_credentials:
+            discovered = list(EQUITY_CANDIDATES)
+        else:
+            try:
+                discovered = discover_us_equity_candidates(
+                    trading_client=trading_client,
+                    max_symbols=int(
+                        getattr(
+                            config, "CURATOR_DISCOVERY_MAX_CANDIDATES", 600
+                        )
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 -- offline fallback
+                print(f"[curate] dynamic discovery failed ({exc}); using static pool")
+                discovered = list(EQUITY_CANDIDATES)
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for group in (
+        catalysts,
+        list(FULL_CANDIDATE_UNIVERSE),
+        discovered,
+    ):
+        for raw in group:
+            sym = str(raw).strip().upper()
+            if sym and sym not in seen:
+                seen.add(sym)
+                ordered.append(sym)
+    return ordered
+
+
+# ---------------------------------------------------------------------------
 # Layer 1: quant screen
 # ---------------------------------------------------------------------------
 
-def _quant_screen(symbols, *, fetcher=None) -> dict[str, dict]:
-    """Liquidity / momentum / vol / drawdown / corr-to-SPY per symbol."""
+def _quant_screen(
+    symbols,
+    *,
+    fetcher=None,
+    batch_fetcher=None,
+    snapshot_fetcher=None,
+    min_price=None,
+    min_dollar_vol=None,
+    max_spread_bps=None,
+) -> dict[str, dict]:
+    """Liquidity / momentum / vol / drawdown / corr-to-SPY per symbol.
+
+    ``fetcher`` preserves the legacy single-symbol seam; with no fetcher the
+    screen uses multi-symbol batches (zero blind per-ticker sleeps) and applies
+    the price / dollar-volume / spread floors.
+    """
+    if fetcher is not None:
+        return _quant_screen_single(symbols, fetcher=fetcher)
+    return _quant_screen_batched(
+        symbols,
+        batch_fetcher=batch_fetcher,
+        snapshot_fetcher=snapshot_fetcher,
+        min_price=min_price,
+        min_dollar_vol=min_dollar_vol,
+        max_spread_bps=max_spread_bps,
+    )
+
+
+def _quant_screen_single(symbols, *, fetcher) -> dict[str, dict]:
+    """Legacy per-symbol screen (kept for injected test seams)."""
     import numpy as np
     import pandas as pd
 
-    from src.data import annualization_factor, fetch_bars, observed_day_closes
+    from src.data import annualization_factor, observed_day_closes
 
-    fetch = fetcher or fetch_bars
     stats: dict[str, dict] = {}
     spy_ret = None
     for sym in symbols:
         try:
-            bars = fetch(sym, lookback_days=60)
+            bars = fetcher(sym, lookback_days=60)
         except Exception as exc:  # noqa: BLE001
             print(f"[curate] {sym}: bars fetch failed ({exc})")
             continue
@@ -140,6 +367,251 @@ def _quant_screen(symbols, *, fetcher=None) -> dict[str, dict]:
             if len(aligned) >= 10 and aligned.iloc[:, 0].std() > 0 and aligned.iloc[:, 1].std() > 0:
                 row["corr_spy"] = round(float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1])), 2)
         if all(_finite(v) for v in row.values()):
+            stats[sym] = row
+    return stats
+
+
+def _coerce_spread_bps(record) -> float | None:
+    """Best-effort spread_bps from a quote/snapshot record."""
+    if record is None or isinstance(record, bool):
+        return None
+    if isinstance(record, (int, float)):
+        try:
+            return float(record)
+        except (TypeError, ValueError):
+            return None
+    candidates = []
+    if isinstance(record, dict):
+        if record.get("latest_quote") is not None:
+            candidates.append(record["latest_quote"])
+        candidates.append(record)
+    else:
+        quote = getattr(record, "latest_quote", None)
+        if quote is not None:
+            candidates.append(quote)
+        candidates.append(record)
+    for obj in candidates:
+        if isinstance(obj, dict):
+            spread = obj.get("spread_bps")
+            bid = obj.get("bid_price", obj.get("bid"))
+            ask = obj.get("ask_price", obj.get("ask"))
+        else:
+            spread = getattr(obj, "spread_bps", None)
+            bid = getattr(obj, "bid_price", None) or getattr(obj, "bid", None)
+            ask = getattr(obj, "ask_price", None) or getattr(obj, "ask", None)
+        if spread is not None:
+            try:
+                return float(spread)
+            except (TypeError, ValueError):
+                pass
+        if bid is not None and ask is not None:
+            try:
+                bid_f = float(bid)
+                ask_f = float(ask)
+                mid = (bid_f + ask_f) / 2.0
+                if mid > 0 and ask_f >= bid_f:
+                    return (ask_f - bid_f) / mid * 10000.0
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _snapshot_spreads(snapshot_fetcher, symbols) -> dict[str, float]:
+    """Query optional snapshot seam, accepting batch or per-symbol callables."""
+    if snapshot_fetcher is None:
+        return {}
+    wanted = [str(sym).strip().upper() for sym in symbols]
+    if not wanted:
+        return {}
+    payload = None
+    try:
+        payload = snapshot_fetcher(list(wanted))
+    except TypeError:
+        payload = None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[curate] snapshot fetch failed ({exc})")
+        return {}
+
+    spreads: dict[str, float] = {}
+    if isinstance(payload, dict) and payload:
+        keys = {str(key).strip().upper() for key in payload}
+        if keys & set(wanted):
+            for key, record in payload.items():
+                sym = str(key).strip().upper()
+                bps = _coerce_spread_bps(record)
+                if bps is not None:
+                    spreads[sym] = bps
+            return spreads
+        if len(wanted) == 1:
+            bps = _coerce_spread_bps(payload)
+            if bps is not None:
+                spreads[wanted[0]] = bps
+            return spreads
+
+    for sym in wanted:
+        try:
+            record = snapshot_fetcher(sym)
+        except Exception:
+            continue
+        bps = _coerce_spread_bps(record)
+        if bps is not None:
+            spreads[sym] = bps
+    return spreads
+
+
+def _quant_screen_batched(
+    symbols,
+    *,
+    batch_fetcher=None,
+    snapshot_fetcher=None,
+    min_price=None,
+    min_dollar_vol=None,
+    max_spread_bps=None,
+) -> dict[str, dict]:
+    """Batched market-wide screen against price / ADV / spread floors."""
+    import numpy as np
+    import pandas as pd
+
+    from src.data import annualization_factor, fetch_bars_batch, observed_day_closes
+
+    syms: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols or ():
+        sym = str(raw).strip()
+        if sym and sym not in seen:
+            seen.add(sym)
+            syms.append(sym)
+    if not syms:
+        return {}
+
+    fetch_batch = batch_fetcher or fetch_bars_batch
+    try:
+        batch_size = max(1, int(getattr(config, "CURATOR_DISCOVERY_BATCH_SIZE", 100)))
+    except (TypeError, ValueError):
+        batch_size = 100
+    try:
+        frames = fetch_batch(
+            syms,
+            lookback_days=65,
+            timeframe="1Day",
+            batch_size=batch_size,
+        )
+    except TypeError:
+        # Test seams may accept only the symbol list.
+        try:
+            frames = fetch_batch(syms)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[curate] batch bars fetch failed ({exc})")
+            return {}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[curate] batch bars fetch failed ({exc})")
+        return {}
+    if not isinstance(frames, dict):
+        print("[curate] batch bars fetch returned no symbol mapping")
+        return {}
+
+    effective_min_price = float(
+        config.CURATOR_MIN_PRICE_USD if min_price is None else min_price
+    )
+    effective_min_dollar_vol = float(
+        config.CURATOR_LIQUIDITY_FLOOR_USD
+        if min_dollar_vol is None
+        else min_dollar_vol
+    )
+    effective_max_spread = float(
+        config.CURATOR_MAX_SPREAD_BPS if max_spread_bps is None else max_spread_bps
+    )
+
+    spreads = _snapshot_spreads(snapshot_fetcher, syms)
+
+    spy_returns = None
+    spy_bars = frames.get("SPY")
+    if isinstance(spy_bars, pd.DataFrame) and not spy_bars.empty:
+        try:
+            spy_returns = observed_day_closes(spy_bars).pct_change().dropna().tail(30)
+        except Exception:  # noqa: BLE001
+            spy_returns = None
+
+    stats: dict[str, dict] = {}
+    for sym in syms:
+        bars = frames.get(sym)
+        if not isinstance(bars, pd.DataFrame) or bars.empty or len(bars) < 2:
+            continue
+        try:
+            close = observed_day_closes(bars).astype("float64")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[curate] {sym}: bad daily closes ({exc})")
+            continue
+        if len(close) < 2:
+            continue
+        try:
+            dollar_series = (
+                bars["close"].astype("float64") * bars["volume"].astype("float64")
+            )
+            if isinstance(dollar_series.index, pd.DatetimeIndex):
+                avg_dollar_vol = float(
+                    dollar_series.resample("1D").sum().tail(20).mean()
+                )
+            else:
+                avg_dollar_vol = float(dollar_series.tail(20).mean())
+        except Exception as exc:  # noqa: BLE001
+            print(f"[curate] {sym}: dollar-volume failed ({exc})")
+            continue
+
+        last_price = float(close.iloc[-1])
+        is_crypto = "/" in sym
+        spread_bps = spreads.get(sym.upper())
+        if not is_crypto:
+            if last_price < effective_min_price:
+                continue
+            if avg_dollar_vol < effective_min_dollar_vol:
+                continue
+            if spread_bps is not None and spread_bps > effective_max_spread:
+                continue
+
+        ret_20d = (
+            float(close.iloc[-1] / close.iloc[-21] - 1.0)
+            if len(close) >= 21
+            else 0.0
+        )
+        ret_60d = (
+            float(close.iloc[-1] / close.iloc[-61] - 1.0)
+            if len(close) >= 61
+            else float(close.iloc[-1] / close.iloc[0] - 1.0)
+        )
+        daily = close.pct_change().dropna()
+        periods_per_year = annualization_factor(sym, bars)
+        vol20 = (
+            float(daily.tail(20).std(ddof=1) * np.sqrt(periods_per_year))
+            if len(daily) >= 3
+            else 0.0
+        )
+        dd = float(close.iloc[-1] / close.tail(60).max() - 1.0)
+        row = {
+            "avg_dollar_vol": round(avg_dollar_vol),
+            "last_price": round(last_price, 4),
+            "ret_20d_pct": round(ret_20d * 100, 2),
+            "ret_60d_pct": round(ret_60d * 100, 2),
+            "ann_vol_pct": round(vol20 * 100, 2),
+            "drawdown_60d_pct": round(dd * 100, 2),
+        }
+        if spread_bps is not None:
+            row["spread_bps"] = round(float(spread_bps), 2)
+        if sym == "SPY":
+            row["corr_spy"] = 1.0
+        elif spy_returns is not None:
+            aligned = pd.concat(
+                [daily.tail(30), spy_returns], axis=1, join="inner"
+            ).dropna()
+            if (
+                len(aligned) >= 10
+                and aligned.iloc[:, 0].std() > 0
+                and aligned.iloc[:, 1].std() > 0
+            ):
+                row["corr_spy"] = round(
+                    float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1])), 2
+                )
+        if all(_finite(value) for value in row.values()):
             stats[sym] = row
     return stats
 
@@ -442,11 +914,22 @@ def _http_post_json(url: str, *, headers: dict, body: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 def _validate_selection(
-    raw_symbols, quant: dict, *, target_size: int
+    raw_symbols,
+    quant: dict,
+    *,
+    target_size: int,
+    allowed_symbols=None,
 ) -> tuple[list[str], list[str]]:
     """Apply hard constraints. Returns (final_pool, audit_lines)."""
     audit: list[str] = []
-    allowed = {s.upper() for s in FULL_CANDIDATE_UNIVERSE}
+    if allowed_symbols is not None:
+        allowed = {str(sym).upper() for sym in allowed_symbols}
+    else:
+        # Dynamic discovery means screened names are allowed without being in
+        # the static universe; hallucinated names remain outside both sets.
+        allowed = {s.upper() for s in FULL_CANDIDATE_UNIVERSE} | {
+            str(s).upper() for s in (quant or {})
+        }
     seen: set[str] = set()
     ordered: list[str] = []
     for raw in raw_symbols or []:
@@ -463,8 +946,8 @@ def _validate_selection(
         seen.add(sym)
         ordered.append(sym)
 
-    # Liquidity floor (quant, not model). Crypto majors are exempt: they are
-    # structural members (24/7 market, strategy symmetry) and are force-kept.
+    # Liquidity / price / spread floors (quant, not model). Crypto majors are
+    # exempt: they are structural members and are force-kept.
     final: list[str] = []
     for sym in ordered:
         if sym in CRYPTO:
@@ -474,11 +957,29 @@ def _validate_selection(
         if stats is None:
             audit.append(f"drop {sym}: no quant data")
             continue
-        if stats["avg_dollar_vol"] < config.CURATOR_LIQUIDITY_FLOOR_USD:
-            audit.append(
-                f"drop {sym}: liquidity {stats['avg_dollar_vol']:,} < floor"
-            )
+        try:
+            adv = float(stats.get("avg_dollar_vol", 0.0))
+        except (TypeError, ValueError):
+            adv = 0.0
+        if adv < config.CURATOR_LIQUIDITY_FLOOR_USD:
+            audit.append(f"drop {sym}: liquidity {adv:,.0f} < floor")
             continue
+        if "last_price" in stats:
+            try:
+                price = float(stats["last_price"])
+            except (TypeError, ValueError):
+                price = 0.0
+            if price < config.CURATOR_MIN_PRICE_USD:
+                audit.append(f"drop {sym}: price {price:.2f} < floor")
+                continue
+        if "spread_bps" in stats:
+            try:
+                spread = float(stats["spread_bps"])
+            except (TypeError, ValueError):
+                spread = float("inf")
+            if spread > config.CURATOR_MAX_SPREAD_BPS:
+                audit.append(f"drop {sym}: spread {spread:.1f}bps > ceiling")
+                continue
         final.append(sym)
 
     # Sector breadth cap (crypto exempt).
@@ -518,13 +1019,48 @@ def curate(
     intel_digests=None,
     news_jsonl_path: str | None = None,
     require_news: bool | None = None,
+    trading_client=None,
+    batch_fetcher=None,
+    snapshot_fetcher=None,
+    candidates=None,
 ) -> dict:
     """Full pipeline. Returns the audit dict; writes files unless dry-run."""
-    target_size = int(target_size or config.UNIVERSE_CURATOR_TARGET_SIZE)
-    candidates = [s for s in FULL_CANDIDATE_UNIVERSE]
+    from src.universe import _resolve_cap
+
+    cap = _resolve_cap(None)
+    requested = (
+        int(config.UNIVERSE_CURATOR_TARGET_SIZE)
+        if target_size is None
+        else int(target_size)
+    )
+    target_size = max(1, min(requested, cap))
+
+    is_live_call = transport is None and llm_service is None
+    if candidates is None:
+        candidate_pool = discover_candidates(
+            trading_client=trading_client,
+            news_jsonl_path=news_jsonl_path,
+            static_fallback=(not is_live_call and trading_client is None),
+        )
+    else:
+        candidate_pool = [
+            str(sym).strip().upper()
+            for sym in candidates
+            if str(sym).strip()
+        ]
+    candidates = candidate_pool
 
     print(f"[curate] quant screen over {len(candidates)} candidates ...")
-    quant = _quant_screen(candidates)
+    # Backwards compatibility: tests monkeypatch _quant_screen with a one-arg
+    # callable, so only pass kwargs when a batch/snapshot seam is supplied.
+    if batch_fetcher is None and snapshot_fetcher is None:
+        quant = _quant_screen(candidates)
+    else:
+        quant = _quant_screen(
+            candidates,
+            batch_fetcher=batch_fetcher,
+            snapshot_fetcher=snapshot_fetcher,
+        )
     print(f"[curate] {len(quant)} candidates passed data checks.")
 
     print("[curate] macro brief ...")
@@ -693,8 +1229,14 @@ def main() -> int:
     from src.universe import _resolve_cap
 
     try:
+        cap = _resolve_cap(None)
+        requested = (
+            int(config.UNIVERSE_CURATOR_TARGET_SIZE)
+            if args.size is None
+            else int(args.size)
+        )
         result = curate(
-            target_size=args.size or _resolve_cap(None) if args.size else None,
+            target_size=max(1, min(requested, cap)),
             dry_run=args.dry_run,
         )
     except Exception as exc:  # noqa: BLE001 -- fail-closed

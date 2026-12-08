@@ -98,6 +98,141 @@ def normalize_symbols(raw_symbols: Iterable[str]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Dynamic US equity discovery (SPEC-W7-07d T3.2)
+# ---------------------------------------------------------------------------
+
+_US_EQUITY_EXCHANGES = frozenset({"NYSE", "NASDAQ", "ARCA", "AMEX", "BATS"})
+# Alpaca common-stock symbols are short; share-class dots/dashes are allowed.
+_CLEAN_EQUITY_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,5}$")
+# Warrants/rights/units/preferreds are separate securities, not common equity.
+_EXCLUDED_COMMON_NAME_RE = re.compile(
+    r"\b(?:warrants?|rights?|units?|preferred)\b", re.IGNORECASE
+)
+_INVERSE_NAME_RE = re.compile(
+    r"(?:\binverse\b|\bultra\s*short\b|\bshort\b|\bbear\b|-1x\b)", re.IGNORECASE
+)
+
+
+def _asset_field(asset: object, name: str):
+    """Read an Alpaca asset field, unwrapping enum values when present."""
+    value = getattr(asset, name, None)
+    return getattr(value, "value", value)
+
+
+def _inverse_ban_symbols() -> set[str]:
+    """Symbols explicitly banned as inverse/short products."""
+    try:
+        from src.catalyst_scanner import INVERSE_ETF_BAN
+
+        banned = {str(symbol).strip().upper() for symbol in INVERSE_ETF_BAN}
+    except Exception:  # noqa: BLE001 -- optional dependency, never fatal
+        banned = set()
+    banned.update(
+        str(symbol).strip().upper()
+        for symbol in getattr(config, "INVERSE_SAFE_LIST", ())
+    )
+    return banned
+
+
+def discover_us_equity_candidates(
+    *,
+    trading_client=None,
+    exclude_inverse: bool = True,
+    max_symbols: int | None = None,
+) -> list[str]:
+    """
+    Return active, tradable US common-equity symbols from Alpaca.
+
+    Filters strictly to ACTIVE/tradable assets on major US exchanges with a
+    clean common-stock symbol shape, excluding warrants/rights/units/preferred
+    and (by default) inverse/short products. Deterministic sorted output;
+    inject ``trading_client`` for fully offline tests.
+    """
+    if trading_client is None:
+        api_key = os.environ.get("APCA_API_KEY_ID")
+        secret_key = os.environ.get("APCA_API_SECRET_KEY")
+        if not api_key or not secret_key:
+            # No injectable client and no credentials: stay offline/empty.
+            return []
+        from alpaca.trading.client import TradingClient
+
+        trading_client = TradingClient(
+            api_key=api_key,
+            secret_key=secret_key,
+            paper=bool(getattr(config, "PAPER", True)),
+        )
+
+    request = None
+    try:
+        from alpaca.trading.enums import AssetClass, AssetStatus
+        from alpaca.trading.requests import GetAssetsRequest
+
+        request = GetAssetsRequest(
+            asset_class=AssetClass.US_EQUITY,
+            status=AssetStatus.ACTIVE,
+        )
+    except Exception:  # noqa: BLE001 -- mocks may not install the SDK enums
+        request = None
+
+    try:
+        try:
+            assets = (
+                trading_client.get_all_assets(request)
+                if request is not None
+                else trading_client.get_all_assets()
+            )
+        except TypeError:
+            # Mock/legacy clients may expose a zero-argument get_all_assets().
+            assets = trading_client.get_all_assets()
+    except Exception as exc:  # noqa: BLE001 -- discovery is best-effort
+        print(f"[universe] US equity discovery failed: {exc}")
+        return []
+
+    try:
+        assets = list(assets)
+    except TypeError:
+        return []
+
+    banned = _inverse_ban_symbols() if exclude_inverse else set()
+    discovered: set[str] = set()
+    for asset in assets:
+        symbol = str(_asset_field(asset, "symbol") or "").strip().upper()
+        if not _CLEAN_EQUITY_SYMBOL_RE.match(symbol):
+            continue
+        if _asset_field(asset, "tradable") is not True:
+            continue
+        status = _asset_field(asset, "status")
+        if status is None or str(status).strip().lower() != "active":
+            continue
+        exchange = str(_asset_field(asset, "exchange") or "").strip().upper()
+        if exchange and exchange not in _US_EQUITY_EXCHANGES:
+            continue
+        asset_class = _asset_field(asset, "asset_class")
+        if asset_class is not None:
+            asset_class_text = str(asset_class).strip().lower()
+            if asset_class_text not in {"us_equity", "assetclass.us_equity"}:
+                continue
+        name = str(_asset_field(asset, "name") or "")
+        if _EXCLUDED_COMMON_NAME_RE.search(name):
+            continue
+        if exclude_inverse and (
+            symbol in banned or _INVERSE_NAME_RE.search(name)
+        ):
+            continue
+        discovered.add(symbol)
+
+    result = sorted(discovered)
+    if max_symbols is not None:
+        try:
+            limit = max(0, int(max_symbols))
+        except (TypeError, ValueError):
+            limit = None
+        if limit is not None:
+            result = result[:limit]
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Config / environment precedence helpers
 # ---------------------------------------------------------------------------
 

@@ -22,10 +22,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -41,11 +42,12 @@ from src.data import NewsEvent, PointInTimeFeatureStore, PointInTimeRecord
 from src.intel.connectors.alpaca_news import fetch_alpaca_news
 from src.intel.connectors.gdelt import fetch_events as fetch_gdelt_events
 from src.intel.connectors.gpr import UPSTREAM_GPR_XLS_URL, fetch_gpr
-from src.intel.connectors.sec_edgar import fetch_8k_events
+from src.intel.connectors.sec_edgar import clusters_to_events, fetch_8k_events, fetch_form4_purchases, fetch_sec_shares_outstanding, insider_purchase_clusters
 from src.intel.models import IntelEvent
 from src.intel.ontology import DEFAULT_ONTOLOGY
 from src.intel.service import IntelService
 from src.intel.store import IntelStore
+from src.llm.digestor import IntelDigestor, build_default_llm_service
 from src.macro import FredConnector
 from src import news as news_mod
 
@@ -143,6 +145,12 @@ def collect_live_intel(
     fred_connector: Any | None = None,
     policy_fetcher: Callable[..., Any] | None = None,
     sleeper: Callable[[float], None] | None = None,
+    form4_fetcher: Callable[..., Any] | None = None,
+    digestor: Any | None = None,
+    max_form4_ciks: int = 8,
+    max_digest_events: int = 10,
+    enable_digestor: bool | None = None,
+    shares_fetcher: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run one full live news & intel collection pass and persist all outputs."""
     now_utc = (now or datetime.now(_UTC)).astimezone(_UTC)
@@ -171,11 +179,14 @@ def collect_live_intel(
         "gdelt": 0,
         "alpaca_news": 0,
         "sec_8k": 0,
+        "sec_form4": 0,
+        "sec_form4_clusters": 0,
         "gpr": 0,
         "fred": 0,
         "policy_rss": 0,
         "intel_events_ingested": 0,
         "intel_events_rejected": 0,
+        "digest_briefs": 0,
     }
 
     # 1. Real-time GDELT (DOC 2.0 + Context 2.0 real-time API)
@@ -274,6 +285,122 @@ def collect_live_intel(
         except Exception as exc:  # noqa: BLE001
             errors.append(f"sec_8k({sym}): {type(exc).__name__}: {exc}")
 
+    # 3b. SEC Form 4 insider purchase clusters (bounded; offline-safe skip)
+    is_mocked_run = any(x is not None for x in (gdelt_fetcher, alpaca_fetcher, sec_fetcher, gpr_fetcher, fred_connector, policy_fetcher))
+    if form4_fetcher is not None or not is_mocked_run:
+        try:
+            f4_fn = form4_fetcher or fetch_form4_purchases
+            f4_limit = max(0, int(max_form4_ciks))
+            if f4_limit > 0:
+                active_upper = {str(s).split("/")[0].strip().upper() for s in active_symbols if str(s).strip()}
+                ordered: list[tuple[str, str, str]] = []
+                seen_syms: set[str] = set()
+                for sym, (cik, ent_id) in CORE_EQUITY_CIKS.items():
+                    if sym in active_upper:
+                        ordered.append((sym, cik, ent_id))
+                        seen_syms.add(sym)
+                for sym, (cik, ent_id) in CORE_EQUITY_CIKS.items():
+                    if sym not in seen_syms:
+                        ordered.append((sym, cik, ent_id))
+                for sym, cik, ent_id in ordered[:f4_limit]:
+                    try:
+                        res_f4 = f4_fn(cik=cik, sleeper=sleep_fn, retrieved_at=now_utc)
+                        res_errors = getattr(res_f4, "errors", ()) or ()
+                        if res_errors:
+                            errors.extend(f"sec_form4({sym}): {e}" for e in list(res_errors)[:1])
+                        purchases = getattr(res_f4, "purchases", ()) or ()
+                        counts["sec_form4"] += len(purchases)
+                        clusters = insider_purchase_clusters(purchases)
+                        counts["sec_form4_clusters"] += len(clusters)
+                        market_caps: dict[str, float] | None = None
+                        if clusters:
+                            try:
+                                sh_fn = shares_fetcher or (fetch_sec_shares_outstanding if not is_mocked_run else None)
+                                if sh_fn is not None:
+                                    try:
+                                        _sh_res = sh_fn(cik, as_of=now_utc, sleeper=sleep_fn, delay_seconds=0.0)
+                                    except TypeError:
+                                        _sh_res = sh_fn(cik=cik, as_of=now_utc, sleeper=sleep_fn, delay_seconds=0.0)
+                                    _shares: float | None = None
+                                    _sh_errors: tuple = ()
+                                    if isinstance(_sh_res, tuple) and len(_sh_res) == 2:
+                                        _shares, _sh_errors = _sh_res
+                                    elif isinstance(_sh_res, (int, float)) and not isinstance(_sh_res, bool):
+                                        _shares = float(_sh_res)  # type: ignore[arg-type]
+                                    if _sh_errors:
+                                        errors.extend(f"sec_shares_outstanding({sym}): {e}" for e in list(_sh_errors)[:1])
+                                    _shares_f: float | None = None
+                                    if _shares is not None and not isinstance(_shares, bool):
+                                        try:
+                                            _fv = float(_shares)  # type: ignore[arg-type]
+                                            if _fv > 0 and math.isfinite(_fv):
+                                                _shares_f = _fv
+                                        except (TypeError, ValueError):
+                                            _shares_f = None
+                                    if _shares_f is not None:
+                                        _latest_price: float | None = None
+                                        _latest_acc = None
+                                        for _cl in clusters:
+                                            for _p in getattr(_cl, "purchases", ()) or ():
+                                                _price = getattr(_p, "price_per_share", None)
+                                                if _price is None or isinstance(_price, bool):
+                                                    continue
+                                                try:
+                                                    _pf = float(_price)
+                                                except (TypeError, ValueError):
+                                                    continue
+                                                if not (math.isfinite(_pf) and _pf > 0):
+                                                    continue
+                                                _acc = getattr(_p, "acceptance_time", None)
+                                                if _latest_acc is None or (_acc is not None and _acc > _latest_acc):
+                                                    _latest_acc = _acc
+                                                    _latest_price = _pf
+                                        if _latest_price is not None:
+                                            _mcap = float(_shares_f * _latest_price)
+                                            market_caps = {cik: _mcap}
+                                            try:
+                                                _caps_path = m_dir / "sec_market_caps.json"
+                                                _existing_caps: dict[str, Any] = {}
+                                                if _caps_path.exists() and _caps_path.stat().st_size > 0:
+                                                    try:
+                                                        _loaded = json.loads(_caps_path.read_text(encoding="utf-8"))
+                                                        if isinstance(_loaded, dict):
+                                                            _existing_caps = dict(_loaded)
+                                                    except Exception:
+                                                        _existing_caps = {}
+                                                _existing_caps[sym] = {
+                                                    "cik": cik,
+                                                    "shares_outstanding": float(_shares_f),
+                                                    "market_cap_usd": float(_mcap),
+                                                    "as_of": now_utc.isoformat(),
+                                                }
+                                                _atomic_write_text(_caps_path, json.dumps(_existing_caps, indent=2, ensure_ascii=False) + "\n")
+                                            except Exception as _persist_exc:  # noqa: BLE001
+                                                errors.append(f"sec_market_caps_persist({sym}): {type(_persist_exc).__name__}: {_persist_exc}")
+                            except Exception as _sh_exc:  # noqa: BLE001
+                                errors.append(f"sec_shares_outstanding({sym}): {type(_sh_exc).__name__}: {_sh_exc}")
+                                market_caps = None
+                        events_f4 = clusters_to_events(clusters, retrieved_at=now_utc, entity_id=ent_id, market_caps=market_caps)
+                        for ev in events_f4:
+                            if ent_id.startswith("equity:"):
+                                intel_events.append(ev)
+                            headline_records.append(
+                                {
+                                    "id": f"sec_form4:{ev.event_id[:24]}",
+                                    "source": "sec_form4",
+                                    "title": f"{sym} SEC Form 4 Cluster: {ev.title}",
+                                    "summary": ev.body[:300],
+                                    "url": str(ev.url or ""),
+                                    "symbols": [sym],
+                                    "timestamp": ev.event_time.astimezone(_UTC).isoformat(),
+                                    "available_at": ev.available_at.astimezone(_UTC).isoformat(),
+                                }
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"sec_form4({sym}): {type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"sec_form4: {type(exc).__name__}: {exc}")
+
     # 4. Caldara-Iacoviello Daily Geopolitical Risk (.xls via xlrd)
     gpr_fn = gpr_fetcher or fetch_gpr
     try:
@@ -343,6 +470,7 @@ def collect_live_intel(
 
     # Persist IntelEvents through 4-Gate Filter into models/intel_store.db
     intel_db_path = m_dir / "intel_store.db"
+    new_events: list[Any] = []
     try:
         store = IntelStore(intel_db_path)
         service = IntelService(store, ontology=DEFAULT_ONTOLOGY)
@@ -374,6 +502,84 @@ def collect_live_intel(
             errors.append(f"intel_feature_derive: {type(mat_exc).__name__}: {mat_exc}")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"intel_store_ingest: {type(exc).__name__}: {exc}")
+
+    # Bounded IntelDigestor stage (exception-isolated, strictly cost-bounded)
+    run_digestor = (digestor is not None) or (enable_digestor is True) or (
+        enable_digestor is None
+        and not is_mocked_run
+        and config._env_flag("FINANCEBOT_INTEL_DIGESTOR_ENABLED", True)
+        and bool(os.environ.get(config.LLM_API_KEY_ENV, "").strip())
+    )
+    if run_digestor and (new_events or intel_events) and int(max_digest_events) > 0:
+        try:
+            digest_source = new_events if new_events else list(intel_events)
+
+            def _dig_sort_key(ev: Any) -> Any:
+                avail = getattr(ev, "available_at", None) or now_utc
+                ev_time = getattr(ev, "event_time", None) or now_utc
+                return (avail, ev_time)
+
+            try:
+                ordered_digest = sorted(digest_source, key=_dig_sort_key, reverse=True)
+            except Exception:  # noqa: BLE001
+                ordered_digest = list(digest_source)
+            events_to_digest = ordered_digest[: int(max_digest_events)]
+            if events_to_digest:
+                dig = digestor if digestor is not None else IntelDigestor(build_default_llm_service())
+                dig_res = dig.digest(events_to_digest, as_of=now_utc)
+                briefs_raw = list(getattr(dig_res, "briefs", ()) or ())
+
+                def _brief_to_dict(b: Any) -> dict[str, Any]:
+                    if isinstance(b, Mapping):
+                        return {
+                            "event_id": str(b.get("event_id") or ""),
+                            "summary": str(b.get("summary") or ""),
+                            "relevance": b.get("relevance"),
+                            "entities": list(b.get("entities") or ()),
+                            "direction": b.get("direction", 0),
+                            "catalyst_type": b.get("catalyst_type", ""),
+                        }
+                    return {
+                        "event_id": str(getattr(b, "event_id", "") or ""),
+                        "summary": str(getattr(b, "summary", "") or ""),
+                        "relevance": getattr(b, "relevance", None),
+                        "entities": list(getattr(b, "entities", ()) or ()),
+                        "direction": getattr(b, "direction", 0),
+                        "catalyst_type": getattr(b, "catalyst_type", ""),
+                    }
+
+                new_briefs = [_brief_to_dict(b) for b in briefs_raw]
+                counts["digest_briefs"] = len(briefs_raw)
+                briefs_path = m_dir / "intel_digest_briefs.json"
+                existing_by_id: dict[str, dict[str, Any]] = {}
+                try:
+                    if briefs_path.exists() and briefs_path.stat().st_size > 0:
+                        loaded = json.loads(briefs_path.read_text(encoding="utf-8"))
+                        old_list = loaded.get("briefs") if isinstance(loaded, dict) else loaded
+                        if isinstance(old_list, list):
+                            for item in old_list:
+                                if isinstance(item, dict) and item.get("event_id"):
+                                    existing_by_id[str(item["event_id"])] = item
+                except Exception:  # noqa: BLE001
+                    existing_by_id = {}
+                for item in new_briefs:
+                    eid = str(item.get("event_id") or "")
+                    if not eid:
+                        continue
+                    if eid in existing_by_id:
+                        del existing_by_id[eid]
+                    existing_by_id[eid] = item
+                merged_briefs = list(existing_by_id.values())[-200:]
+                payload = {
+                    "schema_version": "1.0.0",
+                    "updated_at": now_utc.isoformat(),
+                    "source": str(getattr(dig_res, "source", "unknown")),
+                    "degraded": bool(getattr(dig_res, "degraded", False)),
+                    "briefs": merged_briefs,
+                }
+                _atomic_write_text(briefs_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"digestor: {type(exc).__name__}: {exc}")
 
     # Persist deduplicated rich headlines into data/feature_store/live_headlines.jsonl
     headlines_path = fs_dir / "live_headlines.jsonl"

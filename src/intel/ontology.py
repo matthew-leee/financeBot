@@ -366,7 +366,7 @@ def load_company_tickers(source: str | Path | Mapping[str, Any]) -> dict[str, Co
     else:
         raise OntologyIntegrityError("company_tickers source must be a path or a mapping")
     return _parse_company_payload(payload)
-_SEC_TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,19}$")
+_SEC_TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9./\-]{0,19}$")
 
 
 def _sec_cap_bound(name: str, value: Any) -> float | None:
@@ -434,7 +434,8 @@ def _parse_sec_cik_records(
         raise OntologyIntegrityError("SEC CIK snapshot contains no records")
 
     records: list[dict[str, Any]] = []
-    seen_tickers: set[str] = set()
+    seen_tickers: dict[str, str] = {}
+    seen_pairs: set[tuple[str, str]] = set()
     for index, raw in enumerate(raw_rows):
         if not isinstance(raw, Mapping):
             raise OntologyIntegrityError(
@@ -459,11 +460,15 @@ def _parse_sec_cik_records(
             raise OntologyIntegrityError(
                 f"SEC CIK record {index} has a malformed ticker {ticker_raw!r}"
             )
-        if ticker in seen_tickers:
+        pair = (ticker, cik)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        if ticker in seen_tickers and seen_tickers[ticker] != cik:
             raise OntologyIntegrityError(
                 f"SEC CIK snapshot maps ticker {ticker!r} twice; duplicates are refused"
             )
-        seen_tickers.add(ticker)
+        seen_tickers[ticker] = cik
         title_raw = raw.get("title")
         if not isinstance(title_raw, str) or not title_raw.strip():
             raise OntologyIntegrityError(
@@ -582,8 +587,6 @@ def load_sec_cik_ontology(
             continue
         if _normalize_title(ticker) in used_names:
             continue
-        if _normalize_title(record["title"]) in used_names:
-            continue
         # A CIK already claimed by a base entity may not be merged with a new
         # asset class, and a base entity may never be mutated.
         if record["cik"] in base_ciks:
@@ -591,12 +594,46 @@ def load_sec_cik_ontology(
         groups.setdefault(record["cik"], []).append(record)
         reserved_tickers.add(ticker)
 
+    # Cross-entity ticker-collision guard (T3.3): map every normalized ticker
+    # to the owning entity_id across base entities AND all planned new
+    # entities (deterministic primary ticker per CIK group). A new legal
+    # name or share-class alias colliding with ANOTHER entity's ticker is
+    # disambiguated/skipped, while a same-CIK alias that merely normalizes
+    # like its own primary ticker (e.g. BRK/B, BRK.B on equity:US:BRK-B)
+    # is preserved.
+    all_planned_ticker_norms: dict[str, set[str]] = {}
+    for entity in entities:
+        if entity.ticker is not None:
+            all_planned_ticker_norms.setdefault(
+                _normalize_title(entity.ticker), set()
+            ).add(entity.entity_id)
+    for _cik_key, _group in groups.items():
+        _sorted_group = sorted(_group, key=lambda r: r["ticker"])
+        _primary = _sorted_group[0]
+        _entity_id = f"equity:US:{_primary['ticker']}"
+        all_planned_ticker_norms.setdefault(
+            _normalize_title(_primary["ticker"]), set()
+        ).add(_entity_id)
+
+    def _collides_other(norm: str, own_id: str) -> bool:
+        return any(other != own_id for other in all_planned_ticker_norms.get(norm, ()))
+
     for cik in sorted(groups):
         group = sorted(groups[cik], key=lambda r: r["ticker"])
         primary = group[0]
         entity_id = f"equity:US:{primary['ticker']}"
         if entity_id in used_ids:
             continue
+        legal_name = primary["title"]
+        if _normalize_title(legal_name) in used_names or _collides_other(
+            _normalize_title(legal_name), entity_id
+        ):
+            candidate = f"{primary['title']} ({primary['ticker']})"
+            if _normalize_title(candidate) in used_names or _collides_other(
+                _normalize_title(candidate), entity_id
+            ):
+                candidate = f"{primary['title']} (CIK {cik})"
+            legal_name = candidate
         aliases: list[str] = []
         primary_title = _normalize_title(primary["title"])
         reserved_aliases = {primary["ticker"]}
@@ -608,13 +645,15 @@ def load_sec_cik_ontology(
                 continue
             if _normalize_title(alias) in used_names:
                 continue
+            if _collides_other(_normalize_title(alias), entity_id):
+                continue
             aliases.append(alias)
             reserved_aliases.add(alias)
         entities.append(
             Entity(
                 entity_id=entity_id,
                 ticker=primary["ticker"],
-                legal_name=primary["title"],
+                legal_name=legal_name,
                 aliases=tuple(aliases),
                 cik=cik,
                 alpaca_asset_name=None,
@@ -624,7 +663,7 @@ def load_sec_cik_ontology(
         )
         used_ids.add(entity_id)
         ticker_owner[primary["ticker"]] = entities[-1]
-        used_names.add(primary_title)
+        used_names.add(_normalize_title(legal_name))
         for alias in aliases:
             used_names.add(_normalize_title(alias))
 

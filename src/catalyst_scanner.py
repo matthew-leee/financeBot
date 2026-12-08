@@ -55,7 +55,7 @@ __all__ = [
 ]
 
 CATALYST_MARKET_CAP_MIN_USD = 300_000_000.0
-CATALYST_MARKET_CAP_MAX_USD = 10_000_000_000.0
+CATALYST_MARKET_CAP_MAX_USD = 5_000_000_000_000.0
 CATALYST_MIN_PRICE = 5.0
 CATALYST_MIN_ADV_USD = 2_000_000.0
 CATALYST_PREFERRED_ADV_USD = 5_000_000.0
@@ -389,7 +389,7 @@ class CatalystUniverseFilter:
     """Small/mid-cap liquid-equity universe screen for catalyst trading."""
 
     min_market_cap_usd: float = CATALYST_MARKET_CAP_MIN_USD
-    max_market_cap_usd: float = CATALYST_MARKET_CAP_MAX_USD
+    max_market_cap_usd: float | None = CATALYST_MARKET_CAP_MAX_USD
     min_price: float = CATALYST_MIN_PRICE
     min_adv_usd: float = CATALYST_MIN_ADV_USD
     preferred_adv_usd: float = CATALYST_PREFERRED_ADV_USD
@@ -400,7 +400,6 @@ class CatalystUniverseFilter:
     def __post_init__(self) -> None:
         for name in (
             "min_market_cap_usd",
-            "max_market_cap_usd",
             "min_price",
             "min_adv_usd",
             "preferred_adv_usd",
@@ -409,8 +408,12 @@ class CatalystUniverseFilter:
             value = _finite_number(getattr(self, name), name, nonnegative=True)
             if name in ("min_price", "min_market_cap_usd") and value <= 0.0:
                 raise CatalystDataError(f"{name} must be > 0")
-        if self.min_market_cap_usd > self.max_market_cap_usd:
-            raise CatalystDataError("min_market_cap_usd must be <= max_market_cap_usd")
+        if self.max_market_cap_usd is not None:
+            upper = _finite_number(self.max_market_cap_usd, "max_market_cap_usd", nonnegative=True)
+            if upper <= 0.0:
+                raise CatalystDataError("max_market_cap_usd must be > 0")
+            if self.min_market_cap_usd > upper:
+                raise CatalystDataError("min_market_cap_usd must be <= max_market_cap_usd")
         if self.min_adv_usd > self.preferred_adv_usd:
             raise CatalystDataError("min_adv_usd must be <= preferred_adv_usd")
         for name in ("banned_symbols", "inverse_symbols"):
@@ -527,9 +530,9 @@ class CatalystUniverseFilter:
             reasons.append("inverse_etf_name_marker")
 
         if market_cap is not None:
-            if not (
-                self.min_market_cap_usd <= market_cap <= self.max_market_cap_usd
-            ):
+            above_min = market_cap >= self.min_market_cap_usd
+            below_max = self.max_market_cap_usd is None or market_cap <= self.max_market_cap_usd
+            if not (above_min and below_max):
                 reasons.append("market_cap_out_of_band")
         if price_value is not None and price_value < self.min_price:
             reasons.append("price_below_floor")

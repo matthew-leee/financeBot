@@ -72,6 +72,9 @@ class InsiderPurchase:
     is_derivative: bool
     accession: str
     acceptance_time: datetime
+    is_officer: bool = False
+    is_director: bool = False
+    officer_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,7 @@ class InsiderCluster:
     available_at: datetime
     accessions: tuple[str, ...]
     revision_id: str
+    purchases: tuple[InsiderPurchase, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -510,6 +514,11 @@ def parse_form4_xml(xml, *, issuer_cik=None, accession=None, acceptance_time=Non
     owner = _first(root, "reportingOwner")
     insider_name = _desc(owner, "rptOwnerName") if owner is not None else ""
     insider_cik = _cik(_desc(owner, "rptOwnerCik")) if owner is not None else None
+    _truthy = {"1", "true", "yes", "y"}
+    _rel = _first(owner, "reportingOwnerRelationship") if owner is not None else None
+    is_officer = _desc(_rel, "isOfficer").strip().casefold() in _truthy if _rel is not None else False
+    is_director = _desc(_rel, "isDirector").strip().casefold() in _truthy if _rel is not None else False
+    officer_title = _desc(_rel, "officerTitle").strip()[:120] if _rel is not None else ""
     effective_accession = (accession or _desc(root, "accessionNumber") or _desc(root, "accession") or "").strip()
     acceptance_fixed = _utc(acceptance_time, "acceptance_time") if acceptance_time else None
     if acceptance_time is not None and acceptance_fixed is None:
@@ -568,8 +577,47 @@ def parse_form4_xml(xml, *, issuer_cik=None, accession=None, acceptance_time=Non
                 transaction_code=code, transaction_date=txn_date, shares=shares, price_per_share=price,
                 aggregate_usd=shares * price if price is not None else 0.0,
                 is_10b5_1_plan=doc_10b5_1 or _is_10b5_1(txn), is_derivative=is_derivative,
-                accession=effective_accession, acceptance_time=ensure_utc(effective_acceptance, "acceptance_time")))
+                accession=effective_accession, acceptance_time=ensure_utc(effective_acceptance, "acceptance_time"),
+                is_officer=is_officer, is_director=is_director, officer_title=officer_title))
     return SecFetchResult(purchases=tuple(purchases), errors=tuple(errors))
+
+
+def strip_sec_xsl_prefix(primary_document: str) -> str:
+    """Strip a leading SEC ``xsl*`` stylesheet directory to return raw XML.
+
+    Strips leading/trailing whitespace and leading slashes; when the path
+    has ``/`` segments and the first segment starts with ``xsl``
+    (case-insensitive, e.g. ``xslF345X05/form4.xml``,
+    ``xslF345X03/wk-form4.xml``, ``/xslF345X05/sub/form4.xml``), drops
+    that leading ``xsl*`` segment so SEC EDGAR serves raw XML instead of
+    XSLT-rendered HTML.
+    """
+    cleaned = str(primary_document).strip().lstrip("/")
+    if "/" not in cleaned:
+        return cleaned
+    parts = cleaned.split("/")
+    if parts and parts[0].lower().startswith("xsl"):
+        return "/".join(parts[1:])
+    return cleaned
+
+
+def _normalize_form4_xml_url(url: str) -> str:
+    """Normalize SEC Archives Form 4 URLs carrying ``/xsl*`` to raw XML.
+
+    When a direct URL matches ``sec.gov/Archives/edgar/data/.../xsl[^/]+/<rest>.xml``
+    (case-insensitive), strips the ``/xsl[^/]+`` segment; leaves non-SEC
+    or non-``xsl*`` URLs untouched.
+    """
+    if not isinstance(url, str):
+        return url
+    if "sec.gov" not in url.lower():
+        return url
+    if not re.search(r"(?i)\.xml(?:[?#].*)?$", url):
+        return url
+    normalized, _count = re.subn(
+        r"(?i)(sec\.gov/Archives/edgar/data/.+?)/xsl[^/]+/", r"\1/", url, count=1
+    )
+    return normalized
 
 
 def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, symbols=None,
@@ -601,9 +649,9 @@ def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, sym
             return None
 
     purchases: list[InsiderPurchase] = []
-    direct = [str(u) for src in (urls, xml_urls) if src for u in src] + ([url] if url else []) + ([xml_url] if xml_url else [])
+    direct = [str(u) for src in (urls, xml_urls) if src for u in src] + ([str(url)] if url else []) + ([str(xml_url)] if xml_url else [])
     if direct:
-        for fetch_url in direct:
+        for fetch_url in [_normalize_form4_xml_url(u) for u in direct]:
             payload = fetch_one(fetch_url, f"SEC Form 4 fetch {fetch_url}")
             if payload is not None:
                 result = parse_form4_xml(payload, issuer_cik=cik, accession=accession,
@@ -659,8 +707,9 @@ def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, sym
                     acc_time = _acceptance(raw_acc)
                 except ValueError as exc:
                     errors.append(f"Form 4 {acc}: malformed acceptanceDateTime ({exc})")
-            primary = _get(filing, "primaryDocument")
-            if not (isinstance(primary, str) and primary.strip().endswith(".xml")):
+            primary_raw = _get(filing, "primaryDocument")
+            primary = strip_sec_xsl_prefix(primary_raw) if isinstance(primary_raw, str) else ""
+            if not (isinstance(primary, str) and primary.strip().lower().endswith(".xml")):
                 errors.append(f"Form 4 {acc}: no XML primary document; skipped")
                 continue
             xml_url_fetch = f"https://www.sec.gov/Archives/edgar/data/{int(normalized)}/{acc.replace('-', '')}/{primary.strip()}"
@@ -748,12 +797,13 @@ def insider_purchase_clusters(purchases, *, window_days=14, min_distinct_insider
                 insiders=tuple(sorted(reps.values())), distinct_insiders=len(distinct),
                 aggregate_usd=total, cluster_score=math.log1p(total) * len(distinct),
                 event_time=available, available_at=available, accessions=accessions,
-                revision_id=f"{issuer_cik}:{'|'.join(accessions)}" if accessions else f"{issuer_cik}:{available.isoformat()}"))
+                revision_id=f"{issuer_cik}:{'|'.join(accessions)}" if accessions else f"{issuer_cik}:{available.isoformat()}",
+                purchases=tuple(p for p, _ in members)))
     clusters.sort(key=lambda c: (c.available_at, c.issuer_cik, c.revision_id))
     return tuple(clusters)
 
 
-def clusters_to_events(clusters, *, retrieved_at=None, entity_id=None, cik_to_entity=None) -> tuple[IntelEvent, ...]:
+def clusters_to_events(clusters, *, retrieved_at=None, entity_id=None, cik_to_entity=None, market_caps=None) -> tuple[IntelEvent, ...]:
     """One ``sec_form4`` IntelEvent per cluster (store-ready, idempotent)."""
     events: list[IntelEvent] = []
     retrieved_fixed = _utc(retrieved_at, "retrieved_at") if retrieved_at else None
@@ -772,6 +822,65 @@ def clusters_to_events(clusters, *, retrieved_at=None, entity_id=None, cik_to_en
                "insiders": list(cluster.insiders), "distinct_insiders": cluster.distinct_insiders,
                "aggregate_usd": cluster.aggregate_usd, "cluster_score": cluster.cluster_score,
                "accessions": list(cluster.accessions), "field": "insider_purchase", "form": "4"}
+        _purchases = getattr(cluster, "purchases", ()) or ()
+        if _purchases:
+            _serialized: list[dict[str, Any]] = []
+            for _p in _purchases:
+                _txn_date = getattr(_p, "transaction_date", None)
+                if isinstance(_txn_date, datetime):
+                    _txn_str = _txn_date.date().isoformat()
+                elif isinstance(_txn_date, date):
+                    _txn_str = _txn_date.isoformat()
+                elif _txn_date is not None:
+                    _txn_str = str(_txn_date)[:10]
+                else:
+                    _txn_str = ""
+                _acc_time = getattr(_p, "acceptance_time", None)
+                if isinstance(_acc_time, datetime):
+                    _acc_utc = _acc_time.astimezone(timezone.utc) if _acc_time.tzinfo is not None else _acc_time.replace(tzinfo=timezone.utc)
+                    _acc_str = _acc_utc.isoformat()
+                elif _acc_time is not None:
+                    _acc_str = str(_acc_time)
+                else:
+                    _acc_str = ""
+                _serialized.append({
+                    "insider_name": getattr(_p, "insider_name", ""),
+                    "insider_cik": getattr(_p, "insider_cik", None),
+                    "transaction_code": getattr(_p, "transaction_code", ""),
+                    "transaction_date": _txn_str,
+                    "shares": getattr(_p, "shares", None),
+                    "price_per_share": getattr(_p, "price_per_share", None),
+                    "aggregate_usd": getattr(_p, "aggregate_usd", None),
+                    "is_10b5_1_plan": bool(getattr(_p, "is_10b5_1_plan", False)),
+                    "is_derivative": bool(getattr(_p, "is_derivative", False)),
+                    "is_officer": bool(getattr(_p, "is_officer", False)),
+                    "is_director": bool(getattr(_p, "is_director", False)),
+                    "officer_title": str(getattr(_p, "officer_title", "") or ""),
+                    "accession": getattr(_p, "accession", ""),
+                    "acceptance_time": _acc_str,
+                })
+            raw["purchases"] = _serialized
+        if market_caps is not None:
+            try:
+                _ticker_upper = str(resolved).rsplit(":", 1)[-1].strip().upper() if resolved else ""
+                _mcap = None
+                for _key in (cluster.issuer_cik, resolved, _ticker_upper, cluster.entity_id):
+                    if _key is None or _key == "":
+                        continue
+                    if isinstance(market_caps, Mapping) and _key in market_caps:
+                        _candidate = market_caps[_key]
+                        if _candidate is not None and not isinstance(_candidate, bool):
+                            try:
+                                _fv = float(_candidate)  # type: ignore[arg-type]
+                            except (TypeError, ValueError):
+                                continue
+                            if math.isfinite(_fv) and _fv > 0:
+                                _mcap = _fv
+                                break
+                if _mcap is not None:
+                    raw["market_cap_usd"] = float(_mcap)
+            except Exception:
+                pass
         try:
             events.append(IntelEvent(
                 event_id=compute_event_id("sec_form4", cluster.revision_id, available), source="sec_form4",
@@ -786,7 +895,135 @@ def clusters_to_events(clusters, *, retrieved_at=None, entity_id=None, cik_to_en
     return tuple(events)
 
 
+def fetch_sec_shares_outstanding(cik, *, as_of=None, http_get=None, sleeper=None, delay_seconds=None) -> tuple[float | None, tuple[str, ...]]:
+    """Read-only SEC companyfacts shares outstanding (PIT, fail-closed).
+
+    Fetches ``https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json``
+    with the standard SEC ``User-Agent`` and returns the latest finite
+    ``val > 0`` from ``dei.EntityCommonStockSharesOutstanding`` first, then
+    ``us-gaap.CommonStockSharesOutstanding``. When ``as_of`` (aware UTC
+    ``datetime`` or ``date``) is given, entries whose ``filed`` date is
+    missing/unparseable or ``> as_of_date`` are skipped. Never fabricates:
+    missing/malformed/HTTP errors return ``(None, errors)``.
+    """
+    normalized = _cik(cik)
+    if normalized is None:
+        return None, (f"invalid CIK {cik!r}",)
+    errors: list[str] = []
+    transport = http_get or _default_http_get
+    sleep_fn = sleeper or time.sleep
+    delay = 0.0 if delay_seconds is None else float(delay_seconds)
+    if delay > 0:
+        try:
+            sleep_fn(delay)
+        except Exception:
+            pass
+    headers = {"User-Agent": _connector()._user_agent()}
+    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{int(normalized):010d}.json"
+    try:
+        decoded = _decode(_http(transport, url, headers), errors, f"SEC companyfacts fetch {url}")
+    except Exception as exc:
+        return None, (f"SEC companyfacts fetch {url}: {type(exc).__name__}: {exc}",)
+    if decoded is None:
+        if not errors:
+            errors.append(f"SEC companyfacts fetch {url}: empty response")
+        return None, tuple(errors)
+    try:
+        payload = _json_payload(decoded)
+    except Exception as exc:
+        return None, (f"SEC companyfacts malformed JSON: {exc}",)
+    if not isinstance(payload, Mapping):
+        return None, ("SEC companyfacts payload must be a mapping",)
+    facts = payload.get("facts")
+    if not isinstance(facts, Mapping):
+        return None, ("SEC companyfacts missing facts mapping",)
+    # Determine PIT cutoff date.
+    as_of_date: date | None = None
+    if as_of is not None:
+        if isinstance(as_of, datetime):
+            _dt = as_of.astimezone(timezone.utc) if as_of.tzinfo is not None else as_of.replace(tzinfo=timezone.utc)
+            as_of_date = _dt.date()
+        elif isinstance(as_of, date):
+            as_of_date = as_of
+        else:
+            # Unparseable as_of: fail closed but still try without PIT? Spec says
+            # as_of is aware datetime or date; anything else is invalid.
+            return None, (f"invalid as_of {as_of!r}",)
+
+    def _entries_for(namespace: str, concept: str) -> list:
+        try:
+            ns = facts.get(namespace)  # type: ignore[attr-defined]
+            if not isinstance(ns, Mapping):
+                return []
+            concept_data = ns.get(concept)  # type: ignore[attr-defined]
+            if not isinstance(concept_data, Mapping):
+                return []
+            units = concept_data.get("units")  # type: ignore[attr-defined]
+            if not isinstance(units, Mapping):
+                return []
+            shares = units.get("shares")  # type: ignore[attr-defined]
+            if isinstance(shares, (list, tuple)):
+                return list(shares)
+            return []
+        except Exception:
+            return []
+
+    entries = _entries_for("dei", "EntityCommonStockSharesOutstanding")
+    if not entries:
+        entries = _entries_for("us-gaap", "CommonStockSharesOutstanding")
+    if not entries:
+        return None, ("SEC companyfacts: no shares outstanding entries found",)
+
+    def _parse_date(value: Any) -> date | None:
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str) and value.strip():
+            try:
+                return date.fromisoformat(value.strip()[:10])
+            except ValueError:
+                return None
+        return None
+
+    best_val: float | None = None
+    best_key: tuple[date, date] | None = None
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        filed_raw = entry.get("filed")  # type: ignore[attr-defined]
+        filed_date = _parse_date(filed_raw)
+        if as_of_date is not None:
+            if filed_date is None or filed_date > as_of_date:
+                continue
+        # Without PIT, missing filed still allows consideration but sorts low?
+        # Spec: enforce PIT only when as_of given; without it, require filed
+        # parseable to rank? Fail-closed philosophy: skip missing filed even
+        # without as_of if we cannot order? Keep: if filed missing and no PIT,
+        # skip to avoid picking unordered entry. This preserves determinism.
+        if filed_date is None:
+            continue
+        val_raw = entry.get("val")  # type: ignore[attr-defined]
+        if val_raw is None or isinstance(val_raw, bool):
+            continue
+        try:
+            val = float(val_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(val) or val <= 0:
+            continue
+        end_date = _parse_date(entry.get("end")) or filed_date  # type: ignore[attr-defined]
+        key = (filed_date, end_date)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_val = val
+    if best_val is None:
+        return None, ("SEC companyfacts: no finite positive shares outstanding (PIT-filtered)",)
+    return float(best_val), ()
+
+
 __all__ = ["FALLBACK_LAG_DAYS", "MATERIAL_8K_ITEMS", "PENDING_FILTER_VERSION", "POISON_PILL_ITEMS",
            "SEC_CONNECTOR_VERSION", "InsiderCluster", "InsiderPurchase", "SecFetchResult",
-           "clusters_to_events", "fetch_8k_events", "fetch_form4_purchases",
-           "insider_purchase_clusters", "parse_8k_events", "parse_form4_xml"]
+           "clusters_to_events", "fetch_8k_events", "fetch_form4_purchases", "fetch_sec_shares_outstanding",
+           "insider_purchase_clusters", "parse_8k_events", "parse_form4_xml",
+           "strip_sec_xsl_prefix"]

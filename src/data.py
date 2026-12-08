@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Iterable
 
 import numpy as np
 import pandas as pd
@@ -440,6 +441,352 @@ def fetch_bars(
     except Exception as exc:  # noqa: BLE001 -- defensive: never let data kill the run
         print(f"[data] Failed to fetch bars for {symbol}: {exc}")
         return pd.DataFrame()
+
+
+# Record the unpatched single-symbol fetch path so callers (src/macro.py) can
+# detect an injected test seam and preserve it instead of going batched.
+_DEFAULT_FETCH_BARS = fetch_bars
+
+_BATCH_COLUMNS = ["open", "high", "low", "close", "volume"]
+
+
+def _batch_timeframe_and_duration(timeframe):
+    """Map a supported timeframe spec to (Alpaca TimeFrame, bar duration)."""
+    from alpaca.data.timeframe import TimeFrame
+
+    if isinstance(timeframe, TimeFrame):
+        text = str(timeframe).lower()
+        if "hour" in text:
+            return timeframe, pd.Timedelta(hours=1)
+        return timeframe, pd.Timedelta(days=1)
+    text = str(timeframe if timeframe is not None else "1Day").strip().lower()
+    if text in {"1day", "day", "1d", "daily"}:
+        return TimeFrame.Day, pd.Timedelta(days=1)
+    if text in {"1hour", "hour", "1h", "hourly"}:
+        return TimeFrame.Hour, pd.Timedelta(hours=1)
+    raise ValueError(
+        f"Unsupported timeframe {timeframe!r}; expected 1Day/day/1d or 1Hour/hour/1h"
+    )
+
+
+def _batch_header_map(headers) -> dict[str, str]:
+    """Case-insensitive header map from dict-like or HTTP header objects."""
+    if not headers:
+        return {}
+    try:
+        items = headers.items()
+    except AttributeError:
+        return {}
+    return {str(key).strip().lower(): str(value).strip() for key, value in items}
+
+
+def _batch_error_details(exc: Exception) -> tuple[bool, dict[str, str]]:
+    """Return (is_rate_limited, lower-case headers) for a failed batch call."""
+    headers: dict[str, str] = {}
+    status: int | None = None
+    for obj in (exc, getattr(exc, "response", None), getattr(exc, "error", None)):
+        if obj is None:
+            continue
+        headers.update(_batch_header_map(getattr(obj, "headers", None)))
+        for attr in ("status_code", "status", "code"):
+            raw = getattr(obj, attr, None)
+            if raw is None:
+                continue
+            try:
+                status = int(raw)
+            except (TypeError, ValueError):
+                continue
+            break
+    text = f"{type(exc).__name__}: {exc}".lower()
+    rate_limited = (
+        status == 429
+        or "429" in text
+        or "rate limit" in text
+        or "too many requests" in text
+    )
+    return rate_limited, headers
+
+
+def _batch_backoff_delay(
+    exc: Exception, *, attempt: int, now_utc: datetime
+) -> float:
+    """Honor Retry-After / X-RateLimit-Reset, else capped exponential backoff."""
+    from email.utils import parsedate_to_datetime
+
+    _, headers = _batch_error_details(exc)
+    retry_after = headers.get("retry-after")
+    if retry_after:
+        try:
+            return min(30.0, max(0.0, float(retry_after)))
+        except ValueError:
+            try:
+                when = parsedate_to_datetime(retry_after)
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                delay = (when.astimezone(timezone.utc) - now_utc).total_seconds()
+                return min(30.0, max(0.0, delay))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    reset = headers.get("x-ratelimit-reset")
+    if reset:
+        try:
+            reset_epoch = float(reset)
+            if reset_epoch > 1_000_000_000_000:  # milliseconds
+                reset_epoch /= 1000.0
+            delay = reset_epoch - now_utc.timestamp()
+            if delay > 0:
+                return min(30.0, delay)
+        except (TypeError, ValueError):
+            pass
+    return min(30.0, 0.5 * (2**max(0, int(attempt))))
+
+
+def _batch_success_pause(bars, *, attempt: int, now_utc: datetime) -> float:
+    """Adaptive pause ONLY when the response says the rate limit is exhausted."""
+    headers: dict[str, str] = {}
+    for obj in (bars, getattr(bars, "response", None)):
+        if obj is None:
+            continue
+        headers.update(_batch_header_map(getattr(obj, "headers", None)))
+    if headers.get("x-ratelimit-remaining") not in {"0"}:
+        return 0.0
+    reset = headers.get("x-ratelimit-reset")
+    if reset:
+        try:
+            reset_epoch = float(reset)
+            if reset_epoch > 1_000_000_000_000:  # milliseconds
+                reset_epoch /= 1000.0
+            delay = reset_epoch - now_utc.timestamp()
+            if delay > 0:
+                return min(30.0, delay)
+        except (TypeError, ValueError):
+            pass
+    return min(30.0, 0.5 * (2**max(0, int(attempt))))
+
+
+def _batch_extract_frames(bars, chunk, bar_duration, now_utc) -> dict[str, pd.DataFrame]:
+    """Split a vendor batch payload into per-symbol PIT-completed frames."""
+    df = getattr(bars, "df", None)
+    if df is None and isinstance(bars, pd.DataFrame):
+        df = bars
+    if df is None and isinstance(bars, dict):
+        out: dict[str, pd.DataFrame] = {}
+        now_ts = pd.Timestamp(now_utc)
+        for sym, frame in bars.items():
+            if not isinstance(frame, pd.DataFrame) or frame.empty:
+                continue
+            missing = [c for c in _BATCH_COLUMNS if c not in frame.columns]
+            if missing:
+                print(f"[data] Batch bars for {sym} missing columns {missing}")
+                continue
+            try:
+                sub = frame[_BATCH_COLUMNS].sort_index()
+                index = _utc_datetime_index(sub, source=f"bars for {sym}")
+                sub = sub.copy()
+                sub.index = index
+                completed = index + bar_duration <= now_ts
+                sub = sub.loc[completed, _BATCH_COLUMNS]
+            except Exception as exc:  # noqa: BLE001 -- skip one bad symbol
+                print(f"[data] Batch bars for {sym} unusable: {exc}")
+                continue
+            if not sub.empty:
+                out[str(sym)] = sub
+        return out
+    if df is None:
+        return {}
+    if not isinstance(df, pd.DataFrame):
+        try:
+            df = pd.DataFrame(df)
+        except Exception:
+            return {}
+    if df.empty:
+        return {}
+
+    out: dict[str, pd.DataFrame] = {}
+    now_ts = pd.Timestamp(now_utc)
+    for sym in chunk:
+        try:
+            if isinstance(df.index, pd.MultiIndex):
+                sym_level = 0
+                for level, name in enumerate(df.index.names):
+                    if name is not None and "symbol" in str(name).lower():
+                        sym_level = level
+                        break
+                if sym not in df.index.get_level_values(sym_level):
+                    continue
+                sub = df.xs(sym, level=sym_level)
+            else:
+                # A flat DatetimeIndex can only be attributed to one symbol.
+                if len(chunk) != 1:
+                    continue
+                sub = df
+            if not isinstance(sub, pd.DataFrame) or sub.empty:
+                continue
+            missing = [c for c in _BATCH_COLUMNS if c not in sub.columns]
+            if missing:
+                print(f"[data] Batch bars for {sym} missing columns {missing}")
+                continue
+            sub = sub[_BATCH_COLUMNS].sort_index()
+            index = _utc_datetime_index(sub, source=f"bars for {sym}")
+            sub = sub.copy()
+            sub.index = index
+            completed = index + bar_duration <= now_ts
+            sub = sub.loc[completed, _BATCH_COLUMNS]
+            if not sub.empty:
+                out[sym] = sub
+        except Exception as exc:  # noqa: BLE001 -- one bad symbol never kills batch
+            print(f"[data] Batch bars for {sym} unusable: {exc}")
+            continue
+    return out
+
+
+def fetch_bars_batch(
+    symbols: Iterable[str],
+    lookback_days: int = config.TRAIN_LOOKBACK_DAYS,
+    *,
+    timeframe: str = "1Day",
+    batch_size: int = 100,
+    now: datetime | None = None,
+    stock_client=None,
+    crypto_client=None,
+    sleeper=None,
+    max_retries: int = 4,
+) -> dict[str, pd.DataFrame]:
+    """
+    Pull completed multi-symbol bars in batches (one request per chunk).
+
+    Equities and crypto are requested separately with multi-symbol
+    ``StockBarsRequest`` / ``CryptoBarsRequest`` payloads. Unfinished bars are
+    dropped (``index + bar_duration <= now``) so the output is strictly PIT.
+    HTTP 429 / rate-limit failures use ``Retry-After`` / ``X-RateLimit-Reset``
+    when present, else capped exponential backoff -- there is ZERO blind
+    per-ticker ``sleep(1)``. Transient chunk failures never raise: the result
+    contains only symbols whose bars succeeded.
+    """
+    try:
+        lookback_days = int(lookback_days)
+    except (TypeError, ValueError):
+        lookback_days = int(config.TRAIN_LOOKBACK_DAYS)
+    try:
+        batch_size = max(1, int(batch_size))
+    except (TypeError, ValueError):
+        batch_size = 100
+    try:
+        max_retries = max(0, int(max_retries))
+    except (TypeError, ValueError):
+        max_retries = 4
+
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
+    start = now_utc - timedelta(days=lookback_days)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols or ():
+        text = str(raw).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        deduped.append(text)
+    if not deduped:
+        return {}
+
+    try:
+        timeframe_obj, bar_duration = _batch_timeframe_and_duration(timeframe)
+    except Exception as exc:  # noqa: BLE001 -- fail closed, never crash the run
+        print(f"[data] Unsupported batch timeframe: {exc}")
+        return {}
+
+    sleep_fn = sleeper if sleeper is not None else time.sleep
+    equities = [s for s in deduped if "/" not in s]
+    cryptos = [s for s in deduped if "/" in s]
+
+    # Lazily construct real clients only for the groups that need them.
+    if equities and stock_client is None:
+        try:
+            from alpaca.data.historical import StockHistoricalDataClient
+
+            stock_client = StockHistoricalDataClient(
+                api_key=os.environ["APCA_API_KEY_ID"],
+                secret_key=os.environ["APCA_API_SECRET_KEY"],
+            )
+        except KeyError as exc:
+            print(f"[data] Batch equity fetch skipped; missing env var: {exc}")
+            stock_client = None
+        except Exception as exc:  # noqa: BLE001
+            print(f"[data] Batch equity client unavailable: {exc}")
+            stock_client = None
+    if cryptos and crypto_client is None:
+        try:
+            from alpaca.data.historical import CryptoHistoricalDataClient
+
+            try:
+                crypto_client = CryptoHistoricalDataClient(
+                    api_key=os.environ.get("APCA_API_KEY_ID"),
+                    secret_key=os.environ.get("APCA_API_SECRET_KEY"),
+                )
+            except TypeError:
+                crypto_client = CryptoHistoricalDataClient()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[data] Batch crypto client unavailable: {exc}")
+            crypto_client = None
+
+    def _fetch_chunk(chunk: list[str], is_crypto: bool) -> dict[str, pd.DataFrame]:
+        from alpaca.data.requests import CryptoBarsRequest, StockBarsRequest
+
+        client = crypto_client if is_crypto else stock_client
+        if client is None:
+            return {}
+        request_cls = CryptoBarsRequest if is_crypto else StockBarsRequest
+        request = request_cls(
+            symbol_or_symbols=list(chunk),
+            timeframe=timeframe_obj,
+            start=start,
+        )
+        getter_name = "get_crypto_bars" if is_crypto else "get_stock_bars"
+        getter = getattr(client, getter_name, None)
+        if getter is None:
+            getter = getattr(
+                client, "get_stock_bars" if is_crypto else "get_crypto_bars", None
+            )
+        if getter is None:
+            print(f"[data] Batch client for {chunk[:3]} has no bars getter")
+            return {}
+
+        attempt = 0
+        while True:
+            try:
+                bars = getter(request)
+            except Exception as exc:  # noqa: BLE001
+                rate_limited, _ = _batch_error_details(exc)
+                if not rate_limited or attempt >= max_retries:
+                    raise
+                delay = _batch_backoff_delay(exc, attempt=attempt, now_utc=now_utc)
+                print(
+                    f"[data] Rate-limited batch {chunk[:3]}... retry "
+                    f"{attempt + 1}/{max_retries} in {delay:.2f}s"
+                )
+                sleep_fn(delay)
+                attempt += 1
+                continue
+            pause = _batch_success_pause(bars, attempt=attempt, now_utc=now_utc)
+            if pause > 0.0:
+                sleep_fn(pause)
+            return _batch_extract_frames(bars, chunk, bar_duration, now_utc)
+
+    results: dict[str, pd.DataFrame] = {}
+    for group, is_crypto in ((equities, False), (cryptos, True)):
+        for offset in range(0, len(group), batch_size):
+            chunk = group[offset : offset + batch_size]
+            try:
+                results.update(_fetch_chunk(chunk, is_crypto))
+            except Exception as exc:  # noqa: BLE001 -- transient batch failure
+                print(f"[data] Failed to fetch bars batch for {chunk[:3]}...: {exc}")
+                continue
+    return results
 
 
 # ===========================================================================
