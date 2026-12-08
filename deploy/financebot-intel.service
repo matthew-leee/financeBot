@@ -11,6 +11,7 @@ Group=financebot
 WorkingDirectory=/opt/financebot
 EnvironmentFile=/etc/financebot.env
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/financebot
 ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/ops/intel_collector.py --once
 TimeoutStartSec=180
 MemoryMax=512M
