@@ -521,7 +521,15 @@ def _json_safe_metadata(value: Any) -> dict[str, Any]:
 
 
 def _default_http_get(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "financeBot/1.0 (read-only)",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:  # noqa: S310
         return response.read()
 
 

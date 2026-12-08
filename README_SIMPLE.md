@@ -418,7 +418,10 @@ News:
   `FINANCEBOT_LEGACY_NEWS_ENABLED` defaults to **off**). If trusted facts
   are missing, the robot says so instead of quietly falling back to raw
   search results.
-- **Two kinds of practice tests.** First, fast offline practice tests prove
+- **Two kinds of practice tests.** Both kinds of checks run as part of the
+  Real 5-Step Deploy Gate (`OPERATIONS.md` §1): fast offline practice tests
+  first, then the real-internet read-only checks below, before anything goes
+  live. First, fast offline practice tests prove
   the notebook rules without touching the network: a practice story set
   (`tests/intel/fixtures/`), a scorer (`src/intel/eval_rd08.py`) that
   replays tricky cases -- same fund name vs company name, the same number
@@ -552,10 +555,20 @@ individual engine proves itself in practice:
      stocks with real insider buying clusters, post-earnings drift, or material SEC
      8-K filings — hard-banning bond and inverse ETFs and rejecting any model that
      lost money out-of-sample.
-  4. **Smarter, budget-capped helpers:** upgrades the fast AI bouncer and free
-     reasoning helpers inside a strict `$0.15/day` runtime allowance that shrinks
-     with account size and auto-demotes AI spend if it costs more than 10% of
-     gross profits.
+  4. **Smarter, budget-capped helpers (System 1 fast checker + live capital router):**
+     upgrades the fast AI bouncer (System 1 fast checker) and free reasoning
+     helpers inside owner-configured daily helper budgets (default **$2.00/day**
+     for the main helpers plus **$0.25/day** for the fast checker, set by the
+     owner in the settings file) and auto-demotes AI spend if it costs more than
+     10% of gross profits. The live capital router steers the practice money
+     toward winning engines within strict per-market caps.
+- **Dynamic market-wide stock list + live market wiring:** the librarian now
+  scans the whole US stock market for the shelf list (default 120 liquid
+  stocks, $5M/day floor, wide sector spread) instead of a short fixed list,
+  and the Polymarket/Kalshi/Hyperliquid practice engines are wired to real
+  read-only live feeds (price history, order books, Kalshi candlesticks,
+  Hyperliquid funding/candles) — still practice money only, `$0` real money
+  behind the two-key lock.
 - **Fair tournament & two-key real-money lock:** a read-only referee
   (`ops/offensive_tournament.py` + `ops/graduation_gate.py`, with zero `--force`
   cheat button!) grades each of the five engines separately (`GRADUATE_LIVE`,

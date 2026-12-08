@@ -114,6 +114,22 @@ then `[telemetry]` lines.
   universe-following slots, bounded naturally by min order notional, max
   symbol weight, and `<= 100%` gross exposure). Values above the sanity
   caps still raise `ValueError` at startup.
+- **LANDED DEV STAGES 1–6 (`SPEC-W7-07a`..`SPEC-W7-07g`, dev `/root/financeBot`;
+  `/opt/financebot` remains on its verified live build with `FINANCEBOT_PAPER=true`
+  and Dual-Latch `DISARMED` pending owner-authorized deploy):** Stage 1
+  (`07b`) unlocked the artificial cages (universe cap, Option 2A sizing,
+  uncapped slots, owner-configured daily AI budgets); Stage 2 (`07c`) fixed the
+  `news.jsonl` merge, live scoped ledger + `SGOV` sweep, and hardened the
+  watchdog/systemd units; Stage 3 (`07d`/`07d2`) added dynamic market-wide US
+  stock discovery, SEC/Form 4 fixes, and live `run_dual()` wiring plus the live
+  read-only suite; Stage 4 (`07e`) wired broad Polymarket/Kalshi/Hyperliquid
+  discovery and engines `1A`/`1B`/`2A`/`2B`/`2C`/`3`; Stage 5 (`07f`) wired the
+  System 1 fast checker, S2/S3 catalyst verdicts, the live capital router, and
+  the `AgyClient` fast-check; Stage 6 (`07g`) fixed the Polymarket/Kalshi
+  default-transport headers, closed the real-internet read-only coverage gaps
+  (all 8 FRED series, Polymarket `prices-history`/`fee-rate`, capped OpenRouter
+  sentiment + curator, Rule #10/Dual-Latch/systemd audit), and synced these
+  active docs. `$0` real money remains behind Dual-Latch throughout.
 - Key runtime knobs: `FINANCEBOT_PAPER`, `FINANCEBOT_RISK_PROFILE`,
   `FINANCEBOT_SLOTS_FOLLOW_UNIVERSE`, `FINANCEBOT_MAX_OPEN_POSITIONS`,
   `FINANCEBOT_MAX_POSITION_PCT`, `FINANCEBOT_MAX_POSITION_SIZE_ABS`,
@@ -1721,7 +1737,7 @@ dead and rebuild the signal (multiagent research engine feeding
   .venv/bin/python -m pytest -q`; 2026-10-26: `950 passed, 0 failed,
   0 errors, 0 skipped`) plus mandatory `@pytest.mark.live_data`
   real-internet read-only suites (`tests/test_live_news_pipeline.py` and
-  planned `tests/test_live_venues_and_broker_readonly.py`); order
+  `tests/test_live_venues_and_broker_readonly.py`); order
   submission/cancel endpoints stay 100% mocked.
 - Never `systemctl restart financebot` without checking the startup log
   afterwards: a failed evidence gate exits immediately.

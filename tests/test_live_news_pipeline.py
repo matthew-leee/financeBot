@@ -95,11 +95,52 @@ def test_live_gpr_xls_parses_real_index_and_passes_4gate_filter() -> None:
 
 
 def test_live_fred_macro_returns_real_series() -> None:
-    """FRED must return real DGS10 yield observations."""
+    """FRED must return real observations for ALL 8 config.FRED_SERIES."""
+    import math
+
+    import config
+
     now = datetime.now(_UTC)
+    assert len(config.FRED_SERIES) == 8, (
+        f"Expected 8 FRED series, got {len(config.FRED_SERIES)}: {sorted(config.FRED_SERIES)}"
+    )
+    expected_series = {
+        "DGS3MO",
+        "DGS2",
+        "DGS5",
+        "DGS10",
+        "DFII10",
+        "BAMLH0A0HYM2",
+        "CPIAUCSL",
+        "FEDFUNDS",
+    }
+    assert set(config.FRED_SERIES) == expected_series, (
+        f"FRED series set mismatch: {sorted(config.FRED_SERIES)}"
+    )
     fred = FredConnector(sleeper=lambda _: None)
-    recs = fred.fetch_series(series_ids=["DGS10"], start=now - timedelta(days=45), end=now)
-    assert len(recs) > 0, "Live FRED DGS10 returned 0 records"
+    recs = fred.fetch_series(
+        series_ids=tuple(config.FRED_SERIES),
+        start=now - timedelta(days=120),
+        end=now,
+    )
+    assert fred.result.errors == [], (
+        f"Live FRED errors over 120d window: {fred.result.errors}"
+    )
+    assert len(recs) > 0, "Live FRED returned 0 records across all 8 series"
+    by_entity_field: dict[tuple[str, str], list] = {}
+    for rec in recs:
+        key = (rec.entity_id, rec.field)
+        by_entity_field.setdefault(key, []).append(rec)
+    for series_id, (entity_id, field_name, _lag) in config.FRED_SERIES.items():
+        matched = [
+            rec
+            for rec in by_entity_field.get((entity_id, field_name), [])
+            if math.isfinite(float(rec.value))
+        ]
+        assert len(matched) >= 1, (
+            f"Live FRED series {series_id} ({entity_id}, {field_name}) returned "
+            f"0 finite observations over 120d; total recs={len(recs)}"
+        )
 
 
 def test_live_policy_rss_returns_real_gov_announcements() -> None:

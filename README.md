@@ -933,6 +933,36 @@ Alpaca, and staging the Wave 7B dual-latch live-adapter contract:
     Operational Health Banner alerts (stale > 30m / unhealthy / empty store / collector failed), and Tab `05D` per-source
     feed table + recent live headlines preview (documented in `DASHBOARD_MANUAL.md`).
 
+### Wave 7 Full-Wiring & Live-Data Completion (`SPEC-W7-07a`..`SPEC-W7-07g`)
+
+Six landed dev stages complete Wave 7 full-wiring (dev `/root/financeBot`):
+
+- **Stage 1 (`SPEC-W7-07b`):** unlocked the artificial cages — owner
+  `/etc/financebot.env` authority for universe size, slots, risk sizing,
+  optional virtual equity, and owner-configured daily AI budgets (defaults
+  `$2.00/day` System 2 / `$0.25/day` System 1; role-based routing via
+  `config.py` / `src/llm/router.py` / `src/system1/client.py`, `BANNED_MODELS`
+  per `D-033`).
+- **Stage 2 (`SPEC-W7-07c`):** fixed the `news.jsonl` merge, live scoped-ledger
+  `SGOV` sweep, and hardened the watchdog/systemd units.
+- **Stage 3 (`SPEC-W7-07d`/`07d2`):** dynamic market-wide US stock discovery,
+  SEC/Form 4 fixes, and live `run_dual()` wiring; new live read-only suite
+  `tests/test_live_venues_and_broker_readonly.py`.
+- **Stage 4 (`SPEC-W7-07e`):** broad Polymarket/Kalshi/Hyperliquid wiring across
+  engines `1A`/`1B`/`2A`/`2B`/`2C`/`3` with auto-discovered replays.
+- **Stage 5 (`SPEC-W7-07f`):** System 1 fast checker, S2/S3 catalyst verdicts,
+  live capital router, and `AgyClient` fast-check.
+- **Stage 6 (`SPEC-W7-07g`):** Polymarket/Kalshi default-transport header fix
+  (`_default_http_get` explicit `User-Agent`/`Accept` over `GET`), all-8-FRED
+  live verification, Polymarket `prices-history`/`fee-rate`, capped OpenRouter
+  sentiment + curator, and the Rule #10/Dual-Latch/systemd read-only audit.
+
+Dual-layer testing is mandatory: fast offline mocked-order unit tests **plus**
+real-internet read-only suites (`tests/test_live_news_pipeline.py` +
+`tests/test_live_venues_and_broker_readonly.py`, order writes 100% mocked/blocked).
+`$0` real money stays behind Dual-Latch (`FINANCEBOT_PAPER=true`, `DISARMED`)
+while `/opt/financebot` waits for owner-authorized deploy.
+
 ### Wave 7 inspection & tournament commands
 
 ```bash

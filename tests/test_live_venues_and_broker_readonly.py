@@ -44,9 +44,11 @@ _WRITE_BLOCKER_TEST = "test_conftest_live_trade_write_blocker_physically_blocks_
 
 
 def test_static_ast_zero_order_writes_in_live_suite() -> None:
-    """This live suite must contain zero broker/venue write calls (AST guard)."""
-    source = Path(__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    """Both live suites must contain zero broker/venue write calls (AST guard)."""
+    files = [
+        Path(__file__),
+        Path(__file__).with_name("test_live_news_pipeline.py"),
+    ]
     violations: list[str] = []
 
     class _Visitor(ast.NodeVisitor):
@@ -77,8 +79,17 @@ def test_static_ast_zero_order_writes_in_live_suite() -> None:
                 )
             self.generic_visit(node)
 
-    _Visitor().visit(tree)
-    assert not violations, f"Live suite contains order-write calls: {violations}"
+    for live_file in files:
+        assert live_file.is_file(), f"Live suite file missing: {live_file}"
+        source = live_file.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        before = list(violations)
+        _Visitor().visit(tree)
+        # Prefix this file's new violations with its name for readability.
+        if len(violations) > len(before):
+            for index in range(len(before), len(violations)):
+                violations[index] = f"{live_file.name}: {violations[index]}"
+    assert not violations, f"Live suites contain order-write calls: {violations}"
 
 
 def test_conftest_live_trade_write_blocker_physically_blocks_writes() -> None:
@@ -1262,3 +1273,313 @@ def test_live_session5_agy_client_permission_fastcheck(
     real_client = AgyClient(agy_bin=str(script), timeout_seconds=30)
     response = real_client.chat(_request())
     assert json.loads(response.content) == {"live_probe": True}
+
+
+# ---------------------------------------------------------------------------
+# Session 6 (SPEC-W7-07g): Polymarket history/fee, OpenRouter, Rule #10
+# ---------------------------------------------------------------------------
+
+
+def test_live_session6_polymarket_prices_history_and_fee_rate() -> None:
+    """Stage 6: Polymarket CLOB prices-history (default transport) + fee-rate."""
+    import math
+    from datetime import timedelta
+
+    import ops.venues_paper_runner as runner
+    from src.intel.connectors.polymarket import fetch_prices_history
+    from src.venues.polymarket_paper import validate_polymarket_url
+
+    now = datetime.now(timezone.utc)
+    markets, _blinds, _partitions = runner.discover_polymarket_markets(limit=10, now=now)
+    assert len(markets) >= 1, f"Live PM discovery empty: {markets!r}"
+    chosen_token: str | None = None
+    chosen_result = None
+    last_errors: tuple = ()
+    for market in markets[:5]:
+        token = market.yes_token_id
+        assert isinstance(token, str) and token.strip(), (
+            f"Bad yes_token_id: {token!r}"
+        )
+        res = fetch_prices_history(
+            token_id=token,
+            start=now - timedelta(days=3),
+            end=now,
+            fidelity_minutes=60,
+            delay=0.0,
+            sleeper=lambda _: None,
+            retrieved_at=now,
+        )
+        if len(res.points) > 0:
+            chosen_token = token
+            chosen_result = res
+            break
+        last_errors = res.errors
+    assert chosen_result is not None, (
+        f"No live price history in first 5 tokens; last errors={last_errors!r}"
+    )
+    assert len(chosen_result.points) > 0
+    assert len(chosen_result.events) == len(chosen_result.points), (
+        f"events {len(chosen_result.events)} != points {len(chosen_result.points)}"
+    )
+    assert chosen_result.errors == (), (
+        f"Price-history errors: {chosen_result.errors!r}"
+    )
+    for point in chosen_result.points:
+        prob = float(point.probability)
+        assert math.isfinite(prob) and 0.0 <= prob <= 1.0, (
+            f"Non-finite probability: {point!r}"
+        )
+
+    fee_url = f"https://clob.polymarket.com/fee-rate?token_id={chosen_token}"
+    validate_polymarket_url(fee_url)
+    payload = runner._default_pm_transport(fee_url, 15.0)
+    assert isinstance(payload, dict), f"Fee-rate payload not a mapping: {payload!r}"
+    assert "base_fee" in payload, f"Fee-rate missing base_fee: {payload!r}"
+    base_fee = payload["base_fee"]
+    assert not isinstance(base_fee, bool), f"base_fee is bool: {base_fee!r}"
+    assert isinstance(base_fee, (int, float)), (
+        f"base_fee not numeric: {base_fee!r}"
+    )
+    assert math.isfinite(float(base_fee)) and float(base_fee) >= 0.0, (
+        f"base_fee invalid: {base_fee!r}"
+    )
+
+
+def test_live_session6_openrouter_sentiment_and_curator_capped(
+    tmp_path: Path,
+) -> None:
+    """Stage 6: live OpenRouter sentiment + curator under a $0.05 cap."""
+    import math
+    from decimal import Decimal
+
+    import config
+    import curate_universe
+    import generate_sentiment
+    from ops.intel_collector import collect_live_intel
+    from src.llm.digestor import build_default_llm_service
+    from src.llm.ledger import BudgetLedger
+
+    repo_root = Path(__file__).resolve().parents[1]
+    prod_files = (
+        repo_root / "daily_sentiment.json",
+        repo_root / "active_universe.json",
+        repo_root / "models" / "universe_rationale.json",
+    )
+    prod_before = {
+        path: (path.read_bytes() if path.is_file() else None) for path in prod_files
+    }
+
+    status = collect_live_intel(
+        feature_store_dir=tmp_path / "fs",
+        models_dir=tmp_path / "models",
+        symbols=["AAPL", "MSFT", "NVDA", "SPY", "QQQ"],
+        gdelt_queries=("Federal Reserve",),
+        fred_series=("DGS10",),
+    )
+    assert status["healthy"] is True, f"Live collector unhealthy: {status!r}"
+    headlines_path = tmp_path / "fs" / "live_headlines.jsonl"
+    assert headlines_path.is_file() and headlines_path.stat().st_size > 0, (
+        f"Live headlines missing: {status!r}"
+    )
+
+    svc = build_default_llm_service(
+        ledger_path=tmp_path / "llm_budget_ledger.db",
+        daily_budget_usd=Decimal("0.05"),
+        agy_enabled=False,
+    )
+
+    sentiment = generate_sentiment.generate(
+        universe=["AAPL", "SPY"],
+        out_path=str(tmp_path / "daily_sentiment.json"),
+        llm_service=svc,
+        news_jsonl_path=str(headlines_path),
+        require_news=True,
+        allow_live_news_fetch=False,
+    )
+    assert isinstance(sentiment, dict) and len(sentiment) > 0, (
+        f"Empty sentiment report: {sentiment!r}"
+    )
+    for sym in ("AAPL", "SPY"):
+        assert sym in sentiment, (
+            f"Sentiment missing {sym}: {sorted(sentiment)!r}"
+        )
+        entry = sentiment[sym]
+        score = float(entry["score"])
+        assert math.isfinite(score) and 0.0 <= score <= 10.0, (
+            f"Score invalid for {sym}: {entry!r}"
+        )
+        assert isinstance(entry.get("summary"), str) and entry["summary"].strip(), (
+            f"Empty summary for {sym}: {entry!r}"
+        )
+    sentiment_file = tmp_path / "daily_sentiment.json"
+    assert sentiment_file.is_file(), "Sentiment file not written under tmp_path"
+    file_sentiment = json.loads(sentiment_file.read_text(encoding="utf-8"))
+    assert set(file_sentiment) == set(sentiment), (
+        f"Sentiment file {sorted(file_sentiment)!r} != report {sorted(sentiment)!r}"
+    )
+
+    result = curate_universe.curate(
+        target_size=10,
+        dry_run=True,
+        llm_service=svc,
+        news_jsonl_path=str(headlines_path),
+        require_news=True,
+        candidates=[
+            "AAPL",
+            "MSFT",
+            "NVDA",
+            "SPY",
+            "QQQ",
+            "AMZN",
+            "JPM",
+            "XOM",
+            "GLD",
+            "UNH",
+            "HD",
+            "PG",
+            "KO",
+            "COST",
+            "TLT",
+        ],
+    )
+    pool = result["pool"]
+    assert len(pool) >= 8, f"Curator pool too small: {pool!r}"
+    assert "BTC/USD" in pool and "ETH/USD" in pool, (
+        f"Curator pool missing crypto: {pool!r}"
+    )
+    rationale = result["rationale"]
+    assert isinstance(rationale, dict) and len(rationale) > 0, (
+        f"Empty rationale: {result!r}"
+    )
+    for sym, text in rationale.items():
+        assert isinstance(text, str) and text.strip(), (
+            f"Empty rationale for {sym}: {text!r}"
+        )
+
+    ledger = BudgetLedger(
+        tmp_path / "llm_budget_ledger.db", daily_limit_usd=Decimal("0.05")
+    )
+    totals = ledger.day_totals(ledger.current_day())
+    assert totals.call_count >= 2, f"Expected >=2 ledger calls: {totals!r}"
+    assert float(totals.spent_usd) < 0.05, (
+        f"Capped spend exceeded: {totals!r}"
+    )
+    assert float(totals.spent_usd) >= 0.0 and math.isfinite(
+        float(totals.spent_usd)
+    )
+
+    api_key = (
+        os.environ.get(config.LLM_API_KEY_ENV, "")
+        or os.environ.get("OPENROUTER_API_KEY", "")
+        or os.environ.get("OPENAI_API_KEY", "")
+    ).strip()
+    assert api_key, "OpenRouter API key missing from environment"
+    assert api_key not in sentiment_file.read_text(encoding="utf-8"), (
+        "API key leaked into sentiment file"
+    )
+    assert api_key not in json.dumps(sentiment), (
+        "API key leaked into sentiment report"
+    )
+    assert api_key not in json.dumps(result), (
+        "API key leaked into curator result"
+    )
+    ledger_bytes = (tmp_path / "llm_budget_ledger.db").read_bytes()
+    assert api_key.encode() not in ledger_bytes, (
+        "API key leaked into ledger bytes"
+    )
+
+    for path, before in prod_before.items():
+        after = path.read_bytes() if path.is_file() else None
+        assert after == before, f"Production file mutated: {path}"
+
+
+def test_live_session6_rule10_wiring_dual_latch_and_systemd_readonly() -> None:
+    """Stage 6: Rule #10 wiring, Dual-Latch DISARMED, systemd verify, no leaks."""
+    import subprocess
+
+    import config
+    from src.venues.live import verify_live_arm
+
+    assert config.PAPER is True, "Live suites must run with FINANCEBOT_PAPER=true"
+
+    armed_env = [
+        key
+        for key, value in os.environ.items()
+        if key.startswith("FINANCEBOT_LIVE_") and key.endswith("_ARMED") and value == "true"
+    ]
+    assert armed_env == [], f"Active live latches: {armed_env!r}"
+    for venue in ("POLYMARKET", "KALSHI", "HYPERLIQUID", "ALPACA"):
+        assert os.environ.get(f"FINANCEBOT_LIVE_{venue}_ARMED") != "true", (
+            f"Live latch armed: FINANCEBOT_LIVE_{venue}_ARMED"
+        )
+
+    pairs = (
+        ("1A", "polymarket"),
+        ("1B", "polymarket"),
+        ("1A", "kalshi"),
+        ("2A", "hyperliquid"),
+        ("2B", "hyperliquid"),
+        ("2C", "hyperliquid"),
+        ("3", "alpaca"),
+    )
+    for engine_id, venue in pairs:
+        verdict = verify_live_arm(engine_id, venue)
+        assert verdict.armed is False, (
+            f"Live arm unexpectedly armed for {engine_id}/{venue}: {verdict!r}"
+        )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    deploy_dir = repo_root / "deploy"
+    units = sorted(str(path) for path in deploy_dir.glob("*.service")) + sorted(
+        str(path) for path in deploy_dir.glob("*.timer")
+    )
+    assert units, "No deploy units found for systemd-analyze verify"
+    proc = subprocess.run(
+        ["systemd-analyze", "verify", *units],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f"systemd-analyze verify failed: rc={proc.returncode} "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+
+    def _unit(name: str) -> str:
+        text = (deploy_dir / name).read_text(encoding="utf-8")
+        assert text, f"Deploy unit empty: {name}"
+        return text
+
+    bot_unit = _unit("financebot.service")
+    assert "/opt/financebot/run_bot.py" in bot_unit and "--engine dual" in bot_unit, (
+        "financebot.service must invoke run_bot.py --engine dual"
+    )
+    assert "OnFailure=financebot-alert@%n.service" in bot_unit
+    assert "FINANCEBOT_PAPER=true" in bot_unit, (
+        "financebot.service must document FINANCEBOT_PAPER=true"
+    )
+
+    venues_unit = _unit("financebot-venues-runner.service")
+    assert "/opt/financebot/ops/venues_paper_runner.py" in venues_unit and "--loop" in venues_unit
+    assert "Environment=FINANCEBOT_PAPER=true" in venues_unit
+
+    intel_unit = _unit("financebot-intel.service")
+    assert "/opt/financebot/ops/intel_collector.py" in intel_unit and "--once" in intel_unit
+
+    watchdog_unit = _unit("financebot-watchdog.service")
+    assert "/opt/financebot/ops/watchdog.py" in watchdog_unit and "--once" in watchdog_unit
+    assert "FINANCEBOT_WATCHDOG_CHECK_VENUES=true" in watchdog_unit
+    assert "FINANCEBOT_WATCHDOG_CHECK_NEWS=true" in watchdog_unit
+    assert "FINANCEBOT_WATCHDOG_CHECK_DASHBOARD=true" in watchdog_unit
+
+    dashboard_unit = _unit("financebot-dashboard.service")
+    assert "dashboard_v16.py" in dashboard_unit
+    assert "ProtectSystem=strict" in dashboard_unit
+
+    for unit_name in ("financebot-curate.service", "financebot-sentiment.service"):
+        unit_text = _unit(unit_name)
+        assert "OnFailure=financebot-alert@%n.service" in unit_text, unit_name
+
+    leaked = list(repo_root.glob("*.db"))
+    assert leaked == [], f"Leaked *.db files in repo root: {leaked!r}"
