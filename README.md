@@ -515,7 +515,10 @@ connectors (primary sources) ──► 4-gate filter ──► append-only Intel
   `src/intel/features.py`) -- 7 primary intel sources total (`sec_8k`,
   `sec_form4`, `fred`, `gpr`, `gdelt`, `polymarket`, `kalshi`). Every
   connector is offline-testable with injected transport/sleeper/clock seams;
-  tests never hit the network.
+  tests follow the dual-layer standard (`AGENTS.md` Rule #8): fast offline
+  mocked-order unit tests **plus** mandatory `@pytest.mark.live_data`
+  real-internet read-only tests, with all order-submission/cancel endpoints
+  100% mocked/blocked.
 - **4-gate filter (`FILTER_VERSION = "4g-v1"`, `src/intel/filter.py`):**
   (1) entity disambiguation -- unknown/ambiguous entity rejects, never guesses;
   (2) source tiering -- Tier-1/2 pass, Tier-3 retail clickbait
@@ -600,29 +603,30 @@ or changed driver weight lifts it to `1.0.0+<sha256[:12]>`.
 
 Wave 4 replaces the single-model LLM configuration with a role-separated,
 cache-aware **2-tier hybrid router** (`src/llm/`) protected by a durable
-SQLite **$0.50/day** hard OpenRouter budget ledger and per-role daily AGY
-call caps. Spec: `specs/WAVE-4-mimo-system2-router.md` (`SPEC-W4-01`..`SPEC-W4-05`,
+SQLite owner-configurable System 2 daily budget ledger (**$2.00/day**
+owner default, `<= $50.00` sanity cap) and per-role daily AGY call caps.
+Spec: `specs/WAVE-4-mimo-system2-router.md` (`SPEC-W4-01`..`SPEC-W4-05`,
 Lean Wave 4 per `D-031`, as amended by `D-033`). The LLM must never be the
 reason the system loses money, and must never silently switch to an
 undeclared or unbudgeted model.
 
 ### 2-tier hybrid routing architecture & role table
 
-| Tier | Roles | Primary | Fallback chain (ordered, logged, budget-capped) | Daily cap / budget |
+| Tier | Roles | Primary (role-based; see `config.py` / `src/llm/router.py` / `/etc/financebot.env`) | Fallback chain (ordered, logged, budget-capped) | Daily cap / budget |
 |---|---|---|---|---|
-| **Tier-A (`fast`)** | `digestor`, `sentiment` | OpenRouter `deepseek/deepseek-v4.1-flash-1017` | OpenRouter `meta/muse-ember` | Hard `$0.50/day` shared OpenRouter SQLite cap |
-| **Tier-B (`deep`)** | `curator` (≤2/day), `strategist` (≤10/day) | Antigravity CLI `agy/gemini-4-carbon-high` (`$0.00` OpenRouter spend) | 1. OpenRouter `google/gemini-4-carbon` 2. OpenRouter `meta/muse-ember` 3. OpenRouter `deepseek/deepseek-v4.1-flash-1017` | AGY primary caps above; OpenRouter fallbacks inside the `$0.50/day` SQLite cap |
+| **Tier-A (`fast`)** | `digestor`, `sentiment` | Owner-configured fast-role OpenRouter model | Owner-configured fallback OpenRouter model | Owner-configurable shared OpenRouter SQLite cap (default `$2.00/day`, `<= $50.00`) |
+| **Tier-B (`deep`)** | `curator` (≤2/day), `strategist` (≤10/day) | Owner-configured deep-role CLI model (`$0.00` OpenRouter spend) | Owner-configured OpenRouter fallback chain inside the System 2 SQLite cap | CLI primary caps above; OpenRouter fallbacks inside the owner-configurable System 2 daily cap |
 
 Every rung is live-verified in
 `tests/llm/fixtures/openrouter_catalog_verified.json` before wiring;
 unverified specs are non-runnable planning/test material only and may never
-occupy any runnable primary or fallback slot. `z-ai/glm-5.3-flash` is
-permanently banned everywhere per `D-033` (catalog, router, bake-off,
-`config.LLM_MODEL`, and all active/fallback paths), and `config.LLM_MODEL`
-defaults to `deepseek/deepseek-v4.1-flash-1017` — setting a banned model
-fails closed.
+occupy any runnable primary or fallback slot. Banned models
+(`BANNED_MODELS`) are permanently banned everywhere per `D-033` (catalog,
+router, bake-off, `config.LLM_MODEL`, and all active/fallback paths), and
+`config.LLM_MODEL` is a role-based owner-configured default in `config.py` /
+`src/llm/router.py` — setting a banned model fails closed.
 
-### Durable $0.50/day SQLite budget ledger
+### Durable owner-configurable System 2 daily budget ledger
 
 `src/llm/ledger.py` (`BudgetLedger`) persists the hard ceiling in SQLite
 (WAL mode, `BEGIN IMMEDIATE` per reservation so concurrent threads and
@@ -662,9 +666,9 @@ into the trading loop.
 non-empty it fails closed with `OpenRouterError`, and the key value never
 appears in errors or logs. `config.LLM_DAILY_BUDGET_USD` is parsed by
 `parse_llm_daily_budget_usd` from `FINANCEBOT_LLM_DAILY_BUDGET_USD`
-(default `0.50`) and any value that is non-numeric, non-finite, `<= 0`, or
-`> 0.50` raises `ValueError` at import — the `$0.50/day` ceiling cannot be
-raised by configuration.
+(owner-configurable in `/etc/financebot.env`, default `2.00`) and any value
+that is non-numeric, non-finite, `<= 0`, or `> 50.00` raises `ValueError` at
+import — the `$50.00` sanity cap cannot be exceeded by configuration.
 
 ### Read-only daily spend inspection
 
@@ -682,8 +686,8 @@ owner-approved `D-034`) adds a fast, **event-driven**, **3-way calibrated** Syst
 tactical gate (`src/system1/`) over OpenRouter's live-verified native Decisions API
 (`POST https://openrouter.ai/api/alpha/decisions`) using a single native decider model:
 
-- **Model & endpoint:** `~perplexity/pplx-decider-latest` (live-verified
-  `2026-12-06T03:50:41Z` resolving to `perplexity/pplx-decider-v1.2-20261016` on
+- **Model & endpoint:** configured in `config.SYSTEM1_MODEL` / `src/system1/client.py` / `FINANCEBOT_SYSTEM1_MODEL` (live-verified
+  `2026-12-06T03:50:41Z` on
   provider `Perplexity` at `$0.020/M` input, `$0.00/M` output; fixture in
   `tests/system1/fixtures/systemone_protocol_verified.json` and probe note in
   `artifacts/research/systemone-protocol.md`). `typesafe/jev-1.14` is retired per
@@ -707,11 +711,13 @@ tactical gate (`src/system1/`) over OpenRouter's live-verified native Decisions 
   `MAX_POSITION_SIZE`, and exits stay 100% deterministic in `src/tactical_executor.py`
   behind a thin opt-in `system1_gate=None` entry hook; `src/system1/` is AST-guarded
   never to import `src.broker` or reference `OrderIntent`.
-- **Isolated `$0.10/day` SQLite budget ledger (`src/system1/ledger.py`):**
+- **Isolated owner-configurable System 1 SQLite budget ledger (`src/system1/ledger.py`):**
   `SystemOneBudgetLedger` (`models/system1_budget_ledger.db`, WAL + `BEGIN IMMEDIATE`,
   conservative pre-call reservation + exact `Decimal` post-call reconciliation,
-  `SYSTEM1_HALT` on overrun or 3 budget refusals) is completely separate from Wave 4's
-  `$0.50/day` ledger (`src/llm/ledger.py` and `src/llm/service.py` remain untouched).
+  `SYSTEM1_HALT` on overrun or 3 budget refusals) with an owner-configurable
+  daily ceiling (default `$0.25/day`, `<= $25.00` sanity cap) is completely
+  separate from Wave 4's System 2 ledger (`src/llm/ledger.py` and
+  `src/llm/service.py` remain untouched).
 - **Calibration harness & locked `1.0×` sizing gate (`src/system1/calibration.py`,
   `src/system1/sizing_gate.py`):** entry size modulation (`compute_entry_size_multiplier`)
   stays strictly locked at `1.0×` (and exits are never modulated) until an
@@ -741,7 +747,7 @@ tactical gate (`src/system1/`) over OpenRouter's live-verified native Decisions 
 # Calibration progress (strictly read-only; never creates or mutates a store)
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m src.system1.calibration --status --store-path models/system1_calibration.jsonl
 
-# Separate $0.10/day System 1 ledger report (records no spend; initializes empty DB if absent; Wave 4 $0.50/day untouched)
+# Separate owner-configurable System 1 ledger report (default $0.25/day; records no spend; initializes empty DB if absent; Wave 4 System 2 ledger untouched)
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c "from datetime import datetime, timezone; from src.system1.ledger import SystemOneBudgetLedger; import config, json; print(json.dumps(SystemOneBudgetLedger(config.SYSTEM1_LEDGER_PATH, daily_limit_usd=config.SYSTEM1_DAILY_BUDGET_USD).daily_report(datetime.now(timezone.utc).date()), indent=2, default=str))"
 ```
 
@@ -880,7 +886,7 @@ Alpaca, and staging the Wave 7B dual-latch live-adapter contract:
 - **Active AI Offense Stack (`SPEC-W7-05`, `dd72392`):** Wave 3 `IntelEvent` `_gate_passed()` fix,
   signed System 1 rubrics (`catalyst_direction`, `pm_resolution_signal`, `crypto_crowding_regime`,
   `resolution_equivalence`) + `signed_conviction_score()` + Bayesian unlock (`n >= 60` paper / `n >= 100`
-  live), refreshed router catalog with 7-day expiry warning + `$0` AGY Carbon `pm_forecaster` /
+  live), refreshed router catalog with 7-day expiry warning + `$0-cost configured Tier-B role` `pm_forecaster` /
   `pm_rule_auditor` (`30/day`), signed `DigestBrief` with `>= 1024`-token cacheable prefix, and
   `$0.15/day` runtime default + equity-scaled soft governor + Day-60 `> 10%` ROI demotion.
 - **Cross-Venue Capital Router, Wave 7B Contract, Tournament & Graduation Gate (`SPEC-W7-06`, `2af95af`):**
@@ -905,7 +911,7 @@ Alpaca, and staging the Wave 7B dual-latch live-adapter contract:
     daily series, atomically updating `models/live_market_snapshot.json`, throttling `records.jsonl` persistence, and
     emitting honest per-pass `[loop]` and `[telemetry]` watchdog heartbeats.
   - `src/llm/models.py`, `src/llm/client.py`, `src/llm/service.py`, `src/news.py`: empty HTTP 200 OpenRouter replies
-    mark `retryable=False, fallback_eligible=True` so curator/strategist routes fall back cleanly to `meta/muse-ember`
+    mark `retryable=False, fallback_eligible=True` so curator/strategist routes fall back cleanly to the next owner-configured fallback model
     without burning retries (while HTTP 400/401/403 still halt), and `POLICY_FEEDS` uses live Fed, BLS Latest, and SEC
     RSS feeds.
   - `ops/venues_paper_runner.py`, `src/dashboard_v16_data.py`, `dashboard_v16.py`: per-cycle vs cumulative venue error
@@ -1035,10 +1041,14 @@ anti-lookahead boundary as everything else:
   missing or malformed (WARN logged, never a crash) does it fall back to
   `filing_date` at 00:00Z plus the conservative post-close lag -- never to a
   bare filing date.
-- Every connector wraps its transport in strict try/except, sleeps
-  `API_CALL_DELAY_SECONDS` before each call, and degrades to captured errors --
-  never raises into research or live loops. HTTP + sleep are injected seams;
-  tests never touch the network.
+- Every connector wraps its transport in strict try/except and degrades to
+  captured errors -- never raises into research or live loops. Alpaca
+  connectors use batched multi-symbol requests with adaptive rate-limit
+  header / HTTP 429 exponential backoff; keyless SEC/FRED feeds keep polite
+  `API_CALL_DELAY_SECONDS` delays. HTTP + sleep are injected seams for
+  offline mocked-order tests, **plus** mandatory `@pytest.mark.live_data`
+  real-internet read-only tests (all order-submission/cancel endpoints 100%
+  mocked/blocked).
 
 The interday snapshot now also emits `cpi_yoy`, `cpi_yoy_chg_3m`,
 `unemployment`, `unemployment_chg_3m`, and `fed_funds_rate` (with automatic
@@ -1360,8 +1370,11 @@ journald; yesterday's file survives total failure untouched.
 `curate_universe.py` (Sundays 22:00 UTC, `financebot-curate.timer`) decides
 WHAT is tradable -- the missing half of the macro loop:
 
-1. Quant screen over the 47-symbol candidate pool (liquidity $-volume,
-   20/60d momentum, vol, drawdown, corr-to-SPY) from 60d bars
+1. Quant screen over dynamic market-wide US equity discovery
+   (`discover_candidates()` in `curate_universe.py`: Alpaca US equities +
+   crypto + SEC Form 4 / 8-K catalyst tickers) with batched multi-symbol
+   screening (liquidity $-volume, 20/60d momentum, vol, drawdown,
+   corr-to-SPY) from 60d bars
 2. FRED macro brief (curve level/slope, CPI YoY, policy rate)
 3. Dated news corpus: Intel v2 features (`src/intel/`, primary sources +
    4-gate filter) as the default; per-symbol Google News RSS
@@ -1370,11 +1383,13 @@ WHAT is tradable -- the missing half of the macro loop:
    printed RSS step below survives only for forensic use with
    `legacy_enabled=True`, and Fed/Treasury/BLS policy feeds remain the
    primary-source policy leg
-4. ONE Gemini call with an explicit epistemics frame: training data declared
-   stale; provided dated headlines win; rationale must cite them
+4. One role-based curator LLM call (owner-configured in `config.py` /
+   `src/llm/router.py` / `/etc/financebot.env`, never a hardcoded model
+   name) with an explicit epistemics frame: training data declared stale;
+   provided dated headlines win; rationale must cite them
 5. Deterministic post-validation -- candidate-pool membership, liquidity
-   floor ($50M avg daily $vol), <=6 names per sector group, BTC/USD+ETH/USD
-   force-included, truncated to `FINANCEBOT_CURATOR_TARGET_SIZE` (32)
+   floor ($5M avg daily $vol), <=25 names per sector group, BTC/USD+ETH/USD
+   force-included, truncated to `FINANCEBOT_CURATOR_TARGET_SIZE` (120)
 
 Writes `active_universe.json` (schema v1) + `models/universe_rationale.json`
 (macro note + per-name cited rationale). Fail-closed: any error keeps last
@@ -1427,7 +1442,7 @@ Two execution-path guards close real-money gaps observed in paper soak:
   queue a fill at stale reference prices. Such pivots are now deferred to the
   first post-open pass instead. Crypto-target processing itself remains 24/7.
 
-### Daily sentiment pipeline (Gemini via OpenRouter)
+### Daily sentiment pipeline (role-based model via OpenRouter)
 
 `generate_sentiment.py` is the morning helper behind `daily_sentiment.json`.
 Weekdays at 10:30 UTC (`deploy/financebot-sentiment.timer`) it:
@@ -1435,10 +1450,12 @@ Weekdays at 10:30 UTC (`deploy/financebot-sentiment.timer`) it:
 1. Resolves the active universe,
 2. Builds a compact momentum context per symbol (last close, 5d/20d return,
    annualized vol) from recent bars,
-3. Makes ONE batched OpenAI-compatible chat call — defaults:
-   `LLM_BASE_URL=https://openrouter.ai/api/v1`, `LLM_MODEL=google/gemini-3.7-flash`,
-   key from the env var named by `LLM_API_KEY_ENV` (default `OPENAI_API_KEY`) —
-   requesting strict JSON `{ticker: {score 0-10, summary}}`,
+3. Makes ONE batched OpenAI-compatible chat call — role-based defaults from
+   `config.py` / `src/llm/router.py` / `/etc/financebot.env`: `LLM_BASE_URL`
+   (default `https://openrouter.ai/api/v1`), `LLM_MODEL` (owner-configured
+   role model, never a hardcoded name), key from the env var named by
+   `LLM_API_KEY_ENV` (default `OPENAI_API_KEY`) — requesting strict JSON
+   `{ticker: {score 0-10, summary}}`,
 4. Atomically writes `daily_sentiment.json` in the exact schema the loop reads.
 
 Fail-closed: a missing API key or any LLM/parse error leaves yesterday's report
@@ -1734,7 +1751,7 @@ end-of-wave gate only. The inventory is a map, not proof of completion.
 | `run_bot.py`               | Live entrypoint; `--engine` or `FINANCEBOT_ENGINE` selects engine    |
 | `backtest.py`              | Legacy research smoke test only; not production strategy             |
 | `dashboard.py`             | Read-only Streamlit + Plotly dashboard                              |
-| `tests/`                   | Pytest suite (all external APIs mocked; no network)                 |
+| `tests/`                   | Pytest suite: fast offline mocked-order unit tests + mandatory `@pytest.mark.live_data` real-internet read-only tests (order writes 100% mocked/blocked) |
 | `tests/test_run_loop.py`   | Permanent end-to-end integration guard for `run()` pivot routing     |
 | `tests/test_broker.py`     | Offline broker-adapter contract tests; no Alpaca network calls       |
 | `tests/test_universe.py`   | Active-universe schema, precedence, strict/live failure tests         |
@@ -1831,7 +1848,7 @@ existing universes (`EQUITY_SYMBOLS`, `CRYPTO_SYMBOLS`, `CORE_UNIVERSE`).
 Live universe precedence:
 
 - Path: explicit loader argument > `FINANCEBOT_UNIVERSE_FILE` > `ACTIVE_UNIVERSE_PATH` (`active_universe.json`).
-- Cap: explicit loader argument > `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE` > `MAX_LIVE_UNIVERSE_SIZE` (`50`). Env caps may only tighten and must be `1..50`.
+- Cap: explicit loader argument > `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE` > `MAX_LIVE_UNIVERSE_SIZE` (`500`). Owner env overrides are honored directly and must be `1..5000`.
 - Maximum age: explicit loader argument > `FINANCEBOT_UNIVERSE_MAX_AGE_HOURS` > `UNIVERSE_MAX_AGE_HOURS` (`96.0`).
 - Strict mode is on when `PAPER` is false or `FINANCEBOT_UNIVERSE_STRICT=true`.
 
@@ -1862,9 +1879,7 @@ At a $25k anchor, `growth_live` resolves to a $3,000/order cap (pct-bound),
 -$750 daily loss, 8 concurrent names. **`growth_live` is evidence-gated** --
 see "Promotion evidence gate" below.
 
-\* soak: with `FINANCEBOT_SLOTS_FOLLOW_UNIVERSE=true` the effective slot
-count equals the startup universe size (pool of 32 -> 32 slots); 50 is the
-hard ceiling.
+\* soak: `resolve_effective_slots` with `FINANCEBOT_SLOTS_FOLLOW_UNIVERSE=true` follows the universe uncapped (pool of `120` -> `120` slots), bounded naturally by min order notional, max symbol weight, and `<= 100%` gross exposure; no `50` hard ceiling.
 
 ### Stale-conviction exit (on-call long-horizon strategist)
 
@@ -2079,16 +2094,18 @@ assumption.
 | `FINANCEBOT_ENGINE` | enum | `legacy` by default; deployment examples use `legacy` |
 | `FINANCEBOT_UNIVERSE_FILE` | path | overrides `ACTIVE_UNIVERSE_PATH` |
 | `FINANCEBOT_UNIVERSE_STRICT` | bool | `false`; strict also turns on automatically when paper is false |
-| `FINANCEBOT_USE_DEFAULT_LIVE_UNIVERSE` | bool | `false`; explicit opt-in to 47-symbol code candidate set |
-| `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE` | int | defaults to `50`; may only tighten within `1..50` |
+| `FINANCEBOT_USE_DEFAULT_LIVE_UNIVERSE` | bool | `false`; explicit opt-in to the code candidate set (dynamic market-wide discovery is the default path) |
+| `FINANCEBOT_MAX_LIVE_UNIVERSE_SIZE` | int | default `500`; owner `/etc/financebot.env` override honored, valid `1..5000` (no legacy `1..50` clamp) |
+| `FINANCEBOT_SLOTS_FOLLOW_UNIVERSE` | bool | default `true`; uncapped universe-following slots unless owner sets `FINANCEBOT_MAX_OPEN_POSITIONS` |
 | `FINANCEBOT_UNIVERSE_MAX_AGE_HOURS` | float | defaults to `96.0` |
-| `FINANCEBOT_RISK_PROFILE` | enum | `research` (default), `micro_live`, `small_live`, `growth_live`, `soak`; a `growth_live`/`small_live` request is stepped down to `soak` while a breaker quarantine is active |
-| `FINANCEBOT_MAX_POSITION_PCT` | fraction | optional tightening override, `0 < value <= 1` |
-| `FINANCEBOT_MAX_GROSS_EXPOSURE_PCT` | fraction | optional tightening override, `0 < value <= 1` |
-| `FINANCEBOT_DAILY_LOSS_LIMIT_PCT` | fraction | optional tightening override, `0 < value <= 1` |
-| `FINANCEBOT_MAX_POSITION_SIZE_ABS` | positive float | optional tightening override |
-| `FINANCEBOT_DAILY_LOSS_LIMIT_ABS` | positive float | optional tightening override; stored as positive magnitude |
-| `FINANCEBOT_MAX_OPEN_POSITIONS` | positive int | optional tightening override |
+| `FINANCEBOT_RISK_PROFILE` | enum | `research` (default), `micro_live`, `small_live`, `growth_live`, `soak`, `offensive_micro`, `offensive_paper` (Option 2A paper-only); a `growth_live`/`small_live` request is stepped down to `soak` while a breaker quarantine is active |
+| `FINANCEBOT_VIRTUAL_EQUITY_USD` | positive float | optional virtual bankroll sizing knob for Option 2A paper sizing (`<= real equity`) |
+| `FINANCEBOT_MAX_POSITION_PCT` | fraction | owner `/etc/financebot.env` override, `0 < value <= 1`; honored on normal startup, tighten-only clamp while a breaker quarantine is active |
+| `FINANCEBOT_MAX_GROSS_EXPOSURE_PCT` | fraction | owner `/etc/financebot.env` override, `0 < value <= 1`; honored on normal startup, tighten-only clamp while a breaker quarantine is active |
+| `FINANCEBOT_DAILY_LOSS_LIMIT_PCT` | fraction | owner `/etc/financebot.env` override, `0 < value <= 1`; honored on normal startup, tighten-only clamp while a breaker quarantine is active; `-6%` hard daily-loss ceiling always preserved |
+| `FINANCEBOT_MAX_POSITION_SIZE_ABS` | positive float | owner `/etc/financebot.env` override; honored on normal startup, tighten-only clamp while a breaker quarantine is active |
+| `FINANCEBOT_DAILY_LOSS_LIMIT_ABS` | positive float | owner `/etc/financebot.env` override; stored as positive magnitude; `-6%` hard daily-loss ceiling always preserved |
+| `FINANCEBOT_MAX_OPEN_POSITIONS` | positive int | owner `/etc/financebot.env` override; honored on normal startup, tighten-only clamp while a breaker quarantine is active |
 | `FRED_API_KEY` | str | optional; unused by default (keyless fredgraph endpoint) |
 | `BLS_API_KEY` | str | optional; switches BLS connector to API v2 |
 | `SEC_CONTACT_EMAIL` | str | optional; SEC requires a contact User-Agent |
@@ -2100,22 +2117,24 @@ assumption.
 | `FINANCEBOT_SENTIMENT_MISSING_IS_PASS` | bool | default `true`; absent sentiment = neutral-pass |
 | `FINANCEBOT_BUY_THRESHOLD` / `FINANCEBOT_SELL_THRESHOLD` | float | decision conviction gates (defaults 0.58/0.42; validated 0<sell<buy<1) |
 | `FINANCEBOT_LLM_BASE_URL` | URL | default OpenRouter (`https://openrouter.ai/api/v1`) |
-| `FINANCEBOT_LLM_MODEL` | str | default `deepseek/deepseek-v4.1-flash-1017` (cheap flash tier, reasoning off); `z-ai/glm-5.3-flash` is permanently banned per `D-033` and fails closed if set |
-| `FINANCEBOT_LLM_MAX_TOKENS` | int | default 8000 (headroom for 32-symbol JSON) |
+| `FINANCEBOT_LLM_MODEL` | str | role-based default configured in `config.py` / `src/llm/router.py` / `/etc/financebot.env` (no hardcoded model name); banned models (`BANNED_MODELS`) fail closed per `D-033` |
+| `FINANCEBOT_LLM_MAX_TOKENS` | int | default 8000 (headroom for large JSON) |
 | `FINANCEBOT_SIZING_MODE` | enum | `conviction_vol` (default) or `flat` |
 | `FINANCEBOT_RESIZE_COOLDOWN_SECONDS` | float | per-symbol hand-off rule (default 3600) |
 | `OPENAI_API_KEY` (or custom via `FINANCEBOT_LLM_API_KEY_ENV`) | str | REQUIRED for sentiment + universe curator |
 | `OPENROUTER_API_KEY` | str | preferred OpenRouter key (resolved before `OPENAI_API_KEY`); never hardcoded, never logged |
-| `FINANCEBOT_LLM_DAILY_BUDGET_USD` | Decimal USD | default `0.50`; must be `> 0` and `<= 0.50`, otherwise fails closed (`config.LLM_DAILY_BUDGET_USD`) |
+| `FINANCEBOT_LLM_DAILY_BUDGET_USD` | Decimal USD | owner-configurable in `/etc/financebot.env`; System 2 default `2.00`; must be `> 0` and `<= 50.00`, otherwise fails closed (`config.LLM_DAILY_BUDGET_USD`) |
+| `FINANCEBOT_SYSTEM1_DAILY_BUDGET_USD` | Decimal USD | owner-configurable in `/etc/financebot.env`; System 1 default `0.25`; must be `> 0` and `<= 25.00`, otherwise fails closed (`config.SYSTEM1_DAILY_BUDGET_USD`) |
 | `FINANCEBOT_LLM_LEDGER_PATH` | path | default `models/llm_budget_ledger.db` (`config.LLM_LEDGER_PATH`) |
 | `FINANCEBOT_MAX_STRATEGIST_CALLS_PER_DAY` | int | default `10` (`config.MAX_STRATEGIST_CALLS_PER_DAY`) |
 | `FINANCEBOT_MAX_CURATOR_CALLS_PER_DAY` | int | default `2` (`config.MAX_CURATOR_CALLS_PER_DAY`) |
 | `FINANCEBOT_AGY_CLI_BIN` | str | default `agy` (`config.AGY_CLI_BIN`) |
-| `FINANCEBOT_AGY_ENABLED` | bool | default `true` (`config.AGY_ENABLED`); set `false` to skip the headless `agy` CLI and use OpenRouter fallbacks inside the `$0.50/day` ledger |
+| `FINANCEBOT_AGY_ENABLED` | bool | default `true` (`config.AGY_ENABLED`); set `false` to skip the headless `agy` CLI and use OpenRouter fallbacks inside the owner-configurable System 2 daily budget ledger |
 | `FINANCEBOT_LOOP_INTERVAL_SECONDS` | float | execution loop cadence (default 60; >= 5 validated) |
 | `FINANCEBOT_ACCOUNT_LEDGER_PATH` | path | dashboard's read-only account ledger; otherwise the sole `models/account_ledger*.db` file is discovered |
-| `FINANCEBOT_CURATOR_TARGET_SIZE` | int | weekly pool size (default 32) |
-| `FINANCEBOT_CURATOR_LIQUIDITY_FLOOR_USD` | float | quant liquidity floor (default $50M) |
+| `FINANCEBOT_CURATOR_TARGET_SIZE` | int | weekly pool size (default 120) |
+| `FINANCEBOT_CURATOR_LIQUIDITY_FLOOR_USD` | float | quant liquidity floor (default 5000000 = $5M/day) |
+| `FINANCEBOT_CURATOR_MAX_PER_SECTOR` | int | per-sector breadth cap (default 25) |
 | `FINANCEBOT_MACRO_HEDGE_OVERLAY_ENABLED` | bool | default `false`; arm the inverse-ETF macro overlay (still needs confirmed risk-off + negative correlation + net-edge pass) |
 | `FINANCEBOT_CRYPTO_SPOT_ENABLED` | bool | default `false`; re-enable the retired 1-hour crypto market-order path; strict parse (`true/false/1/0/empty` only) |
 | `FINANCEBOT_RATE_GUARD_ENABLED` | bool | default `true`; FRED rate/credit regime gate on `TLT`, `IEF`, `LQD`, `HYG` |
@@ -2270,21 +2289,18 @@ not claim the same strategy as the live bot.
    All later commands (`python train.py`, `python -m pytest -q`,
    `streamlit run dashboard.py`) assume that venv is activated.
 
-2. Set credentials (never hard-coded):
+2. Set credentials (never hard-coded) — Linux root-owned `/etc/financebot.env`
+   (mode `600`):
 
-   Windows example:
+       # /etc/financebot.env — root-owned, mode 600, never committed
+       APCA_API_KEY_ID=your_key_id
+       APCA_API_SECRET_KEY=your_secret_key
+       FINANCEBOT_PAPER=true
+       FINANCEBOT_ENGINE=legacy
 
-       setx APCA_API_KEY_ID "your_key_id"
-       setx APCA_API_SECRET_KEY "your_secret_key"
-       setx FINANCEBOT_PAPER "true"
-       setx FINANCEBOT_ENGINE "legacy"
+   Source it with:
 
-   Linux/VPS example:
-
-       export APCA_API_KEY_ID="your_key_id"
-       export APCA_API_SECRET_KEY="your_secret_key"
-       export FINANCEBOT_PAPER="true"
-       export FINANCEBOT_ENGINE="legacy"
+       set -a && source /etc/financebot.env && set +a
 
    Paper trading is the safe default. Do not set `FINANCEBOT_PAPER=false` during
    this restricted paper-deployment pass.
@@ -2435,9 +2451,9 @@ Expected startup/loop telemetry:
 
 Why the 15-25 target recommendation:
 
-- `API_CALL_DELAY_SECONDS = 1.0` deliberately rate-limits every Alpaca call.
-- A 45-50 symbol universe can make the first paper deployment too slow on a 2-vCPU/4-GB VPS.
-- `MAX_LIVE_UNIVERSE_SIZE` remains `50`, but start smaller and scale only after telemetry is clean.
+- `API_CALL_DELAY_SECONDS = 1.0` deliberately rate-limits calls; batched multi-symbol API calls eliminate the old per-symbol slowness.
+- `MAX_LIVE_UNIVERSE_SIZE` defaults to `500`, valid up to `5,000`; batched multi-symbol fetches with adaptive 429 backoff keep the first paper deployment fast on a 2-vCPU/4-GB VPS.
+- Start smaller than the cap and scale only after telemetry is clean.
 
 Dual VPS execution requires a populated feature store: run
 `python build_feature_store.py` (Alpaca bars + FRED + BLS + EDGAR into
@@ -2446,7 +2462,7 @@ strategist's `expected_return` model. Without those artifacts `run_dual()` fails
 closed before any broker initialization.
 
 For the local admin model, prefer a separate service boundary (for example
-Ollama for simple Gemma/Qwen deployment, or vLLM on a GPU VPS). Give it
+Ollama for simple "local/open-weights models" deployment, or vLLM on a GPU VPS). Give it
 read-only access to logs/state by default and route any mutation through a
 human-approved command layer.
 
@@ -2531,8 +2547,10 @@ anchor (`anchor_ts` = now − 25h, `anchor_equity` = 10000.0) in its temp
 deny new exposure" no longer starves the routing assertions. The gate still
 fails closed on an incomplete window; see `OPERATIONS.md` §5b.
 
-- All Alpaca market-data/order calls and Streamlit/Plotly UI are mocked; the
-  suite never hits the network (per AGENTS.md).
+- All Alpaca market-data/order calls and Streamlit/Plotly UI are mocked in
+  the fast offline unit layer (per AGENTS.md Rule #8), supplemented by
+  mandatory `@pytest.mark.live_data` real-internet read-only tests; order
+  submission/cancel stays 100% mocked/blocked in every layer.
 - Coverage includes: broker adapter methods, broker risk snapshots, market-clock gating, env runtime defaults,
   immutable risk profiles, guardrail typing/clamping, dynamic circuit breaker cancellation + `sys.exit()`,
   leakage-free features, active-universe schema/precedence/strict failures,
@@ -2588,7 +2606,9 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
   `TacticalExecutor` construction with an empty registry raises.
 - `tests/test_macro_connectors.py` — FRED/BLS/EDGAR parsing, publication-lag
   and retrieval-stamp vintage safety, rate limiting, fail-closed transport
-  failures, and store population (all transports mocked; zero network).
+  failures, and store population. Offline unit tests mock transports and
+  order submission; mandatory `@pytest.mark.live_data` real-internet
+  read-only tests verify live feeds, with order writes 100% mocked/blocked.
 - `tests/test_macro_vintage.py` — revised macro values append a new vintage
   instead of overwriting, an earlier vintage's `available_at` is immutable,
   as-of queries select the historical vintage, re-ingest is idempotent, and SEC
@@ -2674,8 +2694,8 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
 - `tests/test_w7_06k_pm_post_cutoff_backtest.py` — leakage-proof post-cutoff
   Polymarket forecaster backtest (`ops/fetch_polymarket_pit_history.py` +
   `ops/run_pm_post_cutoff_backtest.py`), pinning OpenRouter release-date floors
-  for `deepseek/deepseek-v4.1-flash-1017` (`2026-10-18T00:00:00Z`) and
-  `meta/muse-ember` (`2026-11-10T00:00:00Z`), blind-before-odds prompt
+  for the two historical bake-off backtest models (`2026-10-18T00:00:00Z` and
+  `2026-11-10T00:00:00Z`; exact pins live in the test file), blind-before-odds prompt
   sanitization (`odds_seen=False`), strict PIT GDELT filtering, isolated
   `BacktestBudgetLedger` spend ceiling (`--max-spend-usd 1.00`), conservative
   `+200 bps` spread haircut + quadratic taker fees + exact `intel_cost`

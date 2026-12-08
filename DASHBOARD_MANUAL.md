@@ -64,7 +64,7 @@ Here are all 9 workers:
 | `financebot-intel.service` | **The live news collector's report card.** Pulls real-time GDELT world news, Alpaca Wall Street headlines, SEC filings, geopolitical risk, US economic numbers, and government press releases. | `OK` |
 | `financebot-watchdog.timer` | The kitchen alarm clock that rings every 5 minutes to tell the safety inspector to do a checkup. | `ACTIVE` |
 | `financebot-watchdog.service` | **The safety inspector's actual report card.** Checks if the main stock robot is awake, reading fresh prices, and talking to the broker. | `OK` |
-| `financebot-curate.service` | The Sunday-night librarian who reads live news and picks which 32 stocks are allowed on the shelf for the week. | `OK` |
+| `financebot-curate.service` | The Sunday-night librarian who reads live news and picks which stocks (default 120 liquid US stocks) are allowed on the shelf for the week. | `OK` |
 | `financebot-sentiment.service` | The weekday-morning mood reader who reads live news and scores how happy or gloomy each stock looks. | `OK` |
 
 ### 7. Panel: `QUICK DECODER`
@@ -136,7 +136,7 @@ Six quick-glance boxes sitting side by side:
    - **Big number:** e.g. `58` — How many pretend Polymarket Yes/No bets are currently open waiting for their events to finish.
    - **Subtitle:** `paper event contracts` — Just reminds you these are simulated event tickets.
 5. **`AI SPEND TODAY (C_INTEL)`**
-   - **Big number:** e.g. `$0.0077 / $0.50` — How much real money your AI helpers (like DeepSeek and Muse Ember) spent reading news and picking stocks **today**, compared to your hard daily spending cap (`$0.50/day`).
+   - **Big number:** e.g. `$0.0077 / $2.00` — How much real money your AI helpers spent reading news and picking stocks **today**, compared to your owner-configured daily spending cap (default $2.00/day).
    - **Subtitle:** e.g. `1.5% of cap · total $0.0077` — Percentage of today's cap used, plus total AI spend across all recorded days.
 6. **`LIVE NEWS PIPELINE`**
    - **Big text:** e.g. `HEALTHY · 81 HL` (green), `STALE` (orange), or `UNHEALTHY` / `EMPTY STORE` / `MISSING` (red).
@@ -437,7 +437,7 @@ You don't need to study every chart every day! Here is all you need to glance at
 3. **Glance at the 6-Box Scoreboard Strip:**
    - `ALPACA PAPER EQUITY`: See your 24-hour gain/loss.
    - `RISK STATE`: Should say **`NORMAL`** (if `FREEZE_NEW_ENTRIES`, check Tab 04's `STOCK PRICE FRESHNESS`).
-   - `AI SPEND TODAY`: Should be tiny (pennies out of `$0.50`).
+   - `AI SPEND TODAY`: Should be tiny (pennies out of your daily cap).
    - `LIVE NEWS PIPELINE`: Should say green **`HEALTHY`** and be under 15–30 minutes old (if orange or red, open **Tab 05D** to see which feed failed).
 4. **Glance at the Left Sidebar (`SYSTEMD DAEMONS`):**
    - All 9 lights green (`ACTIVE` or `OK`)? Everything on the server is humming.

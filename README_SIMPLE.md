@@ -418,14 +418,19 @@ News:
   `FINANCEBOT_LEGACY_NEWS_ENABLED` defaults to **off**). If trusted facts
   are missing, the robot says so instead of quietly falling back to raw
   search results.
-- **Offline practice tests.** All of the above is proven without touching
-  the network: a practice story set (`tests/intel/fixtures/`), a
-  scorer (`src/intel/eval_rd08.py`) that replays tricky cases -- same
-  fund name vs company name, the same number revised twice in one day, a
-  filing stamped before it was public, a repeated wire story, clickbait
-  traps, ambiguous tickers, a future-dated event -- and a plain-English
-  report (`artifacts/research/RD-08-adversarial.md`) and study notes
-  (`artifacts/research/RD-01-news-quality.md`, `PASS`). The twelve Wave 3
+- **Two kinds of practice tests.** First, fast offline practice tests prove
+  the notebook rules without touching the network: a practice story set
+  (`tests/intel/fixtures/`), a scorer (`src/intel/eval_rd08.py`) that
+  replays tricky cases -- same fund name vs company name, the same number
+  revised twice in one day, a filing stamped before it was public, a
+  repeated wire story, clickbait traps, ambiguous tickers, a future-dated
+  event -- and a plain-English report
+  (`artifacts/research/RD-08-adversarial.md`) and study notes
+  (`artifacts/research/RD-01-news-quality.md`, `PASS`). Second, real-internet
+  read-only checks prove the live news pipeline really works: the robot
+  fetches real live news, filings, and numbers over the internet and reads
+  them, but with **zero trades placed** -- every real buy/sell endpoint
+  stays 100% blocked in the tests. The twelve Wave 3
   jobs are reviewed one by one: the first eleven have passed independent
   checks; the last one (the practice-test proof above) is implemented and
   waiting for its own independent check -- the robot does not mark its
@@ -447,14 +452,15 @@ The robot now has two kinds of helpers that read and write for it:
   counts toward those daily limits, and if it is not installed the robot
   uses the piggy-bank helpers instead and never spends extra.
 
-All the piggy-bank helpers share **one piggy bank with a hard $0.50 lid
-per day**. The robot writes down every coin it plans to spend *before*
+All the piggy-bank helpers share **one piggy bank with a hard daily lid the
+owner sets** (default **$2.00/day**). The owner can raise or lower it in the
+settings file before the robot starts. The robot writes down every coin it plans to spend *before*
 spending it, then settles the real bill afterwards. When the piggy bank is
 empty, the robot does not borrow, does not open a new piggy bank, and does
 not ask for more: **it switches to deterministic rules** — plain,
 always-the-same counting rules written in code — and keeps trading safely
 that way for the rest of the day. At midnight (UTC) the piggy bank is
-emptied and refilled for a fresh $0.50 day. If the piggy bank overflows or
+emptied and refilled for a fresh owner-set day (default $2.00). If the piggy bank overflows or
 refuses three times in one day, the helpers stop for the day and the robot
 keeps using the plain rules until the fresh day arrives.
 
@@ -470,13 +476,14 @@ On top of the plain math rules, Wave 5 adds an optional fast checker
   steps aside so the normal math rules run unchanged. **Price, order type,
   exits, and position size stay in fixed math** — the bouncer can never
   invent a price, enlarge a bet, or block a safety exit.
-- **Only wakes up for real events.** It never knocks on all 32 stock doors
-  every 2.5 minutes. On a quiet day with no new verified events or threshold
-  crossings, it makes **zero calls**.
-- **Separate `$0.10/day` coin jar.** It has its own tiny `$0.10/day` jar
-  (`models/system1_budget_ledger.db`) completely separate from the Wave 4
-  `$0.50/day` helper piggy bank. If the jar runs dry or hits three refusals,
-  it stops for the rest of the UTC day and the plain math rules keep going.
+- **Only wakes up for real events.** It never knocks on every stock in your
+  active list every 2.5 minutes. On a quiet day with no new verified events
+  or threshold crossings, it makes **zero calls**.
+- **Separate fast-checker coin jar the owner sets (default `$0.25/day`).**
+  It has its own tiny `$0.25/day` jar (`models/system1_budget_ledger.db`)
+  completely separate from the Wave 4 `$2.00/day` helper piggy bank. If the
+  jar runs dry or hits three refusals, it stops for the rest of the UTC day
+  and the plain math rules keep going.
 - **Size adjustment stays off (`1.0×`) until 200 real live decisions prove
   it helps.** Right now the bouncer is **off by default**
   (`FINANCEBOT_SYSTEM1_ENABLED=false`), size adjustment is locked at `1.0×`,

@@ -20,7 +20,7 @@ short version:
   public data proves facts — and only when its origin, binding, capture time and
   hash are recorded. A URL or a "sec.gov" label alone proves nothing.
 - **Stop after two failures and escalate to the owner (`D-032`).** Single
-  independent reviewer (`Claude Sonnet 5.5`; no `alt-reviewer`). If an item
+  independent reviewer (`the independent cross-vendor read-only reviewer profile`; no `alt-reviewer`). If an item
   returns `FAIL` twice, stop the task immediately and escalate to the owner.
   Counters carry across sessions and branches; stopped work stays `FAIL` until
   the owner decides.
@@ -142,7 +142,7 @@ thresholds and unapproved quality cuts — it does not forbid designing the plan
 - The reviewer **executes the evidence commands itself** and adds its own
   requirement-linked probes on public alternate call paths. The builder may
   author tests but can never self-certify.
-- Single independent cross-vendor verification (`reviewer` — `Claude Sonnet 5.5`,
+- Single independent cross-vendor verification (`reviewer` — `the independent cross-vendor read-only reviewer profile`,
   read-only; no `alt-reviewer` per `D-032`) is the required gate before
   acceptance.
 - A genuinely newly discovered **in-scope** real safety, money/budget, leakage,
@@ -205,10 +205,12 @@ thresholds and unapproved quality cuts — it does not forbid designing the plan
 - All original files and the paused source session stay untouched. A clean
   isolated branch does **not** imply the main tree is clean — that is checked
   separately.
-- **Budgets:** the product intelligence budget (`$0.50/day`, FBOT-05) is
-  separate from agent/role run budgets. Under OpenCode v2 (`AGENTS.md`),
-  `worker` runs with a 60-step cap and sizing target `<= 45` steps (`reviewer`
-  40 steps; no `alt-reviewer` per `D-032`).
+- **Budgets:** the product intelligence budget (owner-configured in
+  `/etc/financebot.env`, default `$2.00/day` System 2, FBOT-05, `SPEC-W7-07b`)
+  is separate from agent/role run budgets. Review follows the lean review
+  protocol in `docs/agent-guides/02-review-and-verification.md` (no retired
+  60/45-step sizing rule; roles are configured profile references, never
+  hardcoded model names).
   Recorded historical figures such as "40 steps" from the Pi-era W3-02 source
   session are **measured consumption**, not cap settings; that session recorded
   0 step-limit stops. No diagnosis beyond the recorded numbers is inferred here.
