@@ -53,9 +53,11 @@ shift the freshness window by the host's local offset.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
 from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -205,6 +207,10 @@ def verify_live_startup_contract(
     max_staleness_seconds: int = config.STARTUP_MAX_DATA_STALENESS_SECONDS,
     allow_closed_market_equity_close: bool = False,
     hourly_bar_grace_seconds: int = 0,
+    require_live_news: bool = False,
+    news_jsonl_path: str | Path | None = None,
+    live_news_status_path: str | Path | None = None,
+    max_news_age_hours: float = 24.0,
 ) -> StartupContractReport:
     """Verify the live model/price/feature contract, or raise.
 
@@ -281,6 +287,26 @@ def verify_live_startup_contract(
     )
     problems.extend(feature_problems)
 
+    if require_live_news:
+        news_path = (
+            Path(news_jsonl_path)
+            if news_jsonl_path is not None
+            else Path(getattr(config, "FEATURE_STORE_PATH", "data/feature_store")) / "news.jsonl"
+        )
+        status_path = (
+            Path(live_news_status_path)
+            if live_news_status_path is not None
+            else Path("models/live_news_status.json")
+        )
+        problems.extend(
+            _scan_live_news(
+                news_jsonl_path=news_path,
+                live_news_status_path=status_path,
+                as_of=as_of_utc,
+                max_news_age_hours=max_news_age_hours,
+            )
+        )
+
     universe_size = len(symbol_tuple)
     priced_set = set(priced)
     complete_set = set(complete)
@@ -328,6 +354,91 @@ def verify_live_startup_contract(
         coverage=coverage,
         problems=(),
     )
+
+
+def _scan_live_news(
+    *,
+    news_jsonl_path: Path,
+    live_news_status_path: Path | None,
+    as_of: datetime,
+    max_news_age_hours: float,
+) -> list[str]:
+    """Fail-closed live news contract (SPEC-W7-06l): never allow silent empty news."""
+    problems: list[str] = []
+    if not news_jsonl_path.exists():
+        return [
+            f"Live news store missing ({news_jsonl_path}). "
+            "Run `python ops/intel_collector.py --once` before starting the bot."
+        ]
+    try:
+        size = news_jsonl_path.stat().st_size
+    except OSError as exc:
+        return [f"Live news store unreadable ({news_jsonl_path}): {exc}"]
+    if size <= 0:
+        return [
+            f"Live news store is empty (0 bytes at {news_jsonl_path}). "
+            "Run `python ops/intel_collector.py --once` before starting the bot."
+        ]
+
+    max_age_s = float(max_news_age_hours) * 3600.0
+    fresh_count = 0
+    newest_age_s: float | None = None
+    try:
+        with news_jsonl_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ts_raw = rec.get("available_at") or rec.get("timestamp")
+                if not isinstance(ts_raw, str) or not ts_raw.strip():
+                    continue
+                try:
+                    ts_dt = datetime.fromisoformat(ts_raw.strip().replace("Z", "+00:00"))
+                    if ts_dt.tzinfo is None or ts_dt.utcoffset() is None:
+                        continue
+                    ts_utc = ts_dt.astimezone(timezone.utc)
+                except ValueError:
+                    continue
+                age_s = (as_of - ts_utc).total_seconds()
+                if age_s < -60.0:
+                    continue
+                if newest_age_s is None or age_s < newest_age_s:
+                    newest_age_s = age_s
+                if age_s <= max_age_s:
+                    fresh_count += 1
+    except OSError as exc:
+        return [f"Failed reading live news store ({news_jsonl_path}): {exc}"]
+
+    if fresh_count == 0:
+        age_note = (
+            f"newest headline is {_format_age(newest_age_s)} old"
+            if newest_age_s is not None
+            else "no timestamped headlines found"
+        )
+        problems.append(
+            f"Live news store has 0 fresh headlines within {max_news_age_hours:.1f}h "
+            f"at {news_jsonl_path} ({age_note}). Run `python ops/intel_collector.py --once`."
+        )
+
+    if live_news_status_path is not None and live_news_status_path.exists():
+        try:
+            st = json.loads(live_news_status_path.read_text(encoding="utf-8"))
+            if isinstance(st, dict) and st.get("healthy") is False:
+                errs = st.get("errors") or []
+                problems.append(
+                    f"Live news collector reported unhealthy status in {live_news_status_path}: "
+                    f"{'; '.join(str(e) for e in errs[:3]) or 'collector unhealthy'}"
+                )
+        except (OSError, ValueError) as exc:
+            problems.append(f"Live news status file unreadable ({live_news_status_path}): {exc}")
+
+    return problems
 
 
 # ---------------------------------------------------------------------------

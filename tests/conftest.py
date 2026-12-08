@@ -217,8 +217,17 @@ def _isolated_runtime_state(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SIZING_MODE", "flat")
 
 
+def pytest_configure(config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "live_data: read-only live-internet data/news verification test (never submits orders).",
+    )
+
+
 @pytest.fixture(autouse=True)
-def _dummy_test_credentials(monkeypatch):
+def _dummy_test_credentials(request, monkeypatch):
+    if request.node.get_closest_marker("live_data") is not None:
+        return
     import config
 
     monkeypatch.setenv("APCA_API_KEY_ID", "test-key")
@@ -244,7 +253,9 @@ def _is_loopback_host(host: object) -> bool:
 
 
 @pytest.fixture(autouse=True)
-def _block_nonlocal_sockets(monkeypatch):
+def _block_nonlocal_sockets(request, monkeypatch):
+    if request.node.get_closest_marker("live_data") is not None:
+        return
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
     real_create_connection = socket.create_connection

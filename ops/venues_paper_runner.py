@@ -2679,6 +2679,220 @@ def _fixture_pm_inputs(now: datetime) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _load_recent_live_headlines(
+    news_jsonl_path: Path,
+    *,
+    now: datetime,
+    max_age_hours: float = 48.0,
+    max_items: int = 80,
+) -> list[dict[str, str]]:
+    """Read recent live headlines from news.jsonl for blind Polymarket context (SPEC-W7-06l)."""
+    if not news_jsonl_path.exists():
+        return []
+    try:
+        if news_jsonl_path.stat().st_size <= 0:
+            return []
+        lines = news_jsonl_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    max_age_s = float(max_age_hours) * 3600.0
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in reversed(lines):
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        title = str(rec.get("title") or "").strip()
+        ts_raw = rec.get("available_at") or rec.get("timestamp")
+        if not title or not isinstance(ts_raw, str):
+            continue
+        try:
+            dt = datetime.fromisoformat(ts_raw.strip().replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        age_s = (now - dt).total_seconds()
+        if age_s < -60.0 or age_s > max_age_s:
+            continue
+        key = title.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "timestamp": dt.isoformat(),
+                "source": str(rec.get("source") or "live_news"),
+                "title": title[:200],
+            }
+        )
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def build_live_pm_blind_estimator(
+    *,
+    models_dir: Path,
+    now: datetime,
+    news_jsonl_path: Path | None = None,
+    openrouter_client: Any | None = None,
+) -> Callable[[MarketMeta], tuple[float, float, str]] | None:
+    """Optional live AI + live-news Polymarket blind estimator (SPEC-W7-06l).
+
+    Activated only when ``FINANCEBOT_PM_LLM_ENABLED=true``. Uses cached
+    per-market blind estimates in ``models/pm_ai_estimates_cache.json`` so each
+    market is forecasted at most once, feeding ONLY sanitized market metadata
+    plus relevant live headlines (zero odds ever passed).
+    """
+    flag = os.environ.get("FINANCEBOT_PM_LLM_ENABLED", "").strip().lower()
+    if flag not in {"1", "true", "yes"}:
+        return None
+
+    import re as _re
+    from decimal import Decimal as _Decimal
+
+    import config
+    from src.llm.client import OpenRouterClient
+    from src.llm.ledger import BudgetLedger, estimate_max_cost_usd
+    from src.llm.models import ChatRequest
+    from src.llm.router import _default_catalog
+
+    default_fs = Path(getattr(config, "FEATURE_STORE_PATH", "data/feature_store"))
+    news_path = news_jsonl_path or (default_fs / "live_headlines.jsonl")
+    if news_jsonl_path is None and not news_path.exists():
+        news_path = default_fs / "news.jsonl"
+    headlines = _load_recent_live_headlines(news_path, now=now)
+    cache_path = models_dir / "pm_ai_estimates_cache.json"
+    cache: dict[str, dict[str, Any]] = {}
+    if cache_path.exists():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
+        except (OSError, ValueError):
+            cache = {}
+
+    catalog = _default_catalog()
+    model_id = "meta/muse-ember"
+    spec = catalog[model_id]
+    ledger_path = models_dir / "llm_budget_ledger.db"
+    client = openrouter_client if openrouter_client is not None else OpenRouterClient()
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["probability", "lower_bound", "rationale"],
+        "properties": {
+            "probability": {"type": "number", "minimum": 0.01, "maximum": 0.99},
+            "lower_bound": {"type": "number", "minimum": 0.01, "maximum": 0.99},
+            "rationale": {"type": "string", "minLength": 1, "maxLength": 300},
+        },
+    }
+    resp_fmt = {
+        "type": "json_schema",
+        "json_schema": {"name": "pm_live_blind", "strict": True, "schema": schema},
+    }
+
+    def _estimate(market: MarketMeta) -> tuple[float, float, str]:
+        cached = cache.get(market.market_id)
+        if isinstance(cached, dict) and isinstance(cached.get("probability"), (int, float)):
+            return (
+                float(cached["probability"]),
+                float(cached.get("half_width", 0.08)),
+                str(cached.get("model", f"{model_id}+live_news")),
+            )
+
+        q_tokens = {
+            t.lower()
+            for t in _re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", market.question)
+            if len(t) >= 3
+        }
+        matched_hl = [
+            h for h in headlines
+            if any(tok in h["title"].lower() for tok in q_tokens)
+        ][:5]
+        if not matched_hl:
+            matched_hl = [h for h in headlines if h["source"].startswith("gdelt")][:3]
+
+        news_block = "\n".join(
+            f"- [{h['timestamp']} {h['source']}] {h['title']}" for h in matched_hl
+        ) or "None matching."
+        messages = (
+            {
+                "role": "system",
+                "content": (
+                    "You are a calibrated forecaster estimating a binary YES/NO event "
+                    "BLIND (no market odds). Return ONLY JSON with probability (0.01..0.99), "
+                    "lower_bound (0.01..probability), and concise rationale."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"As of (UTC): {now.isoformat()}\n"
+                    f"Question: {market.question}\n"
+                    f"Resolution rules: {market.resolution_rules[:1200]}\n"
+                    f"Recent live headlines:\n{news_block}"
+                ),
+            },
+        )
+        try:
+            ledger = BudgetLedger(ledger_path, daily_limit_usd=_Decimal("0.50"))
+            est_max = estimate_max_cost_usd(messages, 1024, spec)
+            resv = ledger.reserve(
+                role="pm_forecaster",
+                provider="openrouter",
+                model_id=model_id,
+                max_cost_usd=est_max,
+                call_id=f"pm-live-{market.market_id}-{int(now.timestamp())}",
+            )
+            try:
+                req = ChatRequest(
+                    model_id=model_id,
+                    messages=messages,
+                    max_tokens=1024,
+                    temperature=0.0,
+                    response_format=resp_fmt,
+                    json_schema=schema,
+                    logprobs=False,
+                    cache_control=(0,),
+                    idempotency_key=f"pm-live-{market.market_id}",
+                    reasoning_effort="low",
+                    timeout_seconds=45.0,
+                )
+                resp = client.chat(req, allowed_model_aliases=spec.canonical_aliases)
+                ledger.reconcile(resv, usage=resp.usage, model=spec)
+                parsed = json.loads(resp.content)
+                prob = min(0.99, max(0.01, float(parsed["probability"])))
+                lb = min(prob, max(0.01, float(parsed.get("lower_bound", prob - 0.08))))
+                half_width = max(0.02, round(prob - lb, 4))
+                tag = f"{model_id}+live_news({len(matched_hl)})"
+                cache[market.market_id] = {
+                    "probability": prob,
+                    "half_width": half_width,
+                    "model": tag,
+                    "ts": now.isoformat(),
+                }
+                _atomic_write_json(cache_path, cache)
+                return (prob, half_width, tag)
+            except Exception:
+                ledger.release(resv, reason="pm_live_error")
+                raise
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[pm_live_ai] warning market={market.market_id} "
+                f"{type(exc).__name__}: {exc}; degrading to blind_prior_v1",
+                file=sys.stderr,
+            )
+            return (BLIND_PRIOR_PROBABILITY, BLIND_PRIOR_HALF_WIDTH, BLIND_PRIOR_MODEL)
+
+    return _estimate
+
+
 def run_once(
     *,
     models_dir: str | Path,
@@ -2739,15 +2953,21 @@ def run_once(
         "kalshi": 0,
     }
 
-    # SPEC-W7-06d: live Gamma + Kalshi discovery (fail-closed, isolated).
+    # SPEC-W7-06d / SPEC-W7-06l: live Gamma + Kalshi discovery (fail-closed, isolated).
     if not dry_run_fixtures and not disable_discovery:
         if pm_markets is None:
             try:
+                effective_estimator = blind_estimator
+                if effective_estimator is None:
+                    effective_estimator = build_live_pm_blind_estimator(
+                        models_dir=models,
+                        now=moment,
+                    )
                 disc_markets, disc_blinds, disc_partitions = discover_polymarket_markets(
                     gamma_transport,
                     moment,
                     limit=max_pm_markets,
-                    blind_estimator=blind_estimator,  # type: ignore[arg-type]
+                    blind_estimator=effective_estimator,  # type: ignore[arg-type]
                 )
                 pm_markets = disc_markets
                 if pm_blind_estimates is None:

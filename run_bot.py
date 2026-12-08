@@ -101,6 +101,8 @@ def run_dual() -> None:
     # (missing/corrupt artifact, unreadable directory) and contract failures all
     # abort here, while no Broker object exists yet.
     try:
+        from pathlib import Path as _Path
+
         model_registry = ModelRegistry(config.MODEL_REGISTRY_DIR)
         contract = verify_live_startup_contract(
             feature_store=feature_store,
@@ -109,14 +111,18 @@ def run_dual() -> None:
             as_of=datetime.now(timezone.utc),
             allow_closed_market_equity_close=True,
             hourly_bar_grace_seconds=3600,
+            require_live_news=True,
+            news_jsonl_path=_Path(config.FEATURE_STORE_PATH) / "news.jsonl",
+            live_news_status_path=_Path("models/live_news_status.json"),
         )
     except (StartupContractError, ModelArtifactError, OSError) as exc:
         print(f"[startup] ABORT -- live startup contract failed: {exc}")
         print(
             "[startup] ABORT -- no broker was constructed and no order loop was "
-            "started. Remedy: run `python build_feature_store.py` (fresh "
-            "point-in-time data) and `python train_dual.py` (required model "
-            "roles), then re-run `python run_bot.py --engine dual`."
+            "started. Remedy: run `python ops/intel_collector.py --once` (live "
+            "news), `python build_feature_store.py` (fresh point-in-time data), "
+            "and `python train_dual.py` (required model roles), then re-run "
+            "`python run_bot.py --engine dual`."
         )
         raise SystemExit(1)
     coverage = contract.coverage

@@ -446,8 +446,31 @@ def test_run_dual_constructs_broker_only_after_contract_passes(monkeypatch, tmp_
     """I1 (positive half): a satisfied contract DOES reach Broker(), and only then."""
     # run_dual stamps as_of = datetime.now(UTC), so a happy-path store must end
     # at the wall clock for its prices to be genuinely fresh.
-    _make_store(symbols=["AAA", "BBB"], as_of=datetime.now(timezone.utc))
+    now_utc = datetime.now(timezone.utc)
+    _make_store(symbols=["AAA", "BBB"], as_of=now_utc)
     _use_live_universe(monkeypatch, ["AAA", "BBB"])
+    # SPEC-W7-06l: live startup now requires fresh live news in news.jsonl
+    # (native NewsEvent schema matching PointInTimeFeatureStore.load_from_disk).
+    fs_dir = Path(config.FEATURE_STORE_PATH)
+    fs_dir.mkdir(parents=True, exist_ok=True)
+    (fs_dir / "news.jsonl").write_text(
+        json.dumps(
+            {
+                "event_id": "live-1",
+                "event_time": now_utc.isoformat(),
+                "available_at": now_utc.isoformat(),
+                "source": "gdelt",
+                "text_hash": "a" * 64,
+                "tickers": ["AAA"],
+                "themes": ["gdelt"],
+                "embedding": [],
+                "source_weight": 1.0,
+                "event_weight": 1.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(
         "src.model_io.ModelRegistry",
         lambda registry_dir=None: _registry_with_expected_return(

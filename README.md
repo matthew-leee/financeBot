@@ -2656,6 +2656,15 @@ entire dual engine is exercised with mocks, doubles, and in-memory stores:
   path (which still cannot bypass a corrupt/KILL state or quarantine).
 - `tests/test_risk_profiles.py` + growth_live exact formulas at $10k/$25k
   anchors, tighten-only overrides, and gated-profile set contract.
+- `tests/test_live_news_pipeline.py` & `tests/test_w7_06l_live_news_wiring.py` —
+  mandatory real-internet read-only live news verification suite + offline
+  wiring tests for `ops/intel_collector.py` (`deploy/financebot-intel.timer`),
+  real-time GDELT (`DOC 2.0` + `Context 2.0` fallback), live Alpaca News
+  (`src/intel/connectors/alpaca_news.py`), live GPR `.xls` (`xlrd`), SEC 8-K,
+  FRED, Policy RSS, 4-Gate Filter, live AI digestion (`IntelDigestor`),
+  required-live-news startup gate (`src/startup_contract.py`), and live news
+  wiring in `generate_sentiment.py`, `curate_universe.py`, and
+  `ops/venues_paper_runner.py`.
 - `tests/test_w7_06k_pm_post_cutoff_backtest.py` — leakage-proof post-cutoff
   Polymarket forecaster backtest (`ops/fetch_polymarket_pit_history.py` +
   `ops/run_pm_post_cutoff_backtest.py`), pinning OpenRouter release-date floors

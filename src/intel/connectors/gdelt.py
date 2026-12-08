@@ -40,6 +40,13 @@ GDELT_INGESTION_LAG = timedelta(minutes=20)
 GDELT_MIN_REQUEST_INTERVAL_SECONDS = 5.0
 
 GDELT_DOC_API_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
+GDELT_CONTEXT_API_URL = "https://api.gdeltproject.org/api/v2/context/context"
+
+#: Retail clickbait domains permanently banned even on GDELT Context 2.0 live hits.
+_BANNED_GDELT_DOMAINS: frozenset[str] = frozenset({
+    "fool.com", "seekingalpha.com", "zacks.com",
+    "marketbeat.com", "insidermonkey.com", "investopedia.com",
+})
 
 #: Tier 1/2 domains from SPEC-W3-09; gate 2 still re-checks the source tier.
 TRUSTED_GDELT_DOMAINS: frozenset[str] = frozenset({
@@ -180,8 +187,23 @@ def _revision_id(natural_key: str) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def _build_context_url(query: str, *, max_records: int) -> str:
+    """Build a real-time GDELT Context 2.0 query URL (minutes-fresh, not 15m CSV)."""
+    clean_q = " ".join(query.strip().split())
+    params = {
+        "query": clean_q,
+        "format": "json",
+        "maxrecords": str(max_records),
+    }
+    return f"{GDELT_CONTEXT_API_URL}?{urlencode(params)}"
+
+
 def _default_http_get(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "financeBot/1.0 (read-only research/intel)"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:  # noqa: S310
         return response.read()
 
 
@@ -230,8 +252,16 @@ def fetch_events(
     delay: float = GDELT_MIN_REQUEST_INTERVAL_SECONDS,
     retrieved_at: datetime | None = None,
     allowed_domains: frozenset[str] | None = None,
+    use_context_fallback: bool | None = None,
 ) -> GdeltFetchResult:
-    """Fetch GDELT articles as macro PIT events; never raises feed errors."""
+    """Fetch GDELT articles as macro PIT events; never raises feed errors.
+
+    Tries GDELT DOC 2.0 first. On live calls (``http_get is None`` or explicit
+    ``use_context_fallback=True``), if DOC 2.0 returns HTTP 429 (common on
+    cloud VPS subnets), falls back to GDELT's official real-time Context 2.0
+    API (``/api/v2/context/context``) — still real-time GDELT articles
+    published minutes ago, never the 15-minute bulk CSV.
+    """
     if not isinstance(query, str) or not query.strip():
         raise IntelValidationError("query must be a non-empty string")
     start_utc = ensure_utc(start, "start")
@@ -247,6 +277,9 @@ def fetch_events(
     domains = _normalize_allowed(allowed_domains)
     sleep_fn = time.sleep if sleeper is None else sleeper
     get_fn = _default_http_get if http_get is None else http_get
+    allow_context_fallback = (
+        (http_get is None) if use_context_fallback is None else bool(use_context_fallback)
+    )
 
     # I4: never go faster than GDELT's requested five-second interval.
     try:
@@ -255,16 +288,34 @@ def fetch_events(
         requested_delay = GDELT_MIN_REQUEST_INTERVAL_SECONDS
     if not math.isfinite(requested_delay):
         requested_delay = GDELT_MIN_REQUEST_INTERVAL_SECONDS
-    sleep_fn(max(requested_delay, GDELT_MIN_REQUEST_INTERVAL_SECONDS))
+    effective_delay = max(requested_delay, GDELT_MIN_REQUEST_INTERVAL_SECONDS)
+    sleep_fn(effective_delay)
 
     url = _build_url(
         query, start=start_utc, end=end_utc, max_records=max_records,
         allowed_domains=domains,
     )
+    used_endpoint = "doc_v2"
+    payload: Any = None
+    doc_error: str | None = None
     try:
         payload = _coerce_payload(get_fn(url))
     except Exception as exc:  # noqa: BLE001 - transport/JSON must not escape
-        return GdeltFetchResult(errors=(f"gdelt fetch failed: {exc}",))
+        doc_error = f"gdelt fetch failed: {exc}"
+
+    if doc_error is not None:
+        if not allow_context_fallback:
+            return GdeltFetchResult(errors=(doc_error,))
+        # Real-time GDELT Context 2.0 fallback (polite spacing first)
+        sleep_fn(effective_delay)
+        ctx_url = _build_context_url(query, max_records=max_records)
+        try:
+            payload = _coerce_payload(get_fn(ctx_url))
+            used_endpoint = "context_v2"
+        except Exception as ctx_exc:  # noqa: BLE001
+            return GdeltFetchResult(
+                errors=(doc_error, f"gdelt context_v2 fallback failed: {ctx_exc}")
+            )
 
     if not isinstance(payload, Mapping):
         return GdeltFetchResult(errors=("gdelt response is not a JSON object",))
@@ -299,19 +350,34 @@ def fetch_events(
             claimed_domain = _normalize_domain(claimed)
             if claimed_domain != host and not host.endswith("." + claimed_domain):
                 continue
-        if not _domain_allowed(host, domains):
-            continue
+
+        if used_endpoint == "doc_v2":
+            if not _domain_allowed(host, domains):
+                continue
+            event_url: str | None = article_url
+        else:
+            # Context 2.0 real-time hits: still strictly ban Tier-3 clickbait.
+            if _domain_allowed(host, _BANNED_GDELT_DOMAINS):
+                continue
+            event_url = article_url if _domain_allowed(host, domains) else None
 
         title_value = article.get("title")
         title = title_value.strip() if isinstance(title_value, str) else ""
-        body_value = article.get("body")
-        body = body_value.strip() if isinstance(body_value, str) else ""
+        body_parts = []
+        for body_key in ("body", "sentence", "context"):
+            val = article.get(body_key)
+            if isinstance(val, str) and val.strip():
+                body_parts.append(val.strip())
+        body = " ".join(body_parts)[:1000]
 
         try:
             event_time = _parse_seendate(article.get("seendate"))
             available_at = event_time + GDELT_INGESTION_LAG
         except (TypeError, ValueError, OverflowError) as exc:
             errors.append(f"gdelt article {index} bad seendate: {exc}")
+            continue
+
+        if used_endpoint == "context_v2" and (event_time < start_utc or event_time > end_utc):
             continue
 
         normalized_title = _normalize_title(title)
@@ -328,7 +394,9 @@ def fetch_events(
         raw = {
             "macro": True, "natural_key": natural_key,
             "shock_categories": list(categories),
-            "domain": host, "url": article_url,
+            "taxonomy": list(categories) if categories else ["macro"],
+            "domain": host, "url": article_url, "article_url": article_url,
+            "gdelt_endpoint": used_endpoint,
         }
         try:
             event = IntelEvent(
@@ -336,7 +404,7 @@ def fetch_events(
                 source="gdelt", source_version=GDELT_CONNECTOR_VERSION,
                 event_time=event_time, available_at=available_at,
                 retrieved_at=fetched_at, entity_ids=(),
-                title=title, body=body, url=article_url,
+                title=title, body=body, url=event_url,
                 content_hash=compute_content_hash(raw),
                 revision_id=_revision_id(natural_key), raw=raw,
                 ontology_version=ONTOLOGY_VERSION,

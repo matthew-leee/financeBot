@@ -89,15 +89,136 @@ def _finite(x: float) -> bool:
     return x == x and abs(x) != float("inf")
 
 
+def _load_live_news_for_sentiment(
+    universe: list[str],
+    *,
+    news_jsonl_path: str | None = None,
+    max_age_hours: float = 72.0,
+    allow_live_fetch: bool = False,
+    now: datetime | None = None,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Load real live per-symbol + macro/GDELT headlines (SPEC-W7-06l)."""
+    from pathlib import Path as _Path
+
+    now_utc = now or datetime.now(timezone.utc)
+    default_fs = _Path(getattr(config, "FEATURE_STORE_PATH", "data/feature_store"))
+    path = _Path(news_jsonl_path) if news_jsonl_path else (default_fs / "live_headlines.jsonl")
+    if not news_jsonl_path and (not path.exists() or path.stat().st_size <= 0):
+        path = default_fs / "news.jsonl"
+    bases = {sym.split("/")[0].upper() for sym in universe}
+    per_symbol: dict[str, list[str]] = {}
+    macro: list[str] = []
+    seen_macro: set[str] = set()
+    max_age_s = float(max_age_hours) * 3600.0
+
+    if path.exists() and path.stat().st_size > 0:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in reversed(lines):
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            title = str(rec.get("title") or "").strip()
+            ts_raw = rec.get("available_at") or rec.get("timestamp")
+            if not title or not isinstance(ts_raw, str):
+                continue
+            try:
+                dt = datetime.fromisoformat(ts_raw.strip().replace("Z", "+00:00")).astimezone(timezone.utc)
+            except ValueError:
+                continue
+            age_s = (now_utc - dt).total_seconds()
+            if age_s < -60.0 or age_s > max_age_s:
+                continue
+            src = str(rec.get("source") or "news")
+            stamp = dt.strftime("%Y-%m-%d %H:%MZ")
+            formatted = f"[{stamp} {src}] {title[:160]}"
+            matched = False
+            for rs in rec.get("symbols") or []:
+                raw_s = str(rs).upper()
+                base = "BTC" if raw_s in {"BTCUSD", "BTC/USD"} else ("ETH" if raw_s in {"ETHUSD", "ETH/USD"} else raw_s.split("/")[0])
+                if base in bases:
+                    matched = True
+                    bucket = per_symbol.setdefault(base, [])
+                    if len(bucket) < 4 and formatted not in bucket:
+                        bucket.append(formatted)
+            if not matched and (src.startswith("gdelt") or src.startswith("policy") or src == "gpr"):
+                key = title.casefold()
+                if key not in seen_macro and len(macro) < 6:
+                    seen_macro.add(key)
+                    macro.append(formatted)
+
+    if allow_live_fetch and not per_symbol:
+        try:
+            from src.intel.connectors.alpaca_news import fetch_alpaca_news
+
+            res_alp = fetch_alpaca_news(symbols=list(universe), limit=50)
+            for it in res_alp.items:
+                stamp = it.created_at.strftime("%Y-%m-%d %H:%MZ")
+                formatted = f"[{stamp} alpaca_news:{it.source}] {it.headline[:160]}"
+                for rs in it.symbols:
+                    base = "BTC" if rs == "BTCUSD" else ("ETH" if rs == "ETHUSD" else rs)
+                    if base in bases:
+                        bucket = per_symbol.setdefault(base, [])
+                        if len(bucket) < 4:
+                            bucket.append(formatted)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[sentgen] live alpaca_news warning: {exc}")
+
+    if allow_live_fetch and not macro:
+        try:
+            from datetime import timedelta as _td
+            from src.intel.connectors.gdelt import fetch_events as gdelt_fetch
+
+            res_g = gdelt_fetch(
+                query="Federal Reserve",
+                start=now_utc - _td(days=3),
+                end=now_utc,
+                max_records=6,
+                delay=0.0,
+                sleeper=lambda _: None,
+            )
+            for ev in res_g.events[:5]:
+                stamp = ev.event_time.strftime("%Y-%m-%d %H:%MZ")
+                macro.append(f"[{stamp} gdelt] {ev.title[:160]}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[sentgen] live gdelt warning: {exc}")
+
+    return per_symbol, macro
+
+
+def _attach_news_to_contexts(
+    contexts: dict[str, dict],
+    per_symbol: dict[str, list[str]],
+    macro: list[str],
+) -> int:
+    total_headlines = len(macro)
+    for base, ctx in contexts.items():
+        hl = per_symbol.get(base, [])
+        total_headlines += len(hl)
+        ctx["recent_headlines"] = hl
+        if macro:
+            ctx["macro_headlines"] = macro[:4]
+    return total_headlines
+
+
 def _build_prompt(contexts: dict[str, dict]) -> tuple[str, str]:
     system = (
         "You are a cautious markets sentiment analyst for a micro-size "
         "algorithmic trader. Score each symbol's CURRENT short-term outlook "
         "(next ~5-10 sessions) from 0 (very bearish) to 10 (very bullish), "
-        "weighing momentum, volatility, and general market regime. Be "
-        "conservative near extremes. Respond with STRICT JSON only: an object "
-        'mapping each given symbol to {"score": <number 0-10>, "summary": '
-        "<=12 words}. No extra keys, no commentary."
+        "weighing the provided LIVE NEWS HEADLINES (company + macro/geopolitical) "
+        "together with momentum and volatility. Cite real news catalysts when "
+        "present. Be conservative near extremes. Respond with STRICT JSON only: "
+        'an object mapping each given symbol to {"score": <number 0-10>, '
+        '"summary": <=12 words}. No extra keys, no commentary.'
     )
     user = json.dumps({"as_of": _today(), "contexts": contexts})
     return system, user
@@ -204,8 +325,26 @@ def generate(
     transport=None,
     llm_service=None,
     bakeoff_snapshot=None,
+    news_jsonl_path: str | None = None,
+    require_news: bool | None = None,
+    allow_live_news_fetch: bool | None = None,
 ) -> dict:
     """Generate + atomically write the report. Returns the written mapping."""
+    is_live_run = transport is None and llm_service is None
+    enforce_news = is_live_run if require_news is None else bool(require_news)
+    fetch_live = is_live_run if allow_live_news_fetch is None else bool(allow_live_news_fetch)
+
+    per_sym_news, macro_news = _load_live_news_for_sentiment(
+        universe,
+        news_jsonl_path=news_jsonl_path,
+        allow_live_fetch=fetch_live,
+    )
+    if enforce_news and not per_sym_news and not macro_news:
+        raise RuntimeError(
+            "Refusing to generate sentiment with ZERO live news headlines "
+            "(SPEC-W7-06l fail-closed). Run `python ops/intel_collector.py --once` first."
+        )
+
     # SPEC-W4-04: legacy transport wins; otherwise migrate only when the
     # bake-off gate clears the sentiment role (never silently migrate).
     use_llm_service = False
@@ -229,6 +368,7 @@ def generate(
             contexts[symbol.split("/")[0].upper()] = ctx
         if not contexts:
             raise RuntimeError("No usable market context for any universe symbol.")
+        _attach_news_to_contexts(contexts, per_sym_news, macro_news)
         today = _today()
         try:
             from src.llm.digestor import build_default_llm_service
@@ -280,6 +420,7 @@ def generate(
         ticker_of[base] = symbol
     if not contexts:
         raise RuntimeError("No usable market context for any universe symbol.")
+    _attach_news_to_contexts(contexts, per_sym_news, macro_news)
 
     if config.API_CALL_DELAY_SECONDS > 0:
         import time

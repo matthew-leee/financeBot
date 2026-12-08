@@ -1,0 +1,12 @@
+[Unit]
+Description=Run financeBot live news & intel collector every 10 minutes
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10min
+RandomizedDelaySec=15s
+Persistent=true
+Unit=financebot-intel.service
+
+[Install]
+WantedBy=timers.target

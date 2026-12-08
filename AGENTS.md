@@ -34,7 +34,13 @@ still apply — these guides add project gates and never narrow them.
    `sys.exit(1)`; rate-limit sleeps between API calls.
 7. **No hardcoded secrets** — env vars only (`APCA_API_KEY_ID`,
    `APCA_API_SECRET_KEY`).
-8. **Tests never hit live/paper Alpaca** — mock all `alpaca-py` calls.
+8. **Mandatory live read-only data tests; never submit live/paper orders in tests.**
+   Unit tests mock order-submission (`submit_order` / `cancel_order` / write
+   broker calls) so tests never move money. Every news, filings, macro, or
+   market-data pipeline MUST ALSO pass a live read-only verification suite
+   (`tests/test_live_news_pipeline.py`) against the real internet — if any live
+   news feed fails to fetch, fails to filter, or fails to digest real articles,
+   the check MUST FAIL (offline fake-data mocks alone never certify live news).
 9. **Reviewers are read-only.** A file-mutating shell command by a reviewer is a
    protocol violation; its result is discarded.
 

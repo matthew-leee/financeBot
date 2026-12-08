@@ -1,0 +1,23 @@
+[Unit]
+Description=financeBot live news & political-economic intel collector (GDELT, Alpaca News, SEC 8-K, GPR, FRED, Policy RSS)
+After=network-online.target
+Wants=network-online.target
+OnFailure=financebot-alert@%n.service
+
+[Service]
+Type=oneshot
+User=financebot
+Group=financebot
+WorkingDirectory=/opt/financebot
+EnvironmentFile=/etc/financebot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/financebot/.venv/bin/python /opt/financebot/ops/intel_collector.py --once
+TimeoutStartSec=180
+MemoryMax=512M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/financebot/data /opt/financebot/models
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=financebot-intel

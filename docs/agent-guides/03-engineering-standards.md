@@ -41,9 +41,13 @@ Read this before writing or reviewing any bot code, config, or test.
 ## Testing Standards
 
 - **Pytest Framework:** Use `pytest` for all unit and integration tests.
-- **Mocking External APIs:** Absolutely FORBIDDEN to hit real Alpaca live or
-  paper endpoints during tests. Use `unittest.mock` to mock all `alpaca-py`
-  market data fetches and order placements.
+- **Live Read-Only Data Tests + Mocked Order Calls:** Never submit live or paper
+  orders in tests — always mock order-placement/cancel endpoints. However,
+  every news, filings, macro, and market-data feed MUST pass a dedicated
+  live-internet read-only test suite (`tests/test_live_news_pipeline.py`) that
+  fetches and digests real live data and FAILS if any live news source returns
+  empty or errors. Offline mocks alone are NEVER sufficient to certify live
+  news/data pipelines.
 - **Deterministic Validation:** Write edge-case tests ensuring that inputs
   exceeding guardrails (e.g., trying to trade $10 when `MAX_POSITION_SIZE =
   5.00`) strictly fail or clamp correctly.

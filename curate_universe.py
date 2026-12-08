@@ -182,17 +182,130 @@ def _macro_brief(*, connector=None) -> dict:
 # Layer 3: news corpus
 # ---------------------------------------------------------------------------
 
-def _news_corpus(symbols, *, now=None) -> dict:
+def _load_live_news_store(
+    symbols,
+    *,
+    now: datetime,
+    news_jsonl_path: str | None = None,
+    max_age_hours: float = 168.0,
+) -> tuple[dict[str, list[dict]], list[dict]]:
+    """Read real live headlines from data/feature_store/news.jsonl (SPEC-W7-06l)."""
+    from pathlib import Path as _Path
+
+    default_fs = _Path(getattr(config, "FEATURE_STORE_PATH", "data/feature_store"))
+    path = _Path(news_jsonl_path) if news_jsonl_path else (default_fs / "live_headlines.jsonl")
+    if not news_jsonl_path and (not path.exists() or path.stat().st_size <= 0):
+        path = default_fs / "news.jsonl"
+    if not path.exists() or path.stat().st_size <= 0:
+        return {}, []
+
+    sym_lookup = {s.split("/")[0].upper(): s for s in symbols}
+    per_symbol: dict[str, list[dict]] = {}
+    macro: list[dict] = []
+    seen_macro: set[str] = set()
+    max_age_s = float(max_age_hours) * 3600.0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}, []
+
+    for line in reversed(lines):
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        title = str(rec.get("title") or "").strip()
+        ts_raw = rec.get("available_at") or rec.get("timestamp")
+        if not title or not isinstance(ts_raw, str):
+            continue
+        try:
+            dt = datetime.fromisoformat(ts_raw.strip().replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        age_s = (now - dt).total_seconds()
+        if age_s < -60.0 or age_s > max_age_s:
+            continue
+        age_days = round(max(0.0, age_s) / 86400.0, 2)
+        src = str(rec.get("source") or "live_news")
+        rec_syms = rec.get("symbols") or []
+        matched = False
+        for rs in rec_syms:
+            base = str(rs).split("/")[0].replace("USD", "").upper() if str(rs).upper() in {"BTCUSD", "ETHUSD"} else str(rs).split("/")[0].upper()
+            target = sym_lookup.get(base)
+            if target:
+                matched = True
+                bucket = per_symbol.setdefault(target, [])
+                if len(bucket) < 5 and all(b["title"] != title for b in bucket):
+                    bucket.append({"source": src, "title": title, "age_days": age_days})
+        if not matched and (src.startswith("gdelt") or src.startswith("policy") or src == "gpr"):
+            key = title.casefold()
+            if key not in seen_macro and len(macro) < 12:
+                seen_macro.add(key)
+                macro.append({"source": src, "title": title, "age_days": age_days})
+    return per_symbol, macro
+
+
+def _news_corpus(symbols, *, now=None, news_jsonl_path=None, allow_live_fetch: bool = False) -> dict:
     from src import news as news_mod
 
     now = now or datetime.now(timezone.utc)
-    corpus: dict = {"policy": [], "symbols": {}}
+    corpus: dict = {"policy": [], "macro": [], "symbols": {}}
     policy = news_mod.fetch_policy_news(now=now)
     corpus["policy"] = [
         {"source": it.source, "title": it.title, "age_days": round(it.age_days(now), 1)}
         for it in policy
     ]
-    if not bool(getattr(config, "LEGACY_NEWS_ENABLED", False)):
+    live_syms, live_macro = _load_live_news_store(
+        symbols, now=now, news_jsonl_path=news_jsonl_path
+    )
+    if live_syms:
+        corpus["symbols"].update(live_syms)
+    if live_macro:
+        corpus["macro"].extend(live_macro)
+
+    if allow_live_fetch and not corpus["symbols"]:
+        try:
+            from src.intel.connectors.alpaca_news import fetch_alpaca_news
+
+            res_alp = fetch_alpaca_news(symbols=list(symbols), limit=50)
+            sym_lookup = {s.split("/")[0].upper(): s for s in symbols}
+            for it in res_alp.items:
+                age_days = round(max(0.0, (now - it.created_at).total_seconds()) / 86400.0, 2)
+                for rs in it.symbols:
+                    base = "BTC" if rs == "BTCUSD" else ("ETH" if rs == "ETHUSD" else rs)
+                    target = sym_lookup.get(base)
+                    if target:
+                        bucket = corpus["symbols"].setdefault(target, [])
+                        if len(bucket) < 5:
+                            bucket.append({"source": f"alpaca_news:{it.source}", "title": it.headline, "age_days": age_days})
+        except Exception as exc:  # noqa: BLE001
+            print(f"[news] live alpaca_news fetch warning: {exc}")
+
+    if allow_live_fetch and not corpus["macro"]:
+        try:
+            from datetime import timedelta as _td
+            from src.intel.connectors.gdelt import fetch_events as gdelt_fetch
+
+            res_g = gdelt_fetch(
+                query="Federal Reserve",
+                start=now - _td(days=3),
+                end=now,
+                max_records=6,
+                delay=0.0,
+                sleeper=lambda _: None,
+            )
+            for ev in res_g.events[:6]:
+                age_days = round(max(0.0, (now - ev.event_time).total_seconds()) / 86400.0, 2)
+                corpus["macro"].append({"source": "gdelt", "title": ev.title, "age_days": age_days})
+        except Exception as exc:  # noqa: BLE001
+            print(f"[news] live gdelt fetch warning: {exc}")
+
+    if not corpus["symbols"] and not bool(getattr(config, "LEGACY_NEWS_ENABLED", False)):
         message = (
             "[news] legacy Google News disabled (LEGACY_NEWS_ENABLED=false); "
             "neutral degradation: per-symbol headlines skipped (Intel v2 path only)"
@@ -205,6 +318,8 @@ def _news_corpus(symbols, *, now=None) -> dict:
         except Exception:  # noqa: BLE001
             pass
     for sym in symbols:
+        if sym in corpus["symbols"]:
+            continue
         if not bool(getattr(config, "LEGACY_NEWS_ENABLED", False)):
             continue
         items = news_mod.fetch_symbol_news(sym, now=now)
@@ -239,6 +354,7 @@ def _build_prompt(quant: dict, macro: dict, corpus: dict, target_size: int) -> t
         {
             "macro": macro,
             "policy_news": corpus.get("policy", []),
+            "macro_news": corpus.get("macro", []),
             "candidates": [
                 {
                     "symbol": sym,
@@ -400,6 +516,8 @@ def curate(
     llm_service=None,
     bakeoff_snapshot=None,
     intel_digests=None,
+    news_jsonl_path: str | None = None,
+    require_news: bool | None = None,
 ) -> dict:
     """Full pipeline. Returns the audit dict; writes files unless dry-run."""
     target_size = int(target_size or config.UNIVERSE_CURATOR_TARGET_SIZE)
@@ -412,8 +530,53 @@ def curate(
     print("[curate] macro brief ...")
     macro = _macro_brief()
 
-    print("[curate] news corpus (policy + per-symbol) ...")
-    corpus = _news_corpus(candidates)
+    print("[curate] news corpus (policy + live news + GDELT) ...")
+    is_live_call = transport is None and llm_service is None
+    enforce_news = is_live_call if require_news is None else bool(require_news)
+    corpus = _news_corpus(
+        candidates,
+        news_jsonl_path=news_jsonl_path,
+        allow_live_fetch=is_live_call,
+    )
+
+    # SPEC-W7-06l: convert real live news corpus into digest entries when
+    # caller did not pass explicit intel_digests, so LLMService curator never
+    # receives an empty [] news list on live runs.
+    effective_digests = list(intel_digests) if intel_digests is not None else []
+    if not effective_digests:
+        for item in corpus.get("policy", [])[:8]:
+            effective_digests.append(
+                {
+                    "source": item.get("source", "policy"),
+                    "entity": "MACRO",
+                    "summary": item.get("title", ""),
+                    "age_days": item.get("age_days"),
+                }
+            )
+        for item in corpus.get("macro", [])[:10]:
+            effective_digests.append(
+                {
+                    "source": item.get("source", "gdelt"),
+                    "entity": "MACRO",
+                    "summary": item.get("title", ""),
+                    "age_days": item.get("age_days"),
+                }
+            )
+        for sym, items in sorted(corpus.get("symbols", {}).items()):
+            for item in items[:2]:
+                effective_digests.append(
+                    {
+                        "source": item.get("source", "live_news"),
+                        "entity": sym,
+                        "summary": item.get("title", ""),
+                        "age_days": item.get("age_days"),
+                    }
+                )
+    if enforce_news and not effective_digests:
+        raise RuntimeError(
+            "Refusing to curate universe with ZERO live news headlines "
+            "(SPEC-W7-06l fail-closed). Run `python ops/intel_collector.py --once` first."
+        )
 
     # SPEC-W4-04: migrate only when eligible; legacy transport alone stays.
     use_llm_service = False
@@ -431,14 +594,14 @@ def curate(
     rationale_map: dict = {}
     macro_note = ""
     if use_llm_service:
-        print("[curate] research call (LLMService curator) ...")
+        print(f"[curate] research call (LLMService curator, news_items={len(effective_digests)}) ...")
         today = datetime.now(timezone.utc).date().isoformat()
         try:
             from src.llm.digestor import build_default_llm_service
             from src.llm.prompts import build_curator_prompt
 
             rendered = build_curator_prompt(
-                quant, macro, intel_digests or [],
+                quant, macro, effective_digests,
                 target_size=target_size,
                 max_per_sector=config.CURATOR_MAX_PER_SECTOR,
                 as_of=today,
