@@ -588,7 +588,9 @@ def test_overrun_clamps_remaining_and_trips_halt_intel(tmp_path, caplog):
             max_cost_usd=Decimal("0.01"),
         )
 
-    # Actual > reservation trips HALT even when the total stays under $2.00.
+    # Sub-cap estimate drift: actual > reservation does NOT trip HALT_INTEL
+    # when new_spent stays under the daily cap; it is logged as
+    # ESTIMATE_DRIFT and the day stays NORMAL.
     caplog.clear()
     second_ledger = _ledger(tmp_path, name="overrun-small.db")
     second_reservation = second_ledger.reserve(
@@ -606,10 +608,102 @@ def test_overrun_clamps_remaining_and_trips_halt_intel(tmp_path, caplog):
         ),
         model=spec,
     )
-    assert second.overrun is True
-    assert second_ledger.day_totals(DAY).mode is DegradationMode.HALT_INTEL
+    assert second.overrun is False
+    assert second.estimate_drift is True
+    assert second.cost_usd == Decimal("0.002")
+    assert second_ledger.day_totals(DAY).mode is DegradationMode.NORMAL
+    assert second_ledger.get_mode(DAY) is DegradationMode.NORMAL
     assert second_ledger.day_totals(DAY).remaining_usd == Decimal("1.998")
+    assert second_ledger.day_totals(DAY).spent_usd == Decimal("0.002")
+    assert "[budget] ESTIMATE_DRIFT" in caplog.text
     assert "remaining_usd=1.998" in caplog.text
+
+    # A follow-up call still reserves and reconciles cleanly after drift.
+    followup_reservation = second_ledger.reserve(
+        call_id="overrun-small-followup",
+        role="digestor",
+        model_id=spec.model_id,
+        max_cost_usd=Decimal("0.01"),
+    )
+    followup = second_ledger.reconcile(
+        followup_reservation,
+        usage=Usage(
+            prompt_tokens=1,
+            completion_tokens=1,
+            provider_cost_usd=Decimal("0.005"),
+        ),
+        model=spec,
+    )
+    assert followup.overrun is False
+    assert followup.estimate_drift is False
+    assert followup.cost_usd == Decimal("0.005")
+    assert second_ledger.day_totals(DAY).spent_usd == Decimal("0.007")
+    assert second_ledger.day_totals(DAY).remaining_usd == Decimal("1.993")
+    assert second_ledger.get_mode(DAY) is DegradationMode.NORMAL
+
+
+def test_cumulative_spend_over_daily_cap_trips_halt_intel(tmp_path, caplog):
+    """A second call pushing new_spent over the cap trips HALT_INTEL."""
+    caplog.set_level(logging.WARNING)
+    ledger = _ledger(tmp_path, name="cumulative.db")
+    spec = _spec("test/cumulative", price_in="0", price_out="0")
+
+    first_reservation = ledger.reserve(
+        call_id="cumulative-1",
+        role="digestor",
+        model_id=spec.model_id,
+        max_cost_usd=Decimal("1.50"),
+    )
+    first = ledger.reconcile(
+        first_reservation,
+        usage=Usage(
+            prompt_tokens=1,
+            completion_tokens=1,
+            provider_cost_usd=Decimal("1.50"),
+        ),
+        model=spec,
+    )
+    assert first.overrun is False
+    assert first.estimate_drift is False
+    assert ledger.day_totals(DAY).spent_usd == Decimal("1.50")
+    assert ledger.get_mode(DAY) is DegradationMode.NORMAL
+
+    # The $0.50 reservation fits the $2.00 cap; the $0.51 actual
+    # pushes new_spent to $2.01 > $2.00 and must trip HALT_INTEL.
+    second_reservation = ledger.reserve(
+        call_id="cumulative-2",
+        role="digestor",
+        model_id=spec.model_id,
+        max_cost_usd=Decimal("0.50"),
+    )
+    second = ledger.reconcile(
+        second_reservation,
+        usage=Usage(
+            prompt_tokens=1,
+            completion_tokens=1,
+            provider_cost_usd=Decimal("0.51"),
+        ),
+        model=spec,
+    )
+    assert second.overrun is True
+    assert second.estimate_drift is True
+    assert second.cost_usd == Decimal("0.51")
+
+    totals = ledger.day_totals(DAY)
+    assert totals.spent_usd == Decimal("2.01")
+    assert totals.reserved_usd == ZERO
+    assert totals.remaining_usd == ZERO
+    assert totals.mode is DegradationMode.HALT_INTEL
+    assert ledger.get_mode(DAY) is DegradationMode.HALT_INTEL
+    assert "[budget] OVERRUN" in caplog.text
+
+    with pytest.raises(BudgetExceededError, match="HALT_INTEL"):
+        ledger.reserve(
+            call_id="cumulative-3",
+            role="digestor",
+            model_id=spec.model_id,
+            max_cost_usd=Decimal("0.01"),
+        )
 
 
 # ---------------------------------------------------------------------------

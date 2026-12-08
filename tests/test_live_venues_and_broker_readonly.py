@@ -1583,3 +1583,135 @@ def test_live_session6_rule10_wiring_dual_latch_and_systemd_readonly() -> None:
 
     leaked = list(repo_root.glob("*.db"))
     assert leaked == [], f"Leaked *.db files in repo root: {leaked!r}"
+
+
+@pytest.mark.live_data
+def test_live_session6_tier_a_primary_and_fallback_estimate_drift_no_halt(
+    tmp_path: Path,
+) -> None:
+    """Stage 6: Tier-A primary estimate drift does not halt Intel.
+
+    A deliberately tiny pre-call reservation forces the real live
+    ESTIMATE_DRIFT path (actual > stored_reserved while new_spent stays
+    under the throwaway $0.05 cap); the live Tier-A fallback must still
+    be callable on the same ledger afterwards. Only a real daily-cap
+    breach may trip HALT_INTEL. Zero orders; all DBs under tmp_path.
+    """
+    from decimal import Decimal
+
+    import config
+    from src.llm.client import OpenRouterClient
+    from src.llm.ledger import BudgetLedger, DegradationMode, estimate_max_cost_usd
+    from src.llm.models import ChatRequest
+    from src.llm.router import Router
+
+    route = Router().route_for("digestor")
+    primary_spec = route.primary
+    fallback_spec = route.fallbacks[0]
+    assert primary_spec.provider == "openrouter"
+    assert fallback_spec.provider == "openrouter"
+    assert primary_spec.tier == "A" and fallback_spec.tier == "A"
+    assert primary_spec.model_id != fallback_spec.model_id
+
+    ledger_path = tmp_path / "llm_budget_ledger.db"
+    ledger = BudgetLedger(ledger_path, daily_limit_usd=Decimal("0.05"))
+    day = ledger.current_day()
+    client = OpenRouterClient()
+
+    def _request(spec, call_key: str) -> ChatRequest:
+        return ChatRequest(
+            model_id=spec.model_id,
+            messages=(
+                {"role": "system", "content": "You output JSON only."},
+                {
+                    "role": "user",
+                    "content": 'Return exactly {"ok": true} with no other text.',
+                },
+            ),
+            max_tokens=128,
+            temperature=0.0,
+            response_format={"type": "json_object"},
+            json_schema={"type": "object"},
+            logprobs=False,
+            cache_control=(),
+            idempotency_key=f"live-session6-drift-{call_key}",
+            reasoning_effort=None,
+            timeout_seconds=90.0,
+        )
+
+    # Primary: tiny reservation exercises the real ESTIMATE_DRIFT path.
+    primary_reservation = ledger.reserve(
+        call_id="live-session6-primary",
+        role="digestor",
+        model_id=primary_spec.model_id,
+        max_cost_usd=Decimal("0.000001"),
+    )
+    # OpenRouterClient.chat returns only on HTTP 200 (non-200 raises),
+    # so a returned response with valid JSON content proves HTTP 200.
+    primary_response = client.chat(
+        _request(primary_spec, "primary"),
+        allowed_model_aliases=primary_spec.canonical_aliases,
+    )
+    assert isinstance(primary_response.content, str)
+    parsed_primary = json.loads(primary_response.content)
+    assert isinstance(parsed_primary, dict), (
+        f"Primary response not valid JSON object: {primary_response.content!r}"
+    )
+    reconciled1 = ledger.reconcile(
+        primary_reservation, usage=primary_response.usage, model=primary_spec
+    )
+    assert reconciled1.estimate_drift is True, (
+        f"Expected estimate drift, got: {reconciled1!r}"
+    )
+    assert reconciled1.overrun is False, f"Drift must not overrun: {reconciled1!r}"
+    assert reconciled1.cost_usd > Decimal("0"), (
+        f"Expected positive booked cost: {reconciled1!r}"
+    )
+    assert ledger.get_mode(day) is DegradationMode.NORMAL
+
+    # Fallback on the SAME ledger: proves the fallback is not locked out
+    # after the primary's estimate drift. Reserve a realistic max so the
+    # live call reconciles cleanly inside the $0.05 cap.
+    fallback_request = _request(fallback_spec, "fallback")
+    fallback_max = estimate_max_cost_usd(
+        list(fallback_request.messages), 128, fallback_spec
+    )
+    fallback_reservation = ledger.reserve(
+        call_id="live-session6-fallback",
+        role="digestor",
+        model_id=fallback_spec.model_id,
+        max_cost_usd=fallback_max,
+    )
+    fallback_response = client.chat(
+        fallback_request,
+        allowed_model_aliases=fallback_spec.canonical_aliases,
+    )
+    assert isinstance(fallback_response.content, str)
+    parsed_fallback = json.loads(fallback_response.content)
+    assert isinstance(parsed_fallback, dict), (
+        f"Fallback response not valid JSON object: {fallback_response.content!r}"
+    )
+    reconciled2 = ledger.reconcile(
+        fallback_reservation, usage=fallback_response.usage, model=fallback_spec
+    )
+    assert reconciled2.overrun is False, (
+        f"Fallback must not overrun: {reconciled2!r}"
+    )
+    assert ledger.get_mode(day) is DegradationMode.NORMAL
+
+    totals = ledger.day_totals(day)
+    assert totals.call_count == 2, f"Expected 2 ledger calls: {totals!r}"
+    assert Decimal("0") < totals.spent_usd < Decimal("0.05"), (
+        f"Spend out of bounds: {totals!r}"
+    )
+
+    api_key = (
+        os.environ.get(config.LLM_API_KEY_ENV, "")
+        or os.environ.get("OPENROUTER_API_KEY", "")
+        or os.environ.get("OPENAI_API_KEY", "")
+    ).strip()
+    assert api_key, "OpenRouter API key missing from environment"
+    ledger_bytes = ledger_path.read_bytes()
+    assert api_key.encode() not in ledger_bytes, (
+        "API key leaked into ledger bytes"
+    )

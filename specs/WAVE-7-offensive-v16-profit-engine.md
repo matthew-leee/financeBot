@@ -1159,3 +1159,37 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 #### Required Verification & PASS Evidence (SPEC-W7-07i)
 - **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/llm/ tests/test_universe_curator.py tests/test_watchdog.py -p no:cacheprovider -q`
 - **Live Curator/Sentiment Read-Only Test:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k test_live_session6_openrouter_sentiment_and_curator_capped -p no:cacheprovider -v`
+
+---
+
+### SPEC-W7-07j — Post-Deploy Live Catch: Halt `HALT_INTEL` Only on Real Daily-Cap Breach & Live Dual-Model Ledger Verification
+
+**Covers:** `FBOT-02`, `FBOT-05`, `FBOT-13`, `FBOT-14`, `D-031`, `D-033`.
+
+#### Exact File Targets & Contracts
+
+1. **`src/llm/ledger.py` (`ReconciledCall`, `BudgetLedger.reconcile`):**
+   - Align System 2's `BudgetLedger.reconcile()` with System 1 (`src/system1/ledger.py`):
+     - Add optional diagnostic field `estimate_drift: bool = False` on `ReconciledCall` (backwards-compatible default `False`).
+     - Compute `new_spent = _exact_add(spent, actual)`, `estimate_drift = _exact_gt(actual, stored_reserved)`, and `overrun = _exact_gt(new_spent, effective_limit)`.
+     - Always book exact `new_spent` and release `stored_reserved` atomically inside `BEGIN IMMEDIATE` (hard daily ceiling stays 100% ironclad).
+     - Trip `DegradationMode.HALT_INTEL` and log `[budget] OVERRUN ...` **ONLY** when `overrun` is `True` (`new_spent > effective_limit`).
+     - When `estimate_drift` is `True` and `overrun` is `False` (`actual > stored_reserved` while `new_spent <= effective_limit`), log warning `[budget] ESTIMATE_DRIFT day=%s model=%s actual_usd=%s reserved_usd=%s spent_usd=%s limit_usd=%s remaining_usd=%s` and leave `day_state.mode` unchanged (`NORMAL`) so fallback models and subsequent calls keep operating cleanly inside the daily cap.
+   - Leave OpenRouter default provider routing (`src/llm/client.py`) and model routing order (`src/llm/router.py`) untouched for maximum stability.
+2. **Offline Unit Tests (`tests/llm/test_budget_and_service.py`):**
+   - Keep the true daily-cap breach assertions (`new_spent > effective_limit` -> `overrun=True`, `remaining_usd == 0`, `HALT_INTEL`, `[budget] OVERRUN`, subsequent reserve refused).
+   - Update the sub-cap drift test (`$0.002` actual vs. `$0.001` reserved on `$2.00` cap) to verify `overrun is False`, `estimate_drift is True`, exact `$0.002` booked (`remaining_usd == $1.998`), `[budget] ESTIMATE_DRIFT` logged, mode stays `NORMAL`, and a follow-up call still reserves and reconciles cleanly.
+   - Add a cumulative boundary test proving a second call that pushes `new_spent > effective_limit` trips `HALT_INTEL` with `overrun=True`.
+3. **Permanent Real-Internet Read-Only Dual-Model Live Test (`tests/test_live_venues_and_broker_readonly.py`):**
+   - Add `@pytest.mark.live_data` test `test_live_session6_tier_a_primary_and_fallback_estimate_drift_no_halt(tmp_path)` (capped at `$0.05` throwaway SQLite ledger in `tmp_path`, zero orders, zero secret leakage):
+     - Resolves the configured Tier-A primary and Tier-A fallback `ModelSpec`s directly from `Router().route_for("digestor")` (both live OpenRouter models).
+     - Calls the live Tier-A primary model with a deliberately tiny pre-call reservation (`Decimal("0.000001")`) so real live OpenRouter billing (`actual > stored_reserved` while `new_spent <= $0.05`) exercises the real `ESTIMATE_DRIFT` path; asserts `reconciled.estimate_drift is True`, `reconciled.overrun is False`, `ledger.get_mode(day) is DegradationMode.NORMAL`, and exact cost booked.
+     - Immediately calls the live Tier-A fallback model on the **same** ledger (proving the fallback model is NOT locked out after the primary's estimate drift!); asserts HTTP 200 valid structured response, exact cost booked, total `spent_usd < $0.05`, mode still `NORMAL`, and zero API key leakage in ledger bytes.
+4. **Documentation Sync (`CHANGELOG.md`):**
+   - Add `SPEC-W7-07j` under `[Unreleased]` above `SPEC-W7-07i` (zero hardcoded active/routing/reviewer/worker model names).
+5. **Live Wiring Call-Site (Rule #10):**
+   - `src/llm/service.py::LLMService.call()` -> `src/llm/ledger.py::BudgetLedger.reconcile()` across `curate_universe.py`, `generate_sentiment.py`, `ops/intel_collector.py`, and `ops/venues_paper_runner.py`.
+
+#### Required Verification & PASS Evidence (SPEC-W7-07j)
+- **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/llm/ tests/test_watchdog.py -p no:cacheprovider -q`
+- **Live Dual-Model Read-Only Test (Primary + Fallback):** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k "test_static_ast_zero_order_writes_in_live_suite or test_live_session6_tier_a_primary_and_fallback_estimate_drift_no_halt" -p no:cacheprovider -v`

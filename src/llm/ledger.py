@@ -8,8 +8,11 @@
 * ``BEGIN IMMEDIATE`` serialization across threads and processes via SQLite
   WAL + ``busy_timeout``; every mutation is a single atomic transaction.
 * AGY daily call caps counted per ``(day, role, provider="antigravity")``.
-* Overruns book the exact actual cost, clamp ``remaining_usd`` at zero, log
-  ``[budget] OVERRUN`` and immediately persist ``HALT_INTEL``.
+* Daily-cap overruns (``new_spent > effective_limit``) book the exact actual
+  cost, clamp ``remaining_usd`` at zero, log ``[budget] OVERRUN`` and
+  immediately persist ``HALT_INTEL``; sub-cap estimate drift
+  (``actual > stored_reserved`` while ``new_spent <= effective_limit``)
+  logs ``[budget] ESTIMATE_DRIFT`` and leaves the day ``NORMAL``.
 * Corrupt / unreadable / unversioned databases fail closed and are never
   silently wiped or recreated.
 
@@ -232,6 +235,7 @@ class ReconciledCall:
     overrun: bool
     reconciled_at: datetime
     reason: str | None = None
+    estimate_drift: bool = False
 
 
 @dataclass(frozen=True)
@@ -1253,9 +1257,8 @@ class BudgetLedger:
                     "ledger invariant violated: reserved_usd would become negative"
                 )
             new_spent = _exact_add(spent, actual)
-            overrun = _exact_gt(actual, stored_reserved) or _exact_gt(
-                new_spent, effective_limit
-            )
+            estimate_drift = _exact_gt(actual, stored_reserved)
+            overrun = _exact_gt(new_spent, effective_limit)
             conn.execute(
                 """
                 UPDATE calls SET
@@ -1337,6 +1340,24 @@ class BudgetLedger:
                 _to_text(limit),
                 _to_text(true_remaining),
             )
+        elif estimate_drift:
+            true_remaining = _exact_sub(
+                _exact_sub(effective_limit, new_spent),
+                new_reserved,
+            )
+            if _exact_lt(true_remaining, Decimal("0")):
+                true_remaining = Decimal("0")
+            logger.warning(
+                "[budget] ESTIMATE_DRIFT day=%s model=%s actual_usd=%s "
+                "reserved_usd=%s spent_usd=%s limit_usd=%s remaining_usd=%s",
+                reservation.day.isoformat(),
+                reservation.model_id,
+                _to_text(actual),
+                _to_text(stored_reserved),
+                _to_text(new_spent),
+                _to_text(effective_limit),
+                _to_text(true_remaining),
+            )
         return ReconciledCall(
             call_id=reservation.call_id,
             day=reservation.day,
@@ -1357,6 +1378,7 @@ class BudgetLedger:
             overrun=overrun,
             reconciled_at=now,
             reason=None,
+            estimate_drift=estimate_drift,
         )
 
     def release(self, reservation: Reservation, *, reason: str) -> None:
