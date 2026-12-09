@@ -681,6 +681,12 @@ SETTLED_CASH_EPSILON: float = 0.01
 # budget (DAY orders expire; GTC crypto orders must not reserve cash forever).
 PENDING_BUY_MAX_AGE_SECONDS: int = 24 * 3600
 
+# SPEC-W2-05 I1 grace window: minimum age before broker open-book
+# reconciliation may retire a pending buy / pending reduction absent from
+# broker.list_open_orders(). Protects in-flight / ambiguous submissions
+# against venue indexing lag.
+PENDING_ORDER_OPEN_BOOK_GRACE_SECONDS: int = 120
+
 # --- SGOV settled-cash treasury sweep (FBOT-03(e) / SPEC-W2-05) -------------
 # Genuinely IDLE settled cash (everything above the operating buffer, open-order
 # reserve and pending-fee reserve) is swept into a short-term T-bill ETF during

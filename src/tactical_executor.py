@@ -3888,6 +3888,18 @@ class TacticalExecutor:
             or current_weight * target_weight < -_EPS
         )
 
+        # SPEC-W7-07l: an unheld symbol whose target is also flat (0 -> 0) has no
+        # action to evaluate; returning early avoids fake reduce_only breakdowns,
+        # bogus "no passing net-edge breakdown" logs, and unnecessary per-symbol
+        # snapshot lookups on unallocated universe members.
+        if (
+            abs(current_weight) <= _EPS
+            and abs(target_weight) <= _EPS
+            and not increases_exposure
+            and not flush_to_flat
+        ):
+            return None
+
         # T3.3: held-catalyst exit ladder (trailing ATR / -12% / time / thesis).
         # Only for held symbols with active catalyst metadata; resolves the
         # real current price (never fabricated) and calls the REAL
@@ -4454,7 +4466,7 @@ class TacticalExecutor:
         # the minimum-size floor exists to stop churn on ENTRIES, never to trap
         # a risk-ordered liquidation or a close-to-flat behind a weight nobody
         # is allowed to trade.
-        closing_to_flat = not increases_exposure and abs(target_weight) <= _EPS
+        closing_to_flat = not increases_exposure and abs(current_weight) > _EPS and abs(target_weight) <= _EPS
         if (
             abs(allowed_delta) < config.MINIMUM_TRADE_WEIGHT
             and not force_liquidation

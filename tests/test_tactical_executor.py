@@ -2082,3 +2082,47 @@ def test_risk_telemetry_refusals_log_a_refused_breakdown(
     logged = json.loads(out.rsplit("breakdown_json=", 1)[1].splitlines()[0])
     assert logged["allowed"] is False
     assert reason in logged["reasons"]
+
+
+def test_zero_to_zero_unheld_symbol_returns_none_cleanly_and_held_still_sells(
+    tmp_path, mock_broker, capsys
+) -> None:
+    """SPEC-W7-07l: an unheld 0 -> 0 symbol is a clean no-op.
+
+    It returns None with zero ``reasons=reduce_only`` / ``no passing
+    net-edge breakdown`` log spam, while a held position
+    (``current_weight > 0``, ``target_weight == 0.0``) still submits its
+    ``closing_to_flat`` market sell normally.
+    """
+    # --- 0 -> 0 unheld: clean no-op ---------------------------------------
+    matrix = _alloc({"AAA": _target("AAA", 0.0)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions([])
+    executor, _, _ = _executor(tmp_path, mock_broker, matrix, {"AAA": 100.0})
+    decision = executor.risk_machine.permissions_for_state(RiskState.NORMAL)
+
+    intent = executor.process_symbol(
+        symbol="AAA", allocation=matrix, risk_decision=decision, now=NOW
+    )
+    assert intent is None
+    out = capsys.readouterr().out
+    assert "reasons=reduce_only" not in out
+    assert "no passing net-edge breakdown" not in out
+
+    # --- Held position closing to flat: real market sell ------------------
+    held_dir = tmp_path / "held"
+    held_dir.mkdir()
+    held_matrix = _alloc({"AAA": _target("AAA", 0.0)})
+    mock_broker.equity = 1000.0
+    mock_broker.set_positions(
+        [FakeBrokerPosition(symbol="AAA", qty=1.0, market_value=100.0)]
+    )
+    executor2, _, _ = _executor(held_dir, mock_broker, held_matrix, {"AAA": 100.0})
+    decision2 = executor2.risk_machine.permissions_for_state(RiskState.NORMAL)
+
+    intent2 = executor2.process_symbol(
+        symbol="AAA", allocation=held_matrix, risk_decision=decision2, now=NOW
+    )
+    assert intent2 is not None
+    assert intent2.side == "sell"
+    assert intent2.reduce_only is True

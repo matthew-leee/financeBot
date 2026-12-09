@@ -1240,3 +1240,54 @@ earns its own dedicated, minimal single-venue live adapter micro-spec (`SPEC-W7-
 #### Required Verification & PASS Evidence (SPEC-W7-07k)
 - **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/venues/test_hyperliquid_paper_and_safety.py tests/test_w7_06_tournament_and_router.py tests/test_w7_06b_venues_runner.py tests/test_w7_07e_venues_broad_wiring.py tests/test_pit_persistence.py tests/test_train_dual.py tests/test_watchdog.py -p no:cacheprovider -q`
 - **Live Full-Discovered-Universe Hyperliquid & Venues Runner Test:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k "test_static_ast_zero_order_writes_in_live_suite or test_live_session4_hyperliquid_discovery_spots_candles_and_hl_cycle or test_live_session4_end_to_end_runner_cycle_and_engine3_live_ledger_export" -p no:cacheprovider -v`
+
+---
+
+### SPEC-W7-07l — Post-Deploy Live Catch: Fix PortfolioManager Buy Double-Counting, Verified Open-Book Reconciliation for Expired/Canceled Reservations, and Executor Zero-to-Zero No-Op Fast Path
+
+**Covers:** `FBOT-02`, `FBOT-03`, `FBOT-04`, `FBOT-07`, `FBOT-12`, `FBOT-13`.
+
+#### Exact File Targets & Contracts
+
+1. **Deduplicated Settled-Cash Reservation Accounting (`src/portfolio_manager.py`, `config.py`):**
+   - In `config.py`: add `PENDING_ORDER_OPEN_BOOK_GRACE_SECONDS: int = 120` (minimum age in seconds before broker open-book reconciliation may retire a pending buy or pending reduction absent from `broker.list_open_orders()`, preserving `SPEC-W2-05 I1` safety against venue indexing lag and ambiguous-submit timeouts).
+   - In `src/portfolio_manager.py::_settled_cash_allows()`:
+     - Replace naive `sum(float(entry.get("notional", 0.0)) for entry in self._pending_buy_notional.values())` (which doubled every order because `_record_pending_buy()` mirrors each commitment under both `client_order_id` and `broker_order_id`) with `pending = self.pending_buy_notional_total()` (deduplicated by `(symbol, notional, ts)` and pruned first).
+     - Keep unknown/unproven settled-cash fail-closed behavior (`available is None -> (False, None)`) and `ENFORCE_SETTLED_CASH_GATE` / `SETTLED_CASH_EPSILON` semantics intact.
+   - In `src/portfolio_manager.py::submit_order_intent()`:
+     - Stamp `"ts": _to_utc(None).isoformat()` on every newly recorded entry in `self._pending_reduce_orders[order_key]`.
+2. **Verified Broker Open-Book Reconciliation for Unfilled / Expired / Canceled Orders (`src/portfolio_manager.py`):**
+   - Add a helper `_reconcile_pending_orders_with_broker_open_book(self, broker_positions: dict[str, BrokerPosition] | None = None) -> bool` called inside `reconcile_with_broker()` (right after `_sync_pending_reductions()`).
+   - **Fail closed:** Only run when `callable(getattr(self.broker, "list_open_orders", None))` AND the broker explicitly confirms a complete open-orders read — specifically:
+     - If `callable(getattr(self.broker, "last_open_orders_ok", None))`, it MUST return `True`;
+     - Else if `hasattr(self.broker, "_last_open_orders_ok")`, `getattr(self.broker, "_last_open_orders_ok") is True`;
+     - Otherwise (broker exposes no open-book completeness signal, or read failed/incomplete, or `list_open_orders()` raised), fail closed and release NOTHING.
+   - Extract the set of live open order IDs (`id` and `client_order_id`, supporting both attribute and dict access) and live open reducing-order symbols from the returned open orders.
+   - **Pending buys (`self._pending_buy_notional`):** Group keys by commitment signature `(symbol, notional, ts)`. For any group whose timestamp is unparseable OR older than `config.PENDING_ORDER_OPEN_BOOK_GRACE_SECONDS` (`now - ts >= grace`), if **none** of the group's keys appear in the live open order IDs, remove all mirrored keys for that commitment and log `[pm] reconciled closed pending buy ...`. Commitments younger than the grace window stay untouched (protecting in-flight / ambiguous orders per `SPEC-W2-05 I1`).
+   - **Pending reductions (`self._pending_reduce_orders` & `self._pending_reduce_qty`):**
+     - For any entry in `self._pending_reduce_orders`, check whether any of `(order_key, entry.get("client_order_id"), entry.get("broker_order_id"))` is in the live open order IDs.
+     - If present in open orders -> keep.
+     - If absent from open orders -> inspect `entry.get("ts")`: if `"ts"` is absent (legacy persisted entry from before this fix) OR unparseable OR `now - ts >= grace`, remove the ghost entry from `self._pending_reduce_orders`. Entries younger than the grace window stay untouched.
+     - Before retiring ghost entries, capture each symbol's pre-retirement tracked total (`pre_tracked[sym] = sum(abs(qty))` over `self._pending_reduce_orders`). For every symbol affected by retired entries, preserve any untracked partial-fill remainder (`untracked = max(0.0, reserved_before - pre_tracked[sym])`) and recompute `self._pending_reduce_qty[sym]` as `surviving_tracked + untracked` (clamped to current held `abs(broker_qty)` when known; pop `sym` if `<= 1e-9`), so a partially filled still-open reduce order never loses its reservation when a second ghost reduce order on the same symbol is retired.
+     - For any symbol in `self._pending_reduce_qty` that has NO per-order entries in `self._pending_reduce_orders` AND NO open reducing-side order at the broker (e.g., legacy qty-only state or a retired partial-fill remainder whose order has also closed), pop `sym` from `self._pending_reduce_qty` (only when broker position quantities are confirmed available; fail closed when unavailable).
+   - **Durable self-heal:** If `_sync_pending_reductions()` or `_reconcile_pending_orders_with_broker_open_book()` mutated `_pending_buy_notional`, `_pending_reduce_orders`, or `_pending_reduce_qty`, call `self._save_state()` so `models/portfolio_state.json` persists the reconciled state immediately across restarts.
+3. **Tactical Executor Zero-to-Zero No-Op Fast Path (`src/tactical_executor.py`):**
+   - In `TacticalExecutor.process_symbol()`: right after computing `current_weight`, `flush_to_flat`, `desired_delta_weight`, and `increases_exposure`, if `abs(current_weight) <= _EPS and abs(target_weight) <= _EPS and not increases_exposure and not flush_to_flat`: return `None` immediately without fetching an intraday snapshot, logging bogus `reasons=reduce_only` breakdowns, or emitting `skip entry ...: no passing net-edge breakdown`.
+   - Also tighten `closing_to_flat` (around line 4457) to require an actual held position: `closing_to_flat = not increases_exposure and abs(current_weight) > _EPS and abs(target_weight) <= _EPS`.
+   - Existing held positions (`abs(current_weight) > _EPS`, `target_weight == 0.0`) and all entries (`increases_exposure == True`) remain 100% governed by existing edge/risk/liquidation rules.
+4. **Tests & `CHANGELOG.md`:**
+   - In `tests/test_cash_account_guards.py`:
+     - Add regression test proving a single mirrored pending buy does NOT double-count settled cash (`$300` cash -> `$200` buy #1 -> `$80` buy #2 MUST SUCCEED because `$80 <= $300 - $200 = $100`, while `$120` buy #3 MUST BE BLOCKED).
+     - Add regression tests for verified open-book reconciliation:
+       - Unfilled/expired buy absent from verified empty open book (`last_open_orders_ok() is True`) is KEPT inside the grace window (`SPEC-W2-05 I1`) and RELEASED + persisted to disk once past the grace window (allowing a subsequent buy).
+       - Unverified/failed open-book read (`last_open_orders_ok() is False`) fails closed and releases NOTHING.
+       - Ghost expired/canceled `pending_reduce_orders` (both aged entries with `"ts"` and legacy persisted entries without `"ts"`) are retired and `_pending_reduce_qty` unlocked + persisted when absent from a verified open book, while active open reduce orders stay reserved and young `< grace` reduce orders stay reserved.
+   - In `tests/test_tactical_executor.py`:
+     - Add regression test proving an unheld symbol (`current_weight == 0.0`) with `target_weight == 0.0` returns `None` cleanly with zero `reasons=reduce_only` or `no passing net-edge breakdown` log spam, while a held position (`current_weight > 0.0`, `target_weight == 0.0`) still executes its `closing_to_flat` market reduction normally.
+   - Add `SPEC-W7-07l` under `[Unreleased]` above `SPEC-W7-07k` in `CHANGELOG.md` (zero hardcoded active/routing/reviewer/worker model names).
+5. **Live Wiring Call-Site (Rule #10):**
+   - `deploy/financebot.service` -> `run_bot.py` -> `TacticalExecutor.run_once()` -> `PortfolioManager.reconcile_with_broker()` (`_sync_pending_reductions` + `_reconcile_pending_orders_with_broker_open_book` + `_save_state`) -> `TacticalExecutor.process_symbol()` (0->0 fast path) -> `PortfolioManager.submit_order_intent()` (`_settled_cash_allows` calling deduplicated `pending_buy_notional_total()`).
+
+#### Required Verification & PASS Evidence (SPEC-W7-07l)
+- **Offline Tests & Docs Contract:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_cash_account_guards.py tests/test_portfolio_manager.py tests/test_tactical_executor.py tests/test_treasury_sweep.py tests/test_watchdog.py -p no:cacheprovider -q`
+- **Live Read-Only Broker & AST Zero-Order Guard:** `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. /root/financeBot/.venv/bin/python -m pytest tests/test_live_venues_and_broker_readonly.py -k "test_static_ast_zero_order_writes_in_live_suite or alpaca" -p no:cacheprovider -v`

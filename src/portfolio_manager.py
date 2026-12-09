@@ -449,6 +449,7 @@ class PortfolioManager:
                 "qty": float(quantity),
                 "client_order_id": client_order_id,
                 "broker_order_id": str(broker_order_id or ""),
+                "ts": _to_utc(None).isoformat(),
             }
 
         # Remember the decision quote for later slippage math. The DECISION
@@ -720,10 +721,12 @@ class PortfolioManager:
         if available is None:
             return False, None  # fail closed
 
-        self._prune_pending_buys()
-        pending = sum(
-            float(entry.get("notional", 0.0)) for entry in self._pending_buy_notional.values()
-        )
+        # Deduplicated settled-cash accounting: _record_pending_buy() mirrors
+        # each commitment under both client_order_id and broker_order_id, so
+        # a naive sum over _pending_buy_notional.values() would double-count
+        # every order. pending_buy_notional_total() dedupes by
+        # (symbol, notional, ts) and prunes stale commitments first.
+        pending = self.pending_buy_notional_total()
         return (notional <= available - pending + config.SETTLED_CASH_EPSILON), available
 
     def _record_pending_buy(
@@ -1017,12 +1020,248 @@ class PortfolioManager:
 
     # -- reconciliation ------------------------------------------------------
 
+    def _reconcile_pending_orders_with_broker_open_book(
+        self, broker_quantities: dict[str, float] | None = None
+    ) -> bool:
+        """Retire pending buys / reductions absent from the verified open book.
+
+        Fail closed: only run when the broker exposes ``list_open_orders``
+        AND explicitly confirms a complete read (``last_open_orders_ok()`` or
+        ``_last_open_orders_ok``). Any error, incomplete read, or missing
+        completeness signal releases NOTHING. Young commitments younger than
+        ``PENDING_ORDER_OPEN_BOOK_GRACE_SECONDS`` are kept (SPEC-W2-05 I1
+        venue indexing lag / ambiguous-submit protection).
+
+        ``broker_quantities`` is the strict signed-position mapping from
+        :meth:`_broker_position_quantities` (``None`` when the position read
+        failed / is unknown, DISTINGUISHED from a confirmed flat ``{}``).
+        When ``None``, legacy qty-only reductions are NEVER released and
+        surviving per-order qty is NEVER clamped (fail closed).
+        """
+        if (
+            not self._pending_buy_notional
+            and not self._pending_reduce_orders
+            and not self._pending_reduce_qty
+        ):
+            return False
+        if not callable(getattr(self.broker, "list_open_orders", None)):
+            return False
+        try:
+            raw_open = self.broker.list_open_orders()
+        except Exception:  # noqa: BLE001 -- fail closed, release nothing
+            return False
+        if raw_open is None:
+            return False
+        # Verify completeness explicitly (after the fetch: Broker sets the
+        # flag during list_open_orders()). Strict `is True`: a merely
+        # truthy value is not a completeness confirmation.
+        try:
+            if callable(getattr(self.broker, "last_open_orders_ok", None)):
+                if self.broker.last_open_orders_ok() is not True:  # type: ignore[operator]
+                    return False
+            elif hasattr(self.broker, "_last_open_orders_ok"):
+                if getattr(self.broker, "_last_open_orders_ok", None) is not True:  # type: ignore[operator]
+                    return False
+            else:
+                return False
+        except Exception:  # noqa: BLE001 -- fail closed
+            return False
+        try:
+            open_orders = list(raw_open)
+        except Exception:  # noqa: BLE001 -- fail closed
+            return False
+
+        open_order_ids: set[str] = set()
+        open_reduce_symbols: dict[str, set[str]] = {}
+        for order in open_orders:
+            for field in ("id", "client_order_id"):
+                try:
+                    value = _get(order, field)
+                except Exception:  # noqa: BLE001 -- skip unusable order
+                    value = None
+                if value is None:
+                    continue
+                text = str(value).strip()
+                if text:
+                    open_order_ids.add(text)
+            try:
+                order_symbol = _norm_symbol(_get(order, "symbol"))
+                # F1: real Alpaca ``OrderSide`` is ``str, Enum`` -- on
+                # Python 3.14 ``str(OrderSide.SELL)`` is ``"OrderSide.SELL"``,
+                # so the enum ``.value`` must be extracted explicitly.
+                side_raw = _get(order, "side")
+                side_text = str(getattr(side_raw, "value", side_raw) or "").strip().lower()
+            except Exception:  # noqa: BLE001 -- skip unusable order
+                continue
+            if order_symbol and side_text in ("buy", "sell"):
+                open_reduce_symbols.setdefault(order_symbol, set()).add(side_text)
+
+        try:
+            grace_seconds = int(
+                getattr(config, "PENDING_ORDER_OPEN_BOOK_GRACE_SECONDS", 120)
+            )
+        except (TypeError, ValueError):
+            grace_seconds = 120
+        now = _to_utc(None)
+        grace = timedelta(seconds=max(0, grace_seconds))
+
+        changed = False
+
+        # --- Pending buys: group mirrored keys by commitment signature. ---
+        buy_groups: dict[tuple, list[str]] = {}
+        for key, entry in list(self._pending_buy_notional.items()):
+            sig = (
+                entry.get("symbol"),
+                entry.get("notional"),
+                entry.get("ts"),
+            )
+            buy_groups.setdefault(sig, []).append(str(key))
+        for sig, keys in buy_groups.items():
+            if any(key in open_order_ids for key in keys):
+                continue
+            representative = self._pending_buy_notional.get(keys[0], {})
+            ts_value = representative.get("ts")
+            parsed_ts = _parse_optional_ts(ts_value)
+            if parsed_ts is not None and (now - _to_utc(parsed_ts)) < grace:
+                continue
+            # Unparseable OR at/older than the grace window and absent from
+            # the verified open book: the order expired / cancelled.
+            for key in keys:
+                self._pending_buy_notional.pop(key, None)
+            print(
+                f"[pm] reconciled closed pending buy "
+                f"(symbol={sig[0]}, notional={sig[1]}, keys={','.join(keys)})"
+            )
+            changed = True
+
+        # --- Pending reductions: retire ghost per-order entries. ---
+        # F3: snapshot tracked qty BEFORE retiring ghosts, so an untracked
+        # partial-fill remainder (reserved qty with no per-order entry) is
+        # preserved instead of being wiped when other orders retire.
+        pre_tracked: dict[str, float] = {}
+        for e in self._pending_reduce_orders.values():
+            try:
+                pre_tracked[_norm_symbol(e.get("symbol"))] = pre_tracked.get(
+                    _norm_symbol(e.get("symbol")), 0.0
+                ) + abs(float(e.get("qty", 0.0)))
+            except (TypeError, ValueError):
+                continue
+        recomputed_syms: set[str] = set()
+        ghost_reduce_count = 0
+        for order_key, entry in list(self._pending_reduce_orders.items()):
+            ids = {
+                str(order_key),
+                str(entry.get("client_order_id") or ""),
+                str(entry.get("broker_order_id") or ""),
+            } - {""}
+            if ids & open_order_ids:
+                continue
+            ts_value = entry.get("ts")
+            if ts_value is not None and str(ts_value).strip() != "":
+                parsed_ts = _parse_optional_ts(ts_value)
+                if parsed_ts is not None and (now - _to_utc(parsed_ts)) < grace:
+                    continue
+                # Valid but aged OR unparseable -> fall through to retire.
+            # Missing/empty "ts" (legacy persisted ghost), unparseable, or
+            # at/older than the grace window -> retire.
+            self._pending_reduce_orders.pop(order_key, None)
+            recomputed_syms.add(_norm_symbol(entry.get("symbol")))
+            ghost_reduce_count += 1
+            changed = True
+
+        for sym in sorted(recomputed_syms):
+            reserved_before = float(self._pending_reduce_qty.get(sym, 0.0))
+            untracked_remainder = max(0.0, reserved_before - pre_tracked.get(sym, 0.0))
+            surviving_tracked = 0.0
+            for e in self._pending_reduce_orders.values():
+                if _norm_symbol(e.get("symbol")) != sym:
+                    continue
+                try:
+                    surviving_tracked += abs(float(e.get("qty", 0.0)))
+                except (TypeError, ValueError):
+                    continue
+            surviving = surviving_tracked + untracked_remainder
+            # Clamp ONLY against a confirmed broker position read; an
+            # unavailable read (None) must never clamp surviving to 0.
+            if broker_quantities is not None and sym in broker_quantities:
+                try:
+                    held = abs(float(broker_quantities[sym]))
+                except (TypeError, ValueError):
+                    held = None
+                if held is not None:
+                    surviving = min(surviving, held)
+            if surviving <= 1e-9:
+                self._pending_reduce_qty.pop(sym, None)
+            else:
+                self._pending_reduce_qty[sym] = surviving
+
+        # Legacy qty-only reservations: no per-order entries left.
+        for sym in list(self._pending_reduce_qty):
+            has_entries = any(
+                _norm_symbol(e.get("symbol")) == sym
+                for e in self._pending_reduce_orders.values()
+            )
+            if has_entries:
+                continue
+            # F2 fail closed: an unknown position read (None) releases
+            # NOTHING for qty-only entries -- never read it as "flat".
+            if broker_quantities is None:
+                continue
+            # ``broker_quantities`` is a CONFIRMED dict here: a symbol
+            # absent from it is genuinely flat (0.0), not unknown.
+            if sym not in broker_quantities:
+                held_qty: float | None = 0.0
+            else:
+                try:
+                    held_qty = float(broker_quantities[sym])
+                except (TypeError, ValueError):
+                    held_qty = None
+            if held_qty is None:
+                continue
+            open_sides = open_reduce_symbols.get(sym, set())
+            if abs(held_qty) <= _FLAT_EPS:
+                # Flat confirmed: ``_sync_pending_reductions`` owns flat
+                # release; only retire when the verified open book has NO
+                # order at all for this symbol.
+                if not open_sides:
+                    self._pending_reduce_qty.pop(sym, None)
+                    changed = True
+                continue
+            reducing_side = "sell" if held_qty > 0.0 else "buy"
+            if reducing_side not in open_sides:
+                self._pending_reduce_qty.pop(sym, None)
+                changed = True
+
+        if ghost_reduce_count:
+            print(
+                f"[pm] reconciled ghost pending reductions "
+                f"(retired={ghost_reduce_count}, symbols={','.join(sorted(recomputed_syms))})"
+            )
+
+        return changed
+
     def reconcile_with_broker(self) -> list[ReconciliationDiff]:
         """Compare broker positions to internal FIFO positions."""
         broker_positions = self._broker_positions()
         # Broker positions are being refreshed: release reduce_only reservations
         # whose size has already left the account (SPEC-W2-04 I1).
+        pending_qty_before = dict(self._pending_reduce_qty)
+        pending_orders_before = {
+            k: dict(v) for k, v in self._pending_reduce_orders.items()
+        }
         self._sync_pending_reductions()
+        sync_changed = (
+            self._pending_reduce_qty != pending_qty_before
+            or self._pending_reduce_orders != pending_orders_before
+        )
+        # Strict quantities (None on failed read) -- NOT ``broker_positions``
+        # (which swallows failures into ``{}`` == indistinguishable from flat).
+        broker_quantities = self._broker_position_quantities()
+        reconciled_changed = self._reconcile_pending_orders_with_broker_open_book(
+            broker_quantities=broker_quantities
+        )
+        if sync_changed or reconciled_changed:
+            self._save_state()
         internal = self.fifo.positions()
 
         all_symbols = set(broker_positions) | set(internal)
