@@ -379,3 +379,44 @@ def test_intel_collector_writes_clean_pit_news_events_and_sanitizes_corrupt_line
     assert len(lines) == 1
     assert lines[0]["event_id"] == "alpaca-123"
     assert lines[0]["tickers"] == ["SPY", "IEF"]
+
+
+@given(
+    price=st.floats(min_value=1.0, max_value=10_000.0, allow_nan=False, allow_infinity=False),
+    side=st.sampled_from(["buy", "sell"]),
+)
+@settings(max_examples=100, deadline=None)
+def test_sec_rule_612_equity_limit_price_quantization_property(price: float, side: str):
+    """No US equity limit order >= $1.00 may ever emit a sub-penny price (Alpaca 42210000)."""
+    from src.broker import _quantize_equity_limit_price
+
+    q = _quantize_equity_limit_price(price, side)
+    assert math.isfinite(q) and q >= 0.01
+    assert abs(q * 100.0 - round(q * 100.0)) < 1e-9
+    if side == "buy":
+        assert q <= price + 1e-9
+    else:
+        assert q >= price - 1e-9
+
+
+def test_sgov_plan_sweep_emits_valid_penny_limit_price():
+    """Live SGOV plan_sweep must emit a valid SEC Rule 612 $0.01 limit price."""
+    from datetime import datetime, timezone
+    from src.treasury_sweep import plan_sweep
+
+    plan = plan_sweep(
+        settled_cash=96_644.02,
+        open_order_notional=3_115.0,
+        equity=99_349.46,
+        sgov_position_value=0.0,
+        sgov_position_qty=0,
+        market_open=True,
+        now=datetime(2026, 12, 11, 15, 14, 0, tzinfo=timezone.utc),
+        sgov_bid=100.54,
+        sgov_ask=100.55,
+        quote_age_seconds=2.0,
+    )
+    assert plan.action == "buy"
+    assert plan.limit_price is not None
+    assert abs(plan.limit_price * 100.0 - round(plan.limit_price * 100.0)) < 1e-9
+    assert plan.limit_price == 100.55

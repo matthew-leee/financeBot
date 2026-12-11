@@ -19,6 +19,7 @@ import hashlib
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any, Callable, Iterable, Literal
 from zoneinfo import ZoneInfo
 
@@ -358,7 +359,9 @@ def plan_sweep(
     obligation_deficit = (operating_buffer + total_reserve) - total_cash_for_obligations
 
     if obligation_deficit >= min_order_usd and pos_val > 0.0:
-        sell_price = shape.marketable_limit_price_sell or shape.limit_price_sell or bid
+        raw_sell = shape.marketable_limit_price_sell or shape.limit_price_sell or bid
+        sell_tick = Decimal("0.01") if raw_sell >= 1.0 else Decimal("0.0001")
+        sell_price = float(Decimal(f"{float(raw_sell):.8f}").quantize(sell_tick, rounding=ROUND_CEILING))
         if sell_price <= 0.0:
             return _hold("invalid_sell_price", settled_cash=sc, operating_buffer=operating_buffer, order_reserve=total_reserve)
         held_qty = (
@@ -399,7 +402,15 @@ def plan_sweep(
     committed_sgov = pos_val + pend_sgov_buy
     cap_headroom = max(0.0, max_sgov_value - committed_sgov)
     buy_budget = min(max(0.0, investable_cash), cap_headroom)
-    buy_price = shape.passive_limit_price_buy or shape.limit_price_buy or bid
+    # On ultra-tight T-bill ETF spreads (<= 3 bps, i.e. 1-3 cents on $100), cross the ask
+    # with a marketable limit so idle cash immediately earns ~4.5% (~1.2 bps/day) instead of
+    # sitting unfilled below the bid; always quantize to SEC Rule 612 $0.01 ticks!
+    if shape.spread_bps <= 3.0 and ask > 0.0:
+        raw_buy = ask
+    else:
+        raw_buy = shape.passive_limit_price_buy or shape.limit_price_buy or bid
+    buy_tick = Decimal("0.01") if raw_buy >= 1.0 else Decimal("0.0001")
+    buy_price = float(Decimal(f"{float(raw_buy):.8f}").quantize(buy_tick, rounding=ROUND_FLOOR))
     if buy_budget < min_order_usd or buy_price <= 0.0:
         reason = "sgov_cap_reached" if cap_headroom < min_order_usd else "below_min_order"
         return _hold(
