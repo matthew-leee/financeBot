@@ -164,7 +164,9 @@ def load_llm_spend_today(ledger_db: Path) -> dict[str, Any]:
         today = datetime.now(timezone.utc).date().isoformat()
         row = conn.execute("SELECT spent_usd, reserved_usd, limit_usd FROM budget_days WHERE day = ?", (today,)).fetchone()
         st_row = conn.execute("SELECT mode FROM day_state WHERE day = ?", (today,)).fetchone()
-        calls = int(conn.execute("SELECT COUNT(*) FROM calls WHERE day = ? AND status IN ('reserved','reconciled')", (today,)).fetchone()[0])
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        call_tbl = "calls" if "calls" in tables else ("reservations" if "reservations" in tables else None)
+        calls = int(conn.execute(f"SELECT COUNT(*) FROM {call_tbl} WHERE day = ? AND status IN ('reserved','reconciled')", (today,)).fetchone()[0]) if call_tbl else 0
         if row is None:
             return {"status": "ok", "day": today, "spent_usd": 0.0, "reserved_usd": 0.0, "limit_usd": 2.0, "mode": "normal", "calls": calls}
         return {
