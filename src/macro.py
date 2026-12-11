@@ -41,18 +41,15 @@ HttpGetter = Callable[..., bytes]
 
 _log = logging.getLogger(__name__)
 
-
 def _to_utc(ts: datetime) -> datetime:
     """Normalize any datetime to timezone-aware UTC (naive assumed UTC)."""
     if ts.tzinfo is None:
         return ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)
 
-
 def _warn(message: str) -> None:
     """Log a WARN (never raise) for recoverable provider/clock anomalies."""
     _log.warning(message)
-
 
 def _vintage_tag(*, available_at: datetime, value: float) -> str:
     """
@@ -66,11 +63,9 @@ def _vintage_tag(*, available_at: datetime, value: float) -> str:
     fingerprint = hashlib.sha1(f"{float(value):.10g}".encode("utf-8")).hexdigest()[:12]
     return f"{_to_utc(available_at).isoformat()}:{fingerprint}"
 
-
 def _revision_id(*, series_id: str, event_time: datetime, vintage_tag: str) -> str:
     """Vintage-safe revision id: series + observation + vintage fingerprint."""
     return f"{series_id}:{_to_utc(event_time).isoformat()}:{vintage_tag}"
-
 
 def _dedupe_identical(
     records: Iterable[PointInTimeRecord],
@@ -90,7 +85,6 @@ def _dedupe_identical(
         key=lambda r: (r.event_time, r.available_at, str(r.revision_id)),
     )
 
-
 def _default_http_get(
     url: str,
     *,
@@ -103,7 +97,6 @@ def _default_http_get(
     req = urllib.request.Request(url, headers=headers or {}, method=method, data=body)
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         return resp.read()
-
 
 class ConnectorResult:
     """Outcome of one connector pass: records plus non-fatal error strings."""
@@ -122,7 +115,6 @@ class ConnectorResult:
     @property
     def ok(self) -> bool:
         return not self.errors
-
 
 class MacroConnectorBase:
     """Shared defensive plumbing: throttling, transport seam, error capture."""
@@ -144,10 +136,6 @@ class MacroConnectorBase:
             config.API_CALL_DELAY_SECONDS if delay_seconds is None else delay_seconds
         )
         self._retrieved_at = _to_utc(retrieved_at or datetime.now(timezone.utc))
-        # SPEC-W7-01 item 9: historical backfills (ALFRED-style pulls for
-        # research/replay) may stamp the PUBLICATION date instead of today's
-        # retrieval instant. Real-time fetches keep the strict current-vintage
-        # ``max(event + lag, retrieved_at)`` contract (SPEC-W1-03) by default.
         self._backfill_mode = bool(backfill_mode)
         self.result = ConnectorResult(self.source_name)
 
@@ -166,12 +154,6 @@ class MacroConnectorBase:
         except Exception as exc:  # noqa: BLE001 -- provider failure is not fatal
             self.result.fail(f"{type(exc).__name__}: {exc}")
             return None
-
-
-# ---------------------------------------------------------------------------
-# FRED -- rates, inflation, policy rate (keyless CSV endpoint by default)
-# ---------------------------------------------------------------------------
-
 
 class FredConnector(MacroConnectorBase):
     """
@@ -251,8 +233,6 @@ class FredConnector(MacroConnectorBase):
         retrieval = _to_utc(retrieved_at or self._retrieved_at)
         skew_warned = False
 
-        # Header may be "DATE,<SID>" or "observation_date,<SID>"; column order
-        # is stable (date first), which is all we rely on.
         for row in rows[1:]:
             if len(row) < 2:
                 continue
@@ -265,8 +245,6 @@ class FredConnector(MacroConnectorBase):
             except (ValueError, TypeError):
                 continue
             if retrieval < event_time and not skew_warned:
-                # Clock skew / fixture error: retrieval cannot precede the
-                # observation. Never fabricate back-history (lag still binds).
                 skew_warned = True
                 _warn(
                     f"[fred] retrieval stamp {retrieval.isoformat()} precedes "
@@ -278,15 +256,8 @@ class FredConnector(MacroConnectorBase):
                 self._backfill_mode if backfill_mode is None else bool(backfill_mode)
             )
             if backfill and retrieval > lagged_available_at:
-                # Historical observation older than its publication lag AND
-                # fetched later (a backfill): the value was knowable at the
-                # publication date, not at our retrieval instant. ``retrieved_at``
-                # below keeps the later fetch as explicit audit metadata.
                 available_at = lagged_available_at
             else:
-                # SPEC-W1-03 (unchanged default): a current-vintage CSV returns
-                # the LATEST revised value, so it is not knowable before we
-                # retrieved it. Strict max(event + lag, retrieved_at).
                 available_at = max(lagged_available_at, retrieval)
             out.append(
                 PointInTimeRecord(
@@ -296,8 +267,6 @@ class FredConnector(MacroConnectorBase):
                     entity_id=config.FRED_SERIES[sid][0],
                     field=config.FRED_SERIES[sid][1],
                     value=value,
-                    # Vintage-safe: revised values for the same observation
-                    # append instead of overwriting (SPEC-W1-09).
                     revision_id=_revision_id(
                         series_id=sid,
                         event_time=event_time,
@@ -309,15 +278,7 @@ class FredConnector(MacroConnectorBase):
                 )
             )
 
-        # Dedupe ONLY identical (event_time, revision_id) pairs. Keeping "the
-        # last row per event_time" would silently discard earlier vintages.
         return _dedupe_identical(out)
-
-
-# ---------------------------------------------------------------------------
-# BLS -- labor market statistics (optional; empty default series map)
-# ---------------------------------------------------------------------------
-
 
 class BlsConnector(MacroConnectorBase):
     """
@@ -392,7 +353,6 @@ class BlsConnector(MacroConnectorBase):
                 year = str(obs.get("year", ""))
                 period = str(obs.get("period", ""))
                 value_raw = str(obs.get("value", "")).strip()
-                # Monthly periods only (M01..M12); skip M13 annual averages.
                 if not year or period not in {f"M{m:02d}" for m in range(1, 13)}:
                     continue
                 if not value_raw or value_raw in {"-", "NA"}:
@@ -406,8 +366,6 @@ class BlsConnector(MacroConnectorBase):
                     value = float(value_raw)
                 except (ValueError, TypeError):
                     continue
-                # Every distinct observation is kept: a revised period adds a
-                # vintage instead of replacing the earlier one.
                 observations.append((event_time, value))
 
             retrieval = _to_utc(retrieved_at or self._retrieved_at)
@@ -440,14 +398,7 @@ class BlsConnector(MacroConnectorBase):
                         ),
                     )
                 )
-        # Dedupe identical vintages only; distinct revisions are all retained.
         return _dedupe_identical(out)
-
-
-# ---------------------------------------------------------------------------
-# SEC EDGAR -- corporate filing timeline (filing-age features)
-# ---------------------------------------------------------------------------
-
 
 class SecEdgarConnector(MacroConnectorBase):
     """
@@ -466,8 +417,6 @@ class SecEdgarConnector(MacroConnectorBase):
     TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
     SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 
-    # SEC emits acceptanceDateTime as ISO 8601 ("2026-02-01T16:31:27.000Z") and
-    # also as the legacy 14-digit "YYYYMMDDHHMMSS"; both mean UTC when naive.
     _SEC_ACCEPTANCE_LEN = 14
 
     TRACKED_FORMS = {
@@ -528,7 +477,6 @@ class SecEdgarConnector(MacroConnectorBase):
         mapping = self._ticker_to_cik(symbols)
         missing = [s.upper() for s in symbols if s.upper() not in mapping]
         for sym in missing:
-            # Not fatal: many tradables (ETFs, crypto pairs) have no CIK.
             self.result.fail(f"No CIK found for '{sym}' (skipped)")
 
         headers = {"User-Agent": self._user_agent()}
@@ -578,7 +526,6 @@ class SecEdgarConnector(MacroConnectorBase):
             except ValueError as exc:
                 raise ValueError(f"invalid 14-digit timestamp {text!r}") from exc
         try:
-            # Python >= 3.11 accepts a trailing "Z" natively; normalize anyway.
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError as exc:
             raise ValueError(f"invalid ISO 8601 timestamp {text!r}") from exc
@@ -624,7 +571,6 @@ class SecEdgarConnector(MacroConnectorBase):
             if form not in self.TRACKED_FORMS:
                 continue
             try:
-                # filingDate is ISO "YYYY-MM-DD" (sometimes with time).
                 filing_date = datetime.fromisoformat(str(filing_date_raw)[:10]).replace(
                     tzinfo=timezone.utc
                 )
@@ -673,20 +619,7 @@ class SecEdgarConnector(MacroConnectorBase):
             )
         return sorted(out, key=lambda r: r.event_time)
 
-
-# ---------------------------------------------------------------------------
-# Orchestration: bars + macro + filings -> PointInTimeFeatureStore
-# ---------------------------------------------------------------------------
-
-
-# Intraday bars are only useful while fresh: the tactical layer looks back
-# config.INTRADAY_LOOKBACK_MINUTES (120 min) and refuses prices older than
-# config.MAX_DATA_STALENESS_SECONDS. Replaying hundreds of days of hourly bars
-# into the store would add tens of thousands of records that can never be used,
-# so the build pass ingests a bounded window (>= 2x the lookback and wide enough
-# to cross a weekend gap).
 INTRADAY_INGEST_DAYS: float = 7.0
-
 
 def _memoized_bar_provider(symbols=None, lookback_days=None, batch_fetcher=None) -> Callable[[str], Any]:
     """
@@ -765,7 +698,6 @@ def _memoized_bar_provider(symbols=None, lookback_days=None, batch_fetcher=None)
 
     return get
 
-
 def _daily_bar_records(
     *,
     symbols: Iterable[str],
@@ -838,10 +770,8 @@ def _daily_bar_records(
             )
     return records, errors
 
-
 class _MixedBarTimezones(ValueError):
     """Bar index carries more than one timezone; refusing to coerce silently."""
-
 
 def _bar_index_utc(index: Any) -> Any:
     """
@@ -861,7 +791,6 @@ def _bar_index_utc(index: Any) -> Any:
             "bar index contains mixed timezones; normalize bars upstream"
         )
     return pd.DatetimeIndex(index).tz_localize("UTC")
-
 
 def _coerce_bar_duration(value: Any) -> timedelta:
     """Parse a configured intraday bar duration into a ``timedelta``.
@@ -893,7 +822,6 @@ def _coerce_bar_duration(value: Any) -> timedelta:
     if duration <= timedelta(0):
         raise ValueError("bar_duration must be positive.")
     return duration
-
 
 def _intraday_bar_records(
     *,
@@ -983,7 +911,6 @@ def _intraday_bar_records(
             event_time = _to_utc(idx[offset].to_pydatetime())
             key = (event_time, f"{symbol}:{event_time.isoformat()}")
             if key in seen:
-                # Duplicate bar timestamp: exactly one vintage is emitted.
                 continue
             if event_time < start_utc or event_time > end_utc:
                 continue
@@ -994,7 +921,6 @@ def _intraday_bar_records(
                 except (TypeError, ValueError):
                     close_value = float("nan")
                 if not math.isfinite(close_value):
-                    # NaN/inf close: the bar is unusable, never emit a NaN feature.
                     errors.append(
                         f"{symbol}: bar {event_time.isoformat()} has a non-finite "
                         "close; skipped"
@@ -1003,9 +929,6 @@ def _intraday_bar_records(
             seen.add(key)
             usable.append(offset)
 
-        # Retain only the most recent ``bar_cap`` completed bars per symbol:
-        # the tactical layer can never look further back than the configured
-        # cap, so older history would only bloat the store forever.
         if len(usable) > bar_cap:
             usable = usable[-bar_cap:]
 
@@ -1041,7 +964,6 @@ def _intraday_bar_records(
         errors,
     )
 
-
 def populate_feature_store(
     store,
     *,
@@ -1071,11 +993,6 @@ def populate_feature_store(
         by_source[source] = by_source.get(source, 0) + accepted
         all_errors.extend(f"[{source}] {e}" for e in errors)
 
-    # 1) Market bars (Alpaca via legacy fetch path).
-    #    Daily closes keep the strategic back-history; intraday bars give the
-    #    tactical executor a fresh, completed bar to price orders off. Both live
-    #    in the same store under distinct revision ids, and the shared provider
-    #    keeps this to ONE vendor fetch per symbol.
     bar_provider = _memoized_bar_provider(symbols=symbols, lookback_days=lookback_days)
     bar_records, bar_errors = _daily_bar_records(
         symbols=symbols, start=start, end=now, bars_provider=bar_provider
@@ -1089,7 +1006,6 @@ def populate_feature_store(
     )
     _absorb(intraday_records, "alpaca", intraday_errors)
 
-    # 2) FRED macro series.
     fred = (
         connectors.get("fred") if connectors else None
     ) or FredConnector()
@@ -1098,14 +1014,12 @@ def populate_feature_store(
     )
     _absorb(fred_records, "fred", list(fred.result.errors))
 
-    # 3) BLS labor series (empty default map -> zero network calls).
     bls = (connectors.get("bls") if connectors else None) or BlsConnector()
     bls_records = bls.fetch_series(
         series_ids=tuple(config.BLS_SERIES), start=start, end=now
     )
     _absorb(bls_records, "bls", list(bls.result.errors))
 
-    # 4) SEC EDGAR filing timelines for equity tickers.
     if include_edgar:
         sec = (connectors.get("sec") if connectors else None) or SecEdgarConnector()
         equity_symbols = [s for s in symbols if "/" not in s]

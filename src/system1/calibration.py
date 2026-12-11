@@ -31,7 +31,6 @@ CALIBRATION_MAX_ECE = 0.10
 CALIBRATION_MIN_COVERAGE = 0.70
 CALIBRATION_MAX_AGE_DAYS = 30
 
-# -- SPEC-W7-05 offensive (Bayesian) calibration thresholds ---------------
 CALIBRATION_MIN_SAMPLES_PAPER_TOURNAMENT = 60
 CALIBRATION_MIN_SAMPLES_LIVE = 100
 CALIBRATION_MAX_ECE_OFFENSIVE = 0.08
@@ -39,7 +38,6 @@ CALIBRATION_MIN_P_BSS_POSITIVE = 0.90
 OFFENSIVE_MODES = ("paper_tournament", "live")
 
 _READ_ONLY_SQLITE_PREFIX = "file:"
-
 
 @dataclass(frozen=True)
 class CalibrationSample:
@@ -50,7 +48,6 @@ class CalibrationSample:
     decision: str
     p_best: float
     outcome_correct: bool | None
-
 
 @dataclass(frozen=True)
 class CalibrationReport:
@@ -74,12 +71,7 @@ class CalibrationReport:
     eval_window: tuple[datetime, datetime]
     generated_at: datetime
     kappa: float = 0.0
-    #: Fraction of day-blocked bootstrap replicates with BSS > 0
-    #: (SPEC-W7-05 offensive gate).  ``0.0`` also means "not measured"
-    #: for legacy/hand-built reports; the gate then falls back to
-    #: ``ci_low > 0`` (which implies P(BSS > 0) >= 0.975).
     p_bss_positive: float = 0.0
-
 
 def _as_utc(value: object, field_name: str) -> datetime:
     if not isinstance(value, datetime):
@@ -88,12 +80,10 @@ def _as_utc(value: object, field_name: str) -> datetime:
         raise ValueError(f"{field_name} must be timezone-aware")
     return value.astimezone(timezone.utc)
 
-
 def _require_non_empty_str(value: object, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field_name} must be a non-empty string")
     return value
-
 
 def _check_p_best(value: object, field_name: str = "p_best") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -103,7 +93,6 @@ def _check_p_best(value: object, field_name: str = "p_best") -> float:
         raise ValueError(f"{field_name} must be finite and in [0, 1]")
     return number
 
-
 def _check_finite_float(value: object, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a finite number")
@@ -111,7 +100,6 @@ def _check_finite_float(value: object, field_name: str) -> float:
     if not math.isfinite(number):
         raise ValueError(f"{field_name} must be finite")
     return number
-
 
 def _validate_window(value: object, field_name: str) -> tuple[datetime, datetime]:
     if not isinstance(value, (tuple, list)) or len(value) != 2:
@@ -122,7 +110,6 @@ def _validate_window(value: object, field_name: str) -> tuple[datetime, datetime
     if start > end:
         raise ValueError(f"{field_name} must satisfy start <= end")
     return (start, end)
-
 
 def _ece(decided: Sequence[tuple[float, float]], n_bins: int) -> float:
     if not decided:
@@ -146,7 +133,6 @@ def _ece(decided: Sequence[tuple[float, float]], n_bins: int) -> float:
         result += weight * abs(mean_p - mean_y)
     return float(result)
 
-
 def _brier_and_baseline(decided: Sequence[tuple[float, float]]) -> tuple[float, float]:
     if not decided:
         return 0.0, 0.0
@@ -155,7 +141,6 @@ def _brier_and_baseline(decided: Sequence[tuple[float, float]]) -> tuple[float, 
     baseline = p_bar * (1.0 - p_bar)
     return float(brier), float(baseline)
 
-
 def _day_blocked_skill_ci(
     decided_by_day: Mapping[date, Sequence[tuple[float, float]]],
     *,
@@ -163,15 +148,12 @@ def _day_blocked_skill_ci(
     seed: int,
     baseline: float,
 ) -> tuple[float, float, float]:
-    # Degenerate inputs fail closed: the gate requires ci_low > 0.
     if not decided_by_day or baseline <= 0.0:
         return 0.0, 0.0, 0.0
     days = sorted(decided_by_day.keys())
-    if not days:
+    if len(days) < 2:
         return 0.0, 0.0, 0.0
     if bootstrap <= 0:
-        # No resampling requested: report the point estimate so the caller
-        # still sees a deterministic interval.
         return float(0.0), float(0.0), 0.0
     rng = random.Random(seed)
     skills: list[float] = []
@@ -193,7 +175,6 @@ def _day_blocked_skill_ci(
     high_idx = max(0, min(n - 1, int(0.975 * n)))
     p_bss_positive = float(sum(1 for s in skills if s > 0.0) / n) if n else 0.0
     return float(skills_sorted[low_idx]), float(skills_sorted[high_idx]), p_bss_positive
-
 
 def evaluate_calibration(
     samples: Iterable[CalibrationSample],
@@ -282,8 +263,6 @@ def evaluate_calibration(
             key = "correct" if sample.outcome_correct is True else "incorrect"
             bucket[key] = int(bucket.get(key, 0)) + 1
 
-    # Normalize confusion buckets: decided labels carry both keys, abstain
-    # carries only "abstained" (matching the spec note).
     confusion: dict[str, dict[str, int]] = {}
     for label in sorted(confusion_counts.keys()):
         raw = confusion_counts[label]
@@ -339,7 +318,6 @@ def evaluate_calibration(
         p_bss_positive=float(p_bss_positive),
     )
 
-
 def _window_valid(window: object) -> tuple[datetime, datetime] | None:
     if not isinstance(window, (tuple, list)) or len(window) != 2:
         return None
@@ -351,7 +329,6 @@ def _window_valid(window: object) -> tuple[datetime, datetime] | None:
     if start > end:
         return None
     return (start, end)
-
 
 def passes_calibration_gate(
     report: CalibrationReport,
@@ -374,7 +351,6 @@ def passes_calibration_gate(
         )
     reasons: list[str] = []
 
-    # Finiteness of every numeric metric.
     numeric_fields: list[tuple[str, object]] = [
         ("brier", report.brier),
         ("brier_baseline", report.brier_baseline),
@@ -397,7 +373,6 @@ def passes_calibration_gate(
             reasons.append(f"non_finite:{name}")
             non_finite = True
 
-    # 1. Sample size (threshold depends on mode).
     min_n = (
         CALIBRATION_MIN_SAMPLES
         if mode is None
@@ -415,7 +390,6 @@ def passes_calibration_gate(
     except Exception:
         reasons.append("n_below_min")
 
-    # 2. Out-of-sample + disjoint/valid windows.
     if report.out_of_sample is not True:
         reasons.append("not_out_of_sample")
     eval_win = _window_valid(report.eval_window)
@@ -429,7 +403,6 @@ def passes_calibration_gate(
             reasons.append("train_eval_overlap")
 
     max_ece = CALIBRATION_MAX_ECE if mode is None else CALIBRATION_MAX_ECE_OFFENSIVE
-    # 3.. numeric thresholds (only meaningful when finite).
     try:
         if isinstance(report.brier_skill, bool) or not isinstance(report.brier_skill, (int, float)) or not math.isfinite(float(report.brier_skill)) or not (float(report.brier_skill) > 0):
             if "non_finite:brier_skill" not in reasons:
@@ -437,18 +410,14 @@ def passes_calibration_gate(
         if isinstance(report.ece, bool) or not isinstance(report.ece, (int, float)) or not math.isfinite(float(report.ece)) or not (float(report.ece) <= max_ece):
             if "non_finite:ece" not in reasons:
                 reasons.append("ece_too_high")
+        if isinstance(report.coverage, bool) or not isinstance(report.coverage, (int, float)) or not math.isfinite(float(report.coverage)) or not (float(report.coverage) >= CALIBRATION_MIN_COVERAGE):
+            if "non_finite:coverage" not in reasons:
+                reasons.append("coverage_too_low")
         if mode is None:
-            if isinstance(report.coverage, bool) or not isinstance(report.coverage, (int, float)) or not math.isfinite(float(report.coverage)) or not (float(report.coverage) >= CALIBRATION_MIN_COVERAGE):
-                if "non_finite:coverage" not in reasons:
-                    reasons.append("coverage_too_low")
             if isinstance(report.ci_low, bool) or not isinstance(report.ci_low, (int, float)) or not math.isfinite(float(report.ci_low)) or not (float(report.ci_low) > 0):
                 if "non_finite:ci_low" not in reasons:
                     reasons.append("ci_low_not_positive")
         else:
-            # Offensive gate: bootstrap/Bayesian P(BSS > 0) >= 0.90.
-            # ``ci_low > 0`` alone implies P >= 0.975 for a percentile CI,
-            # so it satisfies the probability criterion as a fallback for
-            # legacy/hand-built reports without a measured p_bss_positive.
             p_bss = getattr(report, "p_bss_positive", 0.0)
             p_ok = (
                 not isinstance(p_bss, bool)
@@ -472,12 +441,6 @@ def passes_calibration_gate(
         return (False, tuple(reasons))
     return (True, ())
 
-
-# ---------------------------------------------------------------------------
-# Raw-row loaders (read-only)
-# ---------------------------------------------------------------------------
-
-
 def _parse_iso_datetime(value: object, field_name: str = "decision_time") -> datetime:
     if isinstance(value, datetime):
         return _as_utc(value, field_name)
@@ -496,7 +459,6 @@ def _parse_iso_datetime(value: object, field_name: str = "decision_time") -> dat
         return _as_utc(parsed, field_name)
     raise ValueError(f"{field_name} must be an ISO-8601 datetime")
 
-
 def _parse_outcome(value: object) -> bool | None:
     if value is None:
         return None
@@ -507,7 +469,6 @@ def _parse_outcome(value: object) -> bool | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if isinstance(value, int) and value in (0, 1):
             return bool(value)
-        # Float 0.0/1.0 from SQLite REAL columns.
         if float(value) == 0.0:
             return False
         if float(value) == 1.0:
@@ -524,14 +485,12 @@ def _parse_outcome(value: object) -> bool | None:
         raise ValueError("outcome_correct must be True, False, or None")
     raise ValueError("outcome_correct must be True, False, or None")
 
-
 def _is_labeled_raw(value: object) -> bool:
     if value is None:
         return False
     if isinstance(value, str) and value.strip().lower() in ("", "null", "none", "nan"):
         return False
     return True
-
 
 def parse_calibration_row(row: Mapping[str, Any]) -> CalibrationSample:
     """Parse one raw store row into a strict :class:`CalibrationSample`."""
@@ -560,7 +519,6 @@ def parse_calibration_row(row: Mapping[str, Any]) -> CalibrationSample:
         outcome_correct=outcome,
     )
 
-
 def _read_json_rows(policy_path: Path) -> list[dict[str, Any]]:
     try:
         text = policy_path.read_text(encoding="utf-8")
@@ -572,7 +530,6 @@ def _read_json_rows(policy_path: Path) -> list[dict[str, Any]]:
     try:
         payload = json.loads(stripped)
     except json.JSONDecodeError:
-        # Fall back to JSONL (one object per line).
         rows: list[dict[str, Any]] = []
         for line in text.splitlines():
             line = line.strip()
@@ -604,10 +561,8 @@ def _read_json_rows(policy_path: Path) -> list[dict[str, Any]]:
                         raise ValueError("JSON calibration rows must be objects")
                     out2.append(dict(item))
                 return out2
-        # Single object store.
         if "rubric_id" in payload or "decision" in payload:
             return [dict(payload)]
-        # Mapping of rubric_id -> rows.
         out3: list[dict[str, Any]] = []
         for rubric_key, value in payload.items():
             if isinstance(value, list):
@@ -620,7 +575,6 @@ def _read_json_rows(policy_path: Path) -> list[dict[str, Any]]:
             return out3
         return []
     return []
-
 
 def _read_jsonl_rows(policy_path: Path) -> list[dict[str, Any]]:
     try:
@@ -641,7 +595,6 @@ def _read_jsonl_rows(policy_path: Path) -> list[dict[str, Any]]:
         rows.append(dict(obj))
     return rows
 
-
 def _sqlite_table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
     try:
         cursor = conn.execute(f'PRAGMA table_info("{table}")')
@@ -649,19 +602,15 @@ def _sqlite_table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
         raise ValueError(f"cannot inspect SQLite table {table!r}") from exc
     columns: list[str] = []
     for row in cursor.fetchall():
-        # PRAGMA table_info: cid, name, type, notnull, dflt_value, pk
         try:
             columns.append(str(row[1]))
         except Exception:
             continue
     return columns
 
-
 def _read_sqlite_rows(policy_path: Path) -> list[dict[str, Any]]:
     if not policy_path.exists() or not policy_path.is_file():
-        # Never create a database on a status read.
         return []
-    # Absolute path so the read-only URI is unambiguous.
     absolute = policy_path.resolve()
     uri = f"file:{absolute}?mode=ro"
     try:
@@ -709,7 +658,6 @@ def _read_sqlite_rows(policy_path: Path) -> list[dict[str, Any]]:
         except Exception:
             pass
 
-
 def load_raw_calibration_rows(store_path: str | Path | None) -> list[dict[str, Any]]:
     """Load raw row mappings from JSONL/JSON/SQLite stores, read-only.
 
@@ -728,12 +676,10 @@ def load_raw_calibration_rows(store_path: str | Path | None) -> list[dict[str, A
     if suffix == ".jsonl":
         return _read_jsonl_rows(policy_path)
     if suffix == ".json":
-        # JSON files may still hold JSONL content; prefer the tolerant reader.
         try:
             return _read_json_rows(policy_path)
         except ValueError:
             return _read_jsonl_rows(policy_path)
-    # Unknown suffix: sniff content without ever writing.
     head = policy_path.read_bytes()[:8]
     if head.startswith(b"SQLite format 3"):
         return _read_sqlite_rows(policy_path)
@@ -742,12 +688,10 @@ def load_raw_calibration_rows(store_path: str | Path | None) -> list[dict[str, A
     except ValueError:
         return _read_jsonl_rows(policy_path)
 
-
 def load_calibration_samples(store_path: str | Path | None) -> list[CalibrationSample]:
     """Load strict samples from a store (read-only; missing store -> ``[]``)."""
     raw_rows = load_raw_calibration_rows(store_path)
     return [parse_calibration_row(row) for row in raw_rows]
-
 
 def calibration_status_counts(store_path: str | Path | None) -> dict[str, int]:
     """Count labeled rows per rubric (read-only; missing store -> zeros)."""
@@ -772,12 +716,9 @@ def calibration_status_counts(store_path: str | Path | None) -> dict[str, int]:
             counts[rubric_id] += 1
     return counts
 
-
-# Aliases for callers that use the alternate naming.
 count_labeled_by_rubric = calibration_status_counts
 get_calibration_status_counts = calibration_status_counts
 load_calibration_rows = load_calibration_samples
-
 
 def _format_status_lines(counts: Mapping[str, int]) -> list[str]:
     ordered = list(RUBRICS.keys())
@@ -789,7 +730,6 @@ def _format_status_lines(counts: Mapping[str, int]) -> list[str]:
     if any(int(counts.get(rubric_id, 0)) >= CALIBRATION_MIN_SAMPLES for rubric_id in ordered + extra):
         lines.append("[system1] CALIBRATION_READY")
     return lines
-
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m src.system1.calibration")
@@ -804,10 +744,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(line)
     return 0
 
-
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
-
 
 class ReliabilityCalibrator:
     """Read-only calibration wrapper (SPEC-W7-07f).
@@ -852,7 +790,6 @@ class ReliabilityCalibrator:
             stat = path.stat()
             key: tuple[str, float, int] | None = (str(path), float(stat.st_mtime), int(stat.st_size))
         except OSError:
-            # Missing store: no file is ever created on read.
             return []
         if self._cached_samples is not None and self._cache_key == key:
             return list(self._cached_samples)
@@ -879,15 +816,10 @@ class ReliabilityCalibrator:
         ]
         if not matched:
             return False
-        # Proven OOS requires an explicit out_of_sample=True flag on every
-        # matched row plus disjoint train/eval windows on the rows (when
-        # window fields are present they must not overlap).
         for row in matched:
             flag = row.get("out_of_sample")
             if flag is not True and str(flag).strip().lower() not in ("true", "1", "yes"):
                 return False
-        # If window fields exist, they must be disjoint/valid; otherwise
-        # the flag alone is insufficient proof.
         has_window = any(
             any(k in row for k in ("train_window", "train_start", "eval_window", "eval_start"))
             for row in matched
@@ -927,8 +859,6 @@ class ReliabilityCalibrator:
         ]
         if not filtered:
             return None
-        # All filtered samples must share one rubric_version; mixed
-        # versions fail closed rather than silently merging.
         versions = {sample.rubric_version for sample in filtered}
         if len(versions) != 1:
             return None
@@ -937,7 +867,6 @@ class ReliabilityCalibrator:
             times = sorted(sample.decision_time for sample in filtered)
             eval_window = (times[0], times[-1])
             if eval_window[0] == eval_window[1]:
-                # Single instant: widen by one second so window is valid.
                 eval_window = (eval_window[0], eval_window[1])
             out_of_sample = self._raw_rows_prove_oos(
                 self.store_path, rubric_id=rubric_id, model_id=str(self.model_id)
@@ -991,14 +920,12 @@ class ReliabilityCalibrator:
         except Exception:
             return 1.0
 
-
 def _maybe_utc_cal(value: object) -> datetime | None:
     if not isinstance(value, datetime):
         return None
     if value.tzinfo is None or value.utcoffset() is None:
         return None
     return value.astimezone(timezone.utc)
-
 
 __all__ = [
     "CALIBRATION_MAX_AGE_DAYS",

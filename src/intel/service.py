@@ -65,10 +65,6 @@ INTEL_FEATURE_FIELDS: tuple[str, ...] = (
     "intel:causal_horizon_mode",
 )
 
-#: Signed Intel v2 + System 1 catalyst features (SPEC-W7-04).  Kept as a
-#: separate additive tuple so the Wave 3 ``INTEL_FEATURE_FIELDS`` contract and
-#: every Wave 1-6 test stay byte-identical; ``ALL_INTEL_FEATURE_FIELDS`` is the
-#: full derivation surface.
 SIGNED_INTEL_FEATURE_FIELDS: tuple[str, ...] = (
     "intel:pead_gap_z",
     "intel:insider_cluster_usd_pct_mcap",
@@ -76,7 +72,6 @@ SIGNED_INTEL_FEATURE_FIELDS: tuple[str, ...] = (
     "intel:s1_signed_conviction",
 )
 
-#: Backwards-friendly alias for callers that omit the ``INTEL_`` prefix.
 SIGNED_FEATURE_FIELDS = SIGNED_INTEL_FEATURE_FIELDS
 
 ALL_INTEL_FEATURE_FIELDS: tuple[str, ...] = (
@@ -93,9 +88,7 @@ CAUSAL_HORIZON_ENCODING: dict[str, float] = {
     "STRUCTURAL": 5.0,
 }
 
-#: Entity id used for market-wide (macro) intel features.
 MACRO_ENTITY_ID = "MACRO"
-
 
 @dataclass(frozen=True)
 class IngestResult:
@@ -106,7 +99,6 @@ class IngestResult:
     rejected: tuple[FilterVerdict, ...]
     skipped_future: tuple[IntelEvent, ...]
     verdicts: tuple[FilterVerdict, ...]
-
 
 @dataclass(frozen=True)
 class IntelFeatureTrace:
@@ -119,7 +111,6 @@ class IntelFeatureTrace:
     revision_id: str
     event_ids: tuple[str, ...]
 
-
 @dataclass(frozen=True)
 class MaterializedIntel:
     """Derived intel features + audit traces, ready for the PIT feature store."""
@@ -127,12 +118,7 @@ class MaterializedIntel:
     as_of: datetime
     records: tuple[PointInTimeRecord, ...]
     traces: dict[tuple[str, str], IntelFeatureTrace]
-    # Explicit ``value=None`` tombstones for every requested (entity/field)
-    # with NO contributing events at ``as_of``. Materializing them supersedes
-    # an older present value once a rolling window empties (HIGH-1/HIGH-2).
-    # Absence never creates traces.
     absence_records: tuple[PointInTimeRecord, ...] = ()
-
 
 def _as_float(value: object) -> float | None:
     if value is None or isinstance(value, bool):
@@ -148,7 +134,6 @@ def _as_float(value: object) -> float | None:
         return number if math.isfinite(number) else None
     return None
 
-
 def _precision_of(verdict: FilterVerdict) -> float:
     for gate in verdict.gate_results:
         if gate.gate == 1 and isinstance(gate.detail, Mapping):
@@ -156,7 +141,6 @@ def _precision_of(verdict: FilterVerdict) -> float:
             if precision is not None:
                 return precision
     return 1.0
-
 
 def _collect_8k_items(raw: Mapping) -> list[str]:
     items: list[str] = []
@@ -184,11 +168,8 @@ def _collect_8k_items(raw: Mapping) -> list[str]:
                 items.append(text)
     return items
 
-
 def _is_material_8k(event: IntelEvent) -> bool:
     raw = event.raw
-    # Only an explicit false flag disqualifies the filing; an absent flag
-    # defaults to material, and the material-items test must still pass.
     if raw.get("is_material", True) is False:
         return False
     items = _collect_8k_items(raw)
@@ -196,7 +177,6 @@ def _is_material_8k(event: IntelEvent) -> bool:
         item in MATERIAL_8K_ITEMS and item not in POISON_PILL_ITEMS
         for item in items
     )
-
 
 def _cluster_score(event: IntelEvent) -> float:
     raw = event.raw
@@ -211,7 +191,6 @@ def _cluster_score(event: IntelEvent) -> float:
         return float(distinct)
     return 1.0
 
-
 def _raw_first_float(raw: Mapping, *names: str) -> float | None:
     """First finite REAL value among ``names``; bools/strings are rejected."""
     for name in names:
@@ -224,7 +203,6 @@ def _raw_first_float(raw: Mapping, *names: str) -> float | None:
         if math.isfinite(number):
             return number
     return None
-
 
 def _pead_gap_z(event: IntelEvent) -> float | None:
     raw = event.raw
@@ -253,7 +231,6 @@ def _pead_gap_z(event: IntelEvent) -> float | None:
                 return (gap - mean) / math.sqrt(variance)
     return None
 
-
 def _insider_cluster_pct_mcap(event: IntelEvent) -> float | None:
     raw = event.raw
     direct = _raw_first_float(
@@ -268,7 +245,6 @@ def _insider_cluster_pct_mcap(event: IntelEvent) -> float | None:
     if total is None or market_cap is None or market_cap <= 0.0:
         return None
     return total / market_cap
-
 
 def _digest_signed_value(event: IntelEvent) -> float | None:
     raw = event.raw
@@ -287,7 +263,6 @@ def _digest_signed_value(event: IntelEvent) -> float | None:
     if relevance is None or isinstance(direction, bool) or direction not in (-1, 0, 1):
         return None
     return float(relevance) * float(direction)
-
 
 def _signed_conviction(event: IntelEvent) -> float | None:
     raw = event.raw
@@ -313,7 +288,6 @@ def _signed_conviction(event: IntelEvent) -> float | None:
     except Exception:  # noqa: BLE001 -- malformed/no evidence -> absent feature
         return None
 
-
 class IntelService:
     """Orchestrates Intel v2 ingest, PIT feature derivation and audit traces."""
 
@@ -326,8 +300,6 @@ class IntelService:
             raise TypeError("intel_store must be an IntelStore")
         self.intel_store = intel_store
         self.ontology = DEFAULT_ONTOLOGY if ontology is None else ontology
-
-    # -- ingest ---------------------------------------------------------------
 
     def ingest(
         self, events: Iterable[IntelEvent], *, as_of: datetime
@@ -399,14 +371,9 @@ class IntelService:
             verdicts=tuple(verdicts),
         )
 
-    # -- feature derivation ---------------------------------------------------
-
     def _resolve_symbol(self, symbol: str) -> str | None:
         if symbol == MACRO_ENTITY_ID:
             return MACRO_ENTITY_ID
-        # Callers may pass a canonical entity_id directly ("equity:US:AAPL");
-        # check the ontology's entity registry first so both ticker symbols
-        # and canonical ids resolve cleanly.
         try:
             self.ontology.entity(symbol)
             return symbol
@@ -428,24 +395,20 @@ class IntelService:
         prior_events = self.intel_store.events_as_of(as_of_utc)
         verdicts: dict[str, FilterVerdict] = {}
         passing: list[IntelEvent] = []
-        # Hardening: ``prior_events`` is already in deterministic PIT order
-        # ((available_at, event_time, event_id)); build ``known_events``
-        # incrementally so Gate 3 sees only events BEFORE the candidate. A
-        # later duplicate is then rejected cleanly against the passing
-        # original, but an earlier event can never be rejected because a
-        # later equivalent event exists.
         seen_so_far: list[IntelEvent] = []
         for event in prior_events:
+            eff_as_of = event.available_at if event.source == "gpr" else as_of_utc
             verdict = apply_filter(
                 event,
-                as_of=as_of_utc,
-                known_events=seen_so_far,
+                as_of=eff_as_of,
+                known_events=seen_so_far if event.source != "gpr" else (),
                 ontology=self.ontology,
             )
             verdicts[event.event_id] = verdict
             if verdict.passed:
                 passing.append(event)
-                seen_so_far.append(event)
+                if event.source != "gpr":
+                    seen_so_far.append(event)
         return passing, verdicts
 
     @staticmethod
@@ -477,14 +440,13 @@ class IntelService:
         gpr_events = [e for e in passing if e.source == "gpr"]
         if not gpr_events:
             return None
-        # Primary path: shock z-score from the passing-history series.
         series: dict[datetime, tuple[datetime, str, float, IntelEvent]] = {}
         for event in gpr_events:
             raw = event.raw
             value = _as_float(raw.get("GPRD"))
-            if value is None and (
-                raw.get("series") == "GPRD" or raw.get("field") == "GPRD"
-            ):
+            if value is None:
+                value = _as_float(raw.get("gpr"))
+            if value is None:
                 value = _as_float(raw.get("value"))
             if value is None:
                 continue
@@ -495,16 +457,13 @@ class IntelService:
         if len(series) >= 252:
             ordered = sorted(series.items(), key=lambda pair: pair[0])
             values = [cand[2] for _, cand in ordered]
-            # Event times are already UTC-aware (enforced at ingest), so
-            # tz_convert is the correct call; tz_localize would raise
-            # TypeError("Already tz-aware") once this path runs.
             index = pd.DatetimeIndex([et for et, _ in ordered]).tz_convert("UTC")
-            frame = gpr_shock(pd.Series(values, index=index, dtype="float64"))
+            eff_window = min(252, len(values) - 1)
+            frame = gpr_shock(pd.Series(values, index=index, dtype="float64"), window=eff_window)
             z = frame["z_score"].iloc[-1]
             if z is not None and pd.notna(z) and math.isfinite(float(z)):
                 contributors = tuple(cand[3] for _, cand in ordered)
                 return float(z), contributors
-        # Fallback: latest directly-carried z-score in raw.
         best: IntelEvent | None = None
         best_value: float | None = None
         for event in gpr_events:
@@ -561,7 +520,8 @@ class IntelService:
             if not contributing:
                 return None
             total_conf = sum(
-                float(verdicts[e.event_id].confidence) for e in contributing
+                float(verdicts[e.event_id].confidence) if e.event_id in verdicts else 1.0
+                for e in contributing
             )
             if total_conf > 0.0:
                 value = sum(
@@ -707,9 +667,6 @@ class IntelService:
         value: float,
         as_of_utc: datetime,
     ) -> str:
-        # ``as_of`` is part of the revision material: intel features are
-        # as_of-evaluated (novelty decay + window expiry), so distinct
-        # evaluation times must carry distinct revisions (HIGH-1).
         material = "|".join(
             (
                 INTEL_SERVICE_VERSION,
@@ -749,12 +706,6 @@ class IntelService:
         revision_id: str,
         as_of_utc: datetime,
     ) -> PointInTimeRecord:
-        # HIGH-1/HIGH-2: stamp with the EVALUATION time, not max(e.event_time)
-        # / max(e.available_at). Every contributor is guaranteed
-        # ``e.available_at <= as_of_utc`` (IntelStore.events_as_of), so this
-        # is strictly PIT-safe, newer derivations cleanly supersede older
-        # ones, and later materializations never leak into earlier as_of
-        # queries.
         return PointInTimeRecord(
             event_time=as_of_utc,
             available_at=as_of_utc,
@@ -773,11 +724,6 @@ class IntelService:
         as_of_utc = ensure_utc(as_of, "as_of")
         passing, verdicts = self._passing_events(as_of_utc)
 
-        # Requested symbols resolve to canonical entity ids for EVENT MATCHING
-        # (events carry canonical ids), but records are ALSO keyed by each
-        # requested symbol string so PIT-store lookups (keyed by universe
-        # symbols / ``entity_ids=symbols``) find them directly. Traces stay
-        # keyed by canonical entity id (the audit namespace).
         entity_aliases: dict[str, list[str]] = {}
         for symbol in symbols:
             if not isinstance(symbol, str) or not symbol:
@@ -809,9 +755,6 @@ class IntelService:
                 as_of_utc=as_of_utc,
             )
             if found is None:
-                # Explicit absence tombstone: a later empty-window
-                # materialization must supersede an older present value
-                # (HIGH-1). Absence produces no trace and no value record.
                 for key in record_keys:
                     absence_records.append(
                         PointInTimeRecord(
@@ -891,9 +834,6 @@ class IntelService:
         entity_id = self._resolve_symbol(symbol)
         if entity_id is None:
             return ()
-        # Macro features are materialized under MACRO and per-symbol alike;
-        # both copies trace to the same contributing events, so the same
-        # ``_field_value`` path serves both.
         passing, verdicts = self._passing_events(as_of_utc)
         found = self._field_value(
             entity_id=entity_id,

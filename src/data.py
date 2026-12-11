@@ -22,13 +22,8 @@ import pandas as pd
 
 import config
 
-
 _LOGGER = logging.getLogger(__name__)
 
-# Intel v2 feature contract (SPEC-W3-10). Mirror of
-# ``src.intel.service.INTEL_FEATURE_FIELDS`` / ``INTEL_MACRO_FIELDS``: kept
-# here (not imported) to avoid a circular import, because the intel service
-# materializes :class:`PointInTimeRecord` values defined in this module.
 INTEL_FEATURE_FIELDS: tuple[str, ...] = (
     "intel:entity_precision",
     "intel:novelty_weighted_count",
@@ -43,11 +38,6 @@ INTEL_MACRO_FIELDS: tuple[str, ...] = (
     "intel:gdelt_shock_intensity",
 )
 
-# Natural TTL per intel field (SPEC-W3-10 HIGH-1/HIGH-2): intel features are
-# rolling-window as_of-evaluated values, so a derivation older than its own
-# contract window must expire to missing on read even when the service was
-# not re-materialized at the new as_of. Enforced in ``_eligible`` (the single
-# read path for ``_series``/``query_asof``/``_latest_value``).
 INTEL_FIELD_MAX_AGE: dict[str, timedelta] = {
     "intel:entity_precision": timedelta(days=7),
     "intel:novelty_weighted_count": timedelta(days=7),
@@ -58,12 +48,6 @@ INTEL_FIELD_MAX_AGE: dict[str, timedelta] = {
     "intel:causal_horizon_mode": timedelta(days=7),
 }
 
-# ---------------------------------------------------------------------------
-# Feature engineering
-# ---------------------------------------------------------------------------
-
-# Canonical, ordered list of feature columns. The live path MUST reproduce these
-# exact names in this exact order, so we persist it with the model too.
 FEATURE_COLUMNS: list[str] = [
     "ret_1",
     "ret_3",
@@ -77,11 +61,6 @@ FEATURE_COLUMNS: list[str] = [
     "volume_z_24",
 ]
 
-
-# ---------------------------------------------------------------------------
-# Observed-day helpers for research features
-# ---------------------------------------------------------------------------
-
 def _utc_datetime_index(bars: pd.DataFrame, *, source: str) -> pd.DatetimeIndex:
     """Return a UTC DatetimeIndex, rejecting ambiguous row-numbered input."""
     if bars is None or not isinstance(bars, pd.DataFrame):
@@ -92,7 +71,6 @@ def _utc_datetime_index(bars: pd.DataFrame, *, source: str) -> pd.DatetimeIndex:
     if index.tz is None:
         return index.tz_localize("UTC")
     return index.tz_convert("UTC")
-
 
 def observed_day_closes(
     bars: pd.DataFrame,
@@ -134,10 +112,7 @@ def observed_day_closes(
     values = values.sort_index()
     if values.empty:
         return pd.Series(dtype="float64")
-    # Normalize through tz_convert as well as tz_localize: values with a
-    # non-UTC tz must be bucketed by their true UTC calendar day.
     return values.groupby(values.index.tz_convert("UTC").normalize()).last().sort_index()
-
 
 def observed_day_returns(
     bars: pd.DataFrame,
@@ -147,7 +122,6 @@ def observed_day_returns(
     """Simple returns between the observed-day closes (no calendar fill)."""
     closes = observed_day_closes(bars, column=column)
     return closes.pct_change().dropna()
-
 
 def annualization_factor(symbol: str, bars: pd.DataFrame | None = None) -> float:
     """
@@ -159,7 +133,6 @@ def annualization_factor(symbol: str, bars: pd.DataFrame | None = None) -> float
     accident.
     """
     return 365.0 if "/" in str(symbol) else 252.0
-
 
 def bar_availability_times(
     index: pd.DatetimeIndex,
@@ -180,7 +153,6 @@ def bar_availability_times(
     if duration <= pd.Timedelta(0):
         raise ValueError("bar_duration must be positive.")
     return index + duration
-
 
 def forward_label_end_times(
     index: pd.DatetimeIndex,
@@ -226,7 +198,6 @@ def forward_label_end_times(
         index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
     )
 
-    # Fixed-size NaT buffer filled by position: no reindex, no accidental dedupe.
     values = np.full(n, np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
     if n > horizon_bars:
         future_starts = utc_index[horizon_bars:]
@@ -236,133 +207,21 @@ def forward_label_end_times(
         )
 
     ends = pd.DatetimeIndex(values, tz="UTC").astype("datetime64[ns, UTC]")
-    # The input index (order, tz, name, duplicates) is preserved verbatim.
     return pd.Series(ends, index=index)
 
-
 def _rsi(close: pd.Series, window: int = 14) -> pd.Series:
-    """Classic Wilder-ish RSI. Uses only past data (rolling mean of gains/losses)."""
+    """Classic Wilder-ish RSI; handles zero-loss uptrends (100.0) and flat (50.0) without NaN."""
     delta = close.diff()
     gain = delta.clip(lower=0.0)
     loss = -delta.clip(upper=0.0)
-    # Rolling means are strictly backward-looking => no leakage.
     avg_gain = gain.rolling(window).mean()
     avg_loss = loss.rolling(window).mean()
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def build_features(bars: pd.DataFrame) -> pd.DataFrame:
-    """
-    Turn a raw OHLCV frame into the model feature matrix.
-
-    Expects columns: open, high, low, close, volume (indexed by timestamp).
-    Returns a frame containing exactly FEATURE_COLUMNS (plus close for labeling).
-    """
-    df = bars.copy()
-
-    # Simple momentum features -- percentage returns over several horizons.
-    # Why: short-horizon momentum/mean-reversion is the bread and butter of
-    # tabular price models; multiple horizons let the tree pick the useful one.
-    df["ret_1"] = df["close"].pct_change(1)
-    df["ret_3"] = df["close"].pct_change(3)
-    df["ret_6"] = df["close"].pct_change(6)
-    df["ret_12"] = df["close"].pct_change(12)
-
-    # Price relative to its own moving averages (trend context, scale-free).
-    df["sma_ratio_12"] = df["close"] / df["close"].rolling(12).mean() - 1.0
-    df["sma_ratio_24"] = df["close"] / df["close"].rolling(24).mean() - 1.0
-
-    # Momentum oscillator.
-    df["rsi_14"] = _rsi(df["close"], 14)
-
-    # Realized volatility of recent returns (regime signal).
-    df["vol_12"] = df["ret_1"].rolling(12).std()
-
-    # Intrabar range as a fraction of open (proxy for intrabar volatility).
-    df["range_pct"] = (df["high"] - df["low"]) / df["open"].replace(0.0, np.nan)
-
-    # Volume z-score vs its own recent history (is this bar unusually active?).
-    vol_mean = df["volume"].rolling(24).mean()
-    vol_std = df["volume"].rolling(24).std()
-    df["volume_z_24"] = (df["volume"] - vol_mean) / vol_std.replace(0.0, np.nan)
-
-    keep = FEATURE_COLUMNS + ["close"]
-    return df[keep]
-
-
-def build_label(features: pd.DataFrame) -> pd.Series:
-    """
-    Binary label: 1 if the NEXT bar''s close is higher than this bar''s close.
-
-    shift(-1) pulls a future value onto the current row -> this is the thing we
-    predict. It is intentionally future-looking and is dropped from X.
-    """
-    future_ret = features["close"].shift(-1) / features["close"] - 1.0
-    label = (future_ret > 0.0).astype("float64")
-    # The final bar has no future close, so keep its label as NaN. This ensures
-    # make_dataset() drops it instead of silently treating "unknown" as class 0.
-    label[future_ret.isna()] = np.nan
-    return label
-
-
-def make_dataset(
-    bars: pd.DataFrame,
-    *,
-    include_label_end: bool = False,
-    label_horizon_bars: int | None = None,
-    bar_duration: pd.Timedelta | str = "1h",
-) -> tuple[pd.DataFrame, pd.Series] | tuple[pd.DataFrame, pd.Series, pd.Series]:
-    """
-    Assemble a clean, aligned dataset from completed bars.
-
-    The default return shape remains ``(X, y)`` for public compatibility. New
-    training code must request label availability explicitly with
-    ``include_label_end=True`` and ``label_horizon_bars=1``. ``label_end_times``
-    is then the availability time of the close that realizes the label: the
-    future bar's start plus one bar duration. The value is per symbol and
-    therefore resolves gaps correctly (an equity Friday last hour can end on
-    Monday even when another symbol has crypto bars in between).
-    """
-    if include_label_end and label_horizon_bars is None:
-        raise ValueError(
-            "label_horizon_bars is required when include_label_end=True; "
-            "training must know the label horizon."
-        )
-    feats = build_features(bars)
-    label = build_label(feats)
-    data = feats.copy()
-    data["y"] = label
-    if include_label_end:
-        index = _utc_datetime_index(feats, source="features")
-        data["label_end_time"] = forward_label_end_times(
-            index, horizon=int(label_horizon_bars), bar_duration=bar_duration
-        )
-        # Fail with a precise message instead of the generic "no usable rows":
-        # an all-NaT label column means misaligned horizon/index arithmetic, not
-        # ordinary warm-up NaNs.
-        if data["label_end_time"].isna().all():
-            raise ValueError(
-                "label_end_time is all-NaT; check horizon and index alignment."
-            )
-    data = data.dropna()
-    if data.empty:
-        raise ValueError("No usable rows after removing feature/label warm-up NaNs.")
-
-    x = data[FEATURE_COLUMNS].astype("float64")
-    y = data["y"].astype("int64")
-    if not include_label_end:
-        return x, y
-    # Row-aligned by construction (both derive from `data`): same order/length,
-    # strictly datetime64[ns, UTC] on pandas 2.x and 3.x alike.
-    ends = pd.to_datetime(data["label_end_time"], utc=True)
-    ends = ends.astype("datetime64[ns, UTC]").rename("label_end_time")
-    return x, y, ends
-
-
-# ---------------------------------------------------------------------------
-# Alpaca historical data fetch (wrapped defensively)
-# ---------------------------------------------------------------------------
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    zero_loss = avg_loss == 0.0
+    rsi = rsi.where(~(zero_loss & (avg_gain > 0.0)), 100.0)
+    rsi = rsi.where(~(zero_loss & (avg_gain == 0.0)), 50.0)
+    return rsi
 
 def fetch_bars(
     symbol: str,
@@ -401,7 +260,6 @@ def fetch_bars(
                 timeframe=TimeFrame.Hour,
                 start=start,
             )
-            # Rate limit even read calls to stay a good API citizen.
             time.sleep(config.API_CALL_DELAY_SECONDS)
             bars = client.get_crypto_bars(req)
         else:
@@ -425,7 +283,6 @@ def fetch_bars(
         if df is None or df.empty:
             return pd.DataFrame()
 
-        # Multi-index (symbol, timestamp) -> flatten to single symbol frame.
         if isinstance(df.index, pd.MultiIndex):
             df = df.xs(symbol, level=0)
 
@@ -435,20 +292,15 @@ def fetch_bars(
         return df.loc[completed, ["open", "high", "low", "close", "volume"]]
 
     except KeyError as exc:
-        # Missing env var -> surface loudly; secrets are mandatory.
         print(f"[data] Missing required environment variable: {exc}")
         return pd.DataFrame()
     except Exception as exc:  # noqa: BLE001 -- defensive: never let data kill the run
         print(f"[data] Failed to fetch bars for {symbol}: {exc}")
         return pd.DataFrame()
 
-
-# Record the unpatched single-symbol fetch path so callers (src/macro.py) can
-# detect an injected test seam and preserve it instead of going batched.
 _DEFAULT_FETCH_BARS = fetch_bars
 
 _BATCH_COLUMNS = ["open", "high", "low", "close", "volume"]
-
 
 def _batch_timeframe_and_duration(timeframe):
     """Map a supported timeframe spec to (Alpaca TimeFrame, bar duration)."""
@@ -468,7 +320,6 @@ def _batch_timeframe_and_duration(timeframe):
         f"Unsupported timeframe {timeframe!r}; expected 1Day/day/1d or 1Hour/hour/1h"
     )
 
-
 def _batch_header_map(headers) -> dict[str, str]:
     """Case-insensitive header map from dict-like or HTTP header objects."""
     if not headers:
@@ -478,7 +329,6 @@ def _batch_header_map(headers) -> dict[str, str]:
     except AttributeError:
         return {}
     return {str(key).strip().lower(): str(value).strip() for key, value in items}
-
 
 def _batch_error_details(exc: Exception) -> tuple[bool, dict[str, str]]:
     """Return (is_rate_limited, lower-case headers) for a failed batch call."""
@@ -505,7 +355,6 @@ def _batch_error_details(exc: Exception) -> tuple[bool, dict[str, str]]:
         or "too many requests" in text
     )
     return rate_limited, headers
-
 
 def _batch_backoff_delay(
     exc: Exception, *, attempt: int, now_utc: datetime
@@ -540,7 +389,6 @@ def _batch_backoff_delay(
             pass
     return min(30.0, 0.5 * (2**max(0, int(attempt))))
 
-
 def _batch_success_pause(bars, *, attempt: int, now_utc: datetime) -> float:
     """Adaptive pause ONLY when the response says the rate limit is exhausted."""
     headers: dict[str, str] = {}
@@ -562,7 +410,6 @@ def _batch_success_pause(bars, *, attempt: int, now_utc: datetime) -> float:
         except (TypeError, ValueError):
             pass
     return min(30.0, 0.5 * (2**max(0, int(attempt))))
-
 
 def _batch_extract_frames(bars, chunk, bar_duration, now_utc) -> dict[str, pd.DataFrame]:
     """Split a vendor batch payload into per-symbol PIT-completed frames."""
@@ -616,7 +463,6 @@ def _batch_extract_frames(bars, chunk, bar_duration, now_utc) -> dict[str, pd.Da
                     continue
                 sub = df.xs(sym, level=sym_level)
             else:
-                # A flat DatetimeIndex can only be attributed to one symbol.
                 if len(chunk) != 1:
                     continue
                 sub = df
@@ -638,7 +484,6 @@ def _batch_extract_frames(bars, chunk, bar_duration, now_utc) -> dict[str, pd.Da
             print(f"[data] Batch bars for {sym} unusable: {exc}")
             continue
     return out
-
 
 def fetch_bars_batch(
     symbols: Iterable[str],
@@ -704,7 +549,6 @@ def fetch_bars_batch(
     equities = [s for s in deduped if "/" not in s]
     cryptos = [s for s in deduped if "/" in s]
 
-    # Lazily construct real clients only for the groups that need them.
     if equities and stock_client is None:
         try:
             from alpaca.data.historical import StockHistoricalDataClient
@@ -788,15 +632,6 @@ def fetch_bars_batch(
                 continue
     return results
 
-
-# ===========================================================================
-# ADDITIVE: Point-in-Time (PIT) Data Layer for the Dual-Horizon Engine
-# ===========================================================================
-# Everything above (FEATURE_COLUMNS, fetch_bars, build_features, make_dataset)
-# is the legacy single-horizon contract and is intentionally unchanged. The PIT
-# layer below is the anti-lookahead boundary: every feature query enforces
-# available_at <= as_of so revised/late-arriving data can never leak backward.
-
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal, Mapping, Protocol
@@ -806,9 +641,7 @@ from src.edge import causal_atr_bps
 AssetClass = Literal["equity", "crypto", "etf", "inverse_etf", "macro_series"]
 FeatureHorizon = Literal["interday", "intraday"]
 
-# Trading-day spacing used to translate calendar lookbacks into row counts.
 _TRADING_DAYS_PER_YEAR = 252
-
 
 def _to_utc(ts: datetime) -> datetime:
     """Normalize any datetime to timezone-aware UTC (naive assumed UTC)."""
@@ -816,14 +649,12 @@ def _to_utc(ts: datetime) -> datetime:
         return ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)
 
-
 def _as_float_or_nan(value: object) -> float:
     """Best-effort float from a record value (not-a-number when unparsable)."""
     try:
         return float(value)
     except (TypeError, ValueError):
         return float("nan")
-
 
 def _quote_leg_age_seconds(record: object, as_of_utc: datetime) -> float:
     """Age of ONE quote leg, measured from BOTH of its own timestamps.
@@ -844,7 +675,6 @@ def _quote_leg_age_seconds(record: object, as_of_utc: datetime) -> float:
         return min(event_age, available_age)
     return max(event_age, available_age)
 
-
 def _combine_quote_leg_ages(*ages: float) -> float:
     """Age of a two-sided book: the older leg, but never across a future stamp.
 
@@ -856,7 +686,6 @@ def _combine_quote_leg_ages(*ages: float) -> float:
     if any(age < 0.0 for age in ages):
         return min(ages)
     return max(ages)
-
 
 @dataclass(frozen=True)
 class PointInTimeRecord:
@@ -870,19 +699,9 @@ class PointInTimeRecord:
     value: Any
     revision_id: str | None = None
     confidence: float = 1.0
-    # When the provider response was RETRIEVED (explicit audit metadata).
-    # ``None`` for providers/records that do not state it. Historical backfill
-    # keeps this stamp even when ``available_at`` is the publication lag
-    # instead of the (later) retrieval instant.
     retrieved_at: datetime | None = None
 
-
-# How a requested series resolves daily closes vs. per-bar intraday records.
-#   'any'      -- every eligible record (legacy behaviour; intraday snapshot)
-#   'daily'    -- at most ONE observation per UTC calendar date (interday path)
-#   'intraday' -- per-bar series only (a daily close can never price a bar)
 BarResolution = Literal["any", "daily", "intraday"]
-
 
 def _is_intraday_bar_record(rec: PointInTimeRecord) -> bool:
     """
@@ -913,7 +732,6 @@ def _is_intraday_bar_record(rec: PointInTimeRecord) -> bool:
     suffix = text[len(prefix):] if text.startswith(prefix) else text
     return "T" in suffix
 
-
 @dataclass(frozen=True)
 class NewsEvent:
     """Entity-linked news / filing / alt-data text event with an embedding."""
@@ -928,7 +746,6 @@ class NewsEvent:
     embedding: np.ndarray
     source_weight: float
     event_weight: float
-
 
 def _news_event_payload(ev: NewsEvent) -> dict[str, Any]:
     """JSON payload for one news event (shared by save + reload-merge)."""
@@ -945,7 +762,6 @@ def _news_event_payload(ev: NewsEvent) -> dict[str, Any]:
         "event_weight": ev.event_weight,
     }
 
-
 def _news_event_from_mapping(raw: Mapping[str, Any]) -> NewsEvent:
     """Rebuild a news event from its JSON payload (accepts legacy rows)."""
     return NewsEvent(
@@ -961,7 +777,6 @@ def _news_event_from_mapping(raw: Mapping[str, Any]) -> NewsEvent:
         event_weight=float(raw.get("event_weight", 1.0)),
     )
 
-
 @dataclass(frozen=True)
 class FeatureSnapshot:
     """Immutable model input matrix generated as of one decision timestamp."""
@@ -969,10 +784,7 @@ class FeatureSnapshot:
     frame: pd.DataFrame
     as_of: datetime
     horizon: FeatureHorizon
-    # Scalar metadata plus structured provenance (e.g. ``price_sources`` for an
-    # intraday snapshot), so ``object`` is the honest value type.
     lineage: dict[str, object]
-
 
 class DataConnector(Protocol):
     """Provider boundary for external data. Implementations must be mockable."""
@@ -986,7 +798,6 @@ class DataConnector(Protocol):
     ) -> list[PointInTimeRecord]:
         """Fetch raw provider records with event_time and available_at set."""
         ...
-
 
 def build_news_embedding_state(
     events: Iterable[NewsEvent],
@@ -1022,7 +833,6 @@ def build_news_embedding_state(
         weight = decay * float(ev.source_weight) * float(ev.event_weight)
         emb = np.asarray(ev.embedding, dtype="float64")
         if emb.shape[0] != raw_state.shape[0]:
-            # Defensive: skip mis-sized embeddings rather than corrupt the state.
             continue
         raw_state += weight * emb
         mass += abs(weight)
@@ -1031,7 +841,6 @@ def build_news_embedding_state(
     direction = raw_state / norm if norm > 0 else np.zeros_like(raw_state)
     intensity = float(np.log1p(mass))
     return direction, intensity
-
 
 def _pit_record_payload(rec: PointInTimeRecord) -> dict:
     """JSON payload for one PIT record (shared by save + reload-merge)."""
@@ -1048,7 +857,6 @@ def _pit_record_payload(rec: PointInTimeRecord) -> dict:
             rec.retrieved_at.isoformat() if rec.retrieved_at is not None else None
         ),
     }
-
 
 def _pit_record_from_mapping(raw: dict) -> PointInTimeRecord:
     """Rebuild a PIT record from its JSON payload (accepts legacy rows)."""
@@ -1068,10 +876,8 @@ def _pit_record_from_mapping(raw: dict) -> PointInTimeRecord:
         retrieved_at=retrieved_at,
     )
 
-
 def _record_key(rec: PointInTimeRecord) -> tuple:
     return (rec.source, rec.entity_id, rec.field, rec.event_time, rec.revision_id)
-
 
 def persist_live_market_snapshot(
     snapshot: Mapping[str, Any],
@@ -1123,7 +929,6 @@ def persist_live_market_snapshot(
             except OSError:
                 pass
 
-
 class _TrackedByKey(dict):
     """Record map that flags the store's entity index dirty on mutation."""
 
@@ -1169,7 +974,6 @@ class _TrackedByKey(dict):
         super().__ior__(other)
         self._notify()
         return self
-
 
 class PointInTimeFeatureStore:
     """
@@ -1255,14 +1059,10 @@ class PointInTimeFeatureStore:
 
     def __init__(self, storage_path: str | None = None) -> None:
         self.storage_path = storage_path or config.FEATURE_STORE_PATH
-        # Secondary per-entity index kept in sync with _by_key.
         self._by_entity: dict[str, dict[tuple, PointInTimeRecord]] = {}
         self._by_entity_dirty = False
-        # Dedupe key -> record. Key = (source, entity_id, field, event_time, revision_id)
         self._by_key: dict[tuple, PointInTimeRecord] = {}
         self._news: dict[str, NewsEvent] = {}
-
-    # -- read-only introspection --------------------------------------------
 
     @property
     def record_count(self) -> int:
@@ -1287,8 +1087,6 @@ class PointInTimeFeatureStore:
         candidates: list[datetime] = [rec.available_at for rec in self._by_key.values()]
         candidates.extend(ev.available_at for ev in self._news.values())
         return max(candidates) if candidates else None
-
-    # -- persistence ---------------------------------------------------------
 
     @property
     def records_path(self) -> str:
@@ -1319,12 +1117,6 @@ class PointInTimeFeatureStore:
         written = 0
         try:
             _os.makedirs(self.storage_path, exist_ok=True)
-            # SPEC-W7-01 item 8: financebot.service, financebot-venues.service
-            # and build_feature_store.py all write this file. A plain
-            # atomic-replace of an in-memory snapshot silently DELETED every
-            # record another process added since our last load. Take an
-            # exclusive lock, RELOAD+MERGE the on-disk rows with ours, then
-            # atomically replace under the same lock.
             with open(f"{self.records_path}.lock", "a+", encoding="utf-8") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                 try:
@@ -1345,8 +1137,6 @@ class PointInTimeFeatureStore:
                                 "rewriting from in-memory state."
                             )
                             merged = {}
-                    # In-memory records win for an identical vintage key (same
-                    # source/entity/field/event/revision means same fact).
                     merged.update(self._by_key)
 
                     tmp_fd, tmp_path = tempfile.mkstemp(
@@ -1364,8 +1154,6 @@ class PointInTimeFeatureStore:
                         if _os.path.exists(tmp_path):
                             _os.unlink(tmp_path)
                         raise
-                    # Publish the merged view in memory too, so the caller can
-                    # immediately read records another process just added.
                     self._by_key = merged
                 finally:
                     fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -1373,12 +1161,6 @@ class PointInTimeFeatureStore:
             print(f"[pit] Failed to persist records: {exc}")
             return 0
 
-        # News uses the same multi-process discipline as records
-        # (SPEC-W7-07c T2.1): ``ops/intel_collector.py`` and the tactical
-        # executor both persist ``news.jsonl``. Reload + merge under an
-        # exclusive lock so a concurrent writer's headlines are preserved,
-        # and never wipe a non-empty unreadable/corrupt file to 0 bytes
-        # when this store holds no news of its own.
         try:
             with open(f"{self.news_path}.lock", "a+", encoding="utf-8") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -1493,8 +1275,6 @@ class PointInTimeFeatureStore:
         self._news = news
         return loaded
 
-    # -- ingestion -----------------------------------------------------------
-
     def upsert_records(self, records: Iterable[PointInTimeRecord]) -> int:
         """Insert/update records, deduplicated by vintage key. Returns accepted."""
         accepted = 0
@@ -1537,8 +1317,6 @@ class PointInTimeFeatureStore:
             accepted += 1
         return accepted
 
-    # -- eligibility helpers -------------------------------------------------
-
     def _eligible(
         self,
         *,
@@ -1571,9 +1349,6 @@ class PointInTimeFeatureStore:
                     continue
                 if floor is not None and rec.event_time < floor:
                     continue
-                # SPEC-W3-10 HIGH-1: intel fields carry a natural window TTL;
-                # a derivation older than its window always expires to missing,
-                # even if ``lookback`` is None or wider than the window.
                 ttl = INTEL_FIELD_MAX_AGE.get(rec.field)
                 if ttl is not None:
                     effective = ttl if lookback is None else min(lookback, ttl)
@@ -1622,10 +1397,6 @@ class PointInTimeFeatureStore:
             lookback=lookback,
             resolution=resolution,
         )
-        # Per event_time, keep the latest available vintage as of as_of.
-        # Deterministic tie-break on (available_at, revision_id) so equal
-        # timestamps (e.g. as_of-stamped intel derivations) never flap
-        # between runs based on insertion order.
         by_event: dict[datetime, PointInTimeRecord] = {}
         for rec in recs:
             cur = by_event.get(rec.event_time)
@@ -1637,16 +1408,16 @@ class PointInTimeFeatureStore:
         if not by_event:
             return pd.Series(dtype="float64")
         if resolution == "daily":
-            # Defense in depth: even a same-day daily revision pair (or an
-            # intraday-only fallback) collapses to a single close per UTC date,
-            # so a daily series can never contain two rows for one day.
             per_calendar_date: dict[object, tuple[datetime, PointInTimeRecord]] = {}
             for event_time, rec in by_event.items():
                 day = _to_utc(event_time).date()
                 current = per_calendar_date.get(day)
                 if current is None or event_time > current[0]:
                     per_calendar_date[day] = (event_time, rec)
-            items = sorted(per_calendar_date.values(), key=lambda pair: pair[0])
+            items = [
+                (datetime(day.year, day.month, day.day, tzinfo=timezone.utc), rec)
+                for day, (_ts, rec) in sorted(per_calendar_date.items(), key=lambda kv: kv[0])
+            ]
         else:
             items = sorted(by_event.items(), key=lambda kv: kv[0])
         idx = [k for k, _ in items]
@@ -1669,10 +1440,6 @@ class PointInTimeFeatureStore:
         """
         entity_set = set(entity_ids)
         field_set = set(fields) if fields is not None else None
-        # Intel macro features (SPEC-W3-10) are materialized under "MACRO"
-        # (and per symbol). Include "MACRO" in the eligibility scan whenever
-        # an intel macro field is requested so symbol rows can fall back to
-        # it; the frame index stays exactly the requested entity_ids.
         eligible_entities = set(entity_set)
         if field_set is not None and field_set.intersection(INTEL_MACRO_FIELDS):
             eligible_entities.add("MACRO")
@@ -1683,10 +1450,6 @@ class PointInTimeFeatureStore:
             lookback=lookback,
         )
 
-        # (entity, field) -> latest by (event_time, available_at, revision_id).
-        # The revision component makes ties (two derivations stamped with the
-        # same as_of) deterministic; a ``value=None`` absence tombstone can
-        # win and then reads as NaN -> ``<field>_missing == 1.0``.
         best: dict[tuple[str, str], PointInTimeRecord] = {}
         for rec in recs:
             key = (rec.entity_id, rec.field)
@@ -1698,12 +1461,6 @@ class PointInTimeFeatureStore:
             ) > (cur.event_time, cur.available_at, cur.revision_id or ""):
                 best[key] = rec
 
-        # MACRO fallback (SPEC-W3-10): compare the symbol's own record with
-        # the "MACRO" record by (event_time, available_at, revision_id) and
-        # take the newer one, so a fresher MACRO observation -- or a fresher
-        # MACRO absence tombstone -- supersedes an older per-symbol record.
-        # No value is fabricated: when the winner is absent or has
-        # ``value is None`` the cell stays NaN.
         if field_set is not None:
             for macro_field in sorted(set(INTEL_MACRO_FIELDS) & field_set):
                 macro_rec = best.get(("MACRO", macro_field))
@@ -1732,12 +1489,9 @@ class PointInTimeFeatureStore:
             if field in frame.columns and entity in frame.index:
                 frame.loc[entity, field] = pd.to_numeric(rec.value, errors="coerce")
 
-        # Missing indicators BEFORE any fill: 1.0 where absent, else 0.0.
         for col in list(frame.columns):
             frame[f"{col}_missing"] = frame[col].isna().astype("float64")
         return frame
-
-    # -- snapshot builders ---------------------------------------------------
 
     def build_interday_snapshot(
         self,
@@ -1750,22 +1504,12 @@ class PointInTimeFeatureStore:
         as_of_utc = _to_utc(as_of)
         universe = list(universe)
         price_lookback = timedelta(days=500)
-        # SPEC-W3-10 I1: the 7 intel:* columns are ALWAYS emitted in the
-        # snapshot (like news_intensity). Absent intel stays NaN before
-        # ``_add_missing_indicators`` so ``intel:<field>_missing == 1.0``
-        # and every surviving consumer treats it as structured missingness,
-        # never as a fabricated 0.0. They are OPTIONAL in
-        # ``src.startup_contract.OPTIONAL_INTERDAY_FEATURE_COLUMNS`` so the
-        # startup feature-coverage contract is unaffected.
         news_events = list(self._news.values())
         embedding_dim = (
             int(np.asarray(news_events[0].embedding).shape[0]) if news_events else 1
         )
 
         rows: dict[str, dict[str, float]] = {}
-        # Symbol-independent macro state: identical for every symbol, so it is
-        # fetched once per call outside the per-symbol loop (100% identical
-        # outputs, multi-symbol training stays fast).
         _macro_y3m = self._latest_value(symbol="US3M", field="yield", as_of=as_of_utc)
         _macro_y2 = self._latest_value(symbol="US2Y", field="yield", as_of=as_of_utc)
         _macro_y5 = self._latest_value(symbol="US5Y", field="yield", as_of=as_of_utc)
@@ -1810,9 +1554,6 @@ class PointInTimeFeatureStore:
             symbol="FEDFUNDS", field="rate", as_of=as_of_utc
         )
         for symbol in universe:
-            # resolution='daily': interday features (ret_20, vol_63, drawdown)
-            # are DAILY statistics. Without it a store holding hourly bars made
-            # ret_20 a 20-hour return.
             close = self._series(
                 entity_id=symbol,
                 field="close",
@@ -1832,7 +1573,6 @@ class PointInTimeFeatureStore:
                 feats["vol_126"] = _annualized_vol(daily, 126)
                 feats["drawdown_252"] = _drawdown(close, 252)
 
-            # Point-in-time macro / yield curve (shared across symbols).
             if _macro_curve_10y_2y is not None:
                 feats["curve_10y_2y"] = _macro_curve_10y_2y
             if _macro_curve_10y_3m is not None:
@@ -1840,8 +1580,6 @@ class PointInTimeFeatureStore:
             if _macro_curve_curvature is not None:
                 feats["curve_curvature"] = _macro_curve_curvature
 
-            # Political-economical state: inflation, labor, policy rate.
-            # All series are vintage-gated by _series (available_at <= as_of).
             if _macro_cpi_yoy is not None:
                 feats["cpi_yoy"] = _macro_cpi_yoy
             if _macro_cpi_yoy_chg is not None:
@@ -1853,7 +1591,6 @@ class PointInTimeFeatureStore:
             if _macro_fed_funds is not None:
                 feats["fed_funds_rate"] = _macro_fed_funds
 
-            # SEC filing age (days since latest filing available as of as_of).
             filing_age = self._filing_age_days(symbol=symbol, as_of=as_of_utc)
             if filing_age is not None:
                 feats["filing_age_days"] = filing_age
@@ -1867,17 +1604,6 @@ class PointInTimeFeatureStore:
             )
             feats["news_intensity"] = intensity
 
-            # SPEC-W3-10: ALWAYS populate the 7 intel:* fields from the PIT
-            # store at ``as_of_utc`` (``available_at <= as_of_utc``, natural
-            # window TTL, and ``_add_missing_indicators`` provide the rest).
-            # Absent fields stay NaN so
-            # ``_add_missing_indicators`` emits
-            # ``intel:<field>_missing == 1.0`` (never a fabricated 0.0).
-            # Macro fields: compare the symbol record with the "MACRO"
-            # record by (event_time, available_at, revision_id) and take the
-            # newer one -- a fresher MACRO observation or absence tombstone
-            # supersedes an older per-symbol record; a ``value=None`` winner
-            # leaves the cell NaN.
             for intel_field in INTEL_FEATURE_FIELDS:
                 if intel_field in INTEL_MACRO_FIELDS:
                     symbol_rec = self._latest_intel_record(
@@ -2021,12 +1747,6 @@ class PointInTimeFeatureStore:
         as_of_utc = _to_utc(as_of)
         symbols = list(symbols)
         lookback = timedelta(minutes=lookback_minutes)
-        # Hard cap on how many bars a single intraday lookback may consume
-        # (config.MAX_INTRADAY_LOOKBACK_BARS, 48 by default = a full weekend gap
-        # of hourly bars). It is applied AFTER the point-in-time lookback filter,
-        # so a too-generous lookback can never widen the windowed statistics
-        # beyond what the platform advertises -- the series are the most recent
-        # ``max_bars`` eligible bars, exactly what the store retains.
         max_bars = int(getattr(config, "MAX_INTRADAY_LOOKBACK_BARS", 0) or 0)
 
         def _cap(series: "pd.Series") -> "pd.Series":
@@ -2070,7 +1790,6 @@ class PointInTimeFeatureStore:
             return _cap(series), is_intraday
 
         rows: dict[str, dict[str, float]] = {}
-        # symbol -> the real provenance of ``last_price`` (SPEC-W1-08).
         price_sources: dict[str, str] = {}
         for symbol in symbols:
             close, close_is_intraday = _bar_series(symbol, "close")
@@ -2078,9 +1797,6 @@ class PointInTimeFeatureStore:
             low, _ = _bar_series(symbol, "low")
             volume, _ = _bar_series(symbol, "volume")
             vwap = self._latest_value(symbol=symbol, field="vwap", as_of=as_of_utc)
-            # SPEC-W2-04 I3: the quote is resolved as a RECORD (value + stamp) so
-            # its age is real evidence, not an assumption. A store with no bid/
-            # ask records leaves the columns absent (legacy spread_bps path).
             bid_rec = self._latest_record(
                 symbol=symbol, field="bid", as_of=as_of_utc
             )
@@ -2099,10 +1815,6 @@ class PointInTimeFeatureStore:
             feats: dict[str, float] = {}
             last_price = float(close.iloc[-1]) if not close.empty else float("nan")
             feats["last_price"] = last_price
-            # Provenance of the price above: 1.0 means the intraday series was
-            # empty and a DAILY close was used, so the executor must report
-            # ``daily_close`` (and still enforce the freshness gate) rather than
-            # mislabel it ``intraday_close``.
             used_daily_fallback = (not close_is_intraday) and not close.empty
             feats["last_price_is_daily"] = 1.0 if used_daily_fallback else 0.0
             price_sources[symbol] = (
@@ -2113,8 +1825,6 @@ class PointInTimeFeatureStore:
             if len(close) >= 6:
                 feats["ret_5m"] = float(close.iloc[-1] / close.iloc[-6] - 1.0)
             elif len(close) >= 2:
-                # Short lookbacks must still produce a usable momentum feature
-                # (4 hourly bars of a 120-minute-style window, etc.).
                 first = float(close.iloc[0])
                 if first > 0 and np.isfinite(first):
                     feats["ret_5m"] = float(close.iloc[-1] / first - 1.0)
@@ -2127,7 +1837,6 @@ class PointInTimeFeatureStore:
                 feats["realized_vol_60m"] = _annualized_vol(
                     bar_returns, 60, periods_per_year
                 )
-            # Explicitly NaN (not omitted) so `<field>_missing` reports 1.0.
             feats["vwap_distance"] = float("nan")
             if vwap is not None and vwap > 0 and np.isfinite(last_price):
                 feats["vwap_distance"] = last_price / vwap - 1.0
@@ -2147,19 +1856,9 @@ class PointInTimeFeatureStore:
                 feats["volume_percentile"] = volume_pct
             elif not volume.empty:
                 feats["volume_percentile"] = _percentile_rank(volume)
-            # The latest bar's traded volume, exposed as a REAL feature so the
-            # executor's participation cap (MAX_PARTICIPATION_PCT) is a genuine
-            # liquidity constraint instead of a notional-only guess. A store
-            # with no volume bars reports NaN (-> ``bar_volume_missing`` = 1.0)
-            # rather than omitting the field, so "unknown liquidity" can never
-            # be mistaken for "unlimited liquidity".
             feats["bar_volume"] = (
                 float(volume.iloc[-1]) if not volume.empty else float("nan")
             )
-            # -- quote block (SPEC-W2-04 I3) --------------------------------
-            # bid/ask are exposed as REAL features (the executor's net-edge
-            # hurdle reads them) together with the age of the OLDER leg. A
-            # one-sided book reports NaN age, i.e. an unprovable quote.
             if bid_rec is not None or ask_rec is not None:
                 feats["bid"] = float("nan") if bid is None else float(bid)
                 feats["ask"] = float("nan") if ask is None else float(ask)
@@ -2171,9 +1870,6 @@ class PointInTimeFeatureStore:
                     )
                 else:
                     feats["quote_age_seconds"] = float("nan")
-            # Explicitly NaN (not omitted) so `<field>_missing` reports 1.0.
-            # A crossed (ask < bid) or stale book has NO honest spread: it must
-            # not look like the cheapest possible execution.
             feats["spread_bps"] = float("nan")
             quote_age = feats.get("quote_age_seconds", float("nan"))
             if (
@@ -2188,8 +1884,6 @@ class PointInTimeFeatureStore:
             ):
                 midpoint = (bid + ask) / 2.0
                 feats["spread_bps"] = (ask - bid) / midpoint * 10000.0
-            # SPEC-W2-04 I6: the SAME causal ATR the live hurdle and the replay
-            # charge, computed off this snapshot's own bars.
             feats["atr_bps"] = float("nan")
             if not high.empty and not low.empty:
                 atr_frame = pd.DataFrame(
@@ -2206,8 +1900,6 @@ class PointInTimeFeatureStore:
                 float("nan") if order_flow is None else order_flow
             )
 
-            # The age must describe the SAME record that priced the snapshot:
-            # prefer the newest hourly bar, fall back to any close vintage.
             latest_bar = self._latest_bar(
                 symbol=symbol,
                 as_of=as_of_utc,
@@ -2231,15 +1923,11 @@ class PointInTimeFeatureStore:
             "as_of": as_of_utc.isoformat(),
             "horizon": "intraday",
             "lookback_minutes": str(lookback_minutes),
-            # Per-symbol price provenance so a caller can audit -- or recover --
-            # which resolution actually priced the snapshot (SPEC-W1-08).
             "price_sources": price_sources,
         }
         return FeatureSnapshot(
             frame=frame, as_of=as_of_utc, horizon="intraday", lineage=lineage
         )
-
-    # -- small point-in-time helpers ----------------------------------------
 
     def _latest_bar(
         self,
@@ -2298,8 +1986,6 @@ class PointInTimeFeatureStore:
                 for rec in self._by_key.values()
                 if rec.entity_id == symbol and rec.available_at <= as_of_utc
             ]
-            # `has_price` is field-list independent: a fresh close is meaningful
-            # to every caller, even when it only asked about macro fields.
             has_price = False
             for rec in eligible:
                 if rec.field != "close":
@@ -2400,8 +2086,6 @@ class PointInTimeFeatureStore:
         """Wide point-in-time daily-return panel (columns=symbols) up to as_of."""
         cols: dict[str, pd.Series] = {}
         for symbol in universe:
-            # resolution='daily': a return PANEL is daily; hourly bars in the
-            # store must never turn a 1-day return into a 1-hour return.
             close = self._series(
                 entity_id=symbol,
                 field="close",
@@ -2437,9 +2121,6 @@ class PointInTimeFeatureStore:
         """
         rows: list[pd.DataFrame] = []
         for symbol in universe:
-            # resolution='daily': this frame feeds build_forward_return_labels,
-            # where horizon=5 must mean 5 TRADING DAYS. Hourly bars leaking in
-            # here made it 5 hours (a 5x-too-short label the model overfits).
             close = self._series(
                 entity_id=symbol,
                 field="close",
@@ -2463,12 +2144,10 @@ class PointInTimeFeatureStore:
         out = pd.concat(rows, ignore_index=True)
         return out.sort_values(["symbol", "timestamp"], kind="mergesort")
 
-
 def _horizon_return(close: pd.Series, horizon: int) -> float:
     if len(close) <= horizon:
         return float("nan")
     return float(close.iloc[-1] / close.iloc[-1 - horizon] - 1.0)
-
 
 def _yoy_percent(
     series: pd.Series, periods: int, *, end: int = -1
@@ -2492,7 +2171,6 @@ def _yoy_percent(
         return None
     return now / past - 1.0
 
-
 def _intraday_periods_per_year(index: pd.Index, *, fallback: float = 390.0) -> float:
     """Annualization factor for intraday bar returns, from observed bar spacing.
 
@@ -2514,7 +2192,6 @@ def _intraday_periods_per_year(index: pd.Index, *, fallback: float = 390.0) -> f
         return float(fallback)
     return float(365.0 * 24.0 * 60.0) / minutes
 
-
 def _percentile_rank(series: pd.Series) -> float:
     """Fraction of observations <= the last one, in [0, 1] (NaN when empty)."""
     values = series.dropna()
@@ -2524,7 +2201,6 @@ def _percentile_rank(series: pd.Series) -> float:
     if not np.isfinite(latest):
         return float("nan")
     return float((values.astype("float64") <= latest).mean())
-
 
 def _annualized_vol(
     returns: pd.Series, window: int, periods_per_year: float = _TRADING_DAYS_PER_YEAR
@@ -2536,7 +2212,6 @@ def _annualized_vol(
         return float("nan")
     return float(window_returns.std(ddof=1) * np.sqrt(periods_per_year))
 
-
 def _drawdown(close: pd.Series, window: int) -> float:
     if close.empty:
         return float("nan")
@@ -2545,7 +2220,6 @@ def _drawdown(close: pd.Series, window: int) -> float:
     if peak <= 0:
         return float("nan")
     return float(window_close.iloc[-1] / peak - 1.0)
-
 
 def _add_missing_indicators(
     frame: pd.DataFrame, skip: set[str] | None = None

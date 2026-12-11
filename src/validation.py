@@ -10,16 +10,16 @@ the model will be used live.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as _dataclass_fields
+_dataclass = dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Protocol
 
 import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
 from xgboost import XGBClassifier
 
-
-# Baseline hyperparameters. Deliberately conservative to fight overfitting on
-# noisy financial data (shallow trees, strong subsampling, regularization).
 DEFAULT_PARAMS: dict = {
     "n_estimators": 200,
     "max_depth": 3,
@@ -34,343 +34,7 @@ DEFAULT_PARAMS: dict = {
     "random_state": 42,  # determinism: same data => same model
 }
 
-
 @dataclass
-class FoldResult:
-    fold: int
-    train_size: int
-    test_size: int
-    accuracy: float
-    auc: float
-    logloss: float
-
-
-@dataclass
-class WalkForwardReport:
-    folds: list[FoldResult] = field(default_factory=list)
-    requested_folds: int = 0
-    skipped_folds: int = 0
-    skip_reasons: list[str] = field(default_factory=list)
-
-    def summary(self) -> dict:
-        if not self.folds:
-            return {
-                "folds": 0,
-                "requested_folds": self.requested_folds,
-                "skipped_folds": self.skipped_folds,
-                "skip_reasons": list(self.skip_reasons),
-            }
-        acc = np.mean([f.accuracy for f in self.folds])
-        auc_values = np.asarray([f.auc for f in self.folds], dtype="float64")
-        finite_auc = auc_values[np.isfinite(auc_values)]
-        ll = np.mean([f.logloss for f in self.folds])
-        return {
-            "folds": len(self.folds),
-            "requested_folds": self.requested_folds,
-            "skipped_folds": self.skipped_folds,
-            "skip_reasons": list(self.skip_reasons),
-            "mean_accuracy": round(float(acc), 4),
-            "mean_auc": (
-                round(float(finite_auc.mean()), 4) if len(finite_auc) else None
-            ),
-            "auc_fold_count": int(len(finite_auc)),
-            "mean_logloss": round(float(ll), 4),
-        }
-
-
-def walk_forward_validate(
-    x: pd.DataFrame,
-    y: pd.Series,
-    n_splits: int = 5,
-    params: dict | None = None,
-) -> WalkForwardReport:
-    """
-    Expanding-window walk-forward evaluation.
-
-    Splits the timeline into n_splits+1 contiguous chunks. Fold i trains on
-    chunks [0..i] and tests on chunk [i+1]. Nothing from the test block (or
-    later) is ever seen during that fold''s training.
-    """
-    params = params or DEFAULT_PARAMS
-    report = WalkForwardReport()
-
-    n = len(x)
-    if n < (n_splits + 1) * 2:
-        raise ValueError(f"Not enough rows ({n}) for {n_splits} walk-forward splits.")
-
-    # Contiguous, time-ordered block boundaries.
-    bounds = np.linspace(0, n, n_splits + 2, dtype=int)
-
-    for i in range(1, n_splits + 1):
-        train_end = bounds[i]
-        test_end = bounds[i + 1]
-
-        x_train, y_train = x.iloc[:train_end], y.iloc[:train_end]
-        x_test, y_test = x.iloc[train_end:test_end], y.iloc[train_end:test_end]
-
-        if len(x_test) == 0 or y_train.nunique() < 2:
-            continue
-
-        model = XGBClassifier(**params)
-        model.fit(x_train, y_train)
-
-        proba = model.predict_proba(x_test)[:, 1]
-        preds = (proba >= 0.5).astype(int)
-
-        # AUC is undefined if the test block is single-class; guard it.
-        try:
-            auc = roc_auc_score(y_test, proba) if y_test.nunique() > 1 else float("nan")
-        except ValueError:
-            auc = float("nan")
-
-        report.folds.append(
-            FoldResult(
-                fold=i,
-                train_size=len(x_train),
-                test_size=len(x_test),
-                accuracy=float(accuracy_score(y_test, preds)),
-                auc=float(auc),
-                logloss=float(log_loss(y_test, proba, labels=[0, 1])),
-            )
-        )
-
-    return report
-
-
-def fit_final_model(x: pd.DataFrame, y: pd.Series, params: dict | None = None) -> XGBClassifier:
-    """Train the production model on ALL available history after validation passes."""
-    params = params or DEFAULT_PARAMS
-    model = XGBClassifier(**params)
-    model.fit(x, y)
-    return model
-
-
-def calendar_walk_forward_validate(
-    x: pd.DataFrame,
-    y: pd.Series,
-    timestamps: pd.Series,
-    n_splits: int = 5,
-    embargo_bars: int = 1,
-    params: dict | None = None,
-    label_end_times: pd.Series | None = None,
-    horizon: int | None = None,
-) -> WalkForwardReport:
-    """
-    Expanding-window walk-forward that splits on CALENDAR TIME across symbols.
-
-    The legacy ``walk_forward_validate`` splits a stacked frame by row index.
-    When several symbols are concatenated that leaks across assets: a fold's
-    training rows can include timestamps that occur AFTER its test rows, and
-    symbols are silently interleaved rather than held out by date. This variant
-    sorts every row by its decision timestamp, cuts the timeline into
-    ``n_splits + 1`` contiguous blocks, and trains only on strictly earlier
-    dates -- exactly the deployment order.
-
-    New training must supply per-row ``label_end_times`` and a known
-    ``horizon``. This is stronger than a bar-count embargo: an equity Friday
-    last-hour label can end on Monday even though BTC/ETH print intervening
-    weekend timestamps, so the purge condition is ``label_end >= test_start``
-    per row, not merely "drop N union timestamps". ``embargo_bars`` remains for
-    legacy callers and is used only when no explicit label end times exist; the
-    two mechanisms are mutually exclusive.
-
-    Horizon handling (SPEC-W1-01, invariant I1): ``horizon`` is only read on
-    the label-end path. Legacy callers that pass ``label_end_times=None`` keep
-    the pre-existing bar-count embargo semantics and may pass ANY horizon --
-    ``None``, ``0``, or a negative number -- without a horizon error. That is a
-    documented tolerance, not an oversight: tightening it would break every
-    legacy caller mid-chain. The label-end path instead requires an explicit
-    positive horizon, because without it the actual label availability is
-    unknown and the purge cannot be proven.
-
-    Raises ValueError when inputs are misaligned, the requested horizon is
-    unknown on the label-end path, any label resolves at/before its own
-    decision timestamp (a label cannot be known before the row it labels), or
-    the purge leaves no trainable fold at all. That last rule is the reason the
-    per-row purge is provable rather than decorative: hand-built
-    ``label_end_times`` that reach into every test window produce ZERO folds
-    and raise instead of returning an empty report that a caller could mistake
-    for "nothing to complain about". Leakage checks are exceptions (not
-    asserts), so ``python -O`` cannot disable them.
-    """
-    params = params or DEFAULT_PARAMS
-    report = WalkForwardReport(requested_folds=int(n_splits))
-
-    n = len(x)
-    if not (len(y) == n == len(timestamps)):
-        raise ValueError(
-            f"Misaligned inputs: x={n}, y={len(y)}, timestamps={len(timestamps)}."
-        )
-    if label_end_times is None:
-        # Step 2, LEGACY PATH (invariant I1): horizon is never read, so
-        # horizon None/0/-N cannot raise here. See the docstring above.
-        ends = None
-    else:
-        # Step 2, LABEL-END PATH: the purge is expressed in terms of real label
-        # availability, so an explicit positive horizon is mandatory.
-        if horizon is None:
-            raise ValueError(
-                "label_end_times requires an explicit positive horizon; "
-                "calendar_walk_forward_validate cannot prove the label purge "
-                "without it."
-            )
-        try:
-            horizon_bars = int(horizon)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("horizon must be a positive integer.") from exc
-        if horizon_bars < 1:
-            raise ValueError("horizon must be a positive integer.")
-        # Step 3: label_end_times length/NaT validation (unchanged).
-        if len(label_end_times) != n:
-            raise ValueError(
-                f"Misaligned label_end_times: {len(label_end_times)} vs {n}."
-            )
-        ends = pd.to_datetime(
-            pd.Series(np.asarray(label_end_times)).reset_index(drop=True), utc=True
-        )
-        if ends.isna().any():
-            raise ValueError("label_end_times contains NaT; unknown labels cannot train.")
-    if n < (n_splits + 1) * 2:
-        raise ValueError(f"Not enough rows ({n}) for {n_splits} walk-forward splits.")
-
-    ts = pd.to_datetime(pd.Series(np.asarray(timestamps)).reset_index(drop=True), utc=True)
-
-    # Order rows by decision time so blocks are genuine date ranges. Stable sort
-    # keeps same-timestamp rows (different symbols) adjacent and deterministic.
-    order = np.argsort(ts.to_numpy(), kind="stable")
-    x_sorted = x.iloc[order].reset_index(drop=True)
-    y_sorted = y.iloc[order].reset_index(drop=True)
-    ts_sorted = ts.iloc[order].reset_index(drop=True)
-    ends_sorted = ends.iloc[order].reset_index(drop=True) if ends is not None else None
-
-    # A label that resolves at or before its own decision timestamp is not a
-    # forward label: the purge rule (``label_end < test_start``) would then
-    # happily train on rows whose label is already known, so the input is
-    # rejected outright instead of silently changing what the folds mean.
-    if ends_sorted is not None and bool(
-        (ends_sorted.to_numpy() <= ts_sorted.to_numpy()).any()
-    ):
-        raise ValueError(
-            "label_end_times overlap test_start across all splits or precede "
-            "decision timestamps; no valid leakage-free folds."
-        )
-
-    unique_ts = np.sort(ts_sorted.unique())
-    if len(unique_ts) < n_splits + 2:
-        raise ValueError(
-            f"Not enough distinct timestamps ({len(unique_ts)}) for {n_splits} splits."
-        )
-
-    # Embargo is measured in BAR GROUPS (timestamps), not rows.
-    embargo_groups = max(int(embargo_bars), 0)
-    bounds = np.linspace(0, len(unique_ts), n_splits + 2, dtype=int)
-
-    for i in range(1, n_splits + 1):
-        train_end_ts = unique_ts[bounds[i] - 1]
-        test_start_ts = unique_ts[bounds[i]]
-        test_end_ts = unique_ts[bounds[i + 1] - 1]
-        # Purge whole timestamp groups immediately preceding the test window:
-        # dropping only N ROWS would leave the same bar's other symbols in the
-        # training set, still one bar ahead of the label horizon.
-        if ends_sorted is not None:
-            # Per-row purge: the condition is the label's actual availability,
-            # not the number of intervening timestamps across other symbols.
-            train_rows = np.flatnonzero(
-                (ts_sorted.to_numpy() < test_start_ts)
-                & (ends_sorted.to_numpy() < test_start_ts)
-            )
-        else:
-            n_train_groups = int((unique_ts <= train_end_ts).sum())
-            keep_groups = max(n_train_groups - embargo_groups, 0)
-            if keep_groups > 0:
-                last_train_ts = unique_ts[keep_groups - 1]
-                train_rows = np.flatnonzero((ts_sorted <= last_train_ts).to_numpy())
-            else:
-                train_rows = np.array([], dtype=int)
-
-        test_rows = np.flatnonzero(
-            ((ts_sorted >= test_start_ts) & (ts_sorted <= test_end_ts)).to_numpy()
-        )
-
-        if len(train_rows) == 0 or len(test_rows) == 0:
-            reason = (
-                f"fold {i}: train={len(train_rows)} test={len(test_rows)} "
-                "after label/embargo purge"
-            )
-            report.skipped_folds += 1
-            report.skip_reasons.append(reason)
-            print(f"[validation] fold {i}: skipped ({reason}).")
-            continue
-
-        x_train, y_train = x_sorted.iloc[train_rows], y_sorted.iloc[train_rows]
-        x_test, y_test = x_sorted.iloc[test_rows], y_sorted.iloc[test_rows]
-
-        if y_train.nunique() < 2:
-            report.skipped_folds += 1
-            report.skip_reasons.append(f"fold {i}: training labels are single-class")
-            print(f"[validation] fold {i}: skipped (training labels are single-class).")
-            continue
-
-        if ts_sorted.iloc[train_rows].max() >= ts_sorted.iloc[test_rows].min():
-            raise RuntimeError(f"Fold {i} train timestamp leaked into test window.")
-        if ends_sorted is not None and (
-            ends_sorted.iloc[train_rows].max() >= test_start_ts
-        ):
-            raise RuntimeError(
-                f"Fold {i} train label_end_time overlaps the test window."
-            )
-
-        model = XGBClassifier(**params)
-        model.fit(x_train, y_train)
-
-        proba = model.predict_proba(x_test)[:, 1]
-        preds = (proba >= 0.5).astype(int)
-
-        try:
-            auc = roc_auc_score(y_test, proba) if y_test.nunique() > 1 else float("nan")
-        except ValueError:
-            auc = float("nan")
-
-        report.folds.append(
-            FoldResult(
-                fold=i,
-                train_size=len(x_train),
-                test_size=len(x_test),
-                accuracy=float(accuracy_score(y_test, preds)),
-                auc=float(auc),
-                logloss=float(log_loss(y_test, proba, labels=[0, 1])),
-            )
-        )
-
-    # Fail closed on a completely purged label-end run: every fold lost its
-    # training rows because ``label_end_times >= test_start``. Returning an
-    # empty report here would look like "no folds requested" rather than
-    # "every fold was leaky", and train.py/the promotion gate would have to
-    # re-derive that fact from skip_reasons.
-    if ends_sorted is not None and len(report.folds) == 0:
-        raise ValueError(
-            "label_end_times overlap test_start across all splits or precede "
-            "decision timestamps; no valid leakage-free folds."
-        )
-
-    return report
-
-
-# ===========================================================================
-# ADDITIVE: Leakage-safe Panel (multi-symbol) Walk-Forward Validation
-# ===========================================================================
-# The legacy walk_forward_validate() above splits a single symbol''s rows by
-# index. The panel tooling below fixes cross-asset leakage (concatenating
-# symbols then splitting by row index) and label-overlap leakage (multi-day
-# forward targets) by splitting on calendar time across all symbols at once.
-
-from dataclasses import dataclass as _dataclass
-from dataclasses import fields as _dataclass_fields
-from datetime import datetime, timedelta
-from typing import Callable, Literal, Protocol
-
-
-@_dataclass(frozen=True)
 class TemporalFold:
     """Leakage-safe temporal walk-forward fold (row labels into the sorted panel)."""
 
@@ -381,7 +45,6 @@ class TemporalFold:
     test_end: datetime
     train_idx: pd.Index
     test_idx: pd.Index
-
 
 @_dataclass(frozen=True)
 class ValidationMetrics:
@@ -409,7 +72,6 @@ class ValidationMetrics:
     n_return_windows: int = 0
     performance_status: str = "ic_only"
 
-
 @_dataclass(frozen=True)
 class PanelWalkForwardReport:
     """Full panel validation report."""
@@ -425,7 +87,6 @@ class PanelWalkForwardReport:
         "must be measured by replay_portfolio() on non-overlapping equity marks."
     )
 
-
 class PredictiveModel(Protocol):
     """Minimal model interface for panel validation."""
 
@@ -435,12 +96,10 @@ class PredictiveModel(Protocol):
     def predict(self, x: pd.DataFrame) -> pd.Series:
         ...
 
-
 def _to_utc_index(series: pd.Series) -> pd.Series:
     """Coerce a datetime-like column to timezone-aware UTC."""
     out = pd.to_datetime(series, utc=True)
     return out
-
 
 def make_temporal_group_folds(
     panel: pd.DataFrame,
@@ -511,7 +170,6 @@ def make_temporal_group_folds(
         )
     return folds
 
-
 def build_forward_return_labels(
     prices: pd.DataFrame,
     *,
@@ -564,21 +222,17 @@ def build_forward_return_labels(
         frames.append(base)
 
     labels = pd.concat(frames, ignore_index=True)
-    # Drop rows where the shortest-horizon future price is missing.
     labels = labels.dropna(subset=[f"fwd_return_{h}" for h in horizons], how="all")
     return labels
-
 
 def _safe_mean(values: list[float]) -> float:
     valid = [v for v in values if v == v]
     return float(np.mean(valid)) if valid else float("nan")
 
-
 def _spearman(a: pd.Series, b: pd.Series) -> float:
     if len(a) < 2 or a.nunique() < 2 or b.nunique() < 2:
         return float("nan")
     return float(a.corr(b, method="spearman"))
-
 
 def walk_forward_validate_panel(
     *,
@@ -664,10 +318,10 @@ def walk_forward_validate_panel(
             if g.empty:
                 continue
             rank_ics.append(_spearman(g["_score"], g[target_col]))
-            horizon_returns.extend(g[target_col].astype("float64").tolist())
 
             n_long = max(1, int(np.ceil(len(g) * top_quantile)))
             top = g.sort_values("_score", ascending=False).head(n_long)
+            horizon_returns.append(float(top[target_col].astype("float64").mean()))
             weights = pd.Series(1.0 / n_long, index=top[symbol_col].values)
             if prev_weights is None:
                 turnover = float(weights.abs().sum())
@@ -684,8 +338,6 @@ def walk_forward_validate_panel(
             turnover_values.append(turnover)
             prev_weights = weights
 
-        # Performance diagnostics: greedily take one group per non-overlapping
-        # label window. A new window requires timestamp >= previous label_end.
         valid = test.dropna(subset=["_score", target_col]).sort_values(
             timestamp_col, kind="mergesort"
         )
@@ -715,15 +367,20 @@ def walk_forward_validate_panel(
             window_series = pd.Series(window_returns, dtype="float64")
             std_return = float(window_series.std(ddof=1))
             if np.isfinite(std_return) and std_return > 0.0:
-                # Per-window, NOT annualized: window cadence is horizon-based
-                # and the series cannot be treated as daily portfolio returns.
                 net_sharpe = float(window_series.mean() / std_return)
-                cumulative = window_series.cumsum()
+                cumulative = pd.concat(
+                    [pd.Series([0.0], dtype="float64"), window_series.cumsum()],
+                    ignore_index=True,
+                )
                 max_dd = float((cumulative - cumulative.cummax()).min())
                 performance_status = "performance"
             else:
+                cumulative = pd.concat(
+                    [pd.Series([0.0], dtype="float64"), window_series.cumsum()],
+                    ignore_index=True,
+                )
+                max_dd = float((cumulative - cumulative.cummax()).min())
                 net_sharpe = None
-                max_dd = None
                 performance_status = "ic_only"
         else:
             net_sharpe = None
@@ -785,8 +442,6 @@ def walk_forward_validate_panel(
         "skipped_folds": float(n_splits - len(folds)),
         "mean_rank_ic": _agg("rank_ic"),
         "mean_hit_rate": _agg("hit_rate"),
-        # SPEC-W7-04 G8: aggregate out-of-sample mean return is required
-        # positive-expectancy evidence (computed from the per-fold metrics).
         "mean_return": _agg("mean_return"),
         "mean_net_sharpe": (
             float(np.mean([m.net_sharpe for m in performance_folds]))
@@ -799,8 +454,8 @@ def walk_forward_validate_panel(
             else None
         ),
         "worst_max_drawdown": (
-            float(min(m.max_drawdown for m in performance_folds))
-            if performance_folds
+            float(min(m.max_drawdown for m in metrics_by_fold if m.max_drawdown is not None and np.isfinite(m.max_drawdown)))
+            if any(m.max_drawdown is not None and np.isfinite(m.max_drawdown) for m in metrics_by_fold)
             else None
         ),
         "performance_folds": float(len(performance_folds)),
@@ -816,17 +471,6 @@ def walk_forward_validate_panel(
         skip_reasons=tuple(skip_reasons),
     )
 
-
-# ===========================================================================
-# ADDITIVE: promotion gate for panel validation evidence (SPEC-W1-05 / D1)
-# ===========================================================================
-# walk_forward_validate_panel() reports; it never decides. Before this gate,
-# train_dual.py printed the report and then unconditionally fitted on the full
-# panel and registered the artifact, so zero folds, a failed leakage check, or
-# NaN aggregate metrics still produced a "validated" deployable model. This gate
-# is the explicit, testable decision layer between "we measured something" and
-# "this is fit to put capital behind".
-
 _REQUIRED_LEAKAGE_CHECKS: tuple[str, ...] = (
     "no_train_after_test_start",
     "no_label_overlap",
@@ -834,16 +478,8 @@ _REQUIRED_LEAKAGE_CHECKS: tuple[str, ...] = (
     "embargo_covers_max_label_horizon",
 )
 
-# Without these two there is no out-of-sample predictive evidence at all.
 _REQUIRED_IC_KEYS: tuple[str, ...] = ("mean_rank_ic", "mean_hit_rate")
 
-# Fold metrics that feed the promotion decision. ``None`` means "not computed"
-# (e.g. performance fields on an overlapping-label panel) and is tolerated;
-# NaN/inf means "computed but meaningless" and is not. The sample COUNTS are
-# included deliberately: a fold whose ``n_train``/``n_test`` is NaN denies that
-# any out-of-sample rows were scored, and one whose ``n_return_windows`` is NaN
-# denies the performance evidence G7 relies on -- both used to slip through the
-# gate because only the ratio/pnl metrics were inspected.
 _FOLD_FINITE_FIELDS: tuple[str, ...] = (
     "n_train",
     "n_test",
@@ -857,15 +493,11 @@ _FOLD_FINITE_FIELDS: tuple[str, ...] = (
     "n_return_windows",
 )
 
-# Counts (not ratios): a negative sample count is never evidence, and a bool is
-# a type bug (``n_train=True`` is not one training row).
 _FOLD_COUNT_FIELDS: tuple[str, ...] = ("n_train", "n_test", "n_return_windows")
 
-# Every other ``ValidationMetrics`` field is descriptive text, not a measurement.
 _FOLD_NON_NUMERIC_FIELDS: frozenset[str] = frozenset(
     {"fold_id", "performance_status"}
 )
-
 
 def _numeric_fold_fields() -> tuple[str, ...]:
     """Every numeric ``ValidationMetrics`` field, probed from the dataclass.
@@ -882,7 +514,6 @@ def _numeric_fold_fields() -> tuple[str, ...]:
         if name not in _FOLD_NON_NUMERIC_FIELDS
     )
     return tuple(dict.fromkeys(_FOLD_FINITE_FIELDS + probed))
-
 
 def _fold_metric_problems(metrics: object) -> list[str]:
     """Return one problem string per bool/non-finite/negative fold metric (G6)."""
@@ -908,7 +539,6 @@ def _fold_metric_problems(metrics: object) -> list[str]:
                 )
     return problems
 
-
 class ValidationGateError(RuntimeError):
     """Raised when a validation report is not fit to promote a model.
 
@@ -929,7 +559,6 @@ class ValidationGateError(RuntimeError):
             "accept_ic_only=True deliberately."
         )
 
-
 @_dataclass(frozen=True)
 class ValidationGateResult:
     """Outcome of ``assert_validation_gate`` for a passing report."""
@@ -938,7 +567,6 @@ class ValidationGateResult:
     evidence_grade: Literal["performance", "ic_only"]
     problems: tuple[str, ...]
     checks: dict[str, bool]
-
 
 def _is_finite_or_none(value: object) -> bool:
     """True for ``None`` (not computed) and for every finite real number.
@@ -953,7 +581,6 @@ def _is_finite_or_none(value: object) -> bool:
     ):
         return False
     return bool(np.isfinite(float(value)))
-
 
 def assert_validation_gate(
     report: PanelWalkForwardReport,
@@ -1012,7 +639,6 @@ def assert_validation_gate(
     problems: list[str] = []
     checks: dict[str, bool] = {}
 
-    # G1 -- folds are counted from the list of evaluated folds.
     folds = list(getattr(report, "metrics_by_fold", None) or [])
     checks["min_folds"] = len(folds) >= min_folds
     if not checks["min_folds"]:
@@ -1020,7 +646,6 @@ def assert_validation_gate(
             f"only {len(folds)} valid folds (< min_folds={min_folds})"
         )
 
-    # G2/G3 -- leakage evidence must be present, complete and literally True.
     leakage = dict(getattr(report, "leakage_checks", None) or {})
     checks["leakage_checks_present"] = bool(leakage)
     if not leakage:
@@ -1036,7 +661,6 @@ def assert_validation_gate(
 
     aggregate = dict(getattr(report, "aggregate", None) or {})
 
-    # G4 -- no IC evidence means the model never demonstrated any signal.
     has_ic_evidence = all(aggregate.get(key) is not None for key in _REQUIRED_IC_KEYS)
     checks["out_of_sample_ic_evidence"] = has_ic_evidence
     if not has_ic_evidence:
@@ -1045,7 +669,6 @@ def assert_validation_gate(
             f"(missing {'/'.join(_REQUIRED_IC_KEYS)})"
         )
 
-    # G5 -- aggregate metrics must be real numbers.
     aggregate_finite = True
     for key, value in aggregate.items():
         if not _is_finite_or_none(value):
@@ -1053,9 +676,6 @@ def assert_validation_gate(
             problems.append(f"aggregate metric '{key}' is not finite: {value!r}")
     checks["aggregate_metrics_finite"] = aggregate_finite
 
-    # G6 -- per-fold metrics must be real numbers too. Every numeric dataclass
-    # field is probed (not just the historic explicit list) so a NaN/inf in a
-    # sample count or a stringly-typed metric cannot pass as evidence.
     fold_metrics_finite = True
     for metrics in folds:
         for problem in _fold_metric_problems(metrics):
@@ -1063,11 +683,6 @@ def assert_validation_gate(
             problems.append(problem)
     checks["fold_metrics_finite"] = fold_metrics_finite
 
-    # G7 -- cost-adjusted performance evidence, bypassable only explicitly.
-    # A non-finite/bool/string "count" is not evidence. G5 already recorded the
-    # problem; here it must additionally never crash the int() conversion with
-    # OverflowError (``int(float('inf'))``) -- that would escape as an
-    # uncaught exception instead of a ValidationGateError naming the field.
     raw_performance_folds = aggregate.get("performance_folds")
     if _is_finite_or_none(raw_performance_folds):
         try:
@@ -1087,13 +702,6 @@ def assert_validation_gate(
         )
     checks["ic_only_accepted"] = bool(accept_ic_only) and not has_performance_evidence
 
-    # G8 -- positive out-of-sample expectancy floor (SPEC-W7-04).
-    # The production walk-forward report calls the aggregate
-    # ``total_cost_adjusted_pnl``; tests and callers may use the shorter
-    # ``cost_adjusted_pnl``.  Both name the same economic quantity.  When the
-    # aggregate key is entirely absent it is reconstructed from the per-fold
-    # evidence (never when the key is present-but-None: that is an explicit
-    # "computed and unavailable" signal and fails closed).
     def _fold_metric_values(field_name: str) -> list[float]:
         preferred = [
             metrics
@@ -1136,8 +744,6 @@ def assert_validation_gate(
             ("mean_return", mean_return_value),
         ]
     else:
-        # IC-only reports make no performance claim, so absent metrics are not
-        # a G8 failure.  A metric that IS supplied must still never be <= 0.
         for key, value in (
             ("cost_adjusted_pnl", aggregate.get("cost_adjusted_pnl")),
             ("total_cost_adjusted_pnl", aggregate.get("total_cost_adjusted_pnl")),

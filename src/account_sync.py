@@ -30,28 +30,18 @@ from src.accounting import (
     canonical_symbol,
 )
 
-
 class AccountSyncError(RuntimeError):
     """A read-only broker sync operation failed safely."""
 
-
-# How far a broker FILL may sit from its order-acknowledgement row when the two
-# can only be matched on ticker + side + time (no broker/client order id).
-# Market orders fill within seconds; an hour is already generous, and a wider
-# window would risk attaching the WRONG arrival price (which would mask real
-# slippage instead of measuring it).
 ACK_REFERENCE_MATCH_WINDOW_SECONDS = 3600.0
 
-# ACK statuses that mean the order never executed (so it has no arrival fill).
 _ACK_NON_FILL_STATUSES = frozenset(
     {"rejected", "canceled", "cancelled", "expired", "replaced", "done_for_day"}
 )
 
-# Optional broker-side id fields on an activity, in match-priority order.
 _ACTIVITY_BROKER_ORDER_KEYS = ("broker_order_id", "order_id")
 _ACTIVITY_CLIENT_ORDER_KEYS = ("client_order_id", "client_orderid")
 _FILL_ACTIVITY_TYPES = frozenset({"FILL", "FILL_FEE"})
-
 
 @dataclass(frozen=True)
 class SyncResult:
@@ -78,7 +68,6 @@ class SyncResult:
             "since": _datetime_text(self.since) if self.since else None,
         }
 
-
 def namespaced_db_path(path: str, scope: AccountScope) -> str:
     """Return a collision-free DB path bound to one immutable account scope.
 
@@ -102,7 +91,6 @@ def namespaced_db_path(path: str, scope: AccountScope) -> str:
     else:
         filename = f"{tail}.{values['scope']}"
     return prefix + filename
-
 
 def discover_scoped_ledger_path(
     base: str,
@@ -158,7 +146,6 @@ def discover_scoped_ledger_path(
         return distinct[0]
     return None
 
-
 @dataclass(frozen=True)
 class AckReference:
     """One order-arrival reference price recorded in ``order_acks_log.csv``."""
@@ -170,7 +157,6 @@ class AckReference:
     client_order_id: str = ""
     broker_order_id: str = ""
     size: Decimal | None = None
-
 
 def _positive_decimal(value: Any) -> Decimal | None:
     """Parse a positive finite Decimal, or ``None`` (never raise on feed junk)."""
@@ -184,7 +170,6 @@ def _positive_decimal(value: Any) -> Decimal | None:
         return None
     return parsed
 
-
 def _optional_timestamp(value: Any) -> datetime | None:
     if value is None or value == "":
         return None
@@ -193,7 +178,6 @@ def _optional_timestamp(value: Any) -> datetime | None:
     except AccountingValidationError:
         return None
     return None if date_only else parsed
-
 
 def load_ack_references(path: str | None = None) -> list[AckReference]:
     """Read arrival reference prices from the order-ACK CSV (read-only).
@@ -244,7 +228,6 @@ def load_ack_references(path: str | None = None) -> list[AckReference]:
             f"order-acknowledgement log at {target} is not valid CSV: {exc}"
         ) from exc
     return references
-
 
 class AckReferenceIndex:
     """Match a broker FILL to the arrival reference price it executed against.
@@ -330,15 +313,12 @@ class AckReferenceIndex:
                 and reference.size is not None
                 and reference.size < filled_qty
             ):
-                # An acknowledgement for fewer shares cannot be the arrival
-                # reference for a larger fill.
                 continue
             if best is None or delta < best[0]:
                 best = (delta, reference)
         if best is None:
             return None
         return best[1].reference_price, "ticker_side_time"
-
 
 class AccountActivitySync:
     """Throttled, paginated, read-only activity importer."""
@@ -365,8 +345,6 @@ class AccountActivitySync:
         self.min_delay_seconds = float(min_delay_seconds)
         self.max_pages = int(max_pages)
         self.max_activities = int(max_activities)
-        # Arrival reference prices (SPEC-W1-11). Resolved lazily so tests/config
-        # overrides applied after construction are still honoured.
         self.order_ack_path = order_ack_path
         self.attach_references = bool(attach_references)
         self._reference_index: AckReferenceIndex | None = None
@@ -401,8 +379,6 @@ class AccountActivitySync:
             ledger=ledger,
             min_delay_seconds=min_delay_seconds,
         )
-
-    # -- read-only plumbing -------------------------------------------------
 
     def _call(self, label: str, function: Callable[[], Any]) -> Any:
         elapsed = time.monotonic() - self._last_call
@@ -452,8 +428,6 @@ class AccountActivitySync:
         if account_id is None or str(account_id).strip() == "":
             raise AccountSyncError("Alpaca account payload has no account id.")
         return AccountScope(mode="paper" if self.paper else "live", account_id=str(account_id))
-
-    # -- activity pagination ------------------------------------------------
 
     @staticmethod
     def _extract_page(payload: Any) -> tuple[list[Mapping[str, Any]], str | None]:
@@ -505,7 +479,6 @@ class AccountActivitySync:
                     raise AccountSyncError("Alpaca activities pagination exceeded max_activities.")
                 yield activities
             elif page_token is not None:
-                # An empty page ends a raw-list traversal.
                 return
 
             if len(activities) < int(page_size) and supplied_token is None:
@@ -545,8 +518,6 @@ class AccountActivitySync:
             result = self.ledger.ingest_activities(page)
             inserted += result.inserted
             duplicates += result.duplicates
-            # AFTER ingestion, so every matched activity exists in the ledger and
-            # the reference lands in the dedicated table (never in the payload).
             self._record_arrival_references(page)
             unreconciled = result.unreconciled
             activities_count += len(page)
@@ -593,8 +564,6 @@ class AccountActivitySync:
                 effective_since = None
         return self.full_refresh(since=effective_since, page_size=page_size)
 
-    # -- arrival reference prices (SPEC-W1-11) -----------------------------
-
     def reference_index(self) -> AckReferenceIndex:
         """Order-arrival reference prices from the ACK CSV (cached per sync)."""
         if self._reference_index is None:
@@ -619,8 +588,6 @@ class AccountActivitySync:
         try:
             index = self.reference_index()
         except AccountSyncError:
-            # Fail visible, not fatal: the affected fills stay explicitly
-            # unverified and the promotion gate refuses to pass on them.
             print(
                 "[account_sync] WARNING: order-acknowledgement log is unavailable; "
                 "fill arrival reference prices cannot be recorded."
@@ -650,11 +617,8 @@ class AccountActivitySync:
         try:
             return self.ledger.set_fill_references(matches)
         except AccountingValidationError as exc:
-            # An activity that is not (yet) in the ledger cannot carry evidence.
             print(f"[account_sync] WARNING: reference prices not recorded: {exc}")
             return 0
-
-    # -- read-only truth snapshot ------------------------------------------
 
     def account_cash(self) -> Decimal:
         account = self._call("get_account", self._client.get_account)
@@ -704,7 +668,6 @@ class AccountActivitySync:
             "buying_power": str(_value(account, "buying_power") or ""),
         }
 
-
 def _has_reference_price(activity: Mapping[str, Any]) -> bool:
     """True when the activity already carries an order-arrival reference price."""
     for source in (activity, activity.get("metadata")):
@@ -714,7 +677,6 @@ def _has_reference_price(activity: Mapping[str, Any]) -> bool:
             if _positive_decimal(source.get(key)) is not None:
                 return True
     return False
-
 
 def _value(item: Any, *names: str) -> Any:
     """Read the first present field from an SDK model or mapping."""

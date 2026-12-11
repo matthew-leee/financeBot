@@ -22,7 +22,6 @@ RUBRIC_VERSION = "1.0.0"
 DECISION_MIN_PROB = 0.60
 ABSTAIN_MAX_PROB = 0.25
 
-
 RUBRICS: dict[str, dict[str, Any]] = {
     "catalyst_authenticity": {
         "choices": ("authentic", "not_authentic", "abstain"),
@@ -78,11 +77,6 @@ RUBRICS: dict[str, dict[str, Any]] = {
     },
 }
 
-# -- SPEC-W7-05 signed offensive rubrics ------------------------------------
-# Kept separate from ``RUBRICS`` (which stays exactly the four Wave 5
-# rubrics pinned by test_rubric_three_way_decision_margins_and_abstain_
-# boundaries).  All rubric helpers below resolve through ``_rubric_spec``,
-# so the offensive rubrics are first-class while ``RUBRICS`` stays intact.
 OFFENSIVE_RUBRICS: dict[str, dict[str, Any]] = {
     "catalyst_direction": {
         "choices": ("bullish_catalyst", "bearish_catalyst", "abstain"),
@@ -143,19 +137,15 @@ OFFENSIVE_RUBRICS: dict[str, dict[str, Any]] = {
 
 ALL_RUBRICS: dict[str, dict[str, Any]] = {**RUBRICS, **OFFENSIVE_RUBRICS}
 
-
 def _rubric_spec(rubric_id: str) -> dict[str, Any] | None:
     """Resolve a Wave 5 or offensive rubric spec; ``None`` when unknown."""
     return RUBRICS.get(rubric_id) or OFFENSIVE_RUBRICS.get(rubric_id)
 
-# Rubrics whose first two choices carry an economically signed direction
-# (positive / negative) and whose third choice is ``"abstain"``.
 SIGNED_RUBRICS: dict[str, tuple[str, str, str]] = {
     "catalyst_direction": ("bullish_catalyst", "bearish_catalyst", "abstain"),
     "pm_resolution_signal": ("resolves_yes", "resolves_no", "abstain"),
     "crypto_crowding_regime": ("squeeze_up", "squeeze_down", "abstain"),
 }
-
 
 @dataclass(frozen=True)
 class RubricVerdict:
@@ -170,7 +160,6 @@ class RubricVerdict:
     model_id: str | None
     event_id: str | None
     reason: str
-
 
 def _abstain_verdict(
     rubric_id: str,
@@ -196,7 +185,6 @@ def _abstain_verdict(
         reason=reason,
     )
 
-
 def _kill_engaged(kill_switch: object | None) -> bool:
     if kill_switch is None:
         return False
@@ -204,7 +192,6 @@ def _kill_engaged(kill_switch: object | None) -> bool:
         return bool(kill_switch.is_engaged())
     except Exception:  # pragma: no cover - hostile double
         return True  # fail closed
-
 
 def _canonical_state(state: object) -> tuple[str, ...]:
     if state is None:
@@ -226,7 +213,6 @@ def _canonical_state(state: object) -> tuple[str, ...]:
         else:
             rendered.append(str(item))
     return tuple(rendered)
-
 
 def build_rubric_request(
     rubric_id: str,
@@ -256,7 +242,6 @@ def build_rubric_request(
         criteria=criteria,
         metadata=request_metadata,
     )
-
 
 def map_choice_decision(
     rubric_id: str,
@@ -291,7 +276,6 @@ def map_choice_decision(
         return best, p_best
     return "abstain", p_best
 
-
 def map_verdict_action(rubric_id: str, decision: str) -> Literal[
     "allow", "block_entry", "recommend_exit", "abstain", "resolve_entity"
 ]:
@@ -307,15 +291,11 @@ def map_verdict_action(rubric_id: str, decision: str) -> Literal[
         return "allow"
     if decision in ("entity_a", "entity_b"):
         return "resolve_entity"
-    # SPEC-W7-05 signed offensive labels: positive -> allow, negative ->
-    # block_entry.  Crowding and parity rubrics veto symmetrically: an
-    # adverse regime / mismatched rules never permit an entry.
     if decision in ("bullish_catalyst", "resolves_yes", "squeeze_up", "same"):
         return "allow"
     if decision in ("bearish_catalyst", "resolves_no", "squeeze_down", "different"):
         return "block_entry"
     return "abstain"
-
 
 def signed_conviction_score(verdict: object) -> float:
     """Signed directional conviction in ``[-1.0, +1.0]`` (SPEC-W7-05).
@@ -359,12 +339,10 @@ def signed_conviction_score(verdict: object) -> float:
         return 0.0
     return float(min(1.0, max(-1.0, score)))
 
-
 def _evidence_value(state: object, field_name: str) -> object:
     if isinstance(state, Mapping):
         return state.get(field_name)
     return getattr(state, field_name, None)
-
 
 def _missing_evidence(state: object, fields: Sequence[str]) -> tuple[str, ...]:
     missing: list[str] = []
@@ -373,7 +351,6 @@ def _missing_evidence(state: object, fields: Sequence[str]) -> tuple[str, ...]:
         if value is None or (isinstance(value, str) and not value.strip()):
             missing.append(field_name)
     return tuple(missing)
-
 
 def _response_fields(response: object) -> tuple[dict[str, float] | None, str | None, str | None]:
     if isinstance(response, Mapping):
@@ -394,7 +371,6 @@ def _response_fields(response: object) -> tuple[dict[str, float] | None, str | N
         model_id if isinstance(model_id, str) else None,
     )
 
-
 def _decision_reason(
     best: str,
     p_best: float,
@@ -410,7 +386,6 @@ def _decision_reason(
     if probabilities.get("abstain", 0.0) > float(max_abstain_prob):
         return "abstain_probability_too_high"
     return f"decision:{best}"
-
 
 def evaluate_rubric(
     rubric_id: str,
@@ -460,7 +435,6 @@ def evaluate_rubric(
     )
     action = map_verdict_action(rubric_id, decision)
     if rubric_id == "entity_disambiguation" and action == "resolve_entity":
-        # A bare label cannot name a candidate; the typed seam owns that.
         decision, action, reason = "abstain", "abstain", "requires_disambiguate_entity"
     return RubricVerdict(
         rubric_id=rubric_id,
@@ -476,12 +450,10 @@ def evaluate_rubric(
         reason=reason,
     )
 
-
 def _candidate_field(candidate: object, field_name: str) -> object:
     if isinstance(candidate, Mapping):
         return candidate.get(field_name)
     return getattr(candidate, field_name, None)
-
 
 def disambiguate_entity(
     text: str,
@@ -593,7 +565,6 @@ def disambiguate_entity(
     if cache is not None and cache_key is not None:
         cache[cache_key] = verdict
     return verdict
-
 
 class SystemOneEntryGate:
     """Thin entry-only adapter; may veto, never size, price, or exit.
@@ -766,7 +737,6 @@ class SystemOneEntryGate:
         if cache_key is not None:
             reason = str(getattr(verdict, "reason", "") or "")
             if reason != "kill_switch" and not reason.startswith("client_error:"):
-                # Bounded cache: evict oldest entries past 2048.
                 while len(self._catalyst_cache) >= 2048:
                     oldest = next(iter(self._catalyst_cache))
                     del self._catalyst_cache[oldest]
@@ -801,7 +771,6 @@ class SystemOneEntryGate:
         if not math.isfinite(value):
             return 1.0
         return float(min(1.5, max(0.5, value)))
-
 
 __all__ = [
     "ABSTAIN_MAX_PROB",

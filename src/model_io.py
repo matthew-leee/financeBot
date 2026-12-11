@@ -10,6 +10,7 @@ live path can never silently drift from what was trained.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -23,159 +24,11 @@ from xgboost import XGBClassifier, XGBRegressor
 import config
 from src.data import FEATURE_COLUMNS
 
-
-# A real XGBoost JSON model is multi-KB and the sidecar meta is a few hundred
-# bytes. Anything <= 1 byte is a missing/empty/placeholder artifact.
 _MIN_ARTIFACT_BYTES = 2
-
 
 class ModelArtifactError(RuntimeError):
     """Raised when the trained model artifacts are missing/empty/placeholder."""
 
-
-def verify_model_artifacts(
-    model_path: str | None = None,
-    meta_path: str | None = None,
-) -> None:
-    """
-    Fail-fast validation of the trained model artifacts.
-
-    Checks that both the model JSON and the feature-metadata sidecar exist and
-    are not empty or a 1-byte placeholder. Raises ModelArtifactError with a
-    clear, actionable message otherwise. Call this at startup BEFORE any capital
-    is put at risk.
-    """
-    model_path = model_path or config.MODEL_PATH
-    meta_path = meta_path or config.FEATURE_META_PATH
-
-    problems: list[str] = []
-    for label, path in (("Model", model_path), ("Feature metadata", meta_path)):
-        if not os.path.exists(path):
-            problems.append(f"  - {label} file is MISSING: {path}")
-            continue
-        size = os.path.getsize(path)
-        if size < _MIN_ARTIFACT_BYTES:
-            problems.append(
-                f"  - {label} file is EMPTY/placeholder ({size} byte(s)): {path}"
-            )
-
-    if problems:
-        raise ModelArtifactError(
-            "Trained model artifacts are not ready:\n"
-            + "\n".join(problems)
-            + "\n\n  >> Run `python train.py` to train and save a model before "
-            "starting the\n     live loop (run_bot.py) or the backtester "
-            "(backtest.py)."
-        )
-
-
-def save_model(model: XGBClassifier, report_summary: dict) -> None:
-    """Persist the model to JSON and write the feature/threshold sidecar."""
-    os.makedirs(os.path.dirname(config.MODEL_PATH), exist_ok=True)
-
-    # Native XGBoost JSON -> zero-dependency, forward-compatible artifact.
-    model.save_model(config.MODEL_PATH)
-
-    meta = {
-        "feature_columns": FEATURE_COLUMNS,
-        "buy_threshold": config.BUY_THRESHOLD,
-        "sell_threshold": config.SELL_THRESHOLD,
-        "bar_timeframe": config.BAR_TIMEFRAME,
-        "validation": report_summary,
-    }
-    with open(config.FEATURE_META_PATH, "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, indent=2)
-
-    print(f"[model_io] Saved model -> {config.MODEL_PATH}")
-    print(f"[model_io] Saved meta  -> {config.FEATURE_META_PATH}")
-
-
-def _meta_horizon_days(raw: object) -> int | None:
-    """Declared holding horizon from artifact metadata (integral, >= 1) or None.
-
-    A FRACTIONAL value is not a horizon: ``1.9`` days means the model's own
-    metadata is inconsistent, so it is rejected (``None``) rather than silently
-    truncated to ``1`` -- truncation would invent a hurdle (``MIN_TRADE_EDGE_BPS
-    * horizon``) the artifact never declared. Integral floats (``2.0``) and a
-    numeric string (``"3"``) are still accepted.
-    """
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, float) and not raw.is_integer():
-        return None
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if value >= 1 else None
-
-
-def _meta_expected_return(raw: object) -> float | None:
-    """Declared expected return (fraction) from metadata, or None when unusable."""
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if not np.isfinite(value):
-        return None
-    return value
-
-
-class LoadedModel:
-    """Thin, deterministic wrapper around a loaded booster + its metadata."""
-
-    def __init__(self, model: XGBClassifier, meta: dict) -> None:
-        self._model = model
-        self.feature_columns: list[str] = meta["feature_columns"]
-        self.buy_threshold: float = meta["buy_threshold"]
-        self.sell_threshold: float = meta["sell_threshold"]
-        # SPEC-W2-04 I1: the net-edge hurdle needs the model's DECLARED horizon
-        # and directional expectation. Older artifacts predate that contract, so
-        # both stay ``None`` when the sidecar does not state them -- the hurdle
-        # then fails closed rather than inventing a horizon for a live entry.
-        self.horizon_days: int | None = _meta_horizon_days(meta.get("horizon_days"))
-        self.expected_return: float | None = _meta_expected_return(
-            meta.get("expected_return")
-        )
-
-    def predict_up_proba(self, features_row: pd.DataFrame) -> float:
-        """
-        Return P(next bar up) for a single feature row.
-
-        Enforces exact column order so a reordered/renamed feature can never be
-        fed to the model unnoticed.
-        """
-        ordered = features_row[self.feature_columns]
-        proba = self._model.predict_proba(ordered)[:, 1]
-        return float(proba[-1])
-
-
-def load_model() -> LoadedModel:
-    """Load the JSON model + sidecar meta for the live loop."""
-    # Fail fast on missing/empty/placeholder artifacts with a clear message.
-    verify_model_artifacts()
-
-    model = XGBClassifier()
-    model.load_model(config.MODEL_PATH)
-
-    with open(config.FEATURE_META_PATH, "r", encoding="utf-8") as fh:
-        meta = json.load(fh)
-
-    return LoadedModel(model, meta)
-
-
-
-# ===========================================================================
-# ADDITIVE: Multi-role Model Registry for the Dual-Horizon Engine
-# ===========================================================================
-# The legacy load_model()/verify_model_artifacts()/LoadedModel above are the
-# single-model contract used by the legacy engine and are intentionally left
-# untouched. The registry below layers a role-keyed multi-model loader on top so
-# the strategist can ask for "expected_return", "regime", etc. independently.
-
-from dataclasses import dataclass
 from typing import Literal, Protocol
 
 ModelRole = Literal[
@@ -186,11 +39,6 @@ ModelRole = Literal[
     "tactical",
 ]
 
-# A role's estimator family is part of its contract, not a per-run detail: the
-# expected-return model regresses a continuous return, every other role outputs
-# a class/probability. Serializing one as the other silently changes what the
-# strategist sees (a hard {0,1} label instead of a return), so the mapping is
-# pinned in code and enforced at save, load and verify time.
 EstimatorType = Literal["regressor", "classifier"]
 
 _ROLE_ESTIMATOR_CONTRACT: dict[str, EstimatorType] = {
@@ -200,13 +48,10 @@ _ROLE_ESTIMATOR_CONTRACT: dict[str, EstimatorType] = {
     "tactical": "classifier",
 }
 
-# Default objective per estimator family. Used when the model object itself
-# cannot report one (in-memory doubles registered by tests/fallbacks).
 _DEFAULT_OBJECTIVE: dict[EstimatorType, str] = {
     "regressor": "reg:squarederror",
     "classifier": "binary:logistic",
 }
-
 
 def _objective_family(objective: str) -> EstimatorType | None:
     """Map an XGBoost objective name to the estimator family that owns it."""
@@ -219,14 +64,12 @@ def _objective_family(objective: str) -> EstimatorType | None:
         return "classifier"
     return None
 
-
 class InferenceModel(Protocol):
     """Minimal inference contract used by the registry and strategist."""
 
     def predict(self, x: pd.DataFrame) -> pd.Series:
         """Return model output indexed like x."""
         ...
-
 
 @dataclass(frozen=True)
 class ModelArtifact:
@@ -246,7 +89,6 @@ class ModelArtifact:
     trained_at: str
     estimator_type: EstimatorType
     objective: str
-
 
 class _OrderedModel:
     """
@@ -299,8 +141,6 @@ class _OrderedModel:
             )
         values = np.asarray(predict_proba(self._ordered(x)), dtype="float64")
         if values.ndim == 2:
-            # Two-column output -> class-1 column; single-column output is
-            # already the positive-class probability.
             values = values[:, 1] if values.shape[1] > 1 else values[:, 0]
         return pd.Series(values, index=x.index, dtype="float64")
 
@@ -311,7 +151,6 @@ class _OrderedModel:
         if isinstance(raw, pd.Series):
             return raw.reindex(x.index)
         return pd.Series(np.asarray(raw, dtype="float64"), index=x.index)
-
 
 def _read_booster_objective(model_path: str) -> str:
     """
@@ -345,7 +184,6 @@ def _read_booster_objective(model_path: str) -> str:
     else:
         name = None
     if not isinstance(name, str) or not name.strip():
-        # Older XGBoost JSON layouts keep the objective in a params block.
         for block in ("learner_train_param", "learner_model_param"):
             params = learner.get(block)
             if isinstance(params, dict) and isinstance(params.get("objective"), str):
@@ -358,7 +196,6 @@ def _read_booster_objective(model_path: str) -> str:
             "explicit objective and re-save the role."
         )
     return name.strip()
-
 
 def _load_registry_model_file(model_path: str, *, estimator_type: EstimatorType) -> object:
     """
@@ -410,7 +247,6 @@ def _load_registry_model_file(model_path: str, *, estimator_type: EstimatorType)
         ) from exc
     return model
 
-
 def _infer_estimator_from_model(model: object) -> EstimatorType | None:
     """Return the estimator family a real XGBoost model object belongs to."""
     if isinstance(model, XGBRegressor):
@@ -419,14 +255,12 @@ def _infer_estimator_from_model(model: object) -> EstimatorType | None:
         return "classifier"
     return None
 
-
 def _infer_objective_from_model(model: object) -> str | None:
     """Return the objective an XGBoost model object reports, if any."""
     objective = getattr(model, "objective", None)
     if isinstance(objective, str) and objective.strip():
         return objective.strip()
     return None
-
 
 def _resolve_estimator_contract(
     role: str,
@@ -498,7 +332,6 @@ def _resolve_estimator_contract(
         )
     return resolved_type, resolved_objective
 
-
 def _role_contract_problem(role: str, art: ModelArtifact) -> str | None:
     """Return why ``art`` violates the role's pinned contract, or ``None``.
 
@@ -537,7 +370,6 @@ def _role_contract_problem(role: str, art: ModelArtifact) -> str | None:
             "trusted."
         )
     return None
-
 
 class ModelRegistry:
     """
@@ -638,12 +470,6 @@ class ModelRegistry:
                 estimator_type=estimator_type,  # type: ignore[arg-type]
                 objective=objective.strip(),
             )
-            # SPEC-W1-06 I1: the role's pinned estimator family is checked
-            # here, BEFORE the artifact is recorded and long before any code can
-            # construct a model from it. A hand-edited registry.json that maps
-            # `expected_return` to a classifier booster used to be loadable
-            # through load()/predict() without ever calling verify(); now such
-            # a registry cannot even be opened.
             contract_problem = _role_contract_problem(role, artifact)
             if contract_problem is not None:
                 raise ModelArtifactError(
@@ -755,9 +581,6 @@ class ModelRegistry:
                         f"{art.model_path}"
                     )
                 elif art.estimator_type in _DEFAULT_OBJECTIVE:
-                    # Prove the artifact is loadable by the declared estimator
-                    # now, not at the first live prediction. No caching here so
-                    # verify() stays idempotent and side-effect free.
                     try:
                         _load_registry_model_file(
                             art.model_path, estimator_type=art.estimator_type
@@ -783,10 +606,6 @@ class ModelRegistry:
         check runs BEFORE the booster file is touched.
         """
         if role in self._loaded:
-            # ``_loaded`` is only populated by register()/load(), each of which
-            # validated the contract before storing, but the cached artifact is
-            # checked anyway so a future code path that mutates _artifacts (or
-            # _loaded) cannot bypass the guard.
             art = self._artifacts.get(role)
             if art is not None:
                 contract_problem = _role_contract_problem(role, art)
@@ -814,7 +633,6 @@ class ModelRegistry:
         """Order features per artifact metadata, then call the role model."""
         return self.load(role).predict(features)
 
-
 def _fsync_directory(directory: str) -> None:
     """Best-effort directory fsync so a rename survives a crash."""
     try:
@@ -827,7 +645,6 @@ def _fsync_directory(directory: str) -> None:
         pass
     finally:
         os.close(dir_fd)
-
 
 def _read_registry_entries(path: str) -> dict:
     """Read registry.json for an update; corrupt content is fatal.
@@ -855,7 +672,6 @@ def _read_registry_entries(path: str) -> dict:
         )
     return raw
 
-
 def _atomic_write_text(path: str, text: str) -> None:
     """Write ``text`` to ``path`` via temp file + fsync + os.replace.
 
@@ -879,13 +695,7 @@ def _atomic_write_text(path: str, text: str) -> None:
         raise
     _fsync_directory(directory)
 
-
-# Name of the exclusive inter-process/thread lock file inside a registry
-# directory. Every ``save_registry_artifact`` call for that directory serialises
-# on it, so two concurrent trainers can never interleave a
-# read-modify-write of registry.json (which would drop one role's entry).
 _REGISTRY_LOCK_FILENAME = ".registry.lock"
-
 
 @contextlib.contextmanager
 def _registry_lock(directory: str):
@@ -906,7 +716,6 @@ def _registry_lock(directory: str):
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
-
 
 def _validate_feature_columns(role: str, feature_columns: object) -> list[str]:
     """Fail closed on unusable feature metadata before anything is written.
@@ -942,7 +751,6 @@ def _validate_feature_columns(role: str, feature_columns: object) -> list[str]:
         )
     return columns
 
-
 def _fsync_file(path: str) -> None:
     """Best-effort fsync of a regular file's contents."""
     try:
@@ -950,7 +758,6 @@ def _fsync_file(path: str) -> None:
             os.fsync(handle.fileno())
     except OSError:
         pass
-
 
 def save_registry_artifact(
     role: str,
@@ -1015,9 +822,6 @@ def save_registry_artifact(
         require_known_role=True,
     )
 
-    # Defense in depth (SPEC-W1-05 I2/I4): training-side gate already refused
-    # ic_only unless explicitly accepted; a direct caller bypassing the gate
-    # must repeat the opt-in.
     grade = (validation or {}).get("evidence_grade", "ic_only")
     if grade != "performance" and not allow_ic_only:
         raise ModelArtifactError(
@@ -1037,18 +841,11 @@ def save_registry_artifact(
 
     registry_path = os.path.join(directory, "registry.json")
     model_path = os.path.join(directory, f"{role}.json")
-    # Staged/backup names carry pid + thread id so two concurrent writers (in
-    # this process or another) can never collide on a temp path. The staged
-    # name keeps the ``.json`` suffix because XGBoost chooses its serialization
-    # format from the file extension.
     suffix = f"{os.getpid()}.{threading.get_ident()}"
     staged_path = f"{model_path}.tmp.{suffix}.json"
     backup_path = f"{model_path}.bak.{suffix}"
 
     def _validate_candidate(candidate_path: str) -> None:
-        # A booster whose recorded objective contradicts the declared estimator
-        # is rejected here (against the staged file) rather than at the first
-        # live prediction.
         _load_registry_model_file(candidate_path, estimator_type=resolved_type)
 
     entry = {
@@ -1062,20 +859,10 @@ def save_registry_artifact(
         "trained_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
     }
 
-    # Tracks whether the previous booster is sitting in ``backup_path`` and has
-    # NOT yet been restored. It stays True only when a restore attempt itself
-    # failed, in which case the backup file is deliberately kept on disk so the
-    # previous artifact can be recovered by hand.
     backup_pending_restore = False
     installed_fresh_model = False
     try:
-        # The lock covers the whole read-modify-write of registry.json AND the
-        # booster swap: concurrent trainers must see either the complete old
-        # pair or the complete new pair, never a half-applied role entry.
         with _registry_lock(directory):
-            # Read the existing registry BEFORE touching the model file: a
-            # corrupt registry must fail the call without leaving an orphan
-            # artifact behind.
             registry = _read_registry_entries(registry_path)
 
             save_fn(staged_path)
@@ -1097,22 +884,14 @@ def save_registry_artifact(
                     raise ModelArtifactError(
                         f"Model artifact for role '{role}' was not written correctly."
                     )
-                # Replace the role wholesale: never merge a stale entry into a
-                # hybrid.
                 registry[role] = entry
                 _atomic_write_text(registry_path, json.dumps(registry, indent=2))
             except BaseException as exc:
-                # The booster and registry.json must stay a consistent PAIR. A
-                # new booster behind old feature_columns would make every live
-                # prediction feature-shifted, so the previous artifact is put
-                # back before the failure is reported.
                 if backup_pending_restore:
                     with contextlib.suppress(OSError):
                         os.replace(backup_path, model_path)
                         backup_pending_restore = False
                 elif installed_fresh_model:
-                    # First registration of this role: leave no orphan booster
-                    # that no registry entry points at.
                     with contextlib.suppress(OSError):
                         os.unlink(model_path)
                 installed_fresh_model = False
@@ -1122,13 +901,10 @@ def save_registry_artifact(
                     f"({type(exc).__name__}: {exc}). The previous artifact state "
                     "was restored; no half-registered role was left behind."
                 ) from exc
-            # Committed pair: the previous booster is no longer needed.
             backup_pending_restore = False
     finally:
-        # Never leave staging debris behind, on success or failure.
         with contextlib.suppress(OSError):
             os.unlink(staged_path)
-        # Keep the backup only if restoring it failed (manual recovery).
         if not backup_pending_restore:
             with contextlib.suppress(OSError):
                 os.unlink(backup_path)

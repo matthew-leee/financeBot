@@ -328,7 +328,7 @@ def evaluate_engine(engine_id: Any, metrics: Any) -> EngineGraduationVerdict:
                 engine, "KILL_AND_REBUILD",
                 reasons=("round_trips >= 25 with net_expectancy <= 0",),
             )
-        if ci > 0 and trips >= 25 and expectancy > 0 and dd < 0.12:
+        if completed and ci > 0 and trips >= 25 and expectancy > 0 and 0.0 <= dd < 0.12:
             return EngineGraduationVerdict(
                 engine, "GRADUATE_LIVE", reasons=("all 2B thresholds met",)
             )

@@ -121,24 +121,16 @@ OrderStyle = Literal["market", "limit", "notional"]
 
 _EPS = 1e-12
 
-# The only role that MUST be backed by a live model artifact (SPEC-W1-07 D3).
 REQUIRED_LIVE_MODEL_ROLES: tuple[str, ...] = ("expected_return",)
-# Backward-compatible private alias (older call sites / tests import this name).
 _REQUIRED_LIVE_MODEL_ROLES = REQUIRED_LIVE_MODEL_ROLES
 
-# Roles that are explicitly DETERMINISTIC: no artifact exists, none is required,
-# and none is silently ignored. Keep byte-identical to
-# ``src/strategist.py::DETERMINISTIC_ROLE_CONTRACT`` (single source of truth) and
-# to ``src/startup_contract.py`` so operators can audit the live contract.
 DETERMINISTIC_ROLE_CONTRACT: dict[str, str] = {
     "regime": "deterministic: src/strategist.py _classify_regime(features); no artifact",
 }
 
-
 def _symbol_key(symbol: object) -> str:
     """Normalized comparison key for a symbol (case/slash insensitive)."""
     return str(symbol or "").strip().upper().replace("/", "")
-
 
 def _treasury_symbol_key() -> str | None:
     """The treasury (``SGOV``) sweep symbol while the sweep is enabled.
@@ -154,7 +146,6 @@ def _treasury_symbol_key() -> str | None:
     key = _symbol_key(getattr(config, "SWEEP_SYMBOL", None))
     return key or None
 
-
 @dataclass(frozen=True)
 class TacticalSignal:
     """Intraday execution timing signal."""
@@ -165,7 +156,6 @@ class TacticalSignal:
     confidence: float
     limit_price: float | None
     reason: str
-
 
 @dataclass(frozen=True)
 class OrderIntent:
@@ -179,20 +169,12 @@ class OrderIntent:
     reduce_only: bool
     target_weight_after: float
     reason: str
-    # True when the limit must REST inside the book (never cross). The broker
-    # maps it to a native post-only flag where the venue has one and otherwise
-    # relies on the passive limit price (src/broker.py).
     post_only: bool = False
-    # Decision-time audit trail (SPEC-W2-04 / SPEC-W2-06): when the order was
-    # decided and the quote it was decided against. The portfolio manager
-    # records both on the fill so slippage truth and causal ordering survive.
     decision_time: datetime | None = None
     reference_price: float | None = None
 
-
 def _sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(min(x, 50.0), -50.0)))
-
 
 def _edge_hurdle_bps(horizon_days: int) -> float:
     """Static compatibility floor for the all-in entry hurdle, in bps.
@@ -216,7 +198,6 @@ def _edge_hurdle_bps(horizon_days: int) -> float:
     )
     return float(config.ESTIMATED_ROUND_TRIP_COST_BPS) + carry_or_min
 
-
 def _edge_carry_or_min_bps(horizon_days: int) -> float:
     """The once-per-trade floor plus the per-day opportunity carry."""
     days = int(horizon_days)
@@ -224,7 +205,6 @@ def _edge_carry_or_min_bps(horizon_days: int) -> float:
         float(config.MIN_TRADE_EDGE_BPS),
         float(config.OPPORTUNITY_CARRY_BPS_DAY) * days,
     )
-
 
 def _expected_edge_bps(expected_return: float, horizon_days: int) -> float:
     """Expected return (already over ``horizon_days``) expressed in bps.
@@ -236,7 +216,6 @@ def _expected_edge_bps(expected_return: float, horizon_days: int) -> float:
     float(horizon_days)  # explicit: the horizon must be present and numeric
     return float(expected_return) * 10000.0
 
-
 def _parse_curve_timestamp(value: object) -> datetime | None:
     """Best-effort ISO-8601 parse for an equity-curve/risk-state timestamp."""
     if isinstance(value, datetime):
@@ -247,7 +226,6 @@ def _parse_curve_timestamp(value: object) -> datetime | None:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         return None
-
 
 def _thin_evenly(values: list, limit: int) -> list:
     """Evenly spaced subset of ``values`` of size <= ``limit`` (ends preserved).
@@ -271,7 +249,6 @@ def _thin_evenly(values: list, limit: int) -> list:
             picked.append(idx)
     return [values[idx] for idx in picked]
 
-
 def compute_tactical_signal(
     *,
     symbol: str,
@@ -290,12 +267,6 @@ def compute_tactical_signal(
     order_flow = _feat("order_flow_imbalance", 0.0)
     volume_pct = _feat("volume_percentile", 0.5)
 
-    # A missing quote must never masquerade as a zero spread: the store fills
-    # NaN features with 0.0 and flags them via ``<field>_missing``, so trusting
-    # the raw value would score an untradeable quote as the CHEAPEST possible
-    # execution. Fall back to the bar range (a conservative upper bound on the
-    # round-trip cost) and, when even that is unreported, apply the maximum
-    # spread penalty instead of a zero one (SPEC-W1-08).
     spread_missing = _feat("spread_bps_missing", 0.0) >= 0.5
     spread_bps = _feat("spread_bps", float("nan"))
     if spread_missing or not math.isfinite(spread_bps) or spread_bps < 0.0:
@@ -314,7 +285,6 @@ def compute_tactical_signal(
             reason="spread too wide",
         )
 
-    # Unknown effective spread => maximum penalty (1.0), never a free pass.
     spread_z = (
         spread_bps / max(config.MAX_SPREAD_BPS, _EPS)
         if math.isfinite(spread_bps)
@@ -361,7 +331,6 @@ def compute_tactical_signal(
         reason="no timing edge",
     )
 
-
 def _feature_float(features: object, name: str) -> float | None:
     """Read a finite float from a feature row/Series (NaN/None/text -> None)."""
     try:
@@ -376,7 +345,6 @@ def _feature_float(features: object, name: str) -> float | None:
         return None
     return value if math.isfinite(value) else None
 
-
 def _feature_raw(features: object, name: str):
     """Raw feature value (uncoerced), or None when absent/unreadable.
 
@@ -387,7 +355,6 @@ def _feature_raw(features: object, name: str):
         return features.get(name, None)  # type: ignore[union-attr]
     except (AttributeError, TypeError, ValueError):
         return None
-
 
 def _feature_float_unless_missing(features: object, name: str) -> float | None:
     """Read a feature that is UNKNOWN when its ``<name>_missing`` flag is set.
@@ -401,7 +368,6 @@ def _feature_float_unless_missing(features: object, name: str) -> float | None:
     if (_feature_float(features, f"{name}_missing") or 0.0) >= 0.5:
         return None
     return _feature_float(features, name)
-
 
 def quote_for_edge(
     features: object, last_price: float | None  # noqa: ARG001 - API symmetry
@@ -437,12 +403,8 @@ def quote_for_edge(
         return bid, ask, "crossed_quote"
     return bid, ask, "quote"
 
-
-#: Feature columns that may STATE the book's own age (SPEC-W2-05: ALL of them
-#: are evidence, so a flattering ``0.0`` cannot hide a stated 7,200s age).
 _QUOTE_AGE_FEATURE_NAMES: tuple[str, ...] = ("quote_age_seconds", "age_seconds")
 
-#: Feature columns that may carry the book's OWN timestamp (SPEC-W2-04 I3).
 _QUOTE_TIMESTAMP_FEATURE_NAMES: tuple[str, ...] = (
     "quote_timestamp",
     "quote_as_of",
@@ -451,7 +413,6 @@ _QUOTE_TIMESTAMP_FEATURE_NAMES: tuple[str, ...] = (
     "as_of",
     "ts",
 )
-
 
 def _quote_timestamp_datetimes(features: object) -> tuple[list[datetime], bool]:
     """Parse every PRESENT quote timestamp on ``features`` (SPEC-W2-04 I3).
@@ -486,11 +447,9 @@ def _quote_timestamp_datetimes(features: object) -> tuple[list[datetime], bool]:
         stamps.append(parsed.astimezone(timezone.utc))
     return stamps, False
 
-
 def _quote_timestamp_is_unprovable(features: object) -> bool:
     """True when a PRESENT quote timestamp cannot be proven aware/parseable (I3)."""
     return _quote_timestamp_datetimes(features)[1]
-
 
 def _finite_float(value: object) -> float | None:
     """``value`` as a FINITE float, else ``None`` (Sub-task 0A-9 / I3).
@@ -507,7 +466,6 @@ def _finite_float(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
-
 
 def _effective_quote_age_seconds(
     features: object,
@@ -549,10 +507,6 @@ def _effective_quote_age_seconds(
     if (_feature_float(features, "quote_age_seconds_missing") or 0.0) >= 0.5:
         return None
 
-    # SPEC-W2-05: EVERY stated-age alias present is evidence. Reading only the
-    # first one let ``{"quote_age_seconds": 0, "age_seconds": 7200}`` charge a
-    # 2-hour-old book 0s of age. A present-but-non-finite alias is an
-    # unprovable claim -> ``None`` (fails closed as ``stale_quote``).
     stated_ages: list[float] = []
     for name in _QUOTE_AGE_FEATURE_NAMES:
         raw = _feature_raw(features, name)
@@ -565,9 +519,6 @@ def _effective_quote_age_seconds(
     if not stated_ages:
         return None
 
-    # SPEC-W2-04 I3 (0A-7): a stated timestamp must agree with the decision
-    # clock. Without a clock it cannot be verified, so it is unprovable -- an
-    # unstamped row keeps its previous behaviour (no timestamp means no check).
     ages: list[float] = list(stated_ages)
     if stamps:
         if now is None:
@@ -576,29 +527,16 @@ def _effective_quote_age_seconds(
         clock = clock.astimezone(timezone.utc)
         ages.extend((clock - stamp).total_seconds() for stamp in stamps)
 
-    # SPEC-W2-04 I3 / Sub-task 0A-9: a STATED price age must be a real finite
-    # number. ``float('nan')`` paired with a flattering ``quote_age_seconds=0.0``
-    # was silently dropped by ``max()`` (which returns 0.0 for
-    # ``max([0.0, nan])``), and ``"invalid"`` raised ``ValueError`` out of the
-    # gate; either way a fresh-entry verdict was minted from an unprovable book.
-    # A non-finite / unparseable age is UNPROVABLE, so the whole age is unknown
-    # (``None`` -> ``stale_quote``), never silently ignored -- and an omitted
-    # ``None`` age keeps its previous meaning (unknown, no extra leg).
     if price_age_seconds is not None:
         price_age = _finite_float(price_age_seconds)
         if price_age is None:
             return None
         ages.append(price_age)
-        # The WORST leg drives the verdict: the most negative age if any leg is
-        # future-dated, else the oldest one.
         return min(ages) if any(age < 0.0 for age in ages) else max(ages)
 
     if any(age < 0.0 for age in ages):
-        # Future-dated: not provably fresh, so fail closed as ``stale_quote``.
         return min(ages)
-    # An UNKNOWN price age is not evidence: the age stays unknown, never fresh.
     return None
-
 
 def _finite_price(value: object) -> float | None:
     """Positive finite price, else None."""
@@ -610,7 +548,6 @@ def _finite_price(value: object) -> float | None:
         return None
     return price if math.isfinite(price) and price > 0.0 else None
 
-
 def _position_field(position: object, name: str) -> object:
     """Read a field from a position that may be a dataclass OR a mapping."""
     if position is None:
@@ -618,7 +555,6 @@ def _position_field(position: object, name: str) -> object:
     if isinstance(position, dict):
         return position.get(name)
     return getattr(position, name, None)
-
 
 def _liquidation_reference_price(
     *, snapshot: object, symbol: str, latest_price: float | None
@@ -662,7 +598,6 @@ def _liquidation_reference_price(
         return stale_price, "stale_intraday_price"
     return None, None
 
-
 def _abs_or_none(value: object) -> float | None:
     """Absolute value of a finite float (signed positions included), else None."""
     if value is None or isinstance(value, bool):
@@ -672,7 +607,6 @@ def _abs_or_none(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return abs(number) if math.isfinite(number) else None
-
 
 def _held_position_quantity(snapshot: object, symbol: str) -> float | None:
     """Signed quantity the snapshot says we hold for ``symbol``, or None.
@@ -699,7 +633,6 @@ def _held_position_quantity(snapshot: object, symbol: str) -> float | None:
         return None
     return quantity if math.isfinite(quantity) else None
 
-
 def _entry_limit_price(
     *,
     side: Literal["buy", "sell"],
@@ -718,7 +651,6 @@ def _entry_limit_price(
         return None
     shaped = edge.limit_price_buy if side == "buy" else edge.limit_price_sell
     return _finite_price(shaped)
-
 
 def convert_weight_delta_to_order_intent(
     *,
@@ -770,9 +702,6 @@ def convert_weight_delta_to_order_intent(
     delta_weight = float(delta_weight)
     edge_allowed = edge is not None and edge.allowed is True
 
-    # I2: a reduction never crosses zero. Moving toward zero by more than the
-    # whole position is a SIGN FLIP; without a passing hurdle it is clamped to
-    # exactly flat (and the quantity capped at the held position below).
     moves_toward_zero = current_weight != 0.0 and delta_weight * current_weight < 0.0
     clamped_to_flat = (
         moves_toward_zero and abs(delta_weight) > current_abs and not edge_allowed
@@ -787,11 +716,6 @@ def convert_weight_delta_to_order_intent(
 
     side: Literal["buy", "sell"] = "buy" if delta_weight > 0 else "sell"
     sign = 1.0 if delta_weight > 0 else -1.0
-    # ``reduce_only`` is decided by the DIRECTION of the (possibly clamped)
-    # delta relative to the held position: moving toward zero is a reduction,
-    # moving away from it is an entry -- and a SIGN FLIP authorized by a passing
-    # hurdle is an exposure-INCREASING entry (limit), never a "reduction" that
-    # a risk machine would wave through ungated (SPEC-W2-04 I2).
     flips_sign = current_weight * (current_weight + delta_weight) < -1e-12
     if flips_sign and edge_allowed:
         reduce_only = False
@@ -802,9 +726,6 @@ def convert_weight_delta_to_order_intent(
         order_style: OrderStyle = "market"
         limit_price: float | None = None
     else:
-        # SPEC-W2-04 I2: an ENTRY needs a PASSING net-edge breakdown for THIS
-        # symbol, and its limit price comes from that breakdown. Without one
-        # there is no approved price, so the entry is refused outright.
         if edge is None or edge.allowed is not True:
             print(
                 f"[executor] skip entry {symbol}: no passing net-edge breakdown "
@@ -826,8 +747,6 @@ def convert_weight_delta_to_order_intent(
             )
             return None
 
-    # SPEC-W7-07b T1.2: entries size against the Option 2A effective equity
-    # (virtual bankroll) when provided; exits ALWAYS use actual equity.
     if reduce_only:
         desired_notional = abs(delta_weight) * equity
     else:
@@ -840,18 +759,12 @@ def convert_weight_delta_to_order_intent(
             if eff is not None and math.isfinite(eff) and eff > 0:
                 sizing_equity = eff
         desired_notional = abs(delta_weight) * sizing_equity
-    # The resolved risk-policy cap (offensive_micro: min(0.25*equity, $1250))
-    # supersedes the raw legacy $5 default; ``None`` keeps the legacy config
-    # value for direct/unit callers.
     position_cap = (
         float(config.MAX_POSITION_SIZE)
         if max_position_notional is None
         else max(0.0, float(max_position_notional))
     )
     if reduce_only:
-        # SPEC-W7-01 item 3: an EXIT is NEVER clamped by the per-order notional
-        # cap. A position larger than the cap (or than today's policy cap) must
-        # still be closable in full; capping it would trap the remainder.
         quantity = clamp_position_size(
             desired_notional, price, max_notional=desired_notional
         )
@@ -859,17 +772,10 @@ def convert_weight_delta_to_order_intent(
         if held_qty is not None:
             quantity = min(quantity, abs(held_qty))
     else:
-        # I2: size against the worst price the limit may pay so BOTH
-        # ``quantity * limit_price`` and ``quantity * price`` stay inside the
-        # hard notional cap. A marketable BUY limit can sit above the reference
-        # price, and a PASSIVE SHORT (sell) entry limit deliberately sits ABOVE
-        # it; sizing a sell off the reference alone let a short's real order
-        # notional exceed the cap.
         try:
             scale = float(size_multiplier)
         except (TypeError, ValueError):
             scale = 0.0
-        # An unreadable ladder multiplier can only SHRINK/refuse an entry.
         if not math.isfinite(scale) or scale < 0.0:
             scale = 0.0
         scale = min(scale, 1.0)
@@ -877,13 +783,9 @@ def convert_weight_delta_to_order_intent(
         sizing_price = (
             max(price, float(limit_price)) if limit_price is not None else price
         )
-        # ``max_notional`` must be the RESOLVED policy cap: omitting it would
-        # silently re-apply the legacy $5 default and defeat the profile wiring.
         quantity = clamp_position_size(
             capped_notional, sizing_price, max_notional=position_cap
         )
-        # MANDATORY: never demand more than the market's declared participation
-        # cap (entries only -- see I4 above).
         quantity = cap_quantity_by_participation(quantity, bar_volume)
     if quantity <= 0:
         return None
@@ -894,12 +796,7 @@ def convert_weight_delta_to_order_intent(
         notional_after = min(quantity * price, position_cap)
     target_weight_after = current_weight + sign * notional_after / equity
     if clamped_to_flat:
-        # The INTENT of a clamped reversal is flat: report the de-risk target,
-        # not a smaller step of it, so no caller mistakes the order for a
-        # partial trim of a position the model asked to close.
         target_weight_after = 0.0
-    # I2 invariant: a reduction NEVER crosses zero. Rounding/price drift may
-    # leave a sliver of the wrong sign, which is clamped back to flat.
     elif reduce_only and current_weight * target_weight_after < -1e-12:
         target_weight_after = 0.0
 
@@ -912,16 +809,12 @@ def convert_weight_delta_to_order_intent(
         reduce_only=reduce_only,
         target_weight_after=target_weight_after,
         reason=f"{signal.reason} | delta_w={delta_weight:.4f}",
-        # Post-only exactly when the breakdown posted the entry PASSIVELY -- the
-        # order shape now comes from the breakdown alone (I2), so a signal limit
-        # can neither create nor suppress that flag.
         post_only=(
             order_style == "limit"
             and edge is not None
             and "passive_limit" in edge.reasons
         ),
     )
-
 
 def apply_turnover_dampening(
     delta_weight: float,
@@ -949,7 +842,7 @@ def apply_turnover_dampening(
         if cooldown_seconds is None
         else cooldown_seconds
     )
-    if not enabled or delta_weight <= _EPS:
+    if not enabled or abs(delta_weight) <= _EPS:
         return delta_weight, False
 
     if last_increase_at is not None:
@@ -962,7 +855,6 @@ def apply_turnover_dampening(
             return 0.0, True
 
     return delta_weight * max(min(float(factor), 1.0), 0.0), False
-
 
 class TacticalExecutor:
     """Continuous intraday executor bound to strategist + risk envelopes."""
@@ -997,11 +889,6 @@ class TacticalExecutor:
         sec_market_caps_path: str | Path | None = None,
     ) -> None:
         self.strategist = strategist
-        # SECURITY/SAFETY: verify the live model-role contract FIRST -- before
-        # any broker/risk/telemetry state is wired and long before capital
-        # becomes reachable (SPEC-W1-07 I7). Raises ``ModelArtifactError`` when
-        # no registry with a callable ``verify()`` is available; there is no
-        # permissive "research" construction path that starts unverified.
         self._verify_live_model_roles(
             injected_registry=model_registry, strategist=strategist
         )
@@ -1009,9 +896,6 @@ class TacticalExecutor:
         self.feature_store = feature_store
         self.risk_machine = risk_machine
         self.broker = broker
-        # SPEC-W5-02: optional, default-off System 1 entry veto. ``None`` (and
-        # ``config.SYSTEM1_ENABLED == False``) keeps the deterministic path
-        # byte-identical; the gate can only block an entry, never price or size.
         self.system1_gate = system1_gate
         self.loop_interval_seconds = loop_interval_seconds
         self.allocation_refresh_interval = allocation_refresh_interval or timedelta(
@@ -1023,24 +907,11 @@ class TacticalExecutor:
             else getattr(config, "EQUITY_CURVE_PATH", "models/equity_curve.jsonl")
         )
         self._allocation: AllocationMatrix | None = None
-        # symbol -> UTC timestamp of the last submitted exposure-increasing
-        # order; drives the cash-account re-trade cooldown.
         self._last_increase_ts: dict[str, datetime] = {}
-        # symbol -> last resolved order price telemetry (source + freshness).
         self._last_price_telemetry: dict[str, dict[str, object]] = {}
-        # Fail closed on UNKNOWN risk telemetry until ``build_risk_metrics`` has
-        # run at least once: an unknown open-order count is ``-1`` (= the
-        # ``limit_reached`` sentinel) and the rolling 24h PnL starts unknown.
-        # ``run_once`` always assembles metrics before processing, so the live
-        # loop is fully informed; a replay harness must prime telemetry the same
-        # way before it can open exposure (documented in ``process_symbol``).
         self._last_open_order_count: int = -1
         self._last_rolling_pnl_missing: bool = True
         self._last_rolling_window_complete: bool = False
-        # SPEC-W2-04: the per-symbol cost model behind the all-in net-edge
-        # hurdle. Defaults come from config (single source of truth), with the
-        # crypto venue fee applied per instrument. An injected model lets a
-        # research harness price a different venue without touching the gate.
         self._cost_model = cost_model or SymbolCostModel(
             commission_bps=config.EQUITY_COMMISSION_BPS,
             slippage_min_bps=config.SLIPPAGE_MIN_BPS,
@@ -1055,30 +926,17 @@ class TacticalExecutor:
         )
         if not isinstance(self._cost_model, SymbolCostModel):
             raise TypeError("cost_model must be a SymbolCostModel instance.")
-        # symbol -> the last EdgeBreakdown evaluated for that symbol (I5: the
-        # hurdle is auditable, not just a printed line).
         self._last_edge_breakdown: dict[str, EdgeBreakdown] = {}
-        # SPEC-W2-05: the last post-entry-pass SGOV sweep plan (hold reasons
-        # included), so operations/tests can audit the treasury decision.
         self._last_sweep_plan: SweepPlan | None = None
-        # Latched True once any broker risk telemetry read failed/degraded.
         self.degraded: bool = False
-        # Rolling-window telemetry: the anchor actually used by the last
-        # ``rolling_pnl_status`` call (None when the window is unknown).
         self.last_rolling_anchor_ts: datetime | None = None
-        # SPEC-W7-06h: opt-in per-pass live market-data refresh (disabled by
-        # default so offline unit tests and replay harnesses stay hermetic).
         self.live_market_data_refresh: bool = bool(live_market_data_refresh)
         self.live_snapshot_path: str | None = live_snapshot_path
         self.store_persist_interval_seconds: float = max(
             0.0, float(store_persist_interval_seconds)
         )
         self._last_store_persist_at: datetime | None = None
-        # SPEC-W7-07b T1.2: cached cash-account probe (None = unknown).
         self._cached_is_cash_account: bool | None = None
-        # SPEC-W7-07c T2.2: optional incremental account-ledger sync. ``None``
-        # (default) keeps offline unit/replay tests hermetic; the live dual
-        # engine injects a read-only ``AccountActivitySync`` in ``run_bot``.
         self.account_sync: object | None = account_sync
         try:
             self.account_sync_interval_seconds: float = max(
@@ -1087,8 +945,6 @@ class TacticalExecutor:
         except (TypeError, ValueError):
             self.account_sync_interval_seconds = 900.0
         self._last_account_sync_at: datetime | None = None
-        # SPEC-W7-07d T3.3: live universe hot-reload + sentiment veto +
-        # live CatalystScanner wiring (all default-off for hermetic tests).
         self._risk_policy: object | None = risk_policy
         self.enable_universe_hot_reload: bool = bool(enable_universe_hot_reload)
         self.sentiment_path: str | None = sentiment_path
@@ -1112,10 +968,6 @@ class TacticalExecutor:
         self._active_catalyst_meta: dict[str, dict] = {}
         self._sentiment_cache: dict = {}
         self._sentiment_cache_mtime_ns: int | None = None
-        # SPEC-W2-02 I2: the dual engine is a separate startup path from
-        # ``src.execution.run()``, so it must state the crypto spot posture too.
-        # ``log_crypto_execution_posture`` is once-per-process, so constructing
-        # several executors (tests, research harnesses) cannot spam the log.
         config.log_crypto_execution_posture()
 
     def _should_apply_turnover_dampening(self) -> bool:
@@ -1136,8 +988,6 @@ class TacticalExecutor:
             except Exception:  # noqa: BLE001 -- unknown account type: no damping.
                 self._cached_is_cash_account = None
         return self._cached_is_cash_account is True
-
-    # -- live model-role contract (SPEC-W1-07 D3) ---------------------------
 
     @property
     def model_registry(self) -> object | None:
@@ -1203,7 +1053,6 @@ class TacticalExecutor:
             )
             print(f"[executor] ABORT -- {message}")
             raise ModelArtifactError(message)
-        # A missing/invalid artifact raises ModelArtifactError here (propagated).
         registry.verify(REQUIRED_LIVE_MODEL_ROLES)
         self._model_registry = registry
         print(
@@ -1211,8 +1060,6 @@ class TacticalExecutor:
             f"{list(REQUIRED_LIVE_MODEL_ROLES)}; "
             f"deterministic roles: {sorted(DETERMINISTIC_ROLE_CONTRACT)}"
         )
-
-    # -- main loop -----------------------------------------------------------
 
     def run_forever(self) -> None:
         """Run the continuous execution loop until a kill decision is issued."""
@@ -1292,10 +1139,6 @@ class TacticalExecutor:
         risk_decision = self.risk_machine.evaluate(metrics)
 
         if risk_decision.kill_process:
-            # SPEC-W1-14 I1: the trip must be DURABLE before the process exits,
-            # otherwise a systemd restart loop re-arms live trading with no
-            # memory of why it tripped. Recording happens before cancelling so
-            # a broker hiccup cannot swallow the forensics.
             self._record_breaker_trip_before_exit(
                 now=effective_now,
                 metrics=metrics,
@@ -1304,18 +1147,8 @@ class TacticalExecutor:
             self._cancel_all_open_orders()
             raise SystemExit(1)
 
-        # SPEC-W7-07c T2.2: refresh settled broker truth into the scoped
-        # ledger BEFORE entries and the SGOV sweep read it, so the sweep
-        # sees real settled cash. Fully exception-isolated inside
-        # ``_maybe_sync_account_ledger`` (no crash, no fabricated cash).
         self._maybe_sync_account_ledger(now=effective_now)
 
-        # SPEC-W7-07d T3.3: hot-reload the universe ONCE, AFTER the
-        # kill-process check and BEFORE the single allocation refresh, so a
-        # killed process never mutates state. When the universe grew and live
-        # refresh is on, refresh market data again so newly added symbols get
-        # fresh quotes on this very pass. ``refresh_allocation_if_due`` runs
-        # exactly ONCE below.
         _reloaded = self._maybe_hot_reload_universe(
             equity=getattr(snapshot, "equity", None)
         )
@@ -1327,12 +1160,6 @@ class TacticalExecutor:
         )
         symbols = self.build_processing_universe(allocation)
 
-        # SPEC-W2-05 I1/I4: unfilled BUY commitments from EARLIER passes still
-        # commit cash. Capture them BEFORE this pass submits (this pass's own
-        # entries are measured from ``submitted`` below, so counting the
-        # portfolio manager's map afterwards would double-count them). The
-        # treasury symbol is excluded because the sweep adapter reserves its own
-        # unfilled sweep buys.
         prior_pending_notional = self._pending_buy_notional_from_earlier_passes()
 
         submitted: list[OrderIntent] = []
@@ -1350,14 +1177,6 @@ class TacticalExecutor:
                 print(f"[executor] error processing {symbol}: {exc}")
                 continue
 
-        # SPEC-W2-05: treasury rotation runs AFTER the entry pass. The sweep is
-        # handed the notional of every buy submitted in this pass, so cash an
-        # entry still needs is reserved (and the portfolio manager's settled-cash
-        # gate is a second line of defence for commitments from earlier passes).
-        # ``_sweep_idle_cash`` ALSO re-reads the portfolio manager's unfilled-buy
-        # map at this point, so a buy that failed AMBIGUOUSLY during the loop
-        # (``process_symbol`` returned ``None``, so it is in ``submitted``
-        # nowhere) is still reserved (SPEC-W2-05 I1).
         sweep_intent = self._sweep_idle_cash(
             now=effective_now,
             snapshot=snapshot,
@@ -1478,7 +1297,6 @@ class TacticalExecutor:
             sym_summary: dict[str, object] = {}
             freshest_ts: datetime | None = None
 
-            # 1) Verified two-sided quote (bid, ask, aware timestamp <= now).
             quote = payload.get("quote")
             if isinstance(quote, dict):
                 bid = self._finite_float(quote.get("bid"))
@@ -1523,7 +1341,6 @@ class TacticalExecutor:
                     sym_summary["quote_timestamp"] = q_ts.isoformat()
                     freshest_ts = q_ts
 
-            # 2) Verified intraday bar / trade price (never fabricated from quote).
             chosen_price: float | None = None
             chosen_ts: datetime | None = None
             chosen_source: str | None = None
@@ -1772,15 +1589,11 @@ class TacticalExecutor:
         shared adapter returns a ``hold`` plan, so no existing unit-test double
         changes behavior.
         """
-        # Per-pass telemetry: the property never reports a stale plan from an
-        # earlier pass after a skipped/degraded evaluation.
         self._last_sweep_plan = None
         if self.degraded:
-            # A degraded broker/risk telemetry pass opens no new treasury exposure.
             print("[executor] sweep skipped: risk telemetry degraded")
             return None
 
-        # ``None`` = a reserve that could not be proven; the planner holds.
         reserve: float | None = prior_pending_notional
         entries_notional = 0.0
         for intent in entries:
@@ -1796,22 +1609,13 @@ class TacticalExecutor:
                 or limit_price is None
                 or limit_price <= 0.0
             ):
-                # An unquantifiable cash commitment must not be swept around.
                 reserve = None
                 break
             entries_notional += quantity * limit_price
 
         if reserve is not None:
-            # SPEC-W2-05 I1: re-read the portfolio manager's durable unfilled-buy
-            # map NOW, after the symbol loop. A strategy buy that failed
-            # AMBIGUOUSLY (a venue timeout leaves it possibly LIVE) returns
-            # ``None`` from ``process_symbol``, so it is in ``entries`` nowhere
-            # and was not in the pre-pass figure either -- yet it commits cash.
-            # Only the part of the map that ``entries`` and the pre-pass figure
-            # do not already account for is added, so nothing is counted twice.
             current_pending = self._pending_buy_notional_from_earlier_passes()
             if current_pending is None:
-                # Unknown commitment: the planner must hold.
                 reserve = None
             else:
                 unattributed = max(0.0, current_pending - entries_notional)
@@ -1825,13 +1629,6 @@ class TacticalExecutor:
         if reserve is not None:
             reserve += entries_notional
 
-        # Order ids whose cash the reserve above ALREADY counts: the portfolio
-        # manager's durable pending-buy map plus this pass's submitted entries.
-        # The adapter deduplicates only against these ids, so a DIFFERENT venue
-        # buy's notional is ADDED to the caller's reserve instead of replacing
-        # it (``max`` under-reserved two disjoint $400 buys as $400, not $800).
-        # Read AFTER the symbol loop on purpose: an ambiguous buy's ids are in
-        # the map even though it never reached ``entries`` (SPEC-W2-05 I1).
         reserved_buy_order_ids: set[str] = set()
         tracked_buys = getattr(self.portfolio_manager, "_pending_buy_notional", None)
         if isinstance(tracked_buys, dict):
@@ -1850,9 +1647,6 @@ class TacticalExecutor:
             positions=getattr(snapshot, "positions", None),
             open_order_notional=reserve,
             reserved_buy_order_ids=reserved_buy_order_ids,
-            # SPEC-W7-01 item 4: a real session verdict from the broker clock +
-            # XNYS calendar. ``None`` here made the planner guess session hours;
-            # the sweep planner also re-checks the calendar internally.
             market_open=self._equity_market_open(now),
         )
         self._last_sweep_plan = execution.plan
@@ -1882,10 +1676,6 @@ class TacticalExecutor:
         open_orders = self._open_order_count()
         api_error_rate = self._api_error_rate()
         staleness = self._data_staleness_seconds(snapshot, now)
-        # SPEC-W7-01 item 10 / reviewer B3: feed the durable rolling equity
-        # history and publish the trailing 7-day loss. ``None`` (invalid
-        # equity / corrupt history) is deliberate: the offensive ladder fails
-        # closed to FREEZE_NEW_ENTRIES instead of assuming a calm week.
         trailing_7d = self._trailing_7d_loss_pct(equity, now)
 
         self._last_open_order_count = open_orders
@@ -1957,8 +1747,6 @@ class TacticalExecutor:
             existing_hwm = 0.0
         return max(existing_hwm, equity, 0.0)
 
-    # -- true 24h rolling PnL (SPEC-W1-10 P0-C) -----------------------------
-
     def _rolling_pnl(self, snapshot, now: datetime | None = None) -> float | None:
         """Equity change over the trailing 24h window, or ``None`` if unknown.
 
@@ -2011,15 +1799,6 @@ class TacticalExecutor:
 
         curve = self._equity_curve_samples()
 
-        # SPEC-W1-10: recover the persisted anchor BEFORE selecting one and
-        # merge it into the candidate pool. Consulting it only as a last resort
-        # made recovery last exactly one tick: the recovering tick wrote a curve
-        # containing nothing but the current sample, so the NEXT tick saw one
-        # "strictly earlier" sample (today's) and silently dropped back to a
-        # partial window -- losing the recovered 24h anchor and overwriting it
-        # in the risk state. Merging keeps ``ts <= cutoff`` true until a newer
-        # curve sample crosses the cutoff, and re-seeds the recovered anchor
-        # into ``equity_curve.jsonl`` so it survives this process too.
         fallback = self._parse_risk_machine_anchor(
             getattr(self.risk_machine, "equity_anchor", None),
             now_utc=now_utc,
@@ -2028,8 +1807,6 @@ class TacticalExecutor:
         fallback_complete = False
         if fallback is not None and fallback[0] <= now_utc:
             fallback_ts, fallback_equity, fallback_complete = fallback
-            # The curve is the primary, local store: on an exact-timestamp
-            # collision its value wins over the persisted copy.
             if all(fallback_ts != ts for ts, _equity in curve):
                 curve = sorted(
                     [*curve, (fallback_ts, float(fallback_equity))],
@@ -2048,9 +1825,6 @@ class TacticalExecutor:
             strictly_earlier = [sample for sample in prior if sample[0] < now_utc]
             if strictly_earlier:
                 anchor = min(strictly_earlier, key=lambda sample: sample[0])
-                # A recovered anchor keeps its own completeness flag: a legacy
-                # or compat-written anchor may declare a complete window while
-                # sitting inside it (the merge above put it in this pool).
                 if fallback is not None and anchor[0] == fallback[0]:
                     window_complete = fallback_complete
 
@@ -2062,9 +1836,6 @@ class TacticalExecutor:
         anchor_from_curve = anchor is not None and any(anchor is s for s in prior)
         anchor_ts = anchor[0] if anchor_from_curve else None
         self.last_rolling_anchor_ts = anchor[0] if anchor is not None else None
-        # SPEC-W1-10: the anchor this tick used must survive in the risk state,
-        # not only in ``equity_curve.jsonl`` (which an operator/tmp-clean can
-        # delete).
         self._publish_equity_anchor(
             anchor=anchor,
             window_complete=window_complete,
@@ -2108,13 +1879,9 @@ class TacticalExecutor:
             if ts >= floor:
                 kept.append((ts, equity))
             elif anchor_ts is not None and ts == anchor_ts:
-                # Pruning must never remove the anchor that defines the window.
                 kept.append((ts, equity))
 
         if current_equity is not None and current_equity > 0:
-            # Replace a sample already recorded at this exact instant (a retried
-            # loop pass), otherwise append; keep the series sorted so a clock
-            # skew (samples "in the future" relative to now) cannot reorder it.
             merged = [(ts, equity) for ts, equity in kept if ts != now_sample_ts]
             merged.append((now_sample_ts, float(current_equity)))
             merged.sort(key=lambda sample: sample[0])
@@ -2161,8 +1928,6 @@ class TacticalExecutor:
             for idx, (ts, _equity) in enumerate(kept):
                 if ts == anchor_ts:
                     anchor_idx = idx
-        # Newest sample: the just-recorded one (kept[:-1] is the previous tail
-        # under clock skew, so protect BOTH ends of the series).
         protected.add(len(kept) - 1)
         for idx, (ts, _equity) in enumerate(kept):
             if ts == now_sample_ts:
@@ -2191,9 +1956,6 @@ class TacticalExecutor:
         protected.update(chosen_interior)
 
         chosen = sorted(protected)
-        # Defensive: ``_thin_evenly`` never exceeds its budget, but the cap is a
-        # hard safety limit. Trim the oldest end first, and never lose the anchor
-        # that defines the window (even at an absurdly small cap).
         if len(chosen) > max_samples:
             selected = chosen[-max_samples:]
             if anchor_idx is not None and anchor_idx not in selected:
@@ -2231,7 +1993,6 @@ class TacticalExecutor:
                             f"{lineno} in {path}: {line[:120]!r}"
                         )
                         continue
-                    # Same timestamp twice (e.g. a retried loop pass): last wins.
                     samples[ts] = equity
         except FileNotFoundError:
             return []
@@ -2307,8 +2068,6 @@ class TacticalExecutor:
                     "window_complete": bool(window_complete),
                 }
             elif current_equity is not None and float(current_equity) > 0:
-                # First sample ever: seed the window at ``now`` with an
-                # explicitly INCOMPLETE flag (never a fabricated 24h anchor).
                 machine.equity_anchor = {
                     "ts": self._to_utc(now_utc).isoformat(),
                     "equity": float(current_equity),
@@ -2358,7 +2117,6 @@ class TacticalExecutor:
         window_complete = bool(stored_complete or ts <= cutoff)
         return ts, equity, window_complete
 
-    #: Sources that are MACRO/alt-data, never an equity price feed.
     _NON_EQUITY_SOURCES = frozenset(
         {"fred", "bls", "sec", "edgar", "gdelt", "gpr", "intel", "treasury", "macro"}
     )
@@ -2393,16 +2151,6 @@ class TacticalExecutor:
                 klass = self._asset_class_for_record(record)
                 if klass not in latest or available_at > latest[klass]:
                     latest[klass] = available_at
-        news = getattr(self.feature_store, "_news", None)
-        if isinstance(news, dict):
-            for event in news.values():
-                available_at = self._coerce_timestamp(
-                    getattr(event, "available_at", None)
-                )
-                if available_at is None or available_at > now_utc:
-                    continue
-                if "equity" not in latest or available_at > latest["equity"]:
-                    latest["equity"] = available_at
         return latest
 
     def _broker_equity_market_open(self, now: datetime) -> bool | None:
@@ -2484,15 +2232,11 @@ class TacticalExecutor:
 
         equity_bar_ts = latest.get("equity")
         if equity_bar_ts is None:
-            # No equity bar at all is not "fresh"; it is stale. The allocation
-            # timestamp is deliberately NOT a substitute (reviewer B1).
             return int(config.MAX_DATA_STALENESS_SECONDS) + 1
 
         if self._equity_market_open(now_utc):
             equity_reference = now_utc
         else:
-            # Anchor to the prior close; if the calendar itself is unreadable,
-            # fall back to wall clock (stale-ish, never falsely fresh).
             equity_reference = self._prior_regular_session_close(now_utc) or now_utc
         ages = [max(0.0, (equity_reference - equity_bar_ts).total_seconds())]
 
@@ -2626,7 +2370,6 @@ class TacticalExecutor:
             return
 
         rolling = self._finite_float(getattr(metrics, "rolling_24h_pnl", None))
-        # Unknown PnL stays unknown: ``None`` is real forensic information.
         pnl = float(rolling) if rolling is not None else None
         limits = getattr(self.risk_machine, "limits", None)
         limit = getattr(limits, "daily_loss_limit", None)
@@ -2767,11 +2510,6 @@ class TacticalExecutor:
                 and stamp == self._active_universe_stamp
             ):
                 return False
-            # Load through the validating file loader (the same loader
-            # ``resolve_live_universe()`` delegates to when the file is
-            # present) using the explicit path so an injected
-            # ``universe_path`` is honored. Corrupt/invalid files raise
-            # ``UniverseError`` here rather than silently falling back.
             from src.universe import UniverseError, load_active_universe
 
             try:
@@ -2928,9 +2666,6 @@ class TacticalExecutor:
             candidates = tuple(candidates or ())
             if not candidates:
                 return allocation
-            # Real equity ONLY (snapshot equity or broker equity); never
-            # fabricate from VIRTUAL_EQUITY_USD. Honor Option 2A effective
-            # equity sizing.
             live_equity: float | None = None
             _eq_raw = getattr(snapshot, "equity", None)
             if _eq_raw is not None and not isinstance(_eq_raw, bool):
@@ -2964,8 +2699,6 @@ class TacticalExecutor:
                 effective_equity = live_equity
             if effective_equity is None or effective_equity <= 0:
                 return allocation
-            # Expected returns: prefer allocation rows; fill candidates from
-            # their scores (score = insider-cluster ratio) deterministically.
             expected_returns: dict[str, float] = {}
             for _sym, _row in (getattr(allocation, "rows", None) or {}).items():
                 _er = getattr(_row, "expected_return", None)
@@ -2984,13 +2717,7 @@ class TacticalExecutor:
                     _score = float(getattr(_cand, "score", 0.0) or 0.0)
                 except (TypeError, ValueError):
                     _score = 0.0
-                # Map the catalyst score to a positive horizon expected
-                # return: ratio-like scores (insider dollars / mcap) are
-                # small fractions; scale deterministically and floor so the
-                # allocator's edge-aware sizing sees a positive signal.
                 expected_returns[_sym] = max(0.01, min(0.50, _score))
-            # Annualized covariance: provider-supplied override wins;
-            # otherwise estimate from the feature store's return panel.
             covariance = inputs.get("covariance")
             if covariance is None or (hasattr(covariance, "empty") and covariance.empty):  # type: ignore[attr-defined]
                 try:
@@ -3038,7 +2765,6 @@ class TacticalExecutor:
             weights = dict(getattr(cat_alloc, "catalyst_weights", None) or {})
             if not weights:
                 return allocation
-            # Merge non-zero catalyst weights into a FRESH AllocationMatrix.
             from src.strategist import TargetAllocation
 
             _limits = getattr(self.risk_machine, "limits", None)
@@ -3050,19 +2776,15 @@ class TacticalExecutor:
                 str(k).strip().upper(): v for k, v in weights.items()
             }
             merged_rows: dict[str, object] = dict(allocation.rows)
-            # Map candidate by symbol for hold/metadata.
             _cand_by_sym: dict[str, object] = {}
             for _cand in candidates:
                 _sym = str(getattr(_cand, "symbol", "") or "").strip().upper()
                 if _sym and _sym not in _cand_by_sym:
                     _cand_by_sym[_sym] = _cand
-            # Prior gross to keep the merged book within max_gross_exposure.
             prior_gross = sum(
                 abs(float(getattr(_r, "target_weight", 0.0) or 0.0))
                 for _r in merged_rows.values()
             )
-            # Apply catalyst weights, trimming deterministically if the
-            # merged gross would exceed max_gross_exposure.
             ordered_cats = sorted(_by_symbol.items())
             room = max(0.0, max_gross - prior_gross)
             cat_total = sum(abs(v) for _, v in ordered_cats)
@@ -3097,7 +2819,6 @@ class TacticalExecutor:
                     as_of=now,
                     expected_return=float(slot_er) if slot_er is not None else None,
                 )
-                # Record catalyst metadata (real entry price only).
                 meta: dict[str, object] = {
                     "entry_time": now,
                     "peak_price": None,
@@ -3108,8 +2829,6 @@ class TacticalExecutor:
                     if cand is not None
                     else 2.5,
                 }
-                # Entry price: candidate metadata close / payload price /
-                # universe snapshot price -- never fabricated.
                 entry_price = None
                 if cand is not None:
                     _meta = getattr(cand, "metadata", None) or {}
@@ -3142,7 +2861,6 @@ class TacticalExecutor:
                 if entry_price is not None:
                     meta["entry_price"] = entry_price
                     meta["peak_price"] = entry_price
-                # ATR from provider inputs or candidate metadata if present.
                 _atr = inputs.get("atr_14")
                 if isinstance(_atr, dict) and _sym in _atr:
                     _raw = _atr[_sym]
@@ -3174,9 +2892,6 @@ class TacticalExecutor:
                     self._active_catalyst_meta[_sym] = meta
                 else:
                     existing = self._active_catalyst_meta[_sym]
-                    # Preserve the exit ladder: never overwrite entry_time,
-                    # entry_price, peak_price, hold_days_max, or
-                    # trailing_stop_atr_mult on a recurring candidate.
                     _new_atr = meta.get("atr_14")
                     if _new_atr is not None and not isinstance(_new_atr, bool):
                         try:
@@ -3202,17 +2917,11 @@ class TacticalExecutor:
             return allocation
 
     def _read_catalyst_inputs(self, *, now: datetime | None = None, snapshot: object = None) -> dict:
-        """Read live PIT catalyst evidence strictly read-only (T3.3).
+        """Read live PIT catalyst evidence read-only via IntelStore (fail closed on missing metrics)."""
+        from pathlib import Path as _Path
+        from src.intel.store import IntelStore
+        from src.primitives import canonical_symbol, finite_or_none
 
-        Reads the intel store via a read-only SQLite connection
-        (``?mode=ro``) over the real ``events`` schema and the digest
-        briefs file (both the ``{"briefs": [...]}`` dict format written by
-        ``ops/intel_collector.py`` and the legacy list format), then builds
-        real Form 4 / PEAD / material 8-K scan payloads and real universe
-        snapshots from observed data only. Missing or non-finite fields are
-        omitted so ``CatalystUniverseFilter.evaluate()`` fails closed per
-        symbol -- never fabricated prices/timestamps.
-        """
         out: dict = {
             "form4_payloads": (),
             "pead_payloads": (),
@@ -3222,565 +2931,153 @@ class TacticalExecutor:
             "briefs": [],
         }
         try:
-            import json
-            import sqlite3
-            from pathlib import Path as _Path
-
-            def _finite(value: object, *, positive: bool = False, nonnegative: bool = False) -> float | None:
-                if value is None or isinstance(value, bool) or isinstance(value, str):
-                    return None
+            as_of = self._to_utc(now) if now is not None else datetime.now(timezone.utc)
+            db_path = _Path(getattr(self, "_intel_db_path", "models/intel_store.db") or "models/intel_store.db")
+            if not db_path.exists():
+                return out
+            events: list[dict] = []
+            try:
+                store = IntelStore(db_path)
                 try:
-                    number = float(value)  # type: ignore[arg-type]
-                except (TypeError, ValueError):
-                    return None
-                if not math.isfinite(number):
-                    return None
-                if positive and number <= 0.0:
-                    return None
-                if nonnegative and number < 0.0:
-                    return None
-                return number
+                    for ev in store.events_as_of(as_of, sources=("sec_form4", "sec_8k")):
+                        events.append(
+                            {
+                                "event_id": ev.event_id,
+                                "source": ev.source,
+                                "event_time": ev.event_time,
+                                "available_at": ev.available_at,
+                                "entity_ids": list(ev.entity_ids),
+                                "title": ev.title,
+                                "body": getattr(ev, "body", "") or "",
+                                "url": ev.url,
+                                "raw": dict(ev.raw or {}),
+                            }
+                        )
+                finally:
+                    store.close()
+            except Exception:
+                import json as _json
+                import sqlite3 as _sqlite3
+                from src.primitives import parse_utc_iso as _parse_utc_iso
 
-            def _parse_dt(value: object) -> datetime | None:
-                if isinstance(value, datetime):
-                    if value.tzinfo is None or value.utcoffset() is None:
-                        return None
-                    return value.astimezone(timezone.utc)
-                if isinstance(value, str):
-                    text = value.strip()
-                    if not text:
-                        return None
-                    if text.endswith("Z"):
-                        text = text[:-1] + "+00:00"
-                    try:
-                        parsed = datetime.fromisoformat(text)
-                    except ValueError:
-                        return None
-                    if parsed.tzinfo is None or parsed.utcoffset() is None:
-                        return None
-                    return parsed.astimezone(timezone.utc)
-                return None
-
-            def _parse_items(raw_dict: dict) -> tuple[str, ...]:
-                for key in ("items", "item", "itemCodes", "item_codes", "8k_items", "eight_k_items"):
-                    if key in raw_dict and raw_dict.get(key) is not None:
-                        value = raw_dict.get(key)
-                        if isinstance(value, (list, tuple, set, frozenset)):
-                            return tuple(str(item).strip() for item in value if item is not None and str(item).strip())
-                        if isinstance(value, str):
-                            if "," in value:
-                                return tuple(part.strip() for part in value.split(",") if part.strip())
-                            return (value.strip(),) if value.strip() else ()
-                        if isinstance(value, bool):
-                            return ()
-                        text = str(value).strip()
-                        return (text,) if text else ()
-                return ()
-
-            def _ticker_from_entity(entity: str) -> str | None:
-                text = str(entity or "").strip()
-                if not text:
-                    return None
-                if ":" in text:
-                    text = text.rsplit(":", 1)[-1].strip()
-                return text.upper() if text else None
-
-            effective_now: datetime | None = None
-            if now is not None:
-                if isinstance(now, datetime):
-                    effective_now = self._to_utc(now)
-                else:
-                    effective_now = _parse_dt(now)
-
-            # Digest briefs indexed by event_id.
-            briefs_by_event_id: dict[str, object] = {}
-            briefs_path = _Path(getattr(self, "_digest_briefs_path", "models/intel_digest_briefs.json") or "models/intel_digest_briefs.json")
-            if briefs_path.exists() and briefs_path.stat().st_size > 0:
+                con = _sqlite3.connect(str(db_path))
                 try:
-                    _briefs_raw = json.loads(briefs_path.read_text(encoding="utf-8"))
-                    if isinstance(_briefs_raw, dict):
-                        loaded = _briefs_raw.get("briefs") if isinstance(_briefs_raw.get("briefs"), list) else []
-                    elif isinstance(_briefs_raw, list):
-                        loaded = _briefs_raw
-                    else:
-                        loaded = []
-                    out["briefs"] = list(loaded)[:20]
-                    for _brief in loaded:
-                        if isinstance(_brief, dict) and _brief.get("event_id"):
-                            briefs_by_event_id[str(_brief["event_id"])] = _brief
-                except Exception:  # noqa: BLE001
-                    pass
-
-            # Real SEC market caps written by ops/intel_collector.py (read-only).
-            sec_market_caps: dict[str, dict] = {}
-            _caps_path = _Path(getattr(self, "_sec_market_caps_path", "models/sec_market_caps.json") or "models/sec_market_caps.json")
-            if _caps_path.exists() and _caps_path.stat().st_size > 0:
-                try:
-                    _caps_raw = json.loads(_caps_path.read_text(encoding="utf-8"))
-                    if isinstance(_caps_raw, dict):
-                        for _k, _v in _caps_raw.items():
-                            if isinstance(_v, dict):
-                                sec_market_caps[str(_k).strip().upper()] = _v
-                except Exception:  # noqa: BLE001
-                    sec_market_caps = {}
-
-            rows_by_symbol: dict[str, list[dict]] = {}
-            filings_by_symbol: dict[str, list[dict]] = {}
-
-            db = _Path(getattr(self, "_intel_db_path", "models/intel_store.db") or "models/intel_store.db")
-            fetched: list[tuple] = []
-            if db.exists() and db.stat().st_size > 0:
-                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-                try:
-                    _event_columns: list[str] = []
-                    try:
-                        _event_columns = [
-                            str(_col[1])
-                            for _col in con.execute("PRAGMA table_info(events)").fetchall()
-                        ]
-                    except sqlite3.Error:
-                        _event_columns = []
-                    _has_url = "url" in _event_columns
-                    _select_cols = (
-                        "event_id, source, event_time, available_at, entity_ids, title, body, raw, url"
-                        if _has_url
-                        else "event_id, source, event_time, available_at, entity_ids, title, body, raw"
+                    con.row_factory = _sqlite3.Row
+                    cols = {r[1] for r in con.execute("PRAGMA table_info(events)").fetchall()}
+                    has_url = "url" in cols
+                    has_body = "body" in cols
+                    sel = (
+                        "SELECT event_id, source, event_time, available_at, entity_ids, title, raw"
+                        + (", body" if has_body else "")
+                        + (", url" if has_url else "")
+                        + " FROM events WHERE source IN ('sec_form4', 'sec_8k')"
                     )
-                    if effective_now is not None:
-                        cur = con.execute(
-                            f"SELECT {_select_cols} "
-                            "FROM events WHERE available_at <= ? ORDER BY available_at DESC LIMIT 200",
-                            (effective_now.isoformat(timespec="microseconds"),),
+                    for row in con.execute(sel).fetchall():
+                        av = _parse_utc_iso(row["available_at"])
+                        if av is None or av > as_of:
+                            continue
+                        et = _parse_utc_iso(row["event_time"]) or av
+                        ents = _json.loads(row["entity_ids"]) if row["entity_ids"] else []
+                        raw_d = _json.loads(row["raw"]) if row["raw"] else {}
+                        events.append(
+                            {
+                                "event_id": str(row["event_id"]),
+                                "source": str(row["source"]),
+                                "event_time": et,
+                                "available_at": av,
+                                "entity_ids": list(ents) if isinstance(ents, list) else [],
+                                "title": str(row["title"] or ""),
+                                "body": str(row["body"] or "") if has_body else "",
+                                "url": str(row["url"] or "") if has_url else "",
+                                "raw": dict(raw_d) if isinstance(raw_d, dict) else {},
+                            }
                         )
-                    else:
-                        cur = con.execute(
-                            f"SELECT {_select_cols} "
-                            "FROM events ORDER BY available_at DESC LIMIT 200"
-                        )
-                    fetched = list(cur.fetchall())
-                except sqlite3.Error:
-                    fetched = []
                 finally:
                     con.close()
-            for _fetched_row in fetched:
-                event_id = _fetched_row[0]
-                source = _fetched_row[1]
-                event_time = _fetched_row[2]
-                available_at = _fetched_row[3]
-                entity_ids = _fetched_row[4]
-                title = _fetched_row[5]
-                body = _fetched_row[6]
-                raw_text = _fetched_row[7]
-                url_value = _fetched_row[8] if len(_fetched_row) > 8 else None
-                avail_dt = _parse_dt(available_at)
-                if effective_now is not None and (avail_dt is None or avail_dt > effective_now):
-                    continue
-                out["signals"].append(
-                    {
-                        "event_id": event_id,
-                        "source": source,
-                        "event_time": event_time,
-                        "available_at": available_at,
-                        "title": title,
-                        "body": body,
-                        "entity_ids": entity_ids,
-                    }
-                )
-                if source not in ("sec_form4", "sec_8k"):
-                    continue
-                # Parse entity_ids JSON (["equity:US:SYM", ...] -> "SYM").
-                parsed_entities: list[str] = []
-                if isinstance(entity_ids, str):
-                    try:
-                        decoded = json.loads(entity_ids)
-                        if isinstance(decoded, (list, tuple)):
-                            parsed_entities = [str(item) for item in decoded]
-                    except Exception:  # noqa: BLE001
-                        parsed_entities = []
-                elif isinstance(entity_ids, (list, tuple)):
-                    parsed_entities = [str(item) for item in entity_ids]
-                # Parse raw JSON dict.
-                raw_dict: dict = {}
-                if isinstance(raw_text, dict):
-                    raw_dict = dict(raw_text)
-                elif isinstance(raw_text, str) and raw_text.strip():
-                    try:
-                        decoded_raw = json.loads(raw_text)
-                        if isinstance(decoded_raw, dict):
-                            raw_dict = dict(decoded_raw)
-                    except Exception:  # noqa: BLE001
-                        raw_dict = {}
-                symbols: list[str] = []
-                for _entity in parsed_entities:
-                    _sym = _ticker_from_entity(_entity)
-                    if _sym and _sym not in symbols:
-                        symbols.append(_sym)
-                if not symbols:
-                    for _key in ("symbol", "ticker", "entity_id"):
-                        _fallback = raw_dict.get(_key)
-                        if isinstance(_fallback, str) and _fallback.strip():
-                            _sym = _ticker_from_entity(_fallback)
-                            if _sym:
-                                symbols = [_sym]
-                            break
-                if not symbols:
-                    continue
-                items = _parse_items(raw_dict) if source == "sec_8k" else ()
-                filing_dict: dict | None = None
-                if source == "sec_8k":
-                    filing_dict = {"available_at": available_at, "items": list(items), "event_id": event_id}
-                    for _extra in (
-                        "accession",
-                        "accession_number",
-                        "accessionNumber",
-                        "form",
-                        "pead_gap_z",
-                        "gap_z",
-                        "gap_sigma",
-                        "gap_std",
-                        "gap_history",
-                        "prior_gaps",
-                        "gap_volatility",
-                    ):
-                        if _extra in raw_dict:
-                            filing_dict[_extra] = raw_dict[_extra]
-                for _sym in symbols:
-                    rows_by_symbol.setdefault(_sym, []).append(
-                        {
-                            "event_id": event_id,
-                            "source": source,
-                            "available_at": available_at,
-                            "available_dt": avail_dt,
-                            "event_time": event_time,
-                            "title": title,
-                            "body": body,
-                            "url": url_value,
-                            "items": items,
-                            "raw": raw_dict,
-                            "filing": filing_dict,
-                        }
-                    )
-                    if filing_dict is not None:
-                        filings_by_symbol.setdefault(_sym, []).append(filing_dict)
 
-            candidate_symbols = sorted(rows_by_symbol.keys())
-            as_of_for_store = effective_now or datetime.now(timezone.utc)
+            s1_enabled = bool(getattr(config, "SYSTEM1_ENABLED", False))
+            s1_gate = getattr(self, "system1_gate", None)
 
-            # Real intraday price / spread from the feature store.
-            intraday_price: dict[str, float] = {}
-            intraday_spread: dict[str, float] = {}
-            if candidate_symbols:
+            def _attach_s1(payload: dict, rubric_id: str, kind: str) -> None:
+                if not s1_enabled or s1_gate is None or not hasattr(s1_gate, "evaluate_catalyst"):
+                    print(f"[executor] catalyst {kind} {payload.get('symbol', '')}: System 1 disabled or unavailable; failing closed")
+                    payload.setdefault("s1_verdict", None)
+                    return
                 try:
-                    _snap_obj = self.feature_store.build_intraday_snapshot(
-                        symbols=candidate_symbols,
-                        as_of=as_of_for_store,
-                        lookback_minutes=int(getattr(config, "INTRADAY_LOOKBACK_MINUTES", 120) or 120),
+                    verdict = s1_gate.evaluate_catalyst(
+                        rubric_id=rubric_id,
+                        state=dict(payload),
+                        event_id=payload.get("event_id"),
+                        now=as_of,
                     )
-                    _frame = getattr(_snap_obj, "frame", None)
-                    if _frame is not None and hasattr(_frame, "index"):
-                        for _sym in candidate_symbols:
-                            if _sym not in _frame.index:
-                                continue
-                            _row = _frame.loc[_sym]
-                            if hasattr(_row, "get"):
-                                _lp = _finite(_row.get("last_price", None), positive=True)
-                                if _lp is not None:
-                                    intraday_price[_sym] = _lp
-                                _sp = _finite(_row.get("spread_bps", None), nonnegative=True)
-                                if _sp is not None:
-                                    intraday_spread[_sym] = _sp
-                except Exception:  # noqa: BLE001 -- no intraday data: fall back to raw/close_panel
-                    pass
+                    payload["s1_verdict"] = verdict
+                    _pb = getattr(verdict, "p_best", None)
+                    _pb_s = f"{float(_pb):.3f}" if isinstance(_pb, (int, float)) else str(_pb)
+                    print(
+                        f"[executor] catalyst {kind} {payload.get('symbol', '')}: "
+                        f"system1 verdict rubric={rubric_id} decision={getattr(verdict, 'decision', None)} "
+                        f"p_best={_pb_s}"
+                    )
+                except Exception as exc:  # noqa: BLE001 -- fail closed; log type only (no secrets)
+                    print(
+                        f"[executor] WARNING: System 1 catalyst evaluation failed "
+                        f"({rubric_id}): {type(exc).__name__}"
+                    )
+                    payload["s1_verdict"] = None
 
-            # Real daily closes from the feature store (long or wide panel).
-            closes_by_symbol: dict[str, list[float]] = {}
-            if candidate_symbols:
-                try:
-                    _panel = self.feature_store.close_panel(universe=candidate_symbols, end=as_of_for_store, lookback_days=400)
-                    if _panel is not None and hasattr(_panel, "empty") and not _panel.empty:
-                        _cols_raw = getattr(_panel, "columns", [])
-                        _columns = list(_cols_raw) if _cols_raw is not None else []
-                        if "symbol" in _columns and "close" in _columns:
-                            try:
-                                _panel_sorted = _panel.sort_values(["symbol", "timestamp"]) if "timestamp" in _columns else _panel
-                            except Exception:  # noqa: BLE001
-                                _panel_sorted = _panel
-                            for _sym in candidate_symbols:
-                                _sub = _panel_sorted[_panel_sorted["symbol"] == _sym]
-                                _vals: list[float] = []
-                                for _v in _sub["close"].tolist():
-                                    _f = _finite(_v, positive=True)
-                                    if _f is not None:
-                                        _vals.append(_f)
-                                if _vals:
-                                    closes_by_symbol[_sym] = _vals
-                        else:
-                            for _sym in candidate_symbols:
-                                if _sym in _columns:
-                                    _vals = []
-                                    for _v in _panel[_sym].tolist():
-                                        _f = _finite(_v, positive=True)
-                                        if _f is not None:
-                                            _vals.append(_f)
-                                    if _vals:
-                                        closes_by_symbol[_sym] = _vals
-                except Exception:  # noqa: BLE001 -- no close panel: fall back to raw
-                    pass
-
-            # Real universe snapshots per candidate symbol (observed fields only).
-            universe_snapshots: dict[str, dict] = {}
-            for _sym in candidate_symbols:
-                _rows = rows_by_symbol.get(_sym, [])
-                _snaps: dict[str, object] = {"symbol": _sym}
-                _closes = closes_by_symbol.get(_sym) or []
-                _price_val: float | None = intraday_price.get(_sym)
-                if _price_val is None and _closes:
-                    _price_val = _closes[-1]
-                if _price_val is None:
-                    for _r in _rows:
-                        for _k in ("price", "close"):
-                            _v = _finite((_r.get("raw") or {}).get(_k), positive=True)
-                            if _v is not None:
-                                _price_val = _v
-                                break
-                        if _price_val is not None:
-                            break
-                if _price_val is not None:
-                    _snaps["price"] = _price_val
-                _sma_val: float | None = None
-                if len(_closes) >= 20:
-                    _sma_val = sum(_closes[-20:]) / 20.0
-                if _sma_val is None:
-                    for _r in _rows:
-                        _v = _finite((_r.get("raw") or {}).get("sma_20"), positive=True)
-                        if _v is not None:
-                            _sma_val = _v
-                            break
-                if _sma_val is not None:
-                    _snaps["sma_20"] = _sma_val
-                _adv_val: float | None = None
-                for _r in _rows:
-                    for _k in ("adv_usd", "avg_dollar_volume_usd"):
-                        _v = _finite((_r.get("raw") or {}).get(_k), positive=True)
-                        if _v is not None:
-                            _adv_val = _v
-                            break
-                    if _adv_val is not None:
-                        break
-                if _adv_val is None and len(_closes) >= 20:
-                    try:
-                        _series_fn = getattr(self.feature_store, "_series", None)
-                        if callable(_series_fn):
-                            _vol_series = _series_fn(
-                                entity_id=_sym,
-                                field="volume",
-                                as_of=as_of_for_store,
-                                lookback=timedelta(days=400),
-                                resolution="daily",
-                            )
-                            _vols: list[float] = []
-                            for _v in _vol_series.dropna().tolist():
-                                _f = _finite(_v, nonnegative=True)
-                                if _f is not None:
-                                    _vols.append(_f)
-                            if len(_vols) >= 20:
-                                _dollar = [c * v for c, v in zip(_closes[-20:], _vols[-20:])]
-                                if _dollar:
-                                    _adv_val = sum(_dollar) / len(_dollar)
-                    except Exception:  # noqa: BLE001 -- no volume series: omit adv (fail closed)
-                        pass
-                if _adv_val is not None:
-                    _snaps["adv_usd"] = _adv_val
-                _spread_val: float | None = intraday_spread.get(_sym)
-                if _spread_val is None:
-                    for _r in _rows:
-                        for _k in ("quoted_spread_bps", "spread_bps"):
-                            _v = _finite((_r.get("raw") or {}).get(_k), nonnegative=True)
-                            if _v is not None:
-                                _spread_val = _v
-                                break
-                        if _spread_val is not None:
-                            break
-                if _spread_val is not None:
-                    _snaps["quoted_spread_bps"] = _spread_val
-                _mcap_val: float | None = None
-                _sec_entry = sec_market_caps.get(_sym) if isinstance(sec_market_caps, dict) else None
-                _shares_out: float | None = None
-                if isinstance(_sec_entry, dict):
-                    _shares_out = _finite(_sec_entry.get("shares_outstanding"), positive=True)
-                if _shares_out is not None and _price_val is not None and _price_val > 0:
-                    _mcap_val = float(_shares_out * _price_val)
-                else:
-                    for _r in _rows:
-                        for _k in ("market_cap_usd", "market_cap"):
-                            _v = _finite((_r.get("raw") or {}).get(_k), positive=True)
-                            if _v is not None:
-                                _mcap_val = _v
-                                break
-                        if _mcap_val is not None:
-                            break
-                    if _mcap_val is None and isinstance(_sec_entry, dict):
-                        _mcap_val = _finite(_sec_entry.get("market_cap_usd"), positive=True)
-                if _mcap_val is not None:
-                    _snaps["market_cap_usd"] = _mcap_val
-                universe_snapshots[_sym] = _snaps
-
-            # Real Form 4 payloads (only when purchases are non-empty).
-            form4_payloads: list[dict] = []
-            for _sym in candidate_symbols:
-                _rows = rows_by_symbol.get(_sym, [])
-                if not any(_r.get("source") == "sec_form4" for _r in _rows):
+            form4_payloads, pead_payloads, material_8k_payloads = [], [], []
+            candidate_syms: set[str] = set()
+            for ev in events:
+                raw = dict(ev["raw"])
+                ent_list = ev["entity_ids"]
+                sym = canonical_symbol(raw.get("symbol") or (ent_list[0].split(":")[-1] if ent_list else ""))
+                if not sym:
                     continue
-                _purchases: list[dict] = []
-                for _r in _rows:
-                    if _r.get("source") != "sec_form4":
-                        continue
-                    _raw_purchases = (_r.get("raw") or {}).get("purchases")
-                    if isinstance(_raw_purchases, (list, tuple)):
-                        for _p in _raw_purchases:
-                            if isinstance(_p, dict):
-                                _purchases.append(dict(_p))
-                if not _purchases:
-                    continue
-                _payload: dict[str, object] = {
-                    "symbol": _sym,
-                    "purchases": tuple(_purchases),
-                    "filings": tuple(filings_by_symbol.get(_sym, [])),
+                candidate_syms.add(sym)
+                base_payload = {
+                    "symbol": sym,
+                    "event_id": ev["event_id"],
+                    "event_time": ev["event_time"],
+                    "available_at": ev["available_at"],
+                    "source_url": ev["url"],
+                    "title": ev["title"],
+                    "body": ev["body"],
+                    **raw,
                 }
-                _snap = universe_snapshots.get(_sym, {})
-                if "price" in _snap:
-                    _payload["close"] = _snap["price"]
-                if "sma_20" in _snap:
-                    _payload["sma_20"] = _snap["sma_20"]
-                if "market_cap_usd" in _snap:
-                    _payload["market_cap_usd"] = _snap["market_cap_usd"]
-                form4_payloads.append(_payload)
-
-            # Real PEAD payloads (Item 2.02).
-            pead_payloads: list[dict] = []
-            material_8k_payloads: list[dict] = []
-            s1_active = (
-                self.system1_gate is not None
-                and bool(getattr(config, "SYSTEM1_ENABLED", False))
-                and callable(getattr(self.system1_gate, "evaluate_catalyst", None))
-            )
-
-            def _verdict_field(_verdict: object, _field: str, _default: object = None) -> object:
-                if isinstance(_verdict, dict):
-                    return _verdict.get(_field, _default)
-                return getattr(_verdict, _field, _default)
-
-            for _sym in candidate_symbols:
-                for _r in rows_by_symbol.get(_sym, []):
-                    if _r.get("source") != "sec_8k" or _r.get("filing") is None:
-                        continue
-                    _items_set = set(_r.get("items") or ())
-                    _raw_dict = _r.get("raw") or {}
-                    if "2.02" in _items_set:
-                        _pead: dict[str, object] = {"symbol": _sym, "filing": _r["filing"]}
-                        for _k in ("gap_pct", "rvol", "opening_stabilized", "s1_verdict"):
-                            if _k in _raw_dict:
-                                _pead[_k] = _raw_dict[_k]
-                        if _pead.get("s1_verdict") is None:
-                            if s1_active:
-                                _source_url_pead = (
-                                    _r.get("url")
-                                    or _raw_dict.get("url")
-                                    or _raw_dict.get("source_url")
-                                    or _raw_dict.get("filing_url")
-                                    or _raw_dict.get("document_url")
-                                )
-                                _state_pead: dict[str, object] = {
-                                    "symbol": _sym,
-                                    "event_id": _r.get("event_id"),
-                                    "available_at": _r.get("available_at"),
-                                    "items": list(_r.get("items") or ()),
-                                }
-                                for _state_key, _state_val in (
-                                    ("event_time", _r.get("event_time") or _raw_dict.get("event_time")),
-                                    ("title", _r.get("title") or _raw_dict.get("title")),
-                                    ("body", _r.get("body") or _raw_dict.get("body")),
-                                    ("source_url", _source_url_pead),
-                                    ("gap_pct", _pead.get("gap_pct")),
-                                    ("rvol", _pead.get("rvol")),
-                                    ("opening_stabilized", _pead.get("opening_stabilized")),
-                                ):
-                                    if _state_val is not None:
-                                        _state_pead[_state_key] = _state_val
-                                try:
-                                    _verdict = self.system1_gate.evaluate_catalyst(  # type: ignore[attr-defined]
-                                        rubric_id="catalyst_direction",
-                                        state=_state_pead,
-                                        event_id=_r.get("event_id"),
-                                        now=as_of_for_store,
-                                    )
-                                except Exception as _exc:  # noqa: BLE001 -- fail closed, type only
-                                    print(f"[executor] catalyst pead {_sym}: System 1 verdict failed: {type(_exc).__name__}")
-                                    _verdict = None
-                                if _verdict is not None:
-                                    _pead["s1_verdict"] = _verdict
-                                    print(
-                                        f"[executor] catalyst pead {_sym}: system1 verdict "
-                                        f"rubric=catalyst_direction decision={_verdict_field(_verdict, 'decision')} "
-                                        f"p_best={float(_verdict_field(_verdict, 'p_best', 0.0) or 0.0):.3f} "
-                                        f"reason={_verdict_field(_verdict, 'reason')}"
-                                    )
-                            else:
-                                print(f"[executor] catalyst pead {_sym}: System 1 disabled or unavailable; failing closed")
-                        pead_payloads.append(_pead)
-                    if _items_set & {"1.01", "2.01", "5.02"}:
-                        _digest = briefs_by_event_id.get(str(_r.get("event_id")))
-                        if _digest is None:
-                            _digest = _raw_dict.get("digest")
-                        _material: dict[str, object] = {
-                            "symbol": _sym,
-                            "filing": _r["filing"],
-                            "digest": _digest,
-                            "s1_verdict": _raw_dict.get("s1_verdict"),
-                        }
-                        if _material.get("s1_verdict") is None:
-                            _source_url = (
-                                _r.get("url")
-                                or _raw_dict.get("url")
-                                or _raw_dict.get("source_url")
-                                or _raw_dict.get("filing_url")
-                                or _raw_dict.get("document_url")
-                            )
-                            _event_time = _r.get("event_time") or _r.get("available_at")
-                            if s1_active:
-                                _state_material: dict[str, object] = {
-                                    "event_id": _r.get("event_id"),
-                                    "source_url": _source_url,
-                                    "event_time": _event_time,
-                                    "available_at": _r.get("available_at"),
-                                    "symbol": _sym,
-                                    "items": list(_r.get("items") or ()),
-                                    "title": _r.get("title") or _raw_dict.get("title"),
-                                    "body": _r.get("body") or _raw_dict.get("body"),
-                                    "digest": _digest,
-                                }
-                                try:
-                                    _verdict = self.system1_gate.evaluate_catalyst(  # type: ignore[attr-defined]
-                                        rubric_id="catalyst_authenticity",
-                                        state=_state_material,
-                                        event_id=_r.get("event_id"),
-                                        now=as_of_for_store,
-                                    )
-                                except Exception as _exc:  # noqa: BLE001 -- fail closed, type only
-                                    print(f"[executor] catalyst material_8k {_sym}: System 1 verdict failed: {type(_exc).__name__}")
-                                    _verdict = None
-                                if _verdict is not None:
-                                    _material["s1_verdict"] = _verdict
-                                    print(
-                                        f"[executor] catalyst material_8k {_sym}: system1 verdict "
-                                        f"rubric=catalyst_authenticity decision={_verdict_field(_verdict, 'decision')} "
-                                        f"p_best={float(_verdict_field(_verdict, 'p_best', 0.0) or 0.0):.3f} "
-                                        f"reason={_verdict_field(_verdict, 'reason')}"
-                                    )
-                            else:
-                                print(f"[executor] catalyst material_8k {_sym}: System 1 disabled or unavailable; failing closed")
-                        material_8k_payloads.append(_material)
-
+                if ev["source"] == "sec_form4":
+                    form4_payloads.append(base_payload)
+                elif ev["source"] == "sec_8k":
+                    items = [str(x) for x in (raw.get("items") or ())]
+                    if "2.02" in items:
+                        _attach_s1(base_payload, "catalyst_direction", "pead")
+                        pead_payloads.append(base_payload)
+                    else:
+                        _attach_s1(base_payload, "catalyst_authenticity", "material_8k")
+                        material_8k_payloads.append(base_payload)
+            universe_snapshots: dict[str, dict] = {}
+            if candidate_syms and hasattr(self.feature_store, "build_intraday_snapshot"):
+                snap_obj = self.feature_store.build_intraday_snapshot(
+                    symbols=sorted(candidate_syms),
+                    as_of=as_of,
+                    lookback_minutes=config.INTRADAY_LOOKBACK_MINUTES,
+                )
+                frame = getattr(snap_obj, "frame", None)
+                if frame is not None and hasattr(frame, "index"):
+                    for sym in sorted(candidate_syms):
+                        if sym not in frame.index:
+                            continue
+                        row = frame.loc[sym]
+                        entry: dict[str, object] = {}
+                        lp = finite_or_none(row.get("last_price"))
+                        if lp is not None and lp > 0.0:
+                            entry["price"] = lp
+                        sp_miss = finite_or_none(row.get("spread_bps_missing"))
+                        if sp_miss is None or sp_miss < 0.5:
+                            sp = finite_or_none(row.get("spread_bps"))
+                            if sp is not None and sp >= 0.0:
+                                entry["quoted_spread_bps"] = sp
+                        if entry:
+                            universe_snapshots[sym] = entry
             out["form4_payloads"] = tuple(form4_payloads)
             out["pead_payloads"] = tuple(pead_payloads)
             out["material_8k_payloads"] = tuple(material_8k_payloads)
@@ -3793,7 +3090,7 @@ class TacticalExecutor:
         """Refresh the daily allocation when missing or stale."""
         needs_refresh = self._allocation is None
         if not needs_refresh and self._allocation is not None:
-            age = now - self._allocation.as_of
+            age = self._to_utc(now) - self._to_utc(self._allocation.as_of)
             if age >= self.allocation_refresh_interval:
                 needs_refresh = True
         if needs_refresh:
@@ -3858,10 +3155,6 @@ class TacticalExecutor:
             min_weight = target.min_weight
             max_weight = target.max_weight
 
-        # SPEC-W2-04 I4: a FORCED LIQUIDATION is a full reduction to zero. It is
-        # decided BEFORE the exposure-direction test, so it can never be
-        # classified as an entry (which would run it through the entry gates and
-        # could refuse to de-risk into a risk_decision that ordered the exit).
         force_liquidation = bool(getattr(risk_decision, "force_liquidation", False))
         if force_liquidation:
             print(
@@ -3874,24 +3167,14 @@ class TacticalExecutor:
 
         snapshot = self.portfolio_manager.snapshot()
         current_weight = snapshot.weight(symbol)
-        # A risk-ordered exit must be able to leave the position even when the
-        # intraday price is stale: de-risking is ALWAYS worth the trip (I4).
         flush_to_flat = force_liquidation and abs(current_weight) > _EPS
 
         desired_delta_weight = target_weight - current_weight
-        # An ENTRY is any order that raises ABSOLUTE exposure: opening/adding to
-        # a long, opening/adding to a SHORT, or flipping sides. Deriving this
-        # from the signed delta alone let every short-side increase (a delta
-        # < 0 that grows |exposure|) skip the horizon/edge gate entirely.
         increases_exposure = (
             abs(target_weight) > abs(current_weight) + _EPS
             or current_weight * target_weight < -_EPS
         )
 
-        # SPEC-W7-07l: an unheld symbol whose target is also flat (0 -> 0) has no
-        # action to evaluate; returning early avoids fake reduce_only breakdowns,
-        # bogus "no passing net-edge breakdown" logs, and unnecessary per-symbol
-        # snapshot lookups on unallocated universe members.
         if (
             abs(current_weight) <= _EPS
             and abs(target_weight) <= _EPS
@@ -3900,12 +3183,6 @@ class TacticalExecutor:
         ):
             return None
 
-        # T3.3: held-catalyst exit ladder (trailing ATR / -12% / time / thesis).
-        # Only for held symbols with active catalyst metadata; resolves the
-        # real current price (never fabricated) and calls the REAL
-        # ``evaluate_catalyst_exit`` signature. A triggered exit is an
-        # unclamped ``reduce_only=True`` full exit: entry edge gates and the
-        # daily sentiment veto are bypassed (``increases_exposure=False``).
         catalyst_exit_triggered = False
         if self.catalyst_scanner is not None and symbol in getattr(
             self, "_active_catalyst_meta", {}
@@ -3919,8 +3196,6 @@ class TacticalExecutor:
                     )
                     if callable(_exit_fn):
                         _meta = self._active_catalyst_meta[symbol]
-                        # Real current price from the intraday snapshot,
-                        # falling back to the position mark (never fabricated).
                         _current_price = None
                         try:
                             _intra = self.feature_store.build_intraday_snapshot(
@@ -3972,8 +3247,6 @@ class TacticalExecutor:
                                 _prior_peak_f = _entry_f
                             _peak_f = max(_prior_peak_f, float(_current_price))
                             _meta["peak_price"] = _peak_f
-                            # Days held from the entry timestamp (or an
-                            # explicit days_held if recorded in meta).
                             if _meta.get("days_held") is not None:
                                 try:
                                     _days_held = max(
@@ -4000,8 +3273,6 @@ class TacticalExecutor:
                                     )
                                 else:
                                     _days_held = None
-                            # ATR from meta, else the causal feature-store ATR
-                            # (never fabricated when missing/non-positive).
                             _atr_f = (
                                 float(_atr)
                                 if isinstance(_atr, (int, float))
@@ -4029,10 +3300,8 @@ class TacticalExecutor:
                                                 except (TypeError, ValueError):
                                                     continue
                                                 if math.isfinite(_v) and _v > 0:
-                                                    # atr_bps is a fraction of
-                                                    # price, not a price ATR.
                                                     if _k == "atr_bps":
-                                                        _atr_f = _v * float(_current_price)
+                                                        _atr_f = (_v / 10_000.0) * float(_current_price)
                                                     else:
                                                         _atr_f = _v
                                                     break
@@ -4098,8 +3367,6 @@ class TacticalExecutor:
                 except Exception:  # noqa: BLE001 -- catalyst exit never blocks pass
                     pass
 
-        # T3.3: daily sentiment veto (exposure-increasing entries only;
-        # reduce_only exits are never blocked).
         if increases_exposure and self.sentiment_path:
             try:
                 import os as _os
@@ -4120,10 +3387,6 @@ class TacticalExecutor:
             except Exception:  # noqa: BLE001 -- sentiment must not crash pass
                 pass
 
-        # SPEC-W7-01 item 3 / FBOT-03(b): the retired 1-hour Alpaca spot-crypto
-        # churn stays OFF unless the operator explicitly re-arms it. The flag
-        # gates NEW spot exposure only -- a reduce_only exit (closing a held
-        # position) is always allowed, exactly like every other de-risk.
         if (
             increases_exposure
             and is_crypto_asset(symbol)
@@ -4141,10 +3404,6 @@ class TacticalExecutor:
             lookback_minutes=config.INTRADAY_LOOKBACK_MINUTES,
         )
         if symbol not in intraday.frame.index:
-            # SPEC-W2-04 I5: an entry refused BEFORE the hurdle is still an entry
-            # decision, so it must publish the same ``EdgeBreakdown`` (built from
-            # the evidence that exists: no book, no price) instead of a bare skip
-            # line that cannot be recomputed later.
             if increases_exposure:
                 empty_features = pd.Series(dtype=float)
                 breakdown, quote_source = self._entry_edge_breakdown(
@@ -4168,15 +3427,7 @@ class TacticalExecutor:
                     "(missing_intraday_snapshot)"
                 )
                 return None
-            # SPEC-W2-04 I4: a RISK-MANDATED liquidation must still reach the
-            # broker when the store has no row at all. With empty features the
-            # order price resolves to "unknown" and ``_liquidation_reference_price``
-            # supplies the position's own mark/entry price, exactly as it does for
-            # a stale intraday price. Returning None here left a position the risk
-            # machine had just ordered flat.
-            if not (force_liquidation and abs(current_weight) > _EPS):
-                # I5: a reduction refused for a missing row is still an edge
-                # decision -- record its (empty-evidence) breakdown.
+            if not ((flush_to_flat or not increases_exposure) and abs(current_weight) > _EPS):
                 if not increases_exposure:
                     self._record_reduction_breakdown(
                         symbol=symbol,
@@ -4207,14 +3458,8 @@ class TacticalExecutor:
         price_stale = (
             latest_price is None or price_age is None or price_age > max_price_age
         )
-        # SPEC-W2-04 I4: a stale price may not block a RISK-MANDATED exit. When
-        # the intraday price is unusable, fall back to the position's own
-        # positive finite reference price (its mark or its average entry) so the
-        # liquidation still reaches the broker instead of aborting on
-        # ``stale_price``. The staleness is still reported honestly in telemetry
-        # -- it is overridden for a liquidation, not hidden.
         liquidation_price_source: str | None = None
-        if price_stale and flush_to_flat:
+        if price_stale and (flush_to_flat or not increases_exposure):
             fallback_price, fallback_source = _liquidation_reference_price(
                 snapshot=snapshot, symbol=symbol, latest_price=latest_price
             )
@@ -4238,9 +3483,6 @@ class TacticalExecutor:
         }
         if price_stale and liquidation_price_source is None:
             age_text = "unknown" if price_age is None else f"{price_age:.0f}"
-            # SPEC-W2-04 I5: a stale-price entry refusal is still an entry
-            # decision. The breakdown is built from the same evidence the gate
-            # would have used, stamped ``stale_price`` and logged in full.
             if increases_exposure:
                 breakdown, quote_source = self._entry_edge_breakdown(
                     symbol=symbol,
@@ -4249,9 +3491,6 @@ class TacticalExecutor:
                     last_price=float(latest_price) if latest_price is not None else 0.0,
                     price_age_seconds=price_age,
                     desired_delta_weight=desired_delta_weight,
-                    # The same envelope test ``process_symbol`` applies below,
-                    # minus the timing signal (which needs a valid price): out of
-                    # envelope acts at full urgency regardless of timing edge.
                     urgency=(
                         1.0
                         if current_weight < min_weight or current_weight > max_weight
@@ -4266,8 +3505,6 @@ class TacticalExecutor:
                     reason="stale_price",
                 )
             else:
-                # I5: a stale-price REDUCTION is refused early too, so publish
-                # its (reduce_only, never-gated) breakdown for the audit trail.
                 self._record_reduction_breakdown(
                     symbol=symbol,
                     target=target,
@@ -4292,8 +3529,6 @@ class TacticalExecutor:
         )
         signal = compute_tactical_signal(symbol=symbol, intraday_features=features)
 
-        # Computed AFTER the side-flip clamp below, so a clamped-to-zero target
-        # is "out of envelope" and therefore acts at full urgency.
         if current_weight < min_weight or current_weight > max_weight:
             urgency = 1.0  # out of envelope -> act regardless of timing edge
         else:
@@ -4313,12 +3548,6 @@ class TacticalExecutor:
                 getattr(risk_decision, "edge_hurdle_multiplier", 1.0)
             ),
         ):
-            # SPEC-W2-04 I4: a side flip (long -> short or short -> long) whose
-            # ENTRY leg was refused must still DE-RISK. Returning ``None`` here
-            # left the old position open -- a gate on a new short silently held
-            # a long it had just refused to keep adding to. The reduction leg
-            # is re-pointed at flat (target 0.0) and executed ungated, exactly
-            # like any other reduction.
             if current_weight * target_weight < -_EPS:
                 print(
                     f"[executor] {symbol}: side flip refused by entry gates -> "
@@ -4331,16 +3560,10 @@ class TacticalExecutor:
                 desired_delta_weight = target_weight - current_weight
                 increases_exposure = False
                 flush_to_flat = abs(current_weight) > _EPS
-                # A de-risk is out of the (now zero) envelope: full urgency.
                 urgency = 1.0
             else:
                 return None
 
-        # SPEC-W5-02: opt-in, default-OFF System 1 veto. It runs strictly AFTER
-        # every deterministic entry gate has passed and only for exposure
-        # INCREASES. It may only block; it never supplies price, size, side,
-        # order style, or an exit, and ``SYSTEM1_ENABLED`` defaults to False so
-        # the deterministic path is byte-identical when the flag is off.
         if (
             increases_exposure
             and self.system1_gate is not None
@@ -4357,8 +3580,6 @@ class TacticalExecutor:
                     desired_delta_weight=desired_delta_weight,
                 )
             except Exception as exc:  # never crash the trading loop
-                # Log the exception TYPE only: an exception message is not a
-                # trusted boundary and must never carry a secret into logs.
                 print(
                     f"[executor] {symbol}: system1 gate error "
                     f"({type(exc).__name__}); proceeding deterministically"
@@ -4381,8 +3602,6 @@ class TacticalExecutor:
                     "(deterministic price/size/exits unchanged)"
                 )
                 if current_weight * target_weight < -_EPS:
-                    # A vetoed SIDE FLIP must still de-risk to flat, exactly
-                    # like a refused entry gate (SPEC-W2-04 I4 / SPEC-W5-02).
                     target_weight = 0.0
                     min_weight = 0.0
                     max_weight = 0.0
@@ -4393,10 +3612,6 @@ class TacticalExecutor:
                 else:
                     return None
 
-        # SPEC-W2-04 I5: a reduction/exit is never gated (I4), but it is still
-        # an edge decision and must publish its ``EdgeBreakdown`` -- including a
-        # side flip that the entry gates just re-pointed at flat. Logged BEFORE
-        # the risk rules so every de-risk leaving this method has a record.
         if not increases_exposure:
             self._record_reduction_breakdown(
                 symbol=symbol,
@@ -4416,18 +3631,10 @@ class TacticalExecutor:
             risk_decision=risk_decision,
         )
         if flush_to_flat:
-            # A forced liquidation / refused side flip is not a discretionary
-            # trim: timing confidence may not scale it down, or the position
-            # would survive the very decision that ordered it flat.
             allowed_delta = target_weight - current_weight
         else:
             allowed_delta *= urgency * signal.confidence
 
-        # SPEC-W2-04 I5: the entry gates already said "allowed", so a refusal
-        # from here on must OVERWRITE that verdict -- otherwise the stored/logged
-        # breakdown claims an entry that never became an order. Risk rules (or an
-        # urgency/confidence of zero) zeroing the increase is exactly such a
-        # refusal.
         if increases_exposure and abs(allowed_delta) <= _EPS:
             self._refuse_downstream_entry(
                 symbol=symbol, reason="risk_state_blocked"
@@ -4438,11 +3645,6 @@ class TacticalExecutor:
             )
             return None
 
-        # Cash-account turnover dampener: scale and cooldown exposure
-        # INCREASES only. The test is the EXPOSURE direction, never the sign of
-        # the delta: covering a short (``current_weight < 0``, ``allowed_delta
-        # > 0``) is a REDUCTION and must never enter the dampener, or a forced
-        # exit could be blocked by a cooldown created by an earlier increase.
         if increases_exposure:
             damped, blocked = apply_turnover_dampening(
                 allowed_delta,
@@ -4451,7 +3653,6 @@ class TacticalExecutor:
                 enabled=self._should_apply_turnover_dampening(),
             )
             if blocked:
-                # I5: a cooldown is a refusal, not a silent skip.
                 self._refuse_downstream_entry(
                     symbol=symbol, reason="turnover_cooldown"
                 )
@@ -4462,10 +3663,6 @@ class TacticalExecutor:
                 return None
             allowed_delta = damped
 
-        # A dust position (<``MINIMUM_TRADE_WEIGHT``) still has to be closable:
-        # the minimum-size floor exists to stop churn on ENTRIES, never to trap
-        # a risk-ordered liquidation or a close-to-flat behind a weight nobody
-        # is allowed to trade.
         closing_to_flat = not increases_exposure and abs(current_weight) > _EPS and abs(target_weight) <= _EPS
         if (
             abs(allowed_delta) < config.MINIMUM_TRADE_WEIGHT
@@ -4473,7 +3670,6 @@ class TacticalExecutor:
             and not closing_to_flat
         ):
             if increases_exposure:
-                # I5: a dust-sized increase is refused, and says so.
                 self._refuse_downstream_entry(
                     symbol=symbol, reason="below_minimum_trade_weight"
                 )
@@ -4492,7 +3688,6 @@ class TacticalExecutor:
                 position_cap = float(position_cap_fn(getattr(snapshot, "equity", None)))
             except (TypeError, ValueError):
                 position_cap = None
-        # SPEC-W7-07b T1.2: Option 2A effective equity for entries.
         eff_equity: float | None = None
         if limits is not None:
             try:
@@ -4510,13 +3705,8 @@ class TacticalExecutor:
             latest_price=latest_price,
             signal=signal,
             edge=self._last_edge_breakdown.get(symbol) if increases_exposure else None,
-            # The intraday snapshot exposes the latest bar's volume (when the
-            # venue reports it) so the participation cap is a real liquidity
-            # constraint, not a notional-only guess.
             bar_volume=_feature_float_unless_missing(features, "bar_volume"),
             max_position_notional=position_cap,
-            # SPEC-W7-01 offensive ladder: half-Kelly / directional-cut only
-            # ever SHRINK an entry; exits ignore it and close in full.
             size_multiplier=float(
                 getattr(risk_decision, "kelly_multiplier", 1.0)
             )
@@ -4525,16 +3715,11 @@ class TacticalExecutor:
         )
         if intent is None:
             if increases_exposure:
-                # I5: the intent conversion refused (sizing/rules), so the
-                # stored verdict must carry that reason.
                 self._refuse_downstream_entry(
                     symbol=symbol, reason="intent_conversion_refused"
                 )
             return None
 
-        # SPEC-W2-04 I2: EVERY entry is a limit order with a finite price. This
-        # is the last line of defence -- if the shape is ever wrong we refuse the
-        # order instead of letting the broker fall back to a market order.
         if increases_exposure:
             limit_price = _finite_price(intent.limit_price)
             if intent.order_style != "limit" or limit_price is None:
@@ -4548,17 +3733,12 @@ class TacticalExecutor:
                     "retired (SPEC-W2-04 I2)"
                 )
                 return None
-            # SPEC-W2-02 / FBOT-03b: crypto entries are limits too (the retired
-            # 1-hour spot loop paid the dominant part of its edge to market-order
-            # churn), and they additionally passed the net-edge hurdle above.
             if is_crypto_asset(symbol) and intent.post_only is False:
                 print(
                     f"[executor] crypto entry {symbol}: limit order at "
                     f"{limit_price:.6g} (market-order churn retired, FBOT-03b)"
                 )
 
-        # Attach the decision context so the portfolio manager can record
-        # decision_time / reference_price on the eventual fill (SPEC-W2-04).
         intent = replace(
             intent,
             decision_time=self._to_utc(now),
@@ -4580,14 +3760,7 @@ class TacticalExecutor:
 
         order_id = self.portfolio_manager.submit_order_intent(intent)
         if not order_id:
-            # SPEC-W2-04 I4 (0A-7): the portfolio manager REFUSED the intent
-            # (settled-cash gate, reduce-only guard, broker rejection), so no
-            # order exists at the venue. Stamping the re-trade cooldown here
-            # would penalise the next legitimate attempt -- including the forced
-            # short cover that this refusal must never silently drop.
             if increases_exposure:
-                # I5: record the refusal on the breakdown too, so the audit
-                # trail does not end on an ``allowed=True`` verdict.
                 self._refuse_downstream_entry(
                     symbol=symbol, reason="portfolio_manager_rejected"
                 )
@@ -4596,15 +3769,11 @@ class TacticalExecutor:
                 "portfolio manager; no cooldown stamped."
             )
             return None
-        # The re-trade cooldown is stamped by EXPOSURE-INCREASING orders only;
-        # a reduction must not extend it (that would slow the next de-risk).
         if increases_exposure:
             self._last_increase_ts[symbol] = now
         if catalyst_exit_triggered:
             self._active_catalyst_meta.pop(symbol, None)
         return intent
-
-    # -- entry gates (SPEC-W1-08 horizon/as_of/edge, SPEC-W1-10 telemetry) ---
 
     def _entry_edge_breakdown(
         self,
@@ -4638,8 +3807,6 @@ class TacticalExecutor:
             getattr(target, "expected_return", None) if target is not None else None
         )
         horizon = getattr(target, "horizon_days", None) if target is not None else None
-        # A short increase is profitable when the price FALLS, so its edge is
-        # the negated expected return; a long increase uses it as-is.
         direction = -1.0 if desired_delta_weight < 0 else 1.0
         bid, ask, quote_source = quote_for_edge(features, last_price)
         effective_quote_age = _effective_quote_age_seconds(
@@ -4660,9 +3827,6 @@ class TacticalExecutor:
             costs=self._cost_model,
             quote_age_seconds=effective_quote_age,
             direction=direction,
-            # I5: a REDUCTION is never gated, but it is still an edge decision
-            # and must publish an audit record. ``reduce_only=True`` makes the
-            # verdict an ungated market-order shape instead of a hurdle pass.
             reduce_only=reduce_only,
         )
         self._last_edge_breakdown[symbol] = breakdown
@@ -4757,9 +3921,6 @@ class TacticalExecutor:
     ) -> None:
         """Print the auditable edge line plus its full-precision JSON (I5)."""
         reasons_text = ",".join(breakdown.reasons)
-        # I5: the human line plus the FULL-precision JSON payload, so every input
-        # (venue fee, quote age, bid/ask, ATR) is auditable and the decision can
-        # be recomputed exactly from the log alone.
         print(
             f"[executor] edge breakdown {symbol}: quote_source={quote_source} "
             f"half_spread_bps={breakdown.half_spread_bps:.2f} "
@@ -4822,26 +3983,10 @@ class TacticalExecutor:
             features = {}
         if last_price is None:
             last_price = 0.0
-        # I5: EVERY entry decision -- including one refused before the hurdle is
-        # reached -- must publish a full ``EdgeBreakdown``, because a bare
-        # ``skip`` line leaves the decision unrecomputable. It is therefore built
-        # ONCE here (stored per symbol, not logged yet) and each early refusal
-        # below only stamps its own reason onto that verdict.
-        #
-        # SPEC-W2-04 I3 / Sub-task 0A-9: the PRICE age is validated here as well
-        # as inside ``_effective_quote_age_seconds``. A non-finite or
-        # unparseable age (``NaN``/``+inf``/``-inf``/``"invalid"``) cannot prove
-        # freshness, so it is downgraded to UNKNOWN (``None``) -- which the
-        # hurdle refuses as ``stale_quote`` -- instead of being handed to
-        # ``max()``, where a ``NaN`` lost to a flattering ``quote_age_seconds``
-        # of ``0.0`` and the entry was allowed. A NEGATIVE age is a genuine
-        # future-dated stamp and is passed through so ``stale_quote`` names it.
         valid_price_age = self._finite_float(price_age_seconds)
         if valid_price_age is None or valid_price_age < 0.0 or (
             valid_price_age > float(config.MAX_DATA_STALENESS_SECONDS)
         ):
-            # ``None`` when the age is unprovable or merely too old; a negative
-            # (future-dated) leg is preserved so the breakdown reports it.
             price_age_for_edge = (
                 valid_price_age
                 if valid_price_age is not None and valid_price_age < 0.0
@@ -4859,9 +4004,6 @@ class TacticalExecutor:
             urgency=urgency,
             now=now,
         )
-        # SPEC-W2-03 / FBOT-03(c): a row the strategist's rate guard blocked is
-        # still refused FIRST -- a stale or hostile macro state can never be
-        # re-entered from an old allocation (I1/I2).
         guard_reason = (
             getattr(target, "guard_reason", None) if target is not None else None
         )
@@ -4875,8 +4017,6 @@ class TacticalExecutor:
             print(f"[executor] skip entry {symbol}: {guard_reason}")
             return False
 
-        # Entry-time re-check: the allocation may predate a macro shock. For a
-        # guarded instrument, re-evaluate the PIT rate state at the order clock.
         rate_guard_reason = self._rate_guard_entry_block_reason(
             symbol=symbol, now=now
         )
@@ -4932,8 +4072,6 @@ class TacticalExecutor:
         raw_expected = (
             getattr(target, "expected_return", None) if target is not None else None
         )
-        # A short increase is profitable when the price FALLS, so its edge is
-        # the negated expected return; a long increase uses it as-is.
         direction = -1.0 if desired_delta_weight < 0 else 1.0
         side_text = "short" if direction < 0 else "long"
         try:
@@ -4941,12 +4079,6 @@ class TacticalExecutor:
         except (TypeError, ValueError):
             expected_edge_bps = float("nan")
 
-        # Unknown risk telemetry can never look healthy (SPEC-W1-10 I5).
-        # SPEC-W2-04 I5 (0A-7): these three refusals happen BEFORE the verdict is
-        # logged, so they must stamp their own reason onto the breakdown and log
-        # ``allowed=False`` -- otherwise the log would show an ``allowed=True``
-        # entry that never became an order, and ``_last_edge_breakdown[symbol]``
-        # would contradict the decision.
         if self._last_open_order_count < 0:
             self._refuse_entry_with_breakdown(
                 symbol=symbol,
@@ -4978,13 +4110,8 @@ class TacticalExecutor:
             print(f"[executor] skip entry {symbol}: rolling 24h window incomplete")
             return False
 
-        # SPEC-W2-04: the breakdown built above is the hurdle verdict for this
-        # decision; log it in full (I5) before deciding.
         self._log_edge_breakdown(symbol, quote_source, breakdown)
 
-        # SPEC-W7-01 item 7: cost + ONCE-per-trade floor/carry. The static
-        # ESTIMATED_ROUND_TRIP_COST_BPS term remains the deployment floor, so a
-        # tight book cannot under-cut a deliberately higher configured cost.
         carry_or_min = _edge_carry_or_min_bps(horizon)
         hurdle_multiplier = max(1.0, float(edge_hurdle_multiplier))
         required_edge_bps = (
@@ -5041,8 +4168,6 @@ class TacticalExecutor:
             return "rate_guard:stale"
         return guard_reason_for_symbol(state, symbol)
 
-    # -- order price resolution + freshness (SPEC-W1-08 I4) ------------------
-
     def _resolve_order_price(
         self, *, symbol: str, features, as_of: datetime, lineage=None
     ) -> tuple[float | None, str | None, float | None]:
@@ -5092,8 +4217,6 @@ class TacticalExecutor:
             return None, None, None
         available_at, price = daily
         age = max(0.0, (now_utc - available_at).total_seconds())
-        # The age is reported even when too stale so telemetry names the real
-        # source the executor rejected; the caller applies the freshness gate.
         return price, "daily_close", age
 
     def _last_price_is_daily(self, *, symbol: str, features, lineage=None) -> bool:
@@ -5179,7 +4302,6 @@ class TacticalExecutor:
         if getattr(risk_decision, "kill_process", False):
             return 0.0
         if getattr(risk_decision, "force_liquidation", False):
-            # LIQUIDATE_ONLY: drive every position to flat.
             return -current_weight
 
         exposure_before = abs(current_weight)

@@ -894,7 +894,10 @@ def _reject_constant(token: str) -> Any:
 
 def _decimals_to_floats(value: Any) -> Any:
     if isinstance(value, Decimal):
-        return float(value)
+        f = float(value)
+        if not math.isfinite(f):
+            raise SchemaValidationError(f"numeric value overflows IEEE-754 float: {value!r}")
+        return f
     if isinstance(value, dict):
         return {k: _decimals_to_floats(v) for k, v in value.items()}
     if isinstance(value, list):

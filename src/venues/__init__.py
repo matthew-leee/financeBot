@@ -1,35 +1,5 @@
-"""Paper venue tracks, final ablation, and forward-paper evaluator (SPEC-W6-01..04)."""
+"""Paper venue tracks (Polymarket, Kalshi, Hyperliquid)."""
 
-from .final_ablation import (
-    DEFAULT_SEED as FINAL_ABLATION_DEFAULT_SEED,
-    FINAL_ABLATION_VERSION,
-    MIN_TRADES_FOR_CLAIM as FINAL_ABLATION_MIN_TRADES_FOR_CLAIM,
-    V3ComponentGates,
-    compute_reproducibility_sha256,
-    run_final_ablation,
-)
-from .forward_paper import (
-    DEFAULT_KILL_EXPECTANCY_THRESHOLD_BPS,
-    DEFAULT_MAX_DRAWDOWN_BUDGET_PCT,
-    DEFAULT_MIN_ADDITIONAL_FILLS,
-    FORWARD_PAPER_VERSION,
-    INITIAL_W6_BASELINE_COMMIT,
-    INITIAL_W6_PREREG_AT,
-    INITIAL_W6_WINDOW_END,
-    INITIAL_W6_WINDOW_START,
-    ForwardPaperInput,
-    ForwardPaperPreRegistration,
-    ForwardPaperReport,
-    build_initial_w6_forward_paper_report,
-    create_preregistration,
-    evaluate_forward_paper,
-    forward_paper_report_from_dict,
-    load_forward_paper_input_from_ledger,
-    load_forward_paper_report,
-    render_forward_paper_markdown,
-    verify_forward_report_hash,
-    verify_preregistration_hash,
-)
 from .hyperliquid_paper import (
     HYPERLIQUID_ALLOWED_INFO_TYPES,
     HYPERLIQUID_ALLOWED_URLS,
@@ -39,20 +9,12 @@ from .hyperliquid_paper import (
     HYPERLIQUID_TIER0_TAKER_FEE_BPS,
     HYPERLIQUID_VENUE_VERSION,
     HYPERLIQUID_WRAPPED_SPOT_BASE_MAP,
-    FundingArbPlan,
-    FundingArbSimulationResult,
     HlMarketSnapshot,
     HyperliquidEndpointError,
     HyperliquidError,
     HyperliquidPayloadError,
     HyperliquidReadOnlyCollector,
-    MakerBreakoutPlan,
-    MakerBreakoutResult,
     canonical_perp_base_for_spot,
-    plan_funding_arb,
-    plan_maker_breakout,
-    simulate_funding_arb,
-    simulate_maker_breakout,
     validate_hyperliquid_url,
     validate_info_payload,
 )

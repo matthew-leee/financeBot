@@ -22,13 +22,11 @@ TRIGGER_VERSION = "1.0.0"
 _EPS = 1e-12
 _ONE_HOUR = timedelta(hours=1)
 
-
 class TriggerReason(str, Enum):
     NEW_MATERIAL_EVENT = "new_material_event"
     CANDIDATE_THRESHOLD = "candidate_threshold"
     THESIS_INVALIDATION = "thesis_invalidation"
     MANUAL = "manual"
-
 
 @dataclass(frozen=True)
 class Trigger:
@@ -37,13 +35,11 @@ class Trigger:
     event_id: str | None
     detail: dict[str, Any] = field(default_factory=dict)
 
-
 @dataclass(frozen=True)
 class TriggerCollectionResult:
     triggers: tuple[Trigger, ...]
     dropped: tuple[tuple[Trigger, str], ...]
     counts_by_reason: dict[str, int]
-
 
 @dataclass(frozen=True)
 class _MaterialEvent:
@@ -53,7 +49,6 @@ class _MaterialEvent:
     tier1_contradiction: bool
     detail: dict[str, Any]
 
-
 def _as_utc(value: object, field_name: str) -> datetime:
     if not isinstance(value, datetime):
         raise ValueError(f"{field_name} must be a timezone-aware datetime")
@@ -61,14 +56,12 @@ def _as_utc(value: object, field_name: str) -> datetime:
         raise ValueError(f"{field_name} must be timezone-aware (UTC)")
     return value.astimezone(timezone.utc)
 
-
 def _maybe_utc(value: object) -> datetime | None:
     if not isinstance(value, datetime):
         return None
     if value.tzinfo is None or value.utcoffset() is None:
         return None
     return value.astimezone(timezone.utc)
-
 
 def _read(obj: object, key: str, default: Any = None) -> Any:
     """Read ``key`` from a mapping, an attribute, or the event's frozen ``raw``."""
@@ -84,10 +77,8 @@ def _read(obj: object, key: str, default: Any = None) -> Any:
         return raw[key]
     return default
 
-
 def _norm_symbol(value: object) -> str:
     return str(value or "").strip().upper().replace("_", "")
-
 
 def _symbol_aliases(symbol: str) -> frozenset[str]:
     key = _norm_symbol(symbol)
@@ -99,14 +90,12 @@ def _symbol_aliases(symbol: str) -> frozenset[str]:
                 aliases.add(head)
     return frozenset(aliases)
 
-
 def _nonzero(value: object) -> bool:
     if isinstance(value, bool):
         return False
     if isinstance(value, (int, float)):
         return math.isfinite(float(value)) and abs(float(value)) > _EPS
     return False
-
 
 def _position_is_open(value: object) -> bool:
     if _nonzero(value):
@@ -117,7 +106,6 @@ def _position_is_open(value: object) -> bool:
         _nonzero(getattr(value, attr, None))
         for attr in ("weight", "qty", "quantity", "market_value")
     )
-
 
 def _held_symbols(positions: object) -> tuple[str, ...]:
     """Held symbols from a mapping or a ``PortfolioSnapshot``-like object."""
@@ -136,7 +124,6 @@ def _held_symbols(positions: object) -> tuple[str, ...]:
     return tuple(
         sorted(str(symbol) for symbol, value in source.items() if symbol and _position_is_open(value))
     )
-
 
 def _allocation_symbols(allocation: object) -> tuple[str, ...]:
     if allocation is None:
@@ -160,7 +147,6 @@ def _allocation_symbols(allocation: object) -> tuple[str, ...]:
             symbols.append(str(symbol))
     return tuple(sorted(symbols))
 
-
 def _event_symbols(event: object) -> frozenset[str]:
     keys: set[str] = set()
     for field_name in ("symbol", "ticker"):
@@ -179,7 +165,6 @@ def _event_symbols(event: object) -> frozenset[str]:
             keys.add(token.rsplit(":", 1)[-1])
     return frozenset(keys)
 
-
 def _stamp_passed(value: object) -> bool:
     """True only when a gate stamp explicitly asserts a pass (fail closed).
 
@@ -195,7 +180,6 @@ def _stamp_passed(value: object) -> bool:
     if isinstance(value, Mapping):
         if value.get("passed") is True or value.get("gate_passed") is True:
             return True
-        # One nested hop: {"verdict": {...}}, {"filter_verdict": {...}}, etc.
         for key in ("verdict", "filter_verdict", "gate_verdict"):
             if key in value:
                 if _stamp_passed(value.get(key)):  # type: ignore[arg-type]
@@ -203,14 +187,11 @@ def _stamp_passed(value: object) -> bool:
         return False
     if value is None or isinstance(value, (bool, int, float)):
         return False
-    # A Wave 3 ``FilterVerdict`` (or alike) attached directly.
     return getattr(value, "passed", None) is True or getattr(value, "gate_passed", None) is True
-
 
 def _gate_passed(event: object) -> bool:
     if _read(event, "gate_passed") is True or _read(event, "passed") is True:
         return True
-    # Wave 3 4-gate stamps: top-level and metadata-nested, object or dict.
     for key in ("filter_verdict", "gate_verdict", "verdict"):
         if _stamp_passed(_read(event, key)):
             return True
@@ -223,7 +204,6 @@ def _gate_passed(event: object) -> bool:
                 if _stamp_passed(metadata.get(key)):
                     return True
     return False
-
 
 def _tier1_contradiction(event: object) -> bool:
     tier = _read(event, "tier")
@@ -239,15 +219,16 @@ def _tier1_contradiction(event: object) -> bool:
         flag = _read(event, "contradiction")
     return flag is True
 
-
 def _event_detail(event: object, available_at: datetime) -> dict[str, Any]:
     detail: dict[str, Any] = {"available_at": available_at.isoformat()}
     for key in ("source", "title", "event_time"):
         value = _read(event, key)
         if value is not None:
             detail[key] = value.isoformat() if isinstance(value, datetime) else str(value)
+    src_url = _read(event, "source_url") or _read(event, "url")
+    if src_url is not None and str(src_url).strip():
+        detail["source_url"] = str(src_url).strip()
     return detail
-
 
 def _material_events(
     events: Sequence[object],
@@ -292,10 +273,8 @@ def _material_events(
         ))
     return material
 
-
 def _sorted_norm(values: AbstractSet[str] | Sequence[str]) -> frozenset[str]:
     return frozenset(_norm_symbol(value) for value in values)
-
 
 def collect_triggers(
     *,
@@ -464,19 +443,16 @@ def collect_triggers(
         counts_by_reason=counts,
     )
 
-
 def _finite_number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     number = float(value)
     return number if math.isfinite(number) else None
 
-
 def _breakdown_value(breakdown: object, key: str) -> object:
     if isinstance(breakdown, Mapping):
         return breakdown.get(key)
     return getattr(breakdown, key, None)
-
 
 def _extract_candidate_edges(symbol: object, breakdown: object) -> dict[str, tuple[float, float]] | None:
     """Extract ``{symbol: (expected, hurdle)}`` from a breakdown, fail closed."""
@@ -498,7 +474,6 @@ def _extract_candidate_edges(symbol: object, breakdown: object) -> dict[str, tup
     if expected is None or hurdle is None:
         return None
     return {symbol_text: (expected, hurdle)}
-
 
 class TriggerController:
     """Stateful event-driven trigger controller.
@@ -599,13 +574,23 @@ class TriggerController:
         else:
             loaded_events = ()
 
+        scoped_sym = _norm_symbol(symbol) if symbol is not None else None
+        effective_last_run = (
+            getattr(self, "_last_run_by_symbol", {}).get(scoped_sym)
+            if scoped_sym
+            else self.last_run
+        )
+        effective_positions = positions
+        if scoped_sym and effective_positions is None and allocation is None:
+            effective_positions = {scoped_sym: 1.0}
+
         try:
             result = collect_triggers(
                 events=loaded_events,
-                positions=positions,
+                positions=effective_positions,
                 allocation=allocation,
                 now=now_utc,
-                last_run=self.last_run,
+                last_run=effective_last_run,
                 last_seen_event_ids=set(self.last_seen_event_ids),
                 candidate_edges=candidate_edges,
                 regime_flips=regime_flips or (),
@@ -621,7 +606,14 @@ class TriggerController:
         except Exception:
             return self._empty()
 
-        # Update state only from accepted triggers.
+        if scoped_sym:
+            kept = tuple(t for t in result.triggers if _norm_symbol(t.symbol) == scoped_sym)
+            result = TriggerCollectionResult(
+                triggers=kept,
+                dropped=result.dropped,
+                counts_by_reason=result.counts_by_reason,
+            )
+
         for trigger in result.triggers:
             norm_sym = _norm_symbol(trigger.symbol)
             if norm_sym:
@@ -635,7 +627,12 @@ class TriggerController:
                 self.last_seen_event_ids.discard(event_id)
         self._prune_timestamps(now_utc)
         if events_from_source:
-            self.last_run = now_utc
+            if scoped_sym:
+                if not hasattr(self, "_last_run_by_symbol"):
+                    self._last_run_by_symbol = {}
+                self._last_run_by_symbol[scoped_sym] = now_utc
+            else:
+                self.last_run = now_utc
         return result
 
     def __call__(
@@ -670,7 +667,6 @@ class TriggerController:
             stop_breaches=stop_breaches,
             manual_triggers=manual_triggers,
         )
-
 
 __all__ = [
     "TRIGGER_VERSION",

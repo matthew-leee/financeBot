@@ -75,7 +75,6 @@ __all__ = [
     "rate_guard_thresholds_dict",
 ]
 
-
 class RateRegime(str, Enum):
     """Deterministic macro rate/credit regime relevant to duration/credit."""
 
@@ -85,13 +84,8 @@ class RateRegime(str, Enum):
     CREDIT_STRESS = "credit_stress"
     BULL_FLATTENER = "bull_flattener"
 
-
-# FRED ids that are mandatory inputs to the guard.
 _REQUIRED_SERIES: tuple[str, ...] = ("DGS10", "DGS2", "DFII10", "BAMLH0A0HYM2")
 
-# Fallback (entity, field) pairs if config.FRED_SERIES ever loses an entry.
-# The live match table is rebuilt from config on every evaluation so an
-# operator/ablation can override the mapping without editing this module.
 _DEFAULT_SERIES_SPECS: dict[str, tuple[str, str]] = {
     "DGS10": ("US10Y", "yield"),
     "DGS2": ("US2Y", "yield"),
@@ -99,9 +93,6 @@ _DEFAULT_SERIES_SPECS: dict[str, tuple[str, str]] = {
     "BAMLH0A0HYM2": ("HY_OAS", "spread_pct"),
 }
 
-# Regimes that block each guarded instrument. Everything else (NEUTRAL and
-# BULL_FLATTENER) leaves duration/credit targets untouched; staleness is
-# handled separately and blocks ALL guarded symbols (fail closed).
 _BLOCKED_BY_REGIME: dict[RateRegime, frozenset[str]] = {
     RateRegime.NEUTRAL: frozenset(),
     RateRegime.RISING_REAL_YIELD: frozenset({"TLT", "IEF", "LQD"}),
@@ -110,15 +101,6 @@ _BLOCKED_BY_REGIME: dict[RateRegime, frozenset[str]] = {
     RateRegime.BULL_FLATTENER: frozenset(),
 }
 
-# Config knobs that can change a rate-guard DECISION, with the fallbacks used
-# when config has lost one. The classification thresholds are the I5 contract;
-# the two windows are included because they change the INPUTS of a
-# classification (a lookback/age ablation is a strategy variant, so a report
-# that omits them cannot be reproduced). Deliberately NOT included: bot-wide
-# constants such as ``MAX_DATA_STALENESS_SECONDS`` (not a rate-guard threshold;
-# already recorded in ``decision_stale`` reasons) and the variant identity
-# ``RATE_GUARD_ENABLED`` / ``RATE_GUARD_SYMBOLS`` (an ablation report records
-# those as the variant definition, not as a threshold).
 _THRESHOLD_DEFAULTS: dict[str, float] = {
     "RATE_GUARD_HY_OAS_CHANGE_BPS": 50.0,
     "RATE_GUARD_HY_OAS_LEVEL_BPS": 600.0,
@@ -133,13 +115,11 @@ _THRESHOLD_DEFAULTS: dict[str, float] = {
 
 _STALE_GUARD_REASON = "rate_guard:stale"
 
-
 def _to_utc(ts: datetime) -> datetime:
     """Normalize any datetime to timezone-aware UTC (naive assumed UTC)."""
     if ts.tzinfo is None:
         return ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)
-
 
 def _coerce_datetime(value: Any) -> datetime | None:
     """Best-effort datetime coercion for store doubles and persisted records."""
@@ -159,7 +139,6 @@ def _coerce_datetime(value: Any) -> datetime | None:
             return None
     return None
 
-
 def _finite_float(value: Any) -> float | None:
     """Return a finite float or None (NaN/inf/missing must never classify)."""
     try:
@@ -169,7 +148,6 @@ def _finite_float(value: Any) -> float | None:
     if not math.isfinite(number):
         return None
     return number
-
 
 def _bps(value: float) -> float:
     """Round a basis-point value just enough to remove binary-float noise.
@@ -181,11 +159,9 @@ def _bps(value: float) -> float:
     """
     return round(float(value), 9)
 
-
 def _config_threshold(name: str, default: float) -> float:
     """Read a threshold from config at CALL time (supports replay ablations)."""
     return float(getattr(config, name, default))
-
 
 def rate_guard_thresholds_dict() -> dict[str, float]:
     """Config knobs the guard reads, for replay/ablation provenance (I5).
@@ -202,7 +178,6 @@ def rate_guard_thresholds_dict() -> dict[str, float]:
         for name, default in _THRESHOLD_DEFAULTS.items()
     }
 
-
 def _series_specs() -> dict[str, tuple[str, str]]:
     """Current FRED series-id -> (entity_id, field) match table."""
     specs = dict(_DEFAULT_SERIES_SPECS)
@@ -213,7 +188,6 @@ def _series_specs() -> dict[str, tuple[str, str]]:
             if isinstance(spec, (tuple, list)) and len(spec) >= 2:
                 specs[series_id] = (str(spec[0]), str(spec[1]))
     return specs
-
 
 def _collect_records(store: object) -> list[Any]:
     """Extract the record collection from a PIT store or a store double.
@@ -229,8 +203,6 @@ def _collect_records(store: object) -> list[Any]:
         return list(store.values())
     by_key = getattr(store, "_by_key", None)
     if isinstance(by_key, Mapping):
-        # An empty mapping may be a price-fallback stub with macro records held
-        # elsewhere, so only short-circuit once it actually contains records.
         if by_key:
             return list(by_key.values())
     elif isinstance(by_key, Iterable) and not isinstance(by_key, (str, bytes)):
@@ -254,9 +226,7 @@ def _collect_records(store: object) -> list[Any]:
 
     if isinstance(store, Iterable) and not isinstance(store, (str, bytes)):
         return list(store)
-    # An empty ``_by_key`` is a real (empty) PIT store: no records -> stale.
     return []
-
 
 def _daily_rank_key(
     event_time: datetime,
@@ -271,7 +241,6 @@ def _daily_rank_key(
     """
     _rank, available_at, revision_id, _value = candidate
     return (event_time, available_at, revision_id)
-
 
 def _collapse_daily(
     by_event: Mapping[datetime, tuple[int, datetime, str, float]],
@@ -298,7 +267,6 @@ def _collapse_daily(
         _rank, available_at, _revision, value = by_event[event_time]
         observations.append((event_time, available_at, value))
     return observations
-
 
 def _series_observations(
     records: Iterable[Any],
@@ -329,8 +297,6 @@ def _series_observations(
         available_at = _coerce_datetime(getattr(record, "available_at", None))
         if event_time is None or available_at is None:
             continue
-        # No look-ahead on EITHER stamp. (A malformed record with a future
-        # event_time but a past available_at must not leak into the state.)
         if available_at > as_of or event_time > as_of:
             continue
         value = _finite_float(getattr(record, "value", None))
@@ -362,7 +328,6 @@ def _series_observations(
         for series_id, by_event in by_series_event.items()
     }
 
-
 def _candidate_key(candidate: tuple[int, datetime, str, float]) -> tuple:
     """Deterministic winner among same-observation revisions.
 
@@ -374,10 +339,8 @@ def _candidate_key(candidate: tuple[int, datetime, str, float]) -> tuple:
     rank, available_at, revision_id, _value = candidate
     return (available_at, -rank, revision_id)
 
-
 def _canonical_symbol(symbol: object) -> str:
     return str(symbol or "").strip().upper()
-
 
 def _guard_symbols(symbols: Iterable[str] | str | None = None) -> tuple[str, ...]:
     """Canonical guarded-symbol tuple, read from config when not overridden."""
@@ -389,11 +352,9 @@ def _guard_symbols(symbols: Iterable[str] | str | None = None) -> tuple[str, ...
         raw = (raw,)
     return tuple(_canonical_symbol(sym) for sym in raw if _canonical_symbol(sym))
 
-
 def is_rate_guard_symbol(symbol: object, *, symbols: Iterable[str] | str | None = None) -> bool:
     """True when ``symbol`` belongs to the guarded duration/credit set."""
     return _canonical_symbol(symbol) in _guard_symbols(symbols)
-
 
 def _regime_details(
     *,
@@ -444,7 +405,6 @@ def _regime_details(
         )
     return ()
 
-
 def _classify_regime(
     *,
     slope_2s10s_bps: float | None,
@@ -492,7 +452,6 @@ def _classify_regime(
     ):
         return RateRegime.BULL_FLATTENER
     return RateRegime.NEUTRAL
-
 
 @dataclass(frozen=True)
 class RateGuardState:
@@ -543,7 +502,6 @@ class RateGuardState:
             if guard_reason_for_symbol(self, symbol) is not None
         )
 
-
 def evaluate_rate_guard(
     store: object,
     *,
@@ -579,8 +537,6 @@ def evaluate_rate_guard(
     reasons: list[str] = []
     stale = False
 
-    # Decision-timestamp staleness: a strategy decision made long ago must not
-    # be treated as a current macro view (fail closed).
     decision_age_seconds = (now_utc - as_of_utc).total_seconds()
     max_decision_age = _config_threshold("MAX_DATA_STALENESS_SECONDS", 900.0)
     if decision_age_seconds > max_decision_age:
@@ -664,7 +620,6 @@ def evaluate_rate_guard(
     if dgs10 is not None and dgs2 is not None:
         slope_2s10s_bps = _bps((dgs10 - dgs2) * 100.0)
 
-    # FRED reports the OAS in PERCENT (4.50 -> 450 bps). Convert exactly once.
     hy_oas_bps: float | None = None
     if hy_oas_percent is not None:
         hy_oas_bps = _bps(hy_oas_percent * 100.0)
@@ -701,7 +656,6 @@ def evaluate_rate_guard(
         hy_oas_change_20d_bps=hy_oas_change,
     )
 
-
 def guard_reason_for_symbol(
     state: RateGuardState,
     symbol: object,
@@ -725,7 +679,6 @@ def guard_reason_for_symbol(
         return f"rate_guard:{state.regime.value}"
     return None
 
-
 def _row_symbol(row: Any, fallback: object) -> str:
     """Resolve a row's symbol, tolerating dict rows and key-only mappings."""
     if isinstance(row, Mapping):
@@ -733,7 +686,6 @@ def _row_symbol(row: Any, fallback: object) -> str:
     else:
         value = getattr(row, "symbol", fallback)
     return _canonical_symbol(value)
-
 
 def _blocked_row(row: Any, reason: str) -> Any:
     """Return a copy of ``row`` with positive exposure zeroed and the reason set.
@@ -769,7 +721,6 @@ def _blocked_row(row: Any, reason: str) -> Any:
     except Exception:  # noqa: BLE001 -- never fail the guard on a row shape
         return row
 
-
 def apply_rate_guard(
     rows: Any,
     state: RateGuardState,
@@ -783,8 +734,6 @@ def apply_rate_guard(
     is updated in place; tuple/list inputs are rebuilt.
     """
     if isinstance(rows, Mapping):
-        # A dict[MutableMapping] is updated in place; an immutable mapping is
-        # copied so the caller still receives the fully guarded result.
         if isinstance(rows, MutableMapping):
             target = rows
         else:

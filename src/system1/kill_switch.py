@@ -71,12 +71,18 @@ class SystemOneKillSwitch:
         try:
             return bool(self._ledger.is_halted(now=now) if now is not None else self._ledger.is_halted())
         except TypeError:
-            return bool(self._ledger.is_halted())  # type: ignore[call-arg]
+            try:
+                return bool(self._ledger.is_halted())  # type: ignore[call-arg]
+            except Exception:
+                return True
+        except Exception:
+            # INV-31: Fail closed on any ledger error (corrupt/locked DB).
+            return True
 
     def status(self, *, now: datetime | None = None) -> KillSwitchStatus:
-        self._check(now if now is not None else self._clock())
+        resolved_now = self._check(now if now is not None else self._clock())
         file_latched, file_reason = self._file()
-        ledger_halted = self._ledger_halted(now)
+        ledger_halted = self._ledger_halted(resolved_now)
         engaged = (not self._enabled) or self._env_kill or self._in_memory or file_latched or ledger_halted
         reason = self._reason if self._in_memory else file_reason if file_latched else None
         if reason is None and not self._enabled:

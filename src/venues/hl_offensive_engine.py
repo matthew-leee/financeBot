@@ -77,12 +77,6 @@ _HOURS_PER_YEAR = 24.0 * 365.0
 _DAYS_PER_YEAR = 365.0
 _TOLERANCE = 1e-9
 
-
-# ---------------------------------------------------------------------------
-# Small validation helpers
-# ---------------------------------------------------------------------------
-
-
 def _finite(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(f"{name} must be a finite number")
@@ -91,20 +85,17 @@ def _finite(value: Any, name: str) -> float:
         raise ValueError(f"{name} must be finite")
     return number
 
-
 def _positive(value: Any, name: str) -> float:
     number = _finite(value, name)
     if number <= 0.0:
         raise ValueError(f"{name} must be greater than zero")
     return number
 
-
 def _nonnegative(value: Any, name: str) -> float:
     number = _finite(value, name)
     if number < 0.0:
         raise ValueError(f"{name} must be non-negative")
     return number
-
 
 def _market_number(value: Any, name: str) -> float:
     """Coerce a venue JSON number (numeric string or real) fail-closed."""
@@ -119,7 +110,6 @@ def _market_number(value: Any, name: str) -> float:
         raise ValueError(f"{name} must be finite")
     return number
 
-
 def _maybe_finite(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -127,7 +117,6 @@ def _maybe_finite(value: Any) -> float | None:
         return None
     number = float(value)
     return number if math.isfinite(number) else None
-
 
 def _iso(value: datetime | str | None) -> str | None:
     if value is None:
@@ -142,10 +131,8 @@ def _iso(value: datetime | str | None) -> str | None:
         raise ValueError("timestamp must be timezone-aware")
     return value.astimezone(timezone.utc).isoformat()
 
-
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
 
 def _json_text(meta: Mapping[str, Any] | None) -> str:
     if meta is None:
@@ -163,17 +150,17 @@ def _json_text(meta: Mapping[str, Any] | None) -> str:
     except (TypeError, ValueError) as exc:
         raise ValueError("meta must be JSON serialisable") from exc
 
-
 def _short_liquidation_price(
     entry_price: float, leverage: float, maintenance_margin_rate: float
 ) -> float:
-    return entry_price * (1.0 + 1.0 / leverage - maintenance_margin_rate)
+    return entry_price * (1.0 + 1.0 / leverage) / (1.0 + maintenance_margin_rate)
 
-
-# ---------------------------------------------------------------------------
-# Sleeve 2A - true delta-neutral spot+perp carry
-# ---------------------------------------------------------------------------
-
+def _short_liquidation_price_for_margin(
+    entry_price: float, notional_usd: float, margin_usd: float, maintenance_margin_rate: float
+) -> float:
+    """Exact isolated short liquidation price given current posted perp margin."""
+    qty = notional_usd / entry_price
+    return (margin_usd + qty * entry_price) / (qty * (1.0 + maintenance_margin_rate))
 
 @dataclass(frozen=True)
 class CarryEntryPlan:
@@ -213,7 +200,6 @@ class CarryEntryPlan:
     def round_trip_cost_bps(self) -> float:
         return self.round_trip_fee_bps + self.round_trip_spread_bps
 
-
 @dataclass(frozen=True)
 class CarryCollateralCheck:
     current_buffer_pct: float
@@ -229,7 +215,6 @@ class CarryCollateralCheck:
     @property
     def current_buffer_bps(self) -> float:
         return self.current_buffer_pct * _BPS_PER_UNIT
-
 
 @dataclass(frozen=True)
 class CarrySimulationResult:
@@ -255,7 +240,6 @@ class CarrySimulationResult:
     exit_reason: str
     hours_held: int
     max_drawdown_pct: float
-
 
 def plan_carry_entry(
     *,
@@ -408,7 +392,6 @@ def plan_carry_entry(
         reasons=tuple(reasons),
     )
 
-
 def check_carry_collateral(
     plan: CarryEntryPlan,
     *,
@@ -436,8 +419,11 @@ def check_carry_collateral(
     if not 0.0 < trigger < target < 1.0:
         raise ValueError("collateral thresholds must satisfy 0 < trigger < target < 1")
 
-    buffer_pct = (plan.liquidation_price - mark) / mark
-    if mark >= plan.liquidation_price:
+    effective_liq = _short_liquidation_price_for_margin(
+        plan.perp_price, plan.notional_usd, margin, plan.maintenance_margin_rate
+    )
+    buffer_pct = (effective_liq - mark) / mark
+    if mark >= effective_liq:
         return CarryCollateralCheck(
             current_buffer_pct=buffer_pct,
             rebalance_required=False,
@@ -463,10 +449,9 @@ def check_carry_collateral(
         )
 
     target_liquidation = mark * (1.0 + target)
-    required_margin = plan.notional_usd * (
-        target_liquidation / plan.perp_price
-        - 1.0
-        + plan.maintenance_margin_rate
+    perp_qty_abs = abs(plan.perp_qty)
+    required_margin = perp_qty_abs * (
+        target_liquidation * (1.0 + plan.maintenance_margin_rate) - plan.perp_price
     )
     top_up = max(0.0, required_margin - margin)
     if top_up <= cash + _TOLERANCE:
@@ -492,7 +477,6 @@ def check_carry_collateral(
         action="close",
         reasons=("insufficient_collateral",),
     )
-
 
 def _parse_carry_tick(
     tick: Mapping[str, Any], index: int
@@ -523,7 +507,6 @@ def _parse_carry_tick(
         f"ticks[{index}].hours_per_bar",
     )
     return spot, mark, funding, ema_24h, hours
-
 
 def simulate_spot_perp_carry(
     plan: CarryEntryPlan,
@@ -578,7 +561,7 @@ def simulate_spot_perp_carry(
             exit_index = index
             exit_reason = "liquidation"
             exit_spot = spot
-            exit_perp = plan.liquidation_price
+            exit_perp = max(plan.liquidation_price, mark)
             break
         if ema_24h is not None and ema_24h < SLEEVE_2A_EXIT_FUNDING_APR:
             low_ema_hours += hours
@@ -630,7 +613,8 @@ def simulate_spot_perp_carry(
 
     peak = equity
     max_drawdown = 0.0
-    for index, (spot, mark, _funding, _ema, _hours) in enumerate(parsed):
+    active_slice = parsed[: exit_index + 1] if exit_index is not None else []
+    for index, (spot, mark, _funding, _ema, _hours) in enumerate(active_slice):
         mark_equity = (
             equity
             + plan.spot_qty * (spot - plan.spot_price)
@@ -667,12 +651,6 @@ def simulate_spot_perp_carry(
         max_drawdown_pct=max_drawdown,
     )
 
-
-# ---------------------------------------------------------------------------
-# Sleeve 2B - carry-aligned time-series momentum
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class TsmomUniverseEntry:
     coin: str
@@ -680,7 +658,6 @@ class TsmomUniverseEntry:
     open_interest_usd: float
     base_universe: bool
     replay_sharpe: float | None
-
 
 @dataclass(frozen=True)
 class TsmomSignal:
@@ -691,14 +668,12 @@ class TsmomSignal:
     valid: bool
     reasons: tuple[str, ...]
 
-
 @dataclass(frozen=True)
 class CrowdingDecision:
     allowed: bool
     size_multiplier: float
     paying_funding_apr: float
     reasons: tuple[str, ...]
-
 
 @dataclass(frozen=True)
 class TsmomEntryPlan:
@@ -729,7 +704,6 @@ class TsmomEntryPlan:
     exit_fill_mode: str
     authorized: bool
     reasons: tuple[str, ...]
-
 
 def select_tsmom_universe(
     contexts: Mapping[str, Mapping[str, Any]],
@@ -833,7 +807,6 @@ def select_tsmom_universe(
         )
     return tuple(base_entries + expanded)
 
-
 def tsmom_signal(
     r_20: float | None, r_60: float | None, sigma_ann: float | None
 ) -> TsmomSignal:
@@ -880,7 +853,6 @@ def tsmom_signal(
         valid=True,
         reasons=() if direction != 0 else ("flat_signal",),
     )
-
 
 def evaluate_crowding(
     direction: int,
@@ -971,7 +943,6 @@ def evaluate_crowding(
         paying_funding_apr=paying,
         reasons=tuple(vetoes + notes),
     )
-
 
 def build_tsmom_context_from_candles(
     candles: Any,
@@ -1076,7 +1047,6 @@ def build_tsmom_context_from_candles(
         "gpr_shock_z": gpr_shock_z,
         "bars": bars,
     }
-
 
 def plan_tsmom_entry(
     *,
@@ -1228,7 +1198,6 @@ def plan_tsmom_entry(
         reasons=tuple(reasons),
     )
 
-
 def _best_price(levels: Any, *, highest: bool) -> float | None:
     if not isinstance(levels, Sequence) or isinstance(levels, (str, bytes)):
         return None
@@ -1246,7 +1215,6 @@ def _best_price(levels: Any, *, highest: bool) -> float | None:
     if not prices:
         return None
     return max(prices) if highest else min(prices)
-
 
 def maker_limit_fill(
     *,
@@ -1293,7 +1261,6 @@ def maker_limit_fill(
         )
     return False
 
-
 def stop_exit_cost_bps(
     *,
     spread_bps: float,
@@ -1308,7 +1275,6 @@ def stop_exit_cost_bps(
     fee = _nonnegative(taker_fee_bps, "taker_fee_bps")
     multiple = _positive(atr_slippage_multiple, "atr_slippage_multiple")
     return fee + spread + multiple * atr
-
 
 @dataclass(frozen=True)
 class TsmomSimulationResult:
@@ -1336,7 +1302,6 @@ class TsmomSimulationResult:
     exit_reason: str
     bars_held: int
 
-
 def _parse_tsmom_bar(
     bar: Mapping[str, Any], index: int
 ) -> tuple[float, float, float, float, float]:
@@ -1354,7 +1319,6 @@ def _parse_tsmom_bar(
         bar.get("hours_per_bar", 24.0), f"bars[{index}].hours_per_bar"
     )
     return high, low, close, funding, hours
-
 
 def simulate_tsmom(
     plan: TsmomEntryPlan,
@@ -1514,12 +1478,6 @@ def simulate_tsmom(
         bars_held=exit_index - entry_index,
     )
 
-
-# ---------------------------------------------------------------------------
-# Sleeve 2C - shadow-only alt carry / squeeze replay
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class ShadowAltCarryConfig:
     sleeve: str = SLEEVE_2C
@@ -1541,7 +1499,6 @@ class ShadowAltCarryConfig:
         if leverage > SLEEVE_2C_MAX_LEVERAGE + _TOLERANCE:
             raise ValueError("sleeve 2C leverage is capped at 1.25x")
 
-
 @dataclass(frozen=True)
 class ShadowCarryPositionPlan:
     coin: str
@@ -1554,7 +1511,6 @@ class ShadowCarryPositionPlan:
     live_weight: float
     authorized: bool
     reasons: tuple[str, ...]
-
 
 def plan_shadow_alt_carry(
     *,
@@ -1599,7 +1555,6 @@ def plan_shadow_alt_carry(
         reasons=tuple(reasons),
     )
 
-
 @dataclass(frozen=True)
 class ShadowCarryEpisode:
     episode_id: str
@@ -1627,7 +1582,6 @@ class ShadowCarryEpisode:
         _iso(self.entry_ts)
         _iso(self.exit_ts)
 
-
 @dataclass(frozen=True)
 class ShadowGraduationCheck:
     episode_count: int
@@ -1640,7 +1594,6 @@ class ShadowGraduationCheck:
     live_weight: float
     wave7_locked: bool
     reasons: tuple[str, ...]
-
 
 def _coerce_shadow_episode(value: Any) -> ShadowCarryEpisode:
     if isinstance(value, ShadowCarryEpisode):
@@ -1658,7 +1611,6 @@ def _coerce_shadow_episode(value: Any) -> ShadowCarryEpisode:
             exit_ts=value.get("exit_ts"),
         )
     raise TypeError("episode must be a ShadowCarryEpisode or mapping")
-
 
 def shadow_graduation_check(
     episodes: Sequence[ShadowCarryEpisode | Mapping[str, Any]],
@@ -1717,12 +1669,6 @@ def shadow_graduation_check(
         wave7_locked=True,
         reasons=tuple(reasons),
     )
-
-
-# ---------------------------------------------------------------------------
-# Durable tournament/paper state
-# ---------------------------------------------------------------------------
-
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS hl_offensive_meta (
@@ -1796,7 +1742,6 @@ CREATE TABLE IF NOT EXISTS hl_shadow_episodes (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 """
-
 
 class HlOffensiveStateStore:
     """SQLite-backed paper state readable by the Batch-2 tournament tool."""
@@ -1915,6 +1860,55 @@ class HlOffensiveStateStore:
                     stamp,
                 ),
             )
+
+    def upsert_sleeve_state(
+        self,
+        *,
+        sleeve: str,
+        capital_usd: float,
+        realized_pnl_usd: float = 0.0,
+        unrealized_pnl_usd: float = 0.0,
+        fees_usd: float = 0.0,
+        funding_usd: float = 0.0,
+        max_drawdown_pct: float = 0.0,
+        round_trips: int = 0,
+    ) -> None:
+        live_weight = {SLEEVE_2A: LIVE_WEIGHT_2A, SLEEVE_2B: LIVE_WEIGHT_2B, SLEEVE_2C: LIVE_WEIGHT_2C}[sleeve]
+        self.record_sleeve_state(
+            sleeve=sleeve,
+            capital_usd=capital_usd,
+            live_eligible=(sleeve != SLEEVE_2C),
+            live_weight=live_weight,
+            realized_pnl_usd=realized_pnl_usd,
+            unrealized_pnl_usd=unrealized_pnl_usd,
+            fees_usd=fees_usd,
+            funding_usd=funding_usd,
+            max_drawdown_pct=max_drawdown_pct,
+            round_trips=round_trips,
+        )
+
+    def load_sleeve_states(self) -> dict[str, dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT sleeve, live_eligible, live_weight, capital_usd, realized_pnl_usd, "
+            "unrealized_pnl_usd, fees_usd, funding_usd, max_drawdown_pct, round_trips, updated_at "
+            "FROM hl_sleeve_state"
+        ).fetchall()
+        return {
+            str(r[0]): {
+                "sleeve": str(r[0]),
+                "live_eligible": bool(r[1]),
+                "live_weight": float(r[2]),
+                "capital_usd": float(r[3]),
+                "realized_pnl_usd": float(r[4]),
+                "unrealized_pnl_usd": float(r[5]),
+                "fees_usd": float(r[6]),
+                "funding_usd": float(r[7]),
+                "max_drawdown_pct": float(r[8]),
+                "round_trips": int(r[9]),
+                "updated_at": str(r[10]),
+            }
+            for r in rows
+        }
 
     def record_position(
         self,
@@ -2264,12 +2258,6 @@ class HlOffensiveStateStore:
             },
         }
 
-
-# ---------------------------------------------------------------------------
-# Engine orchestration
-# ---------------------------------------------------------------------------
-
-
 class HlOffensivePaperEngine:
     """Paper orchestration for the 50/50 2A/2B sleeves and zero-weight 2C."""
 
@@ -2280,9 +2268,6 @@ class HlOffensivePaperEngine:
         hl_capital_usd: float,
         clock: Any | None = None,
     ) -> None:
-        # SPEC-W7-07f T5.2: a fully demoted HL venue legitimately carries
-        # 0 capital; the runner skips new entries while still managing
-        # exits, so 0 must construct (negative still fails closed).
         self.hl_capital_usd = _nonnegative(hl_capital_usd, "hl_capital_usd")
         self.sleeve_2a_capital_usd = LIVE_WEIGHT_2A * self.hl_capital_usd
         self.sleeve_2b_capital_usd = LIVE_WEIGHT_2B * self.hl_capital_usd
@@ -2294,28 +2279,28 @@ class HlOffensivePaperEngine:
         self._seed_sleeves()
 
     def _seed_sleeves(self) -> None:
+        """Seed sleeve rows without wiping existing persisted PnL/fees/funding/round_trips on restart."""
         stamp = self._clock()
-        self.store.record_sleeve_state(
-            sleeve=SLEEVE_2A,
-            capital_usd=self.sleeve_2a_capital_usd,
-            live_eligible=True,
-            live_weight=LIVE_WEIGHT_2A,
-            updated_at=stamp,
-        )
-        self.store.record_sleeve_state(
-            sleeve=SLEEVE_2B,
-            capital_usd=self.sleeve_2b_capital_usd,
-            live_eligible=True,
-            live_weight=LIVE_WEIGHT_2B,
-            updated_at=stamp,
-        )
-        self.store.record_sleeve_state(
-            sleeve=SLEEVE_2C,
-            capital_usd=0.0,
-            live_eligible=False,
-            live_weight=LIVE_WEIGHT_2C,
-            updated_at=stamp,
-        )
+        existing = self.store.load_sleeve_states()
+        for sleeve, cap, eligible, weight in (
+            (SLEEVE_2A, self.sleeve_2a_capital_usd, True, LIVE_WEIGHT_2A),
+            (SLEEVE_2B, self.sleeve_2b_capital_usd, True, LIVE_WEIGHT_2B),
+            (SLEEVE_2C, 0.0, False, LIVE_WEIGHT_2C),
+        ):
+            prev = existing.get(sleeve)
+            self.store.record_sleeve_state(
+                sleeve=sleeve,
+                capital_usd=cap,
+                live_eligible=eligible,
+                live_weight=weight,
+                realized_pnl_usd=prev["realized_pnl_usd"] if prev else 0.0,
+                unrealized_pnl_usd=prev["unrealized_pnl_usd"] if prev else 0.0,
+                fees_usd=prev["fees_usd"] if prev else 0.0,
+                funding_usd=prev["funding_usd"] if prev else 0.0,
+                max_drawdown_pct=prev["max_drawdown_pct"] if prev else 0.0,
+                round_trips=prev["round_trips"] if prev else 0,
+                updated_at=stamp,
+            )
 
     def allocation(self) -> dict[str, float]:
         return {
@@ -2485,7 +2470,6 @@ class HlOffensivePaperEngine:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
-
 
 __all__ = [
     "CarryCollateralCheck",

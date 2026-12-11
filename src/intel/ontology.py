@@ -368,7 +368,6 @@ def load_company_tickers(source: str | Path | Mapping[str, Any]) -> dict[str, Co
     return _parse_company_payload(payload)
 _SEC_TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9./\-]{0,19}$")
 
-
 def _sec_cap_bound(name: str, value: Any) -> float | None:
     """Validate one optional market-cap bound (``None`` means unbounded)."""
     if value is None:
@@ -383,7 +382,6 @@ def _sec_cap_bound(name: str, value: Any) -> float | None:
             f"{name} must be a finite non-negative number or None, got {value!r}"
         )
     return number
-
 
 def _read_sec_cik_payload(source: str | Path | Mapping[str, Any] | list[Any]) -> Any:
     if isinstance(source, Mapping) or isinstance(source, list):
@@ -405,7 +403,6 @@ def _read_sec_cik_payload(source: str | Path | Mapping[str, Any] | list[Any]) ->
         raise OntologyIntegrityError(
             f"SEC CIK snapshot {str(path)!r} is not valid JSON: {exc}"
         ) from exc
-
 
 def _parse_sec_cik_records(
     payload: Any,
@@ -509,7 +506,6 @@ def _parse_sec_cik_records(
         records.append({"cik": cik, "ticker": ticker, "title": title})
     return tuple(records)
 
-
 def load_sec_cik_ontology(
     path: str | Path | Mapping[str, Any] | list[Any],
     *,
@@ -576,9 +572,6 @@ def load_sec_cik_ontology(
         if entity.cik is not None
     }
 
-    # Group NEW share-class tickers that share a canonical CIK.  The first
-    # ticker (deterministic lexical order) becomes the entity; additional
-    # tickers become resolution aliases only when the legal title is identical.
     groups: dict[str, list[dict[str, Any]]] = {}
     reserved_tickers = set(ticker_owner)
     for record in sorted(records, key=lambda r: (r["cik"], r["ticker"])):
@@ -587,20 +580,11 @@ def load_sec_cik_ontology(
             continue
         if _normalize_title(ticker) in used_names:
             continue
-        # A CIK already claimed by a base entity may not be merged with a new
-        # asset class, and a base entity may never be mutated.
         if record["cik"] in base_ciks:
             continue
         groups.setdefault(record["cik"], []).append(record)
         reserved_tickers.add(ticker)
 
-    # Cross-entity ticker-collision guard (T3.3): map every normalized ticker
-    # to the owning entity_id across base entities AND all planned new
-    # entities (deterministic primary ticker per CIK group). A new legal
-    # name or share-class alias colliding with ANOTHER entity's ticker is
-    # disambiguated/skipped, while a same-CIK alias that merely normalizes
-    # like its own primary ticker (e.g. BRK/B, BRK.B on equity:US:BRK-B)
-    # is preserved.
     all_planned_ticker_norms: dict[str, set[str]] = {}
     for entity in entities:
         if entity.ticker is not None:
@@ -668,7 +652,6 @@ def load_sec_cik_ontology(
             used_names.add(_normalize_title(alias))
 
     return Ontology(entities)
-
 
 def build_ontology(*, alpaca_asset_names: Mapping[str, str] | None = None, company_tickers: Any = None, extra_entities: Iterable[Entity] = ()) -> Ontology:
     """Build from seeds + validated external injections (see SPEC-W3-02)."""

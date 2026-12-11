@@ -308,64 +308,67 @@ def collect_ledger(key: str, path: Path | str) -> LedgerStatus:
         # AI budget: parse TEXT money columns defensively.
         c_intel = 0.0
         c_intel_known = False
-        for budget_table in ("budget_days", "reservations"):
-            if budget_table in tables:
+        # INV-34: Prefer authoritative `budget_days.spent_usd`; only fall back to
+        # `reservations.cost_usd` when `budget_days` is absent (never sum BOTH tables!).
+        if "budget_days" in tables:
+            try:
+                cols = [
+                    str(r[1])
+                    for r in connection.execute("PRAGMA table_info(budget_days)").fetchall()
+                ]
+            except sqlite3.Error:
+                cols = []
+            if "spent_usd" in cols:
                 try:
-                    cols = [
-                        str(r[1])
-                        for r in connection.execute(
-                            f"PRAGMA table_info({_quote_ident(budget_table)})"
-                        ).fetchall()
-                    ]
-                except sqlite3.Error:
-                    cols = []
-                if "spent_usd" in cols:
-                    try:
-                        if "day" in cols and "limit_usd" in cols:
-                            rows = connection.execute(
-                                "SELECT day, spent_usd, limit_usd FROM budget_days ORDER BY day ASC"
-                            ).fetchall()
-                            for day_val, amount, limit_val in rows:
-                                try:
-                                    amt = float(str(amount))
-                                    c_intel += amt
-                                    c_intel_known = True
-                                    extra["latest_budget_day"] = str(day_val)
-                                    extra["latest_day_spent_usd"] = amt
-                                except (TypeError, ValueError):
-                                    pass
-                                try:
-                                    if limit_val is not None:
-                                        extra["daily_limit_usd"] = float(str(limit_val))
-                                except (TypeError, ValueError):
-                                    pass
-                        else:
-                            rows = connection.execute(
-                                "SELECT spent_usd FROM budget_days"
-                            ).fetchall()
-                            for (amount,) in rows:
-                                try:
-                                    c_intel += float(str(amount))
-                                    c_intel_known = True
-                                except (TypeError, ValueError):
-                                    pass
-                    except sqlite3.Error:
-                        pass
-                if "cost_usd" in cols:
-                    try:
+                    if "day" in cols and "limit_usd" in cols:
                         rows = connection.execute(
-                            "SELECT cost_usd FROM reservations"
+                            "SELECT day, spent_usd, limit_usd FROM budget_days ORDER BY day ASC"
                         ).fetchall()
+                        for day_val, amount, limit_val in rows:
+                            try:
+                                amt = float(str(amount))
+                                c_intel += amt
+                                c_intel_known = True
+                                extra["latest_budget_day"] = str(day_val)
+                                extra["latest_day_spent_usd"] = amt
+                            except (TypeError, ValueError):
+                                pass
+                            try:
+                                if limit_val is not None:
+                                    extra["daily_limit_usd"] = float(str(limit_val))
+                            except (TypeError, ValueError):
+                                pass
+                    else:
+                        rows = connection.execute("SELECT spent_usd FROM budget_days").fetchall()
                         for (amount,) in rows:
-                            if amount is None:
-                                continue
                             try:
                                 c_intel += float(str(amount))
                                 c_intel_known = True
                             except (TypeError, ValueError):
                                 pass
-                    except sqlite3.Error:
-                        pass
+                except sqlite3.Error:
+                    pass
+        if not c_intel_known and "reservations" in tables:
+            try:
+                cols = [
+                    str(r[1])
+                    for r in connection.execute("PRAGMA table_info(reservations)").fetchall()
+                ]
+            except sqlite3.Error:
+                cols = []
+            if "cost_usd" in cols:
+                try:
+                    rows = connection.execute("SELECT cost_usd FROM reservations").fetchall()
+                    for (amount,) in rows:
+                        if amount is None:
+                            continue
+                        try:
+                            c_intel += float(str(amount))
+                            c_intel_known = True
+                        except (TypeError, ValueError):
+                            pass
+                except sqlite3.Error:
+                    pass
         if c_intel_known:
             extra["c_intel_usd"] = c_intel
         return LedgerStatus(

@@ -50,8 +50,6 @@ import pandas as pd
 
 import config
 
-# Re-exported so callers/tests can catch the fail-closed dispatch error from
-# either module, and so registry errors (same class) propagate unchanged.
 from src.catalyst_scanner import evaluate_catalyst_exit as _evaluate_catalyst_exit
 from src.model_io import ModelArtifactError
 from src.rate_guard import apply_rate_guard, evaluate_rate_guard
@@ -85,9 +83,6 @@ _EPS = 1e-12
 
 _LOGGER = logging.getLogger(__name__)
 
-# Intel v2 snapshot columns (SPEC-W3-10) consumed as diagnostics only.
-# Mirror of ``src.intel.service.INTEL_FEATURE_FIELDS`` (kept local to avoid
-# an import edge from the strategist into the intel service).
 _INTEL_FEATURE_FIELDS: tuple[str, ...] = (
     "intel:entity_precision",
     "intel:novelty_weighted_count",
@@ -98,31 +93,18 @@ _INTEL_FEATURE_FIELDS: tuple[str, ...] = (
     "intel:causal_horizon_mode",
 )
 
-# Auditable declaration of which strategist roles are deterministic (no artifact)
-# and exactly where the deterministic value comes from. Consumed by ops/audit
-# tooling; keep in sync with the implementation.
 DETERMINISTIC_ROLE_CONTRACT: dict[str, str] = {
     "regime": "deterministic: src/strategist.py _classify_regime(features); no artifact",
 }
 
-# Roles that must come from a registry artifact when one is configured: these
-# may never be silently replaced by a heuristic estimate (SPEC-W1-06 D2).
 MODEL_BACKED_ROLES: tuple[str, ...] = ("expected_return",)
 
-# Regime labels understood by `enforce_portfolio_constraints`.
 _KNOWN_REGIMES: frozenset[str] = frozenset(
     {"risk_on", "growth_slowdown", "inflation_shock", "liquidity_stress", "crisis"}
 )
 
-# Default holding horizon for the interday strategist. Deliberately explicit:
-# an interday expected return is a ~1 week estimate, not a 1 day estimate, so a
-# silent default of 1 would understate the required edge (SPEC-W1-08 P0-A).
 DEFAULT_HORIZON_DAYS = 5
 
-# -- SPEC-W7-04 concentrated offensive catalyst sleeve -----------------------
-# Alpaca catalyst capital is a concentrated, risk-budgeted long-only book:
-# four to five slots at $2.5k-$5k, six to eight at $5k+, never more than 25%
-# of equity in one symbol, and SGOV only as the unallocated residual.
 CATALYST_SGOV_SYMBOL = "SGOV"
 OFFENSIVE_CATALYST_MIN_EQUITY = 2_500.0
 OFFENSIVE_CATALYST_FULL_EQUITY = 5_000.0
@@ -135,11 +117,9 @@ MAX_CATALYST_PAIRWISE_CORRELATION = 0.85
 _TRUTHY_ENV = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSY_ENV = frozenset({"0", "false", "f", "no", "n", "off"})
 
-
 def _nan_return_series(index: pd.Index) -> pd.Series:
     """All-NaN expected returns: the fail-closed 'no usable edge' sentinel."""
     return pd.Series(np.nan, index=index, dtype="float64")
-
 
 def _parse_matrix_datetime(value: object) -> datetime | None:
     """Parse an ISO-8601 timestamp from a persisted allocation matrix."""
@@ -161,7 +141,6 @@ def _parse_matrix_datetime(value: object) -> datetime | None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed
 
-
 def _optional_matrix_float(value: object) -> float | None:
     """Coerce a persisted optional numeric field (``None`` stays ``None``)."""
     if value is None or isinstance(value, bool):
@@ -171,11 +150,9 @@ def _optional_matrix_float(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
 
-
 def _diagnostic_number(value: float | None) -> float | str:
     """Diagnostics serialize ``None`` as an explicit ``"unknown"`` string."""
     return "unknown" if value is None else float(value)
-
 
 @dataclass(frozen=True)
 class StrategistConfig:
@@ -199,8 +176,6 @@ class StrategistConfig:
     allow_core_shorts: bool = False
     use_max_sharpe: bool = bool(getattr(config, "USE_MAX_SHARPE_CORE", True))
     max_sharpe_iterations: int = 200
-    # Holding horizon of the expected-return estimate, propagated into every
-    # TargetAllocation so the tactical edge gate can scale its hurdle per day.
     horizon_days: int = DEFAULT_HORIZON_DAYS
 
     def __post_init__(self) -> None:
@@ -239,7 +214,6 @@ class StrategistConfig:
             ),
         )
 
-
 @dataclass(frozen=True, kw_only=True)
 class TargetAllocation:
     """One target allocation row (desired weight + intraday envelope + horizon).
@@ -265,11 +239,6 @@ class TargetAllocation:
     hedge_ratio: float | None = None
     expected_return: float | None = None
     expected_volatility: float | None = None
-    # Set by the macro rate/credit guard (SPEC-W2-03) when this symbol is
-    # blocked, e.g. ``"rate_guard:stale"`` or ``"rate_guard:credit_stress"``.
-    # The tactical executor refuses an exposure-increasing order whenever it is
-    # non-empty, so a blocked target can never be re-entered from a stale
-    # matrix. ``None`` means the row is not rate-guard blocked.
     guard_reason: str | None = None
 
     def __post_init__(self) -> None:
@@ -296,7 +265,6 @@ class TargetAllocation:
                 "TargetAllocation.as_of must be timezone-aware (UTC) so staleness "
                 f"is comparable to the executor clock, got {self.as_of.isoformat()!r}."
             )
-
 
 @dataclass(frozen=True)
 class AllocationMatrix:
@@ -414,16 +382,13 @@ class AllocationMatrix:
             diagnostics=diagnostics,
         )
 
-
 class FeatureStoreLike(Protocol):
     def build_interday_snapshot(self, *, universe, as_of, news_tau): ...
 
     def return_panel(self, *, universe, as_of, lookback_days): ...
 
-
 class ModelRegistryLike(Protocol):
     def predict(self, role: str, features: pd.DataFrame) -> pd.Series: ...
-
 
 def _parse_bool_env(name: str, raw: str) -> bool | None:
     """Parse a boolean env flag; unparseable values fail closed (None -> default).
@@ -443,7 +408,6 @@ def _parse_bool_env(name: str, raw: str) -> bool | None:
     print(message)
     _LOGGER.warning(message)
     return None
-
 
 def resolve_allow_model_fallback(
     explicit: bool | None,
@@ -498,14 +462,12 @@ def resolve_allow_model_fallback(
         return from_config
     return False
 
-
 def _psd_floor(matrix: np.ndarray, eigen_floor: float) -> np.ndarray:
     """Symmetrize and floor eigenvalues so the matrix is positive semidefinite."""
     sym = (matrix + matrix.T) / 2.0
     vals, vecs = np.linalg.eigh(sym)
     vals = np.clip(vals, eigen_floor, None)
     return vecs @ np.diag(vals) @ vecs.T
-
 
 @dataclass(frozen=True)
 class CatalystSlotAllocation:
@@ -517,7 +479,6 @@ class CatalystSlotAllocation:
     expected_volatility: float
     intel_score: float
     catalyst_type: str
-
 
 @dataclass(frozen=True)
 class OffensiveCatalystAllocation:
@@ -595,7 +556,6 @@ class OffensiveCatalystAllocation:
             "diagnostics": dict(self.diagnostics),
         }
 
-
 def _catalyst_number(
     value: object,
     name: str,
@@ -614,7 +574,6 @@ def _catalyst_number(
         raise ValueError(f"{name} must be >= 0, got {value!r}")
     return number
 
-
 def _catalyst_get(obj: object, *names: str, default: Any = None) -> Any:
     if obj is None:
         return default
@@ -627,7 +586,6 @@ def _catalyst_get(obj: object, *names: str, default: Any = None) -> Any:
         if hasattr(obj, name):
             return getattr(obj, name)
     return default
-
 
 def _catalyst_features(
     candidate: object,
@@ -691,7 +649,6 @@ def _catalyst_features(
         "s1_signed_conviction": _feature("intel:s1_signed_conviction"),
     }
 
-
 def _catalyst_expected_returns(
     expected_returns: Mapping[str, Any] | pd.Series,
 ) -> dict[str, float]:
@@ -710,7 +667,6 @@ def _catalyst_expected_returns(
             value, f"expected_return[{symbol!r}]"
         )
     return out
-
 
 def _cap_catalyst_weights(weights: np.ndarray, cap: float) -> np.ndarray:
     """Cap weights then redistribute residual to uncapped names deterministically."""
@@ -732,7 +688,6 @@ def _cap_catalyst_weights(weights: np.ndarray, cap: float) -> np.ndarray:
             )
         capped = np.clip(capped, 0.0, cap)
     return capped
-
 
 def allocate_offensive_catalysts(
     *,
@@ -911,8 +866,6 @@ def allocate_offensive_catalysts(
                 "expected_return": expected_return,
                 "expected_volatility": volatility,
                 "intel_score": intel_score,
-                # Dual-Horizon expected return is the primary ranker; signed
-                # Intel/System 1 conviction breaks ties and filters negatives.
                 "rank_score": expected_return + 0.01 * intel_score,
             }
         )
@@ -1066,7 +1019,6 @@ def allocate_offensive_catalysts(
         },
     )
 
-
 class InterdayStrategist:
     """Daily portfolio construction layer (see Architecture Module C)."""
 
@@ -1079,24 +1031,17 @@ class InterdayStrategist:
         state_path: str = "models/strategist_state.json",
         allow_model_fallback: bool | None = None,
     ) -> None:
-        # No broker access belongs in this class.
         self.config = config
         self.feature_store = feature_store
         self.model_registry = model_registry
         self.state_path = state_path
 
-        # SPEC-W1-06 I7: read once at construction, default False, loud when on.
         self.allow_model_fallback = resolve_allow_model_fallback(
             allow_model_fallback, config
         )
 
-        # Telemetry (SPEC-W1-06 I6): process-lifetime counters, never reset by a
-        # successful run, so an operator can detect a model that failed earlier.
-        # `model_artifact_errors` is the audited name from the spec; both counters
-        # track the same expected_return dispatch failures.
         self.model_artifact_errors: int = 0
         self.model_failure_count: int = 0
-        # Diagnostic provenance of the most recent expected-return computation.
         self.last_expected_return_source: str = (
             "deterministic_momentum" if model_registry is None else "registry_pending"
         )
@@ -1112,8 +1057,6 @@ class InterdayStrategist:
             )
             print(message)
             _LOGGER.warning(message)
-
-    # -- top-level entrypoint ------------------------------------------------
 
     def generate_allocation(
         self, *, as_of: datetime, raise_on_model_error: bool = False
@@ -1135,10 +1078,6 @@ class InterdayStrategist:
             news_tau=timedelta(days=cfg.news_tau_days),
         )
 
-        # SPEC-W3-10: deterministic Intel v2 diagnostics (I1 neutral
-        # treatment). Custom test doubles may expose a ``snapshot.frame``
-        # without any ``intel:*`` columns -- degrade to "unknown" (never
-        # fabricate values) and log neutrally.
         intel_frame = getattr(snapshot, "frame", None)
         intel_present_fields: list[str] = []
         intel_missing_fields: list[str] = []
@@ -1163,8 +1102,6 @@ class InterdayStrategist:
                     intel_missing_fields.append(intel_field)
                     continue
                 series = intel_frame[intel_field]
-                # The snapshot fills absent cells with 0.0, so "present"
-                # means at least one row is NOT flagged ``<field>_missing``.
                 indicator = f"{intel_field}_missing"
                 if indicator in intel_frame.columns:
                     column_present = bool(
@@ -1189,8 +1126,6 @@ class InterdayStrategist:
                 if column not in intel_frame.columns:
                     return None
                 values = pd.to_numeric(intel_frame[column], errors="coerce")
-                # Exclude rows the snapshot itself flagged missing: their
-                # stored cell is a 0.0 fill, not a measurement.
                 indicator = f"{column}_missing"
                 if indicator in intel_frame.columns:
                     values = values.where(intel_frame[indicator] == 0.0)
@@ -1262,8 +1197,6 @@ class InterdayStrategist:
             as_of=snapshot.as_of,
         )
 
-        # Include zero-weight rows for previously active hedges no longer needed
-        # so the executor can exit them (orphaned-hedge fix).
         prev_hedges = self._load_previous_active_hedges()
         for hedge in prev_hedges:
             if hedge not in rows or abs(rows[hedge].target_weight) <= _EPS:
@@ -1282,10 +1215,6 @@ class InterdayStrategist:
                         hedge_ratio=None,
                     )
 
-        # Macro rate/credit guard (FBOT-03(c), SPEC-W2-03). Evaluation happens
-        # only when a guarded instrument is actually present: the gate uses
-        # PIT macro records and is intentionally not run for metals/equities.
-        # A stale/missing macro state blocks EVERY guarded symbol (fail closed).
         rate_guard_state = None
         guard_symbols = {
             str(symbol).strip().upper()
@@ -1302,9 +1231,6 @@ class InterdayStrategist:
                 now=snapshot.as_of,
             )
             rows = apply_rate_guard(rows, rate_guard_state)
-            # Persist the GUARDED desired weights below: a blocked instrument's
-            # desired weight is 0, so next run's turnover/hedge lifecycle must
-            # not believe the pre-guard exposure still exists.
             for guarded_symbol, guarded_row in rows.items():
                 if guarded_symbol in combined.index:
                     combined[guarded_symbol] = guarded_row.target_weight
@@ -1312,8 +1238,6 @@ class InterdayStrategist:
         diagnostics: dict[str, float | str] = {
             "n_core": float(int((core_weights.abs() > _EPS).sum())),
             "n_hedge": float(int((hedge_weights.abs() > _EPS).sum())),
-            # Gross/net are measured AFTER the guard zeroes blocked rows so the
-            # replay report describes the risk the executor will actually see.
             "gross_exposure": float(sum(abs(r.target_weight) for r in rows.values())),
             "net_exposure": float(sum(r.target_weight for r in rows.values())),
             "horizon_days": float(cfg.horizon_days),
@@ -1378,7 +1302,6 @@ class InterdayStrategist:
             diagnostics=diagnostics,
         )
 
-        # Persist state for turnover smoothing + hedge lifecycle next run.
         active_hedges = [
             s
             for s in cfg.hedge_universe
@@ -1448,8 +1371,6 @@ class InterdayStrategist:
         """Delegate the reduce-only catalyst exit ladder (opt-in path)."""
         return _evaluate_catalyst_exit(**kwargs)
 
-    # -- expected returns / regime ------------------------------------------
-
     def predict_expected_returns(
         self, features: pd.DataFrame, *, strict: bool = False
     ) -> pd.Series:
@@ -1481,8 +1402,6 @@ class InterdayStrategist:
             return pd.Series(dtype="float64")
 
         if self.model_registry is None:
-            # Deterministic path is legal ONLY without a registry (offline /
-            # unit-test / legacy construction).
             self.last_expected_return_source = "deterministic_momentum"
             raw = self._momentum_expected_returns(features)
         else:
@@ -1572,22 +1491,19 @@ class InterdayStrategist:
     def _finalize_expected_returns(
         raw: pd.Series, features: pd.DataFrame
     ) -> pd.Series:
-        """Clip outliers and apply liquidity/staleness penalties."""
-        raw = raw.astype("float64")
-        # Clip extreme values to robust percentile bounds.
-        if raw.notna().sum() >= 5:
-            lo, hi = raw.quantile(0.05), raw.quantile(0.95)
+        """Clip finite outliers and apply staleness penalties; non-finite stays NaN (fail closed)."""
+        raw = raw.astype("float64").replace([np.inf, -np.inf], np.nan)
+        finite_mask = raw.notna()
+        if int(finite_mask.sum()) >= 5:
+            lo, hi = raw[finite_mask].quantile(0.05), raw[finite_mask].quantile(0.95)
             raw = raw.clip(lo, hi)
 
-        # Liquidity / staleness penalties from missing indicators.
-        # SPEC-W3-10 (I1/I5): intel missing indicators are exempt so missing
-        # intel receives strictly neutral treatment and Wave 2's
-        # expected_return semantics do NOT change in this wave.
         stale_penalty = pd.Series(0.0, index=features.index)
         for col in features.columns:
             if col.endswith("_missing") and not col.startswith("intel:"):
                 stale_penalty = stale_penalty + features[col].fillna(0.0) * 1e-4
-        return (raw - stale_penalty).fillna(0.0)
+        out = raw - stale_penalty
+        return out.where(finite_mask, np.nan)
 
     def predict_regime(self, features: pd.DataFrame) -> str:
         """Coarse macro regime label; deterministic by contract.
@@ -1638,21 +1554,23 @@ class InterdayStrategist:
         if features.empty:
             return "risk_on"
 
-        # SPEC-W7-01 item 6: the equity regime is classified from EQUITY rows
-        # only. A crypto symbol (``BTC/USD``) carries 3-5x the equity vol, so
-        # averaging it into ``vol_63``/``drawdown_252`` let a crypto drawdown
-        # falsely trigger the EQUITY ``liquidity_stress``/``crisis`` ladder.
         equity_features = features
         if any("/" in str(idx) for idx in features.index):
             mask = [("/" not in str(idx)) for idx in features.index]
             if not any(mask):
-                # No equity evidence at all -> no equity crisis can be claimed.
                 return "risk_on"
             equity_features = features.loc[mask]
 
         def _avg(col: str) -> float:
             series = equity_features.get(col)
             if series is None or series.empty:
+                return float("nan")
+            miss_col = f"{col}_missing"
+            if miss_col in equity_features.columns:
+                present = equity_features[miss_col].fillna(0.0) < 0.5
+                series = series.loc[present]
+            series = series.replace([np.inf, -np.inf], np.nan).dropna()
+            if series.empty:
                 return float("nan")
             return float(series.mean())
 
@@ -1665,13 +1583,10 @@ class InterdayStrategist:
         if np.isnan(avg_vol) and np.isnan(avg_dd):
             return "risk_on"
 
-        # 1) crisis (unchanged legacy threshold).
         if not np.isnan(avg_dd) and avg_dd <= -0.20:
             return "crisis"
-        # 2) liquidity stress (unchanged legacy threshold).
         if not np.isnan(avg_vol) and avg_vol >= 0.35:
             return "liquidity_stress"
-        # 3) inflation shock: hot AND accelerating CPI.
         if (
             not np.isnan(cpi_yoy)
             and cpi_yoy >= config.REGIME_CPI_YOY_SHOCK_LEVEL
@@ -1679,14 +1594,11 @@ class InterdayStrategist:
             and cpi_chg >= config.REGIME_CPI_YOY_RISE_3M
         ):
             return "inflation_shock"
-        # 4) growth slowdown: legacy drawdown rule + inverted-curve signal.
         if not np.isnan(avg_dd) and avg_dd <= -0.10:
             return "growth_slowdown"
         if not np.isnan(slope) and slope < config.REGIME_INVERTED_CURVE_SLOPE:
             return "growth_slowdown"
         return "risk_on"
-
-    # -- covariance ----------------------------------------------------------
 
     def estimate_covariance(
         self,
@@ -1714,7 +1626,6 @@ class InterdayStrategist:
         x = returns.fillna(0.0).to_numpy(dtype="float64")
         n_obs = x.shape[0]
         if n_obs < 2:
-            # Not enough data -> tiny diagonal so downstream math stays stable.
             floor = max(self.config.covariance_eigen_floor, 1e-8)
             return pd.DataFrame(np.eye(len(cols)) * floor, index=cols, columns=cols)
 
@@ -1726,9 +1637,6 @@ class InterdayStrategist:
         centered = x - mean
         ewma_cov = (centered * weights[:, None]).T @ centered
 
-        # Daily -> annual, exactly once, BEFORE shrinkage/PSD so every
-        # downstream consumer (vol targeting, hedge math, row volatility) sees
-        # the same annualized units as ``volatility_target``.
         try:
             factor = float(annualization_factor)
         except (TypeError, ValueError) as exc:
@@ -1747,8 +1655,6 @@ class InterdayStrategist:
         sigma = (1.0 - shrinkage) * ewma_cov + shrinkage * diag_cov
         sigma = _psd_floor(sigma, self.config.covariance_eigen_floor)
         return pd.DataFrame(sigma, index=cols, columns=cols)
-
-    # -- hedge math ----------------------------------------------------------
 
     def compute_pair_hedge_ratio(
         self,
@@ -1775,10 +1681,6 @@ class InterdayStrategist:
         """Compute a minimum-variance multi-instrument hedge overlay."""
         cfg = self.config
         zeros = pd.Series(0.0, index=list(cfg.hedge_universe), dtype="float64")
-        # SPEC-W7-01 item 6 / SPEC-W2-01: the inverse-ETF overlay is RETIRED
-        # behind an explicit operator flag. With it off, the overlay is
-        # unreachable: return a zero overlay before any covariance math, so no
-        # caller can accidentally re-arm daily-reset inverse ETFs.
         if not bool(getattr(config, "MACRO_HEDGE_OVERLAY_ENABLED", False)):
             return zeros
         if covariance.empty or core_weights is None or core_weights.empty:
@@ -1798,7 +1700,6 @@ class InterdayStrategist:
         sigma_hh_inv = np.linalg.pinv(_psd_floor(sigma_hh, cfg.covariance_eigen_floor))
         h_raw = -sigma_hh_inv @ sigma_hc @ w_c
 
-        # Soft-threshold decay/carry penalty for sparsity.
         lam_decay = cfg.hedge_decay_penalty_bps / 10000.0
         h = np.zeros_like(h_raw)
         for j in range(len(h_raw)):
@@ -1806,20 +1707,19 @@ class InterdayStrategist:
             penalty = lam_decay * 1.0 / (2.0 * var_jj)
             magnitude = max(0.0, abs(h_raw[j]) - penalty)
             h[j] = np.sign(h_raw[j]) * magnitude
-            h[j] = float(np.clip(h[j], -cfg.max_hedge_weight, cfg.max_hedge_weight))
+            lo_h = 0.0 if not bool(cfg.allow_core_shorts) else -cfg.max_hedge_weight
+            h[j] = float(np.clip(h[j], lo_h, cfg.max_hedge_weight))
 
         pre_var = float(w_c @ sigma_cc @ w_c)
         if pre_var <= _EPS:
             return zeros
-        variance_reduction = float(w_c @ sigma_hc.T @ sigma_hh_inv @ sigma_hc @ w_c)
-        effectiveness = variance_reduction / pre_var
+        post_var = pre_var + 2.0 * float(h @ sigma_hc @ w_c) + float(h @ sigma_hh @ h)
+        effectiveness = (pre_var - post_var) / pre_var
         if effectiveness < cfg.min_hedge_effectiveness:
             return zeros
 
         overlay = pd.Series(h, index=hedges, dtype="float64")
         return overlay.reindex(cfg.hedge_universe).fillna(0.0)
-
-    # -- core optimization ---------------------------------------------------
 
     def max_sharpe_weights(
         self,
@@ -1855,7 +1755,6 @@ class InterdayStrategist:
         if not positive.any():
             return None
 
-        # Step 1: tangency seed via pseudo-inverse (stable for singular Sigma).
         try:
             w = np.linalg.pinv(sigma) @ mu
         except np.linalg.LinAlgError:
@@ -1865,12 +1764,10 @@ class InterdayStrategist:
         w = np.where(positive, np.clip(w, 0.0, None), 0.0)
         total = float(w.sum())
         if total <= _EPS:
-            # Degenerate seed -> equal weight across positive-mu names.
             w = positive.astype("float64")
             total = float(w.sum())
         w = w / total
 
-        # Step 2: fixed-step projected gradient ascent on Sharpe.
         step = 0.05
         for _ in range(max(int(self.config.max_sharpe_iterations), 1)):
             q = float(w @ sigma @ w)
@@ -1885,7 +1782,6 @@ class InterdayStrategist:
             if cand_total <= _EPS:
                 break
             candidate = candidate / cand_total
-            # Keep the step only when Sharpe does not deteriorate (monotone).
             s_new = float(mu @ candidate) / np.sqrt(float(candidate @ sigma @ candidate))
             s_old = float(mu @ w) / np.sqrt(q)
             if np.isfinite(s_new) and s_new >= s_old - 1e-12:
@@ -1926,7 +1822,6 @@ class InterdayStrategist:
 
         weights: pd.Series | None = None
 
-        # Primary path: long-only max-Sharpe tangency construction.
         if cfg.use_max_sharpe and not cfg.allow_core_shorts and keep.any():
             kept_syms = [s for s in symbols if bool(keep[s])]
             try:
@@ -1939,7 +1834,6 @@ class InterdayStrategist:
                 weights = pd.Series(0.0, index=symbols, dtype="float64")
                 weights.loc[ms.index] = ms
 
-        # Fallback heuristic: inverse-volatility-scaled momentum score.
         if weights is None:
             raw = pd.Series(0.0, index=symbols, dtype="float64")
             raw[keep] = score[keep] / vol[keep].clip(lower=_EPS)
@@ -1948,16 +1842,13 @@ class InterdayStrategist:
                 return pd.Series(0.0, index=symbols, dtype="float64")
             weights = raw / gross
 
-        # Scale to the annualized volatility target.
         port_vol = float(np.sqrt(max(weights.values @ sigma.to_numpy() @ weights.values, _EPS)))
         if port_vol > _EPS:
             weights = weights * (cfg.volatility_target / port_vol)
 
-        # Per-symbol caps, then rescale to gross/net exposure caps.
         weights = weights.clip(-cfg.max_symbol_weight, cfg.max_symbol_weight)
         weights = self._apply_exposure_caps(weights)
 
-        # Turnover smoothing versus previous weights.
         if previous_weights is not None and not previous_weights.empty:
             prev = previous_weights.reindex(symbols).fillna(0.0)
             blend = 1.0 - min(max(cfg.turnover_penalty_bps / 100.0, 0.0), 0.9)
@@ -1984,7 +1875,6 @@ class InterdayStrategist:
             )
             weights[sym] = float(np.clip(weights[sym], -cap, cap))
 
-        # Regime tightens the gross budget in stressed states.
         regime_factor = {
             "risk_on": 1.0,
             "growth_slowdown": 0.8,
@@ -1999,27 +1889,43 @@ class InterdayStrategist:
     def _apply_exposure_caps(
         self, weights: pd.Series, gross_cap: float | None = None
     ) -> pd.Series:
-        cfg = self.config
-        gross_cap = cfg.max_gross_exposure if gross_cap is None else gross_cap
-        gross = float(weights.abs().sum())
-        if gross > gross_cap and gross > _EPS:
-            weights = weights * (gross_cap / gross)
-        net = float(weights.sum())
-        if abs(net) > cfg.max_net_exposure and abs(net) > _EPS:
-            if not bool(cfg.allow_core_shorts) and net > 0.0:
-                # SPEC-W7-01 item 6: a long-only book can never need a
-                # NEGATIVE weight to pull net down. Scale the positive weights
-                # PROPORTIONALLY instead of subtracting a constant from every
-                # name (which drove zero/underweight names negative and turned
-                # a long-only book into an unintentional short book).
-                weights = weights * (float(cfg.max_net_exposure) / net)
-            else:
-                # Signed book: shift uniformly to pull net back within the cap.
-                adjustment = (abs(net) - cfg.max_net_exposure) * np.sign(net)
-                weights = weights - adjustment / len(weights)
-        return weights
+        """Exact joint projection satisfying |w_i| <= sym_cap, gross <= gross_cap, |net| <= max_net.
 
-    # -- row assembly --------------------------------------------------------
+        Proof of joint satisfaction:
+          1. Clip every |w_i| <= sym_cap (and >= 0 when long-only).
+          2. If |net| > max_net: scale down ONLY the dominant side (longs if net > 0,
+             shorts if net < 0). This strictly reduces |w_i| on that side -> preserves
+             |w_i| <= sym_cap and monotonically reduces gross exposure!
+          3. If gross > gross_cap: scale all weights by gross_cap / gross <= 1.0.
+             Scaling by <= 1.0 preserves |w_i| <= sym_cap AND |net| <= max_net!
+        """
+        cfg = self.config
+        w = weights.astype("float64").replace([np.inf, -np.inf], 0.0).fillna(0.0)
+        sym_cap = float(cfg.max_symbol_weight)
+        lo_sym = 0.0 if not bool(cfg.allow_core_shorts) else -sym_cap
+        w = w.clip(lower=lo_sym, upper=sym_cap)
+
+        max_net = float(cfg.max_net_exposure)
+        net = float(w.sum())
+        if abs(net) > max_net + _EPS:
+            if net > 0.0:
+                long_sum = float(w[w > 0.0].sum())
+                short_abs = float((-w[w < 0.0]).sum())
+                target_long = max(0.0, short_abs + max_net)
+                if long_sum > _EPS:
+                    w = w.where(w <= 0.0, w * (target_long / long_sum))
+            else:
+                long_sum = float(w[w > 0.0].sum())
+                short_abs = float((-w[w < 0.0]).sum())
+                target_short = max(0.0, long_sum + max_net)
+                if short_abs > _EPS:
+                    w = w.where(w >= 0.0, w * (target_short / short_abs))
+
+        g_cap = float(cfg.max_gross_exposure if gross_cap is None else gross_cap)
+        gross = float(w.abs().sum())
+        if gross > g_cap + _EPS and gross > _EPS:
+            w = w * (g_cap / gross)
+        return w
 
     def build_target_rows(
         self,
@@ -2063,7 +1969,6 @@ class InterdayStrategist:
             hedge_for = None
             hedge_ratio = None
             if is_hedge and abs(w) > _EPS:
-                # Attribute the hedge to the largest core position it offsets.
                 core_syms = [
                     s for s in cfg.core_universe if s in combined.index
                 ]
@@ -2091,8 +1996,6 @@ class InterdayStrategist:
                 expected_volatility=vol,
             )
         return rows
-
-    # -- state / helpers -----------------------------------------------------
 
     def _load_return_panel(self, universe, as_of: datetime) -> pd.DataFrame:
         try:
@@ -2139,7 +2042,6 @@ class InterdayStrategist:
                 json.dump(state, fh, indent=2)
         except Exception as exc:  # noqa: BLE001 -- persistence must not crash run
             print(f"[strategist] Failed to persist state: {exc}")
-
 
 class PortfolioStrategist:
     """Thin offensive-mode facade around :func:`allocate_offensive_catalysts`.

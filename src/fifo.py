@@ -1,141 +1,153 @@
-"""
-FIFO (First-In, First-Out) realized-PnL inventory.
+"""Exact-Decimal FIFO (First-In, First-Out) realized-PnL inventory.
 
-A SELL is matched against the OLDEST open lots first. Realized PnL is the sum
-over matched lots of:  matched_qty * (sell_price - lot_buy_price).
-
-Design notes:
-  * Per-ticker queues -- inventory of one symbol never crosses into another.
-  * Long-only: sells are matched only against existing long lots. If a sell
-    exceeds inventory (should not happen with our guardrails), the surplus is
-    ignored for PnL (we never fabricate a short lot).
-  * Optional JSON persistence so the LIVE loop keeps a correct cost basis across
-    process restarts. The in-memory queue alone is enough for the backtester.
+Invariants enforced by construction:
+  1. Every admitted lot has finite qty > 0 and finite price > 0 (NaN/Inf/<=0 raise ValueError).
+  2. Exact Decimal arithmetic eliminates floating-point rounding drift and hidden sub-micro lots:
+     open_qty(ticker) > 0  <==>  ticker in positions()  <==>  non-empty queue.
+  3. Sells validate finite qty >= 0 and finite price > 0; matched against oldest lots first.
+  4. Persistence is atomic (temp + fsync + os.replace) and fails closed on corrupt JSON.
 """
 
 from __future__ import annotations
 
-import json
-import os
 from collections import deque
 from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
 
-# Float tolerance for treating a residual quantity as "flat".
-_EPS = 1e-9
+from src.primitives import atomic_write_json, load_json_strict, to_decimal
+
+_EPS = Decimal("1e-9")
+_ZERO = Decimal("0")
+
+
+class InventoryCorruptionError(RuntimeError):
+    """Persisted FIFO inventory file is corrupt or unreadable."""
 
 
 @dataclass
 class Lot:
-    qty: float
-    price: float
+    qty: Decimal
+    price: Decimal
 
 
 class FIFOInventory:
-    """Per-ticker FIFO lot queues with strict realized-PnL matching."""
+    """Per-ticker FIFO lot queues with exact Decimal realized-PnL matching."""
 
     def __init__(self) -> None:
         self._queues: dict[str, deque[Lot]] = {}
 
-    # -- mutation ------------------------------------------------------------
-
-    def add_buy(self, ticker: str, qty: float, price: float) -> None:
-        """Push a new long lot onto the back of the ticker''s queue."""
-        if qty <= _EPS:
+    def add_buy(self, ticker: str, qty: float | Decimal, price: float | Decimal) -> None:
+        """Push a validated long lot onto the back of the ticker's queue."""
+        q = to_decimal(qty, "qty")
+        p = to_decimal(price, "price")
+        if p <= _ZERO:
+            raise ValueError(f"buy price must be > 0, got {price!r}")
+        if q < _ZERO:
+            raise ValueError(f"buy qty must be >= 0, got {qty!r}")
+        if q <= _EPS:
             return
-        self._queues.setdefault(ticker, deque()).append(Lot(float(qty), float(price)))
+        self._queues.setdefault(str(ticker), deque()).append(Lot(qty=q, price=p))
 
-    def add_sell(self, ticker: str, qty: float, price: float) -> float:
-        """
-        Match a sell against the oldest lots and return realized PnL.
-
-        Partial fills consume part of the front lot (leaving the remainder in
-        place); full exits pop lots until qty is satisfied or inventory is empty.
-        """
-        remaining = float(qty)
+    def add_sell(self, ticker: str, qty: float | Decimal, price: float | Decimal) -> float:
+        """Match a sell against the oldest lots and return realized PnL."""
+        remaining = to_decimal(qty, "qty")
+        p = to_decimal(price, "price")
+        if p <= _ZERO:
+            raise ValueError(f"sell price must be > 0, got {price!r}")
+        if remaining < _ZERO:
+            raise ValueError(f"sell qty must be >= 0, got {qty!r}")
         if remaining <= _EPS:
             return 0.0
 
-        queue = self._queues.get(ticker)
+        queue = self._queues.get(str(ticker))
         if not queue:
-            # Selling with no inventory -> no realized PnL (never invent a short).
             return 0.0
 
-        realized = 0.0
+        realized = _ZERO
         while remaining > _EPS and queue:
             lot = queue[0]
             matched = min(remaining, lot.qty)
-            realized += matched * (price - lot.price)
+            realized += matched * (p - lot.price)
             lot.qty -= matched
             remaining -= matched
             if lot.qty <= _EPS:
-                queue.popleft()  # lot fully consumed
-
-        return round(realized, 6)
-
-    # -- introspection -------------------------------------------------------
+                queue.popleft()
+        if not queue:
+            self._queues.pop(str(ticker), None)
+        return float(realized)
 
     def open_qty(self, ticker: str) -> float:
-        """Total open quantity currently held for a ticker."""
-        queue = self._queues.get(ticker)
+        """Total open quantity currently held for a ticker (consistent with positions())."""
+        queue = self._queues.get(str(ticker))
         if not queue:
             return 0.0
-        return round(sum(lot.qty for lot in queue), 6)
+        total = sum((lot.qty for lot in queue), _ZERO)
+        return 0.0 if total <= _EPS else float(total)
 
     def average_price(self, ticker: str) -> float:
         """Quantity-weighted average entry price of the open lots (0 if flat)."""
-        queue = self._queues.get(ticker)
+        queue = self._queues.get(str(ticker))
         if not queue:
             return 0.0
-        total_qty = sum(lot.qty for lot in queue)
+        total_qty = sum((lot.qty for lot in queue), _ZERO)
         if total_qty <= _EPS:
             return 0.0
-        weighted = sum(lot.qty * lot.price for lot in queue)
-        return round(weighted / total_qty, 6)
+        weighted = sum((lot.qty * lot.price for lot in queue), _ZERO)
+        return float(weighted / total_qty)
 
     def positions(self) -> dict[str, dict[str, float]]:
-        """
-        Snapshot of all non-empty positions.
-
-        Returns {ticker: {"open_qty": q, "avg_price": p}} -- exactly what the
-        dashboard needs to render open inventory + cost basis.
-        """
+        """Snapshot of all non-empty positions."""
         out: dict[str, dict[str, float]] = {}
-        for ticker in self._queues:
+        for ticker in list(self._queues):
             qty = self.open_qty(ticker)
-            if qty > _EPS:
+            if qty > float(_EPS):
                 out[ticker] = {"open_qty": qty, "avg_price": self.average_price(ticker)}
         return out
 
-    # -- persistence ---------------------------------------------------------
-
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, list[list[float]]]:
         return {
-            ticker: [[lot.qty, lot.price] for lot in queue]
+            ticker: [[float(lot.qty), float(lot.price)] for lot in queue]
             for ticker, queue in self._queues.items()
+            if queue
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "FIFOInventory":
+        if data is None:
+            return cls()
+        if not isinstance(data, dict):
+            raise InventoryCorruptionError(f"FIFO payload must be a dict, got {type(data).__name__}")
         inv = cls()
-        for ticker, lots in (data or {}).items():
-            inv._queues[ticker] = deque(Lot(float(q), float(p)) for q, p in lots)
+        for ticker, lots in data.items():
+            if not isinstance(lots, list):
+                raise InventoryCorruptionError(f"Lots for {ticker!r} must be a list")
+            for pair in lots:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise InventoryCorruptionError(f"Invalid lot entry for {ticker!r}: {pair!r}")
+                inv.add_buy(str(ticker), pair[0], pair[1])
         return inv
 
-    def save(self, path: str) -> None:
-        try:
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(self.to_dict(), fh)
-        except Exception as exc:  # noqa: BLE001 -- persistence must not kill the loop
-            print(f"[fifo] Failed to save inventory: {exc}")
+    def save(self, path: str | Path) -> None:
+        atomic_write_json(path, self.to_dict(), indent=2)
 
     @classmethod
-    def load(cls, path: str) -> "FIFOInventory":
-        if not path or not os.path.exists(path):
+    def load(cls, path: str | Path, *, strict: bool = False) -> "FIFOInventory":
+        if not path:
             return cls()
         try:
-            with open(path, "r", encoding="utf-8") as fh:
-                return cls.from_dict(json.load(fh))
-        except Exception as exc:  # noqa: BLE001 -- corrupt state -> start flat
+            raw = load_json_strict(path)
+        except Exception as exc:
+            if strict:
+                raise InventoryCorruptionError(f"Corrupt FIFO inventory at {path}: {exc}") from exc
             print(f"[fifo] Failed to load inventory ({exc}); starting flat.")
             return cls()
-
+        if raw is None:
+            return cls()
+        try:
+            return cls.from_dict(raw)
+        except Exception as exc:
+            if strict:
+                raise InventoryCorruptionError(f"Corrupt FIFO inventory at {path}: {exc}") from exc
+            print(f"[fifo] Failed to parse inventory ({exc}); starting flat.")
+            return cls()

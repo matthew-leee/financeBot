@@ -65,9 +65,6 @@ HARD_BANNED_CATALYST_SYMBOLS: frozenset[str] = frozenset(
     {"TLT", "IEF", "LQD", "HYG"}
 )
 
-# Explicit inverse/short ETF ban list from SPEC-W7-04.  Name/asset-class
-# markers below catch additional inverse products while this set pins the
-# names the spec calls out.
 INVERSE_ETF_BAN: frozenset[str] = frozenset(
     {
         "PSQ",
@@ -107,10 +104,8 @@ _MATERIAL_8K_ITEMS: frozenset[str] = frozenset({"1.01", "2.01", "5.02"})
 _UNSET = object()
 _EPS = 1e-12
 
-
 class CatalystDataError(ValueError):
     """Raised when catalyst evidence is missing, malformed or not PIT-safe."""
-
 
 def _get(obj: object, *names: str, default: Any = None) -> Any:
     if obj is None:
@@ -124,7 +119,6 @@ def _get(obj: object, *names: str, default: Any = None) -> Any:
         if hasattr(obj, name):
             return getattr(obj, name)
     return default
-
 
 def _finite_number(
     value: object,
@@ -145,14 +139,12 @@ def _finite_number(
         raise CatalystDataError(f"{name} must be >= 0, got {value!r}")
     return number
 
-
 def _optional_finite(value: object) -> float | None:
     """Return a finite float or ``None`` (never raises for bad optionals)."""
     if value is None or isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
     number = float(value)
     return number if math.isfinite(number) else None
-
 
 def _utc(value: object, name: str) -> datetime:
     if isinstance(value, datetime):
@@ -178,7 +170,6 @@ def _utc(value: object, name: str) -> datetime:
         raise CatalystDataError(f"{name} must be timezone-aware (naive rejected)")
     return parsed.astimezone(timezone.utc)
 
-
 def _as_date(value: object, name: str) -> date:
     if isinstance(value, datetime):
         if value.tzinfo is None or value.utcoffset() is None:
@@ -203,7 +194,6 @@ def _as_date(value: object, name: str) -> date:
             raise CatalystDataError(f"{name} is not a valid ISO date: {value!r}") from exc
     raise CatalystDataError(f"{name} must be a date or ISO date string, got {value!r}")
 
-
 def _shift_business_days(day: date, count: int) -> date:
     remaining = int(count)
     cursor = day
@@ -212,7 +202,6 @@ def _shift_business_days(day: date, count: int) -> date:
         if cursor.weekday() < 5:
             remaining -= 1
     return cursor
-
 
 def _window_start(
     decision_time: datetime,
@@ -237,7 +226,6 @@ def _window_start(
         raise CatalystDataError("trading_sessions contains no sessions <= decision_time")
     return sessions[-lookback_trading_days] if len(sessions) >= lookback_trading_days else sessions[0]
 
-
 def _records(value: object) -> tuple[object, ...]:
     """Normalize a single mapping/object or an iterable of records."""
     if value is None:
@@ -250,7 +238,6 @@ def _records(value: object) -> tuple[object, ...]:
         return tuple(value)  # type: ignore[arg-type]
     except TypeError as exc:
         raise CatalystDataError("record collections must be iterable") from exc
-
 
 def _items(value: object) -> tuple[str, ...]:
     if value is None:
@@ -267,7 +254,6 @@ def _items(value: object) -> tuple[str, ...]:
         return ()
     return (str(value).strip(),) if str(value).strip() else ()
 
-
 def _filing_items(filing: object) -> tuple[str, ...]:
     for name in (
         "items",
@@ -283,7 +269,6 @@ def _filing_items(filing: object) -> tuple[str, ...]:
             return _items(value)
     return ()
 
-
 def _filing_available(filing: object) -> datetime:
     for name in (
         "available_at",
@@ -298,7 +283,6 @@ def _filing_available(filing: object) -> datetime:
     raise CatalystDataError(
         "8-K filing is missing a timezone-aware available_at/acceptanceDateTime"
     )
-
 
 def _verdict_parts(verdict: object) -> tuple[str | None, str, float | None]:
     """Return ``(rubric_id, decision, probability)`` from a structured verdict."""
@@ -334,7 +318,6 @@ def _verdict_parts(verdict: object) -> tuple[str | None, str, float | None]:
         )
     return rubric_id, decision, probability
 
-
 def _require_verdict(
     verdict: object,
     *,
@@ -364,12 +347,6 @@ def _require_verdict(
             )
     return probability
 
-
-# ---------------------------------------------------------------------------
-# Universe filter
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class CatalystUniverseResult:
     """Deterministic universe-screen outcome (reasons are audit evidence)."""
@@ -382,7 +359,6 @@ class CatalystUniverseResult:
     price: float | None = None
     adv_usd: float | None = None
     quoted_spread_bps: float | None = None
-
 
 @dataclass(frozen=True)
 class CatalystUniverseFilter:
@@ -582,7 +558,6 @@ class CatalystUniverseFilter:
     def __call__(self, snapshot: object | None = None, **kwargs: object) -> bool:
         return self.passes(snapshot, **kwargs)
 
-
 def passes_catalyst_universe(
     snapshot: object | None = None,
     *,
@@ -607,12 +582,6 @@ def passes_catalyst_universe(
         name=name,
         is_inverse_etf=is_inverse_etf,
     )
-
-
-# ---------------------------------------------------------------------------
-# Candidate / order / exit models
-# ---------------------------------------------------------------------------
-
 
 @dataclass(frozen=True)
 class CatalystCandidate:
@@ -671,7 +640,6 @@ class CatalystCandidate:
             "metadata": dict(self.metadata),
         }
 
-
 @dataclass(frozen=True)
 class CatalystEntryOrder:
     """Marketable limit entry intent (fractional/whole shares, day TIF)."""
@@ -706,7 +674,6 @@ class CatalystEntryOrder:
             "reduce_only": False,
         }
 
-
 @dataclass(frozen=True)
 class CatalystExitDecision:
     """Position-level exit verdict; exits are always ``reduce_only=True``."""
@@ -724,15 +691,7 @@ class CatalystExitDecision:
     def is_exit(self) -> bool:
         return self.should_exit
 
-
-#: Backwards-friendly alias used by callers that prefer the shorter name.
 CatalystExit = CatalystExitDecision
-
-
-# ---------------------------------------------------------------------------
-# S1 -- Form 4 insider cluster
-# ---------------------------------------------------------------------------
-
 
 def _purchase_officer_or_director(record: object) -> bool:
     flag = _get(record, "is_officer_or_director", default=_UNSET)
@@ -755,7 +714,6 @@ def _purchase_officer_or_director(record: object) -> bool:
     director = _get(record, "is_director", default=_UNSET)
     return officer is True or director is True
 
-
 def _purchase_is_non_10b5_1(record: object) -> bool:
     values: list[bool] = []
     for name in ("is_10b5_1", "is_10b5_1_plan", "is_rule_10b5_1"):
@@ -766,7 +724,6 @@ def _purchase_is_non_10b5_1(record: object) -> bool:
             return False
         values.append(value)
     return bool(values) and all(value is False for value in values)
-
 
 def _purchase_insider_key(record: object) -> str | None:
     cik = _get(record, "insider_cik", "reporting_owner_cik", default=None)
@@ -785,7 +742,6 @@ def _purchase_insider_key(record: object) -> str | None:
     if isinstance(name, str) and name.strip():
         return f"name:{name.strip().casefold()}"
     return None
-
 
 def _purchase_notional(record: object) -> float | None:
     for name in (
@@ -816,14 +772,12 @@ def _purchase_notional(record: object) -> float | None:
         return None
     return shares * price
 
-
 def _purchase_date(record: object) -> date:
     for name in ("transaction_date", "transactionDate", "trade_date"):
         value = _get(record, name, default=_UNSET)
         if value is not _UNSET and value is not None:
             return _as_date(value, f"Form 4 {name}")
     raise CatalystDataError("Form 4 purchase is missing transaction_date")
-
 
 def _purchase_available(record: object) -> datetime:
     for name in (
@@ -839,7 +793,6 @@ def _purchase_available(record: object) -> datetime:
             return _utc(value, f"Form 4 {name}")
     raise CatalystDataError("Form 4 purchase is missing a timezone-aware available_at")
 
-
 def _is_open_market_purchase(record: object) -> bool:
     code = _get(record, "transaction_code", "transactionCode", "code", default=None)
     if not isinstance(code, str) or code.strip() != "P":
@@ -847,7 +800,6 @@ def _is_open_market_purchase(record: object) -> bool:
     if _get(record, "is_derivative", "derivative", default=False) is True:
         return False
     return True
-
 
 def _distress_filing_seen(
     filings: Iterable[object],
@@ -865,7 +817,6 @@ def _distress_filing_seen(
         if set(_filing_items(filing)) & _DISTRESS_8K_ITEMS:
             return True
     return False
-
 
 def scan_form4_cluster(
     *,
@@ -972,12 +923,6 @@ def scan_form4_cluster(
         },
     )
 
-
-# ---------------------------------------------------------------------------
-# S2 -- PEAD
-# ---------------------------------------------------------------------------
-
-
 def _gap_pct(source: object) -> float:
     for name in (
         "gap_pct",
@@ -1003,7 +948,6 @@ def _gap_pct(source: object) -> float:
     ):
         return (open_price - previous_close) / previous_close
     raise CatalystDataError("PEAD input is missing a finite gap_pct")
-
 
 def _gap_z(source: object, gap: float) -> float | None:
     for name in ("pead_gap_z", "gap_z", "abnormal_gap_z"):
@@ -1033,7 +977,6 @@ def _gap_z(source: object, gap: float) -> float | None:
         z_score = gap / sigma
         return z_score if math.isfinite(z_score) else None
     return None
-
 
 def scan_pead_catalyst(
     *,
@@ -1114,7 +1057,6 @@ def scan_pead_catalyst(
         },
     )
 
-
 def build_pead_entry_order(
     symbol: str | None = None,
     qty: object = None,
@@ -1155,12 +1097,6 @@ def build_pead_entry_order(
         reduce_only=False,
     )
 
-
-# ---------------------------------------------------------------------------
-# S3 -- material 8-K
-# ---------------------------------------------------------------------------
-
-
 def _digest_score(digest: object) -> float:
     relevance = _finite_number(
         _get(digest, "relevance", default=None), "digest relevance"
@@ -1173,7 +1109,6 @@ def _digest_score(digest: object) -> float:
     if int(direction_raw) != 1:
         raise CatalystDataError("digest direction must be +1")
     return relevance * float(direction_raw)
-
 
 def _digest_matches_filing(digest: object, filing: object) -> bool:
     digest_event = _get(digest, "event_id", default=None)
@@ -1191,7 +1126,6 @@ def _digest_matches_filing(digest: object, filing: object) -> bool:
     ):
         return False
     return True
-
 
 def scan_material_8k_catalyst(
     *,
@@ -1250,15 +1184,8 @@ def scan_material_8k_catalyst(
         },
     )
 
-
-# ---------------------------------------------------------------------------
-# Unified scanner
-# ---------------------------------------------------------------------------
-
-
 def _payloads(value: object) -> tuple[object, ...]:
     return _records(value)
-
 
 class CatalystScanner:
     """Deterministic three-family catalyst scanner over PIT universe snapshots."""
@@ -1324,8 +1251,6 @@ class CatalystScanner:
                 (candidate.symbol, candidate.catalyst_type), candidate
             )
         return tuple(deduped.values())
-
-    # -- internal dispatchers ------------------------------------------------
 
     def _universe_snapshot(
         self, payload: object, snapshots: Mapping[str, object] | None
@@ -1455,12 +1380,6 @@ class CatalystScanner:
             )
         except CatalystDataError:
             return None
-
-
-# ---------------------------------------------------------------------------
-# Exit evaluator
-# ---------------------------------------------------------------------------
-
 
 def evaluate_catalyst_exit(
     *,

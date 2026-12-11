@@ -34,7 +34,6 @@ from src.intel.ontology import (
 )
 
 FILTER_VERSION = "4g-v1"
-# Re-exported prefix for version checks; must match models.FILTER_VERSION_PREFIX.
 FILTER_VERSION_PREFIX = "4g"
 
 SOURCE_TIERS: dict[int, set[str]] = {
@@ -106,7 +105,6 @@ __all__ = [
     "filter_and_store_rejected",
 ]
 
-
 def _is_macro(event: IntelEvent) -> bool:
     try:
         raw_macro = event.raw.get("macro")
@@ -114,19 +112,16 @@ def _is_macro(event: IntelEvent) -> bool:
         return event.source in MACRO_SOURCES
     return event.source in MACRO_SOURCES or raw_macro is True
 
-
 def _normalize_title(title: Any) -> str:
     if not isinstance(title, str):
         return ""
     return " ".join(re.sub(r"[^a-z0-9]+", " ", title.casefold()).split())
-
 
 def _word_present(word: str, text: str) -> bool:
     if not word:
         return False
     pattern = r"(?<![A-Za-z0-9])" + re.escape(word) + r"(?![A-Za-z0-9])"
     return re.search(pattern, text, re.IGNORECASE) is not None
-
 
 def _has_cik_evidence(entity: Any, event: IntelEvent, mention_text: str) -> bool:
     cik = getattr(entity, "cik", None)
@@ -150,11 +145,9 @@ def _has_cik_evidence(entity: Any, event: IntelEvent, mention_text: str) -> bool
             candidate = str(value).strip()
         if candidate == normalized:
             return True
-    # A verbatim CIK string in the mention text is also CIK evidence.
     if _word_present(normalized, mention_text):
         return True
     return False
-
 
 def _precision_for_entity(entity: Any, mention_text: str, event: IntelEvent) -> float:
     ticker = getattr(entity, "ticker", None)
@@ -172,7 +165,6 @@ def _precision_for_entity(entity: Any, mention_text: str, event: IntelEvent) -> 
     if has_alias and has_cik:
         return 0.9
     return 0.7
-
 
 def _compute_entity_precision(
     event: IntelEvent,
@@ -209,7 +201,6 @@ def _compute_entity_precision(
         precisions.append(_precision_for_entity(entity, mention_text, event))
     return min(precisions) if precisions else 1.0
 
-
 def _tier_for_host(host: str) -> tuple[int, str] | None:
     best: tuple[int, str] | None = None
     for tier in (1, 2, 3):
@@ -219,21 +210,12 @@ def _tier_for_host(host: str) -> tuple[int, str] | None:
                     best = (tier, domain)
     return best
 
-
 def _host_from_url(url: Any) -> str | None:
     if not isinstance(url, str) or not url:
         return None
-    # Fail closed on any whitespace or control character anywhere in the
-    # URL, including leading/trailing ASCII or Unicode whitespace (e.g.
-    # NBSP U+00A0): never silently strip it, since browsers/WHATWG may
-    # route a stripped URL to a different host.
     for ch in url:
         if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
             return None
-    # WHATWG URL parsing treats a backslash as a slash, so e.g.
-    # ``https://seekingalpha.com\@sec.gov/`` routes to seekingalpha.com in
-    # a browser, while ``urlparse().hostname`` would report ``sec.gov``.
-    # Reject fail-closed instead of trusting Python's parse.
     if "\\" in url:
         return None
     try:
@@ -242,8 +224,6 @@ def _host_from_url(url: Any) -> str | None:
         return None
     if parsed.scheme.lower() not in ("http", "https"):
         return None
-    # Reject any userinfo in the authority component (``https://user@host/``,
-    # ``https://user:pass@host/``): the string before ``@`` is not the host.
     try:
         if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
             return None
@@ -265,7 +245,6 @@ def _host_from_url(url: Any) -> str | None:
     if any(not lab or lab.startswith("-") or lab.endswith("-") or len(lab) > 63 for lab in labels):
         return None
     return host
-
 
 def _collect_items(raw: Any) -> list[str]:
     items: list[str] = []
@@ -290,7 +269,6 @@ def _collect_items(raw: Any) -> list[str]:
                 items.append(text)
     return items
 
-
 def _collect_strings(raw: Any, keys: tuple[str, ...]) -> list[str]:
     out: list[str] = []
     for key in keys:
@@ -314,7 +292,6 @@ def _collect_strings(raw: Any, keys: tuple[str, ...]) -> list[str]:
                     out.append(text)
     return out
 
-
 def _as_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -328,7 +305,6 @@ def _as_float(value: Any) -> float | None:
             return None
         return number if math.isfinite(number) else None
     return None
-
 
 _8K_PRIORITY: tuple[tuple[str, str], ...] = (
     ("1.03", "STRUCTURAL"),
@@ -348,14 +324,8 @@ _8K_PRIORITY: tuple[tuple[str, str], ...] = (
     ("7.01", "INTRADAY"),
 )
 
-
 def _structured_horizon(event: IntelEvent) -> str | None:
     raw = event.raw
-    # NOTE: raw["horizon"] / raw["causal_horizon"] are deliberately NOT
-    # honored. External payloads must not self-label a causal horizon to
-    # bypass Gate 4; only the deterministic source/structure cues below and
-    # the word-boundary keyword rules apply.
-    # SEC 8-K item codes.
     if event.source == "sec_8k":
         items = _collect_items(raw)
         if items:
@@ -363,7 +333,6 @@ def _structured_horizon(event: IntelEvent) -> str | None:
             for code, horizon in _8K_PRIORITY:
                 if code in item_set:
                     return horizon
-    # SEC Form 4 insider purchase cues.
     if event.source == "sec_form4":
         try:
             txn = raw.get("transaction_code")
@@ -373,7 +342,6 @@ def _structured_horizon(event: IntelEvent) -> str | None:
             txn, insider, has_aggregate = None, None, False
         if txn == "P" or insider is True or has_aggregate:
             return "DAYS_1_5"
-    # FRED series cues.
     if event.source == "fred":
         tokens = [t.upper() for t in _collect_strings(raw, ("series", "series_id", "field", "name"))]
         try:
@@ -387,7 +355,6 @@ def _structured_horizon(event: IntelEvent) -> str | None:
             if "CPIAUCSL" in joined or "FEDFUNDS" in joined or "UNRATE" in joined:
                 return "MONTHS_1_12"
             return "WEEKS_1_4"
-    # GPR cues.
     if event.source == "gpr":
         try:
             shock = raw.get("shock") is True or raw.get("gpr_shock") is True
@@ -407,7 +374,8 @@ def _structured_horizon(event: IntelEvent) -> str | None:
         tokens = [t.upper() for t in _collect_strings(raw, ("series", "series_id", "field"))]
         if any(t in {"GPRD", "GPRT", "GPRA"} for t in tokens):
             return "DAYS_1_5"
-    # GDELT taxonomy cues.
+        if any(_as_float(raw.get(k)) is not None for k in ("GPRD", "gpr", "value")):
+            return "DAYS_1_5"
     if event.source == "gdelt":
         tokens = _collect_strings(raw, ("taxonomy", "shock_taxonomy", "category", "shocks", "shock"))
         if tokens:
@@ -420,7 +388,6 @@ def _structured_horizon(event: IntelEvent) -> str | None:
             ):
                 return "WEEKS_1_4"
             return "WEEKS_1_4"
-    # Prediction-market fields.
     if event.source in ("polymarket", "kalshi"):
         for key in ("probability", "price", "mid", "bid", "ask", "candlestick", "prices_history", "token_id", "market_id"):
             try:
@@ -431,7 +398,6 @@ def _structured_horizon(event: IntelEvent) -> str | None:
             if present and value is not None:
                 return "INTRADAY"
     return None
-
 
 _KEYWORD_FRAGMENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -531,7 +497,6 @@ _KEYWORD_PATTERNS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
     for horizon, frags in _KEYWORD_FRAGMENTS
 )
 
-
 def _keyword_horizon(text: str) -> str | None:
     for horizon, patterns in _KEYWORD_PATTERNS:
         for pattern in patterns:
@@ -539,14 +504,12 @@ def _keyword_horizon(text: str) -> str | None:
                 return horizon
     return None
 
-
 def _horizon_for_event(event: IntelEvent) -> str | None:
     structured = _structured_horizon(event)
     if structured is not None:
         return structured
     text = f"{event.title or ''} {event.body or ''}"
     return _keyword_horizon(text)
-
 
 def _verdict(
     *,
@@ -571,7 +534,6 @@ def _verdict(
         decided_at=decided_at,
     )
 
-
 def apply_filter(
     event: IntelEvent,
     *,
@@ -595,7 +557,6 @@ def apply_filter(
 
     gates: list[GateResult] = []
 
-    # ---- Gate 1: entity disambiguation ----
     raw = event.raw
     claimed = tuple(event.entity_ids or ())
     if not claimed and not is_macro:
@@ -700,7 +661,6 @@ def apply_filter(
     gate1 = GateResult(gate=1, passed=True, reason="entity_resolved", detail=gate1_detail)
     gates.append(gate1)
 
-    # ---- Gate 2: source tiering ----
     host: str | None = None
     if event.url is None:
         if event.source not in VALID_INTEL_SOURCES:
@@ -741,7 +701,6 @@ def apply_filter(
     gate2 = GateResult(gate=2, passed=True, reason="tier_ok", detail={"host": host, "domain": matched_domain, "tier": tier, "tier_weight": tier_weight})
     gates.append(gate2)
 
-    # ---- Gate 3: duplicate & novelty decay (D-030) ----
     eligible: list[Any] = []
     if known_events is not None:
         for known in known_events:
@@ -781,7 +740,6 @@ def apply_filter(
     gate3 = GateResult(gate=3, passed=True, reason="novelty_ok", detail={"novelty": novelty, "age_days": float(age_days), "tau_days": tau, "threshold": NOVELTY_MIN_THRESHOLD})
     gates.append(gate3)
 
-    # ---- Gate 4: causal horizon tagging ----
     horizon = _horizon_for_event(event)
     if horizon is None:
         gate4 = GateResult(gate=4, passed=False, reason="gate4_unclassified", detail={"novelty": novelty})
@@ -794,7 +752,6 @@ def apply_filter(
     confidence = float(tier_weight * float(entity_precision) * float(novelty) * horizon_weight)
     confidence = float(min(1.0, max(0.0, confidence)))
     return _verdict(event_id=event.event_id, passed=True, gates=tuple(gates), ontology_version=ontology_version, confidence=confidence, causal_horizon=horizon, novelty=novelty, decided_at=decided_at)
-
 
 def filter_and_store_rejected(
     event: IntelEvent,

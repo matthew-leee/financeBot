@@ -40,13 +40,11 @@ HYPERLIQUID_ALLOWED_INFO_TYPES: frozenset[str] = frozenset(
 HYPERLIQUID_TIER0_MAKER_FEE_BPS = 1.5
 HYPERLIQUID_TIER0_TAKER_FEE_BPS = 4.5
 HYPERLIQUID_TARGET_MAKER_FEE_BPS = 1.0
-# Wave 7 verified native-spot fee schedule (zero gas on Hyperliquid).
 HYPERLIQUID_SPOT_MAKER_FEE_BPS = 4.0
 HYPERLIQUID_SPOT_TAKER_FEE_BPS = 7.0
 HYPERLIQUID_PERP_MAKER_FEE_BPS = HYPERLIQUID_TIER0_MAKER_FEE_BPS
 HYPERLIQUID_PERP_TAKER_FEE_BPS = HYPERLIQUID_TIER0_TAKER_FEE_BPS
 HYPERLIQUID_GAS_COST_USD = 0.0
-# 0.01% per 8h interest component == 0.0000125 per hour == 10.95% APR.
 HYPERLIQUID_BASELINE_FUNDING_RATE_HOURLY = 0.0001 / 8.0
 HYPERLIQUID_BASELINE_FUNDING_INTERVALS_PER_DAY = 3
 HYPERLIQUID_BASELINE_INTEREST_APR = 0.1095
@@ -59,7 +57,6 @@ HYPERLIQUID_WRAPPED_SPOT_BASE_MAP: dict[str, str] = {
     "UPUMP": "PUMP",
     "UXPL": "XPL",
 }
-
 
 def canonical_perp_base_for_spot(token_name: str) -> str:
     """Map a spot token/pair base to its canonical perpetual base.
@@ -79,30 +76,18 @@ _BPS_PER_UNIT = 1e4
 _HOURS_PER_DAY = 24.0
 _DAYS_PER_YEAR = 365.0
 _DELTA_TOLERANCE = 1e-9
-# Venue ``fundingHistory`` timestamps drift by milliseconds per hour; a
-# 5-minute slack keeps exactly-hourly grids from failing the trailing-window
-# span check by tens of milliseconds while still rejecting clustered bursts.
 _FUNDING_WINDOW_TOLERANCE_MS = 300_000
 
 Transport = Callable[[str, Mapping[str, Any], float], Any]
 
-
 class HyperliquidError(RuntimeError):
     """Base class for every Hyperliquid paper-venue failure."""
-
 
 class HyperliquidEndpointError(HyperliquidError):
     """The request URL or the HTTP interaction with the information service failed."""
 
-
 class HyperliquidPayloadError(HyperliquidError):
     """A response body was missing, malformed, crossed or numerically invalid."""
-
-
-# ---------------------------------------------------------------------------
-# Boundary validation
-# ---------------------------------------------------------------------------
-
 
 def validate_hyperliquid_url(url: str) -> str:
     """Return ``url`` when it is the one allow-listed public information URL.
@@ -117,7 +102,6 @@ def validate_hyperliquid_url(url: str) -> str:
             f"URL {url!r} is not the allow-listed Hyperliquid information URL"
         )
     return url
-
 
 def validate_info_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate an information request body and return a plain ``dict`` copy.
@@ -137,12 +121,6 @@ def validate_info_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         )
     return dict(payload)
 
-
-# ---------------------------------------------------------------------------
-# Small numeric / time helpers
-# ---------------------------------------------------------------------------
-
-
 def _finite_real(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(f"{name} must be a finite number")
@@ -151,20 +129,17 @@ def _finite_real(value: Any, name: str) -> float:
         raise ValueError(f"{name} must be finite")
     return number
 
-
 def _positive_real(value: Any, name: str) -> float:
     number = _finite_real(value, name)
     if number <= 0.0:
         raise ValueError(f"{name} must be greater than zero")
     return number
 
-
 def _nonnegative_real(value: Any, name: str) -> float:
     number = _finite_real(value, name)
     if number < 0.0:
         raise ValueError(f"{name} must be non-negative")
     return number
-
 
 def _payload_number(value: Any, name: str) -> float:
     if isinstance(value, bool) or value is None:
@@ -177,20 +152,17 @@ def _payload_number(value: Any, name: str) -> float:
         raise HyperliquidPayloadError(f"{name} must be finite")
     return number
 
-
 def _payload_positive(value: Any, name: str) -> float:
     number = _payload_number(value, name)
     if number <= 0.0:
         raise HyperliquidPayloadError(f"{name} must be greater than zero")
     return number
 
-
 def _payload_nonnegative(value: Any, name: str) -> float:
     number = _payload_number(value, name)
     if number < 0.0:
         raise HyperliquidPayloadError(f"{name} must be non-negative")
     return number
-
 
 def _as_utc(value: Any, name: str) -> datetime:
     if not isinstance(value, datetime):
@@ -203,10 +175,8 @@ def _as_utc(value: Any, name: str) -> datetime:
         raise ValueError(f"{name} must be timezone-aware")
     return value.astimezone(timezone.utc)
 
-
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
 
 def _milliseconds_to_datetime(value: Any) -> datetime:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -221,12 +191,10 @@ def _milliseconds_to_datetime(value: Any) -> datetime:
             "time is outside the representable datetime range"
         ) from exc
 
-
 def _positive_millisecond(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer millisecond stamp")
     return value
-
 
 def _canonical_hash(value: Any) -> str:
     try:
@@ -241,18 +209,11 @@ def _canonical_hash(value: Any) -> str:
         raise HyperliquidPayloadError("payload cannot be canonicalised") from exc
     return hashlib.sha256(encoded).hexdigest()
 
-
 def _is_crossed(
     bids: tuple[tuple[float, float], ...],
     asks: tuple[tuple[float, float], ...],
 ) -> bool:
     return bool(bids and asks and not bids[0][0] < asks[0][0])
-
-
-# ---------------------------------------------------------------------------
-# Immutable market snapshot
-# ---------------------------------------------------------------------------
-
 
 @dataclass(frozen=True)
 class HlMarketSnapshot:
@@ -312,12 +273,6 @@ class HlMarketSnapshot:
         if self.book.venue != "hyperliquid" or self.book.market_id != self.symbol:
             raise ValueError("book must be the Hyperliquid book for this symbol")
 
-
-# ---------------------------------------------------------------------------
-# Read-only public information collector
-# ---------------------------------------------------------------------------
-
-
 def _stdlib_info_transport(
     url: str, payload: Mapping[str, Any], timeout_seconds: float
 ) -> Any:
@@ -370,7 +325,6 @@ def _stdlib_info_transport(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HyperliquidPayloadError("response body is not valid JSON") from exc
 
-
 def _parse_asset_context(
     context: Any, field_prefix: str
 ) -> tuple[float, float, float]:
@@ -381,14 +335,10 @@ def _parse_asset_context(
     open_interest = _payload_nonnegative(
         context.get("openInterest"), f"{field_prefix}.openInterest"
     )
-    # Optional venue price fields are validated when present: a NaN in any
-    # published price is malformed even if this module derives mid from the
-    # book instead of trusting the lagging context mid.
     for optional in ("midPx", "oraclePx", "prevDayPx"):
         if optional in context and context[optional] is not None:
             _payload_positive(context[optional], f"{field_prefix}.{optional}")
     return mark_price, funding, open_interest
-
 
 def _normalize_coin_input(coin: str) -> str:
     """Return the wire coin name for a caller-supplied coin string.
@@ -402,7 +352,6 @@ def _normalize_coin_input(coin: str) -> str:
     if text == text.lower():
         return text.upper()
     return text
-
 
 def _parse_meta_and_asset_contexts(payload: Any) -> dict[str, dict[str, Any]]:
     """Return ``{coin: context}`` from either the live wire shape or fixture.
@@ -494,7 +443,6 @@ def _parse_meta_and_asset_contexts(payload: Any) -> dict[str, dict[str, Any]]:
         result[key] = dict(context)
     return result
 
-
 def _parse_l2_book(
     payload: Any, symbol: str
 ) -> tuple[int, tuple[tuple[float, float], ...], tuple[tuple[float, float], ...]]:
@@ -551,7 +499,6 @@ def _parse_l2_book(
         )
     return time_value, bids, asks
 
-
 def _call_transport(
     transport: Transport, url: str, payload: Mapping[str, Any], timeout: float
 ) -> Any:
@@ -579,7 +526,6 @@ def _call_transport(
     if len(positional) == 2:
         return transport(url, payload)
     return transport(url)
-
 
 class HyperliquidReadOnlyCollector:
     """Read-only collector for public Hyperliquid perpetual market data.
@@ -978,7 +924,6 @@ class HyperliquidReadOnlyCollector:
             entry_ctx = by_coin.get(name)
             if entry_ctx is None:
                 continue
-            # Resolve base/quote: tokens map first, name split as fallback.
             base_tok: str | None = None
             quote_tok: str | None = None
             if isinstance(entry_tokens, (list, tuple)) and len(entry_tokens) == 2:
@@ -1102,12 +1047,6 @@ class HyperliquidReadOnlyCollector:
         except (TypeError, ValueError) as exc:
             raise HyperliquidError(f"clock returned an invalid instant: {exc}") from exc
 
-
-# ---------------------------------------------------------------------------
-# Read-only fundingHistory analytics and native spot+perp universe
-# ---------------------------------------------------------------------------
-
-
 def fetch_funding_history(
     coin: str,
     start_ms: int,
@@ -1137,7 +1076,6 @@ def fetch_funding_history(
             endpoint=endpoint, transport=transport, clock=clock
         )
     return collector.fetch_funding_history(coin, start_ms, end_ms)
-
 
 @dataclass(frozen=True)
 class FundingHistoryPoint:
@@ -1178,7 +1116,6 @@ class FundingHistoryPoint:
     def funding_apr(self) -> float:
         return self.funding_rate * _HOURS_PER_DAY * _DAYS_PER_YEAR
 
-
 @dataclass(frozen=True)
 class FundingHistoryMetrics:
     """RD-10 funding metrics; ``None`` means the series was insufficient."""
@@ -1196,7 +1133,6 @@ class FundingHistoryMetrics:
             and self.oi_zscore_14d is not None
         )
 
-
 @dataclass(frozen=True)
 class SpotPerpUniverseEntry:
     """A live-eligible perp with a verified native Hyperliquid spot pair."""
@@ -1208,7 +1144,6 @@ class SpotPerpUniverseEntry:
     perp_open_interest_usd: float
     native: bool
 
-
 @dataclass(frozen=True)
 class CarryAprDecomposition:
     """RD-10 baseline-interest decomposition for a funding carry series."""
@@ -1218,7 +1153,6 @@ class CarryAprDecomposition:
     excess_over_baseline_apr: float
     fee_drag_apr: float
     net_carry_apr: float
-
 
 def _coerce_funding_points(
     points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
@@ -1267,7 +1201,6 @@ def _coerce_funding_points(
             raise ValueError("funding points contain duplicate timestamps")
     return tuple(parsed)
 
-
 def funding_ema_apr(
     points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
     window_hours: int,
@@ -1305,18 +1238,15 @@ def funding_ema_apr(
     apr = value * _HOURS_PER_DAY * _DAYS_PER_YEAR
     return apr if math.isfinite(apr) else None
 
-
 def funding_ema_24h_apr(
     points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
 ) -> float | None:
     return funding_ema_apr(points, 24)
 
-
 def funding_ema_72h_apr(
     points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
 ) -> float | None:
     return funding_ema_apr(points, 72)
-
 
 def _coerce_oi_points(
     observations: Sequence[Any],
@@ -1378,7 +1308,6 @@ def _coerce_oi_points(
             )
     return tuple(parsed)
 
-
 def oi_zscore_14d(observations: Sequence[Any]) -> float | None:
     """Population z-score of the latest 14-day open-interest observation.
 
@@ -1404,7 +1333,6 @@ def oi_zscore_14d(observations: Sequence[Any]) -> float | None:
     score = (values[-1] - mean) / std
     return score if math.isfinite(score) else None
 
-
 def funding_history_metrics(
     points: Sequence[FundingHistoryPoint] | Sequence[Mapping[str, Any]],
     open_interest: Sequence[Any] = (),
@@ -1427,7 +1355,6 @@ def funding_history_metrics(
         oi_zscore_14d=oi_score,
         reasons=tuple(reasons),
     )
-
 
 def _spot_pair_metadata(base: str, value: Any) -> tuple[str, bool] | None:
     canonical_base = canonical_perp_base_for_spot(base)
@@ -1498,7 +1425,6 @@ def _spot_pair_metadata(base: str, value: Any) -> tuple[str, bool] | None:
         return None
     return f"{pair_token}/{parts[1].strip()}", native
 
-
 def _spot_asset_registry(spot_assets: Any) -> dict[str, tuple[str, bool]]:
     registry: dict[str, tuple[str, bool]] = {}
     token_names: dict[int, str] = {}
@@ -1554,7 +1480,6 @@ def _spot_asset_registry(spot_assets: Any) -> dict[str, tuple[str, bool]]:
                     raise ValueError("spot asset entry must name a base")
                 if "/" not in pair:
                     pair = f"{base}/USDC"
-                # A sequence is an explicit verified-pair whitelist.
                 source.append((base, {"pair": pair, "native": True}))
             elif isinstance(entry, Mapping):
                 entry_tokens = entry.get("tokens")
@@ -1604,7 +1529,6 @@ def _spot_asset_registry(spot_assets: Any) -> dict[str, tuple[str, bool]]:
             raise ValueError(f"conflicting spot asset metadata for {base!r}")
         registry[base] = metadata
     return registry
-
 
 def select_spot_perp_universe(
     contexts: Mapping[str, Mapping[str, Any]],
@@ -1673,7 +1597,6 @@ def select_spot_perp_universe(
         )
     return tuple(entries)
 
-
 def decompose_carry_apr(
     funding_apr: float, fee_drag_apr: float = 0.0
 ) -> CarryAprDecomposition:
@@ -1689,675 +1612,3 @@ def decompose_carry_apr(
         fee_drag_apr=fee_drag,
         net_carry_apr=funding - fee_drag,
     )
-
-
-# ---------------------------------------------------------------------------
-# Delta-neutral funding-rate arbitrage
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class FundingArbPlan:
-    symbol: str
-    spot_qty: float
-    perp_qty: float
-    notional_usd: float
-    entry_basis_bps: float
-    adverse_basis_drag_bps: float
-    funding_apr: float
-    fees_round_trip_bps: float
-    expected_net_apr: float
-    margin_required_usd: float
-    liq_price: float
-    liquidation_buffer_bps: float
-    authorized: bool
-    reasons: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class FundingArbSimulationResult:
-    cumulative_funding_usd: float
-    total_fees_usd: float
-    mtm_pnl_usd: float
-    net_pnl_usd: float
-    final_equity_usd: float
-    liquidated: bool
-    liquidation_price: float | None
-    liquidation_step: int | None
-    residual_delta: float
-
-
-def plan_funding_arb(
-    snapshot: HlMarketSnapshot,
-    *,
-    spot_mid_price: float,
-    equity_usd: float,
-    notional_usd: float | None = None,
-    leverage: float = 2.0,
-    max_leverage: float = 3.0,
-    spot_fee_bps_one_way: float = 1.5,
-    perp_fee_bps_one_way: float = HYPERLIQUID_TIER0_MAKER_FEE_BPS,
-    hurdle_apr: float = 0.05,
-    max_basis_bps: float = 50.0,
-    min_liq_buffer_bps: float = 2000.0,
-    maintenance_margin_rate: float = 0.05,
-    turnover_per_year: float = 12.0,
-    convergence_per_year: float = 12.0,
-) -> FundingArbPlan:
-    """Plan long spot + short perpetual delta-neutral funding capture.
-
-    ``notional_usd`` is the per-leg notional.  When omitted it defaults to
-    the largest fully deployed size whose spot outlay plus perpetual initial
-    margin fit inside ``equity_usd``.  ``margin_required_usd`` reports that
-    total capital requirement (spot cost plus perp initial margin).
-    """
-
-    if not isinstance(snapshot, HlMarketSnapshot):
-        raise TypeError("snapshot must be an HlMarketSnapshot")
-    spot_mid = _positive_real(spot_mid_price, "spot_mid_price")
-    equity = _positive_real(equity_usd, "equity_usd")
-    lev = _positive_real(leverage, "leverage")
-    max_lev = _positive_real(max_leverage, "max_leverage")
-    spot_fee = _nonnegative_real(
-        spot_fee_bps_one_way, "spot_fee_bps_one_way"
-    )
-    perp_fee = _nonnegative_real(
-        perp_fee_bps_one_way, "perp_fee_bps_one_way"
-    )
-    hurdle = _finite_real(hurdle_apr, "hurdle_apr")
-    max_basis = _nonnegative_real(max_basis_bps, "max_basis_bps")
-    min_liq_buffer = _nonnegative_real(
-        min_liq_buffer_bps, "min_liq_buffer_bps"
-    )
-    margin_rate = _nonnegative_real(
-        maintenance_margin_rate, "maintenance_margin_rate"
-    )
-    if margin_rate >= 1.0:
-        raise ValueError("maintenance_margin_rate must be below 1.0")
-    turnover = _nonnegative_real(turnover_per_year, "turnover_per_year")
-    convergence = _nonnegative_real(convergence_per_year, "convergence_per_year")
-
-    if notional_usd is None:
-        notional = equity / (1.0 + 1.0 / lev)
-    else:
-        notional = _positive_real(notional_usd, "notional_usd")
-
-    spot_qty = notional / spot_mid
-    perp_qty = -spot_qty
-    if abs(spot_qty + perp_qty) > _DELTA_TOLERANCE:
-        raise ValueError("delta-neutral sizing failed")
-
-    entry_basis_bps = (snapshot.mid_price / spot_mid - 1.0) * _BPS_PER_UNIT
-    adverse_basis_drag_bps = max(0.0, -entry_basis_bps)
-    fees_round_trip_bps = 2.0 * spot_fee + 2.0 * perp_fee
-    expected_net_apr = (
-        snapshot.funding_apr
-        - (fees_round_trip_bps / _BPS_PER_UNIT) * turnover
-        - (adverse_basis_drag_bps / _BPS_PER_UNIT) * convergence
-    )
-    margin_required_usd = notional * (1.0 + 1.0 / lev)
-    liq_price = snapshot.mid_price * (1.0 + 1.0 / lev - margin_rate)
-    liquidation_buffer_bps = (
-        liq_price / snapshot.mark_price - 1.0
-    ) * _BPS_PER_UNIT
-
-    reasons: list[str] = []
-    if not snapshot.funding_apr > 0.0:
-        reasons.append("funding_apr_not_positive")
-    if not expected_net_apr > hurdle:
-        reasons.append("expected_net_apr_below_hurdle")
-    if abs(entry_basis_bps) > max_basis + _DELTA_TOLERANCE:
-        reasons.append("entry_basis_above_max")
-    if liquidation_buffer_bps < min_liq_buffer:
-        reasons.append("liquidation_buffer_below_min")
-    if lev > max_lev:
-        reasons.append("leverage_above_max")
-    equity_tolerance = _DELTA_TOLERANCE * max(1.0, equity)
-    if margin_required_usd > equity + equity_tolerance:
-        reasons.append("margin_exceeds_equity")
-
-    return FundingArbPlan(
-        symbol=snapshot.symbol,
-        spot_qty=spot_qty,
-        perp_qty=perp_qty,
-        notional_usd=notional,
-        entry_basis_bps=entry_basis_bps,
-        adverse_basis_drag_bps=adverse_basis_drag_bps,
-        funding_apr=snapshot.funding_apr,
-        fees_round_trip_bps=fees_round_trip_bps,
-        expected_net_apr=expected_net_apr,
-        margin_required_usd=margin_required_usd,
-        liq_price=liq_price,
-        liquidation_buffer_bps=liquidation_buffer_bps,
-        authorized=not reasons,
-        reasons=tuple(reasons),
-    )
-
-
-def simulate_funding_arb(
-    plan: FundingArbPlan,
-    *,
-    entry_spot_price: float,
-    entry_perp_price: float,
-    equity_usd: float,
-    hourly_ticks: Sequence[Mapping[str, float]],
-    exit_fee_bps_round_trip: float | None = None,
-) -> FundingArbSimulationResult:
-    """Paper-account one funding-arb plan over hourly ticks.
-
-    Entry fees are half of the planned round-trip fee schedule.  A short
-    perpetual liquidates when its mark reaches ``plan.liq_price``; that tick's
-    funding still accrues, both legs close, and the track stops.  When no
-    liquidation happens the legs are marked to the final tick and exit fees
-    are deducted.  ``exit_fee_bps_round_trip`` overrides the default exit fee
-    (half of ``plan.fees_round_trip_bps``) in bps of exit notional.
-    """
-
-    if not isinstance(plan, FundingArbPlan):
-        raise TypeError("plan must be a FundingArbPlan")
-    entry_spot = _positive_real(entry_spot_price, "entry_spot_price")
-    entry_perp = _positive_real(entry_perp_price, "entry_perp_price")
-    equity = _positive_real(equity_usd, "equity_usd")
-    if plan.spot_qty <= 0.0:
-        raise ValueError("plan.spot_qty must be positive")
-    if abs(plan.spot_qty + plan.perp_qty) > _DELTA_TOLERANCE:
-        raise ValueError("plan is not delta neutral")
-    entry_fee_bps = _nonnegative_real(
-        plan.fees_round_trip_bps / 2.0, "plan.fees_round_trip_bps"
-    )
-    if exit_fee_bps_round_trip is None:
-        exit_fee_bps = entry_fee_bps
-    else:
-        exit_fee_bps = _nonnegative_real(
-            exit_fee_bps_round_trip, "exit_fee_bps_round_trip"
-        )
-
-    entry_notional = (
-        plan.spot_qty * entry_spot + abs(plan.perp_qty) * entry_perp
-    )
-    entry_fees = (entry_fee_bps / _BPS_PER_UNIT) * entry_notional
-    funding_payments: list[float] = []
-    spot_mark = entry_spot
-    perp_mark = entry_perp
-    liquidated = False
-    liquidation_step: int | None = None
-
-    for index, tick in enumerate(hourly_ticks):
-        if not isinstance(tick, Mapping):
-            raise TypeError("each hourly tick must be a mapping")
-        tick_spot = _positive_real(tick.get("spot_price"), "spot_price")
-        tick_mark = _positive_real(tick.get("mark_price"), "mark_price")
-        funding_hourly = _finite_real(
-            tick.get("funding_hourly"), "funding_hourly"
-        )
-        spot_mark = tick_spot
-        perp_mark = tick_mark
-        funding_payments.append(
-            -plan.perp_qty * tick_mark * funding_hourly
-        )
-        if plan.perp_qty < 0.0 and tick_mark >= plan.liq_price:
-            liquidated = True
-            liquidation_step = index
-            perp_mark = plan.liq_price
-            break
-
-    spot_pnl = plan.spot_qty * (spot_mark - entry_spot)
-    perp_pnl = plan.perp_qty * (perp_mark - entry_perp)
-    mtm_pnl = spot_pnl + perp_pnl
-    cumulative_funding = math.fsum(funding_payments)
-    exit_notional = (
-        plan.spot_qty * spot_mark + abs(plan.perp_qty) * perp_mark
-    )
-    exit_fees = (exit_fee_bps / _BPS_PER_UNIT) * exit_notional
-    total_fees = entry_fees + exit_fees
-    net_pnl = mtm_pnl + cumulative_funding - total_fees
-    residual_delta = plan.spot_qty + plan.perp_qty
-
-    return FundingArbSimulationResult(
-        cumulative_funding_usd=cumulative_funding,
-        total_fees_usd=total_fees,
-        mtm_pnl_usd=mtm_pnl,
-        net_pnl_usd=net_pnl,
-        final_equity_usd=equity + net_pnl,
-        liquidated=liquidated,
-        liquidation_price=plan.liq_price if liquidated else None,
-        liquidation_step=liquidation_step,
-        residual_delta=residual_delta,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Maker-limit multi-day breakouts
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class MakerBreakoutPlan:
-    symbol: str
-    side: Literal["LONG", "SHORT"]
-    entry_limit_price: float
-    mark_price: float
-    spread_bps: float
-    atr_bps: float
-    breakout_expected_move_bps: float
-    expected_hold_days: float
-    expected_funding_hourly: float
-    equity_usd: float
-    notional_usd: float
-    leverage: float
-    max_leverage: float
-    maintenance_margin_rate: float
-    maker_fee_bps: float
-    taker_fee_bps: float
-    allow_taker_fallback: bool
-    max_taker_fee_bps: float
-    fill_mode: Literal["touch", "trade_through"]
-    quantity: float
-    margin_required_usd: float
-    liquidation_price: float
-    liquidation_buffer_bps: float
-    maker_round_trip_cost_bps: float
-    taker_round_trip_cost_bps: float
-    venue_round_trip_cost_bps: float
-    funding_cost_bps: float
-    gross_edge_bps: float
-    net_edge_bps: float
-    active_fee_bps: float
-    taker_fallback_used: bool
-    taker_net_edge_bps: float | None
-    authorized: bool
-    reasons: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class MakerBreakoutResult:
-    symbol: str
-    side: Literal["LONG", "SHORT"]
-    entered: bool
-    entry_bar_index: int | None
-    exit_bar_index: int | None
-    entry_price: float | None
-    exit_price: float | None
-    quantity: float
-    gross_pnl_usd: float
-    funding_pnl_usd: float
-    fees_usd: float
-    net_pnl_usd: float
-    final_equity_usd: float
-    liquidated: bool
-    liquidation_price: float | None
-    liquidation_bar_index: int | None
-    bars_held: int
-
-
-def _breakout_cost_model(
-    symbol: str, active_fee_bps: float
-) -> SymbolCostModel:
-    """Shared Wave 2 cost model with explicit zero commission and safety."""
-
-    return SymbolCostModel(
-        commission_bps=0.0,
-        venue_fee_bps=active_fee_bps,
-        safety_margin_bps=0.0,
-        per_symbol_commission_bps={symbol: 0.0},
-    )
-
-
-def plan_maker_breakout(
-    *,
-    symbol: str,
-    side: Literal["LONG", "SHORT"],
-    entry_limit_price: float,
-    mark_price: float,
-    spread_bps: float,
-    atr_bps: float,
-    breakout_expected_move_bps: float,
-    expected_hold_days: float,
-    expected_funding_hourly: float,
-    equity_usd: float,
-    notional_usd: float,
-    leverage: float = 2.0,
-    max_leverage: float = 3.0,
-    maintenance_margin_rate: float = 0.05,
-    maker_fee_bps: float = HYPERLIQUID_TIER0_MAKER_FEE_BPS,
-    taker_fee_bps: float = HYPERLIQUID_TIER0_TAKER_FEE_BPS,
-    allow_taker_fallback: bool = False,
-    max_taker_fee_bps: float = HYPERLIQUID_TIER0_TAKER_FEE_BPS,
-    fill_mode: Literal["touch", "trade_through"] = "trade_through",
-) -> MakerBreakoutPlan:
-    """Plan a paper maker-limit multi-day breakout with full cost accounting.
-
-    The all-in round-trip cost comes from the shared Wave 2
-    :class:`src.edge.SymbolCostModel` formula (full quoted spread, ATR-scaled
-    slippage per side and the explicit maker fee per side).  Multi-day hourly
-    funding is charged to longs and credited to shorts.  A taker fallback is
-    refused unless it is explicitly enabled, the taker fee is inside its cap
-    and the rechecked net edge stays strictly positive.
-    """
-
-    if not isinstance(symbol, str) or not symbol.strip():
-        raise ValueError("symbol must be a non-empty string")
-    if side not in ("LONG", "SHORT"):
-        raise ValueError("side must be 'LONG' or 'SHORT'")
-    if fill_mode not in ("touch", "trade_through"):
-        raise ValueError("fill_mode must be 'touch' or 'trade_through'")
-    entry = _positive_real(entry_limit_price, "entry_limit_price")
-    mark = _positive_real(mark_price, "mark_price")
-    spread = _nonnegative_real(spread_bps, "spread_bps")
-    atr = _nonnegative_real(atr_bps, "atr_bps")
-    expected_move = _finite_real(
-        breakout_expected_move_bps, "breakout_expected_move_bps"
-    )
-    hold_days = _positive_real(expected_hold_days, "expected_hold_days")
-    funding_hourly = _finite_real(
-        expected_funding_hourly, "expected_funding_hourly"
-    )
-    equity = _positive_real(equity_usd, "equity_usd")
-    notional = _positive_real(notional_usd, "notional_usd")
-    lev = _positive_real(leverage, "leverage")
-    max_lev = _positive_real(max_leverage, "max_leverage")
-    margin_rate = _nonnegative_real(
-        maintenance_margin_rate, "maintenance_margin_rate"
-    )
-    if margin_rate >= 1.0:
-        raise ValueError("maintenance_margin_rate must be below 1.0")
-    maker_fee = _nonnegative_real(maker_fee_bps, "maker_fee_bps")
-    taker_fee = _nonnegative_real(taker_fee_bps, "taker_fee_bps")
-    max_taker_fee = _nonnegative_real(
-        max_taker_fee_bps, "max_taker_fee_bps"
-    )
-    if not isinstance(allow_taker_fallback, bool):
-        raise ValueError("allow_taker_fallback must be a boolean")
-
-    direction = 1.0 if side == "LONG" else -1.0
-    funding_cost_bps = (
-        direction
-        * funding_hourly
-        * hold_days
-        * _HOURS_PER_DAY
-        * _BPS_PER_UNIT
-    )
-    maker_model = _breakout_cost_model(symbol, maker_fee)
-    maker_cost_bps = maker_model.all_in_round_trip_bps(
-        spread_bps=spread, atr_bps=atr, symbol=symbol
-    )
-    maker_net_edge_bps = expected_move - maker_cost_bps - funding_cost_bps
-
-    taker_model = _breakout_cost_model(symbol, taker_fee)
-    taker_cost_bps = taker_model.all_in_round_trip_bps(
-        spread_bps=spread, atr_bps=atr, symbol=symbol
-    )
-    taker_net_edge_bps = expected_move - taker_cost_bps - funding_cost_bps
-
-    quantity = notional / entry
-    if side == "LONG":
-        liquidation_price = entry * (1.0 - 1.0 / lev + margin_rate)
-        liquidation_buffer_bps = (
-            (entry - liquidation_price) / entry
-        ) * _BPS_PER_UNIT
-    else:
-        liquidation_price = entry * (1.0 + 1.0 / lev - margin_rate)
-        liquidation_buffer_bps = (
-            (liquidation_price - entry) / entry
-        ) * _BPS_PER_UNIT
-    margin_required = notional / lev
-
-    reasons: list[str] = []
-    active_fee = maker_fee
-    active_cost_bps = maker_cost_bps
-    net_edge_bps = maker_net_edge_bps
-    taker_fallback_used = False
-
-    if not maker_net_edge_bps > 0.0:
-        if not allow_taker_fallback:
-            reasons.append("taker_fallback_not_allowed")
-        elif taker_fee > max_taker_fee:
-            reasons.append("taker_fee_above_max")
-        elif not taker_net_edge_bps > 0.0:
-            reasons.append("taker_net_edge_not_positive")
-        else:
-            active_fee = taker_fee
-            active_cost_bps = taker_cost_bps
-            net_edge_bps = taker_net_edge_bps
-            taker_fallback_used = True
-    if not net_edge_bps > 0.0:
-        reasons.append("net_edge_not_positive")
-    if lev > max_lev:
-        reasons.append("leverage_above_max")
-    if liquidation_price <= 0.0 or liquidation_buffer_bps <= 0.0:
-        reasons.append("liquidation_buffer_invalid")
-    equity_tolerance = _DELTA_TOLERANCE * max(1.0, equity)
-    if margin_required > equity + equity_tolerance:
-        reasons.append("margin_exceeds_equity")
-
-    return MakerBreakoutPlan(
-        symbol=symbol.strip().upper(),
-        side=side,
-        entry_limit_price=entry,
-        mark_price=mark,
-        spread_bps=spread,
-        atr_bps=atr,
-        breakout_expected_move_bps=expected_move,
-        expected_hold_days=hold_days,
-        expected_funding_hourly=funding_hourly,
-        equity_usd=equity,
-        notional_usd=notional,
-        leverage=lev,
-        max_leverage=max_lev,
-        maintenance_margin_rate=margin_rate,
-        maker_fee_bps=maker_fee,
-        taker_fee_bps=taker_fee,
-        allow_taker_fallback=allow_taker_fallback,
-        max_taker_fee_bps=max_taker_fee,
-        fill_mode=fill_mode,
-        quantity=quantity,
-        margin_required_usd=margin_required,
-        liquidation_price=liquidation_price,
-        liquidation_buffer_bps=liquidation_buffer_bps,
-        maker_round_trip_cost_bps=maker_cost_bps,
-        taker_round_trip_cost_bps=taker_cost_bps,
-        venue_round_trip_cost_bps=active_cost_bps,
-        funding_cost_bps=funding_cost_bps,
-        gross_edge_bps=expected_move,
-        net_edge_bps=net_edge_bps,
-        active_fee_bps=active_fee,
-        taker_fallback_used=taker_fallback_used,
-        taker_net_edge_bps=taker_net_edge_bps,
-        authorized=not reasons,
-        reasons=tuple(reasons),
-    )
-
-
-def _filled(
-    side: str, fill_mode: str, high: float, low: float, limit_price: float
-) -> bool:
-    if side == "LONG":
-        return low < limit_price if fill_mode == "trade_through" else low <= limit_price
-    return high > limit_price if fill_mode == "trade_through" else high >= limit_price
-
-
-def _parse_breakout_bar(
-    bar: Mapping[str, float], index: int, plan: MakerBreakoutPlan
-) -> tuple[float, float, float, float, float, float]:
-    if not isinstance(bar, Mapping):
-        raise TypeError(f"bar {index} must be a mapping")
-    high = _positive_real(bar.get("high"), f"bars[{index}].high")
-    low = _positive_real(bar.get("low"), f"bars[{index}].low")
-    close = _positive_real(bar.get("close"), f"bars[{index}].close")
-    if high < low:
-        raise ValueError(f"bars[{index}] high must be at or above low")
-    funding = bar.get("funding_hourly", plan.expected_funding_hourly)
-    funding_hourly = _finite_real(funding, f"bars[{index}].funding_hourly")
-    hours_value = bar.get("hours_per_bar", bar.get("hours", _HOURS_PER_DAY))
-    hours_per_bar = _positive_real(hours_value, f"bars[{index}].hours_per_bar")
-    mark_value = bar.get("mark_price", close)
-    mark_price = _positive_real(mark_value, f"bars[{index}].mark_price")
-    return high, low, close, funding_hourly, hours_per_bar, mark_price
-
-
-def simulate_maker_breakout(
-    plan: MakerBreakoutPlan,
-    *,
-    bars: Sequence[Mapping[str, float]],
-    equity_usd: float,
-) -> MakerBreakoutResult:
-    """Replay a maker-limit breakout over daily/holding bars.
-
-    Fill semantics are explicit: ``"touch"`` fills on a non-strict touch of
-    the resting limit, while ``"trade_through"`` requires the bar to trade
-    strictly through it (honest adverse-selection modelling).  Each holding
-    bar accrues ``funding_hourly * hours_per_bar`` (default 24 hours) and
-    isolated liquidation is checked against the bar high/low.
-    """
-
-    if not isinstance(plan, MakerBreakoutPlan):
-        raise TypeError("plan must be a MakerBreakoutPlan")
-    equity = _positive_real(equity_usd, "equity_usd")
-    if plan.quantity <= 0.0:
-        raise ValueError("plan.quantity must be positive")
-    if plan.margin_required_usd > equity + _DELTA_TOLERANCE * max(1.0, equity):
-        raise ValueError("equity does not cover the plan's initial margin")
-
-    parsed = [
-        _parse_breakout_bar(bar, index, plan)
-        for index, bar in enumerate(bars)
-    ]
-    entry_index: int | None = None
-    for index, (high, low, _close, _funding, _hours, _mark) in enumerate(parsed):
-        if _filled(
-            plan.side, plan.fill_mode, high, low, plan.entry_limit_price
-        ):
-            entry_index = index
-            break
-
-    if entry_index is None:
-        return MakerBreakoutResult(
-            symbol=plan.symbol,
-            side=plan.side,
-            entered=False,
-            entry_bar_index=None,
-            exit_bar_index=None,
-            entry_price=None,
-            exit_price=None,
-            quantity=plan.quantity,
-            gross_pnl_usd=0.0,
-            funding_pnl_usd=0.0,
-            fees_usd=0.0,
-            net_pnl_usd=0.0,
-            final_equity_usd=equity,
-            liquidated=False,
-            liquidation_price=None,
-            liquidation_bar_index=None,
-            bars_held=0,
-        )
-
-    direction = 1.0 if plan.side == "LONG" else -1.0
-    entry_price = plan.entry_limit_price
-    entry_fee = (
-        plan.quantity * entry_price * plan.active_fee_bps / _BPS_PER_UNIT
-    )
-    funding_payments: list[float] = []
-    liquidated = False
-    liquidation_index: int | None = None
-    exit_index = len(parsed) - 1
-    exit_price = parsed[exit_index][2]
-
-    for index in range(entry_index, len(parsed)):
-        high, low, close, funding_hourly, hours_per_bar, mark_price = parsed[index]
-        if plan.side == "LONG":
-            liquidated_now = low <= plan.liquidation_price
-        else:
-            liquidated_now = high >= plan.liquidation_price
-        if index > entry_index:
-            funding_payments.append(
-                -direction
-                * plan.quantity
-                * mark_price
-                * funding_hourly
-                * hours_per_bar
-            )
-        if liquidated_now:
-            liquidated = True
-            liquidation_index = index
-            exit_index = index
-            exit_price = plan.liquidation_price
-            break
-        if index == len(parsed) - 1:
-            exit_price = close
-
-    exit_fee = (
-        plan.quantity * exit_price * plan.active_fee_bps / _BPS_PER_UNIT
-    )
-    total_fees = entry_fee + exit_fee
-    funding_pnl = math.fsum(funding_payments)
-    gross_pnl = direction * plan.quantity * (exit_price - entry_price)
-    net_pnl = gross_pnl + funding_pnl - total_fees
-
-    return MakerBreakoutResult(
-        symbol=plan.symbol,
-        side=plan.side,
-        entered=True,
-        entry_bar_index=entry_index,
-        exit_bar_index=exit_index,
-        entry_price=entry_price,
-        exit_price=exit_price,
-        quantity=plan.quantity,
-        gross_pnl_usd=gross_pnl,
-        funding_pnl_usd=funding_pnl,
-        fees_usd=total_fees,
-        net_pnl_usd=net_pnl,
-        final_equity_usd=equity + net_pnl,
-        liquidated=liquidated,
-        liquidation_price=plan.liquidation_price if liquidated else None,
-        liquidation_bar_index=liquidation_index,
-        bars_held=exit_index - entry_index,
-    )
-
-
-__all__ = [
-    "HYPERLIQUID_ALLOWED_INFO_TYPES",
-    "HYPERLIQUID_ALLOWED_URLS",
-    "HYPERLIQUID_BASELINE_FUNDING_INTERVALS_PER_DAY",
-    "HYPERLIQUID_BASELINE_FUNDING_RATE_HOURLY",
-    "HYPERLIQUID_BASELINE_INTEREST_APR",
-    "HYPERLIQUID_GAS_COST_USD",
-    "HYPERLIQUID_INFO_URL",
-    "HYPERLIQUID_NATIVE_SPOT_BASES",
-    "HYPERLIQUID_PERP_MAKER_FEE_BPS",
-    "HYPERLIQUID_PERP_TAKER_FEE_BPS",
-    "HYPERLIQUID_SPOT_MAKER_FEE_BPS",
-    "HYPERLIQUID_SPOT_TAKER_FEE_BPS",
-    "HYPERLIQUID_TARGET_MAKER_FEE_BPS",
-    "HYPERLIQUID_TIER0_MAKER_FEE_BPS",
-    "HYPERLIQUID_TIER0_TAKER_FEE_BPS",
-    "HYPERLIQUID_VENUE_VERSION",
-    "HYPERLIQUID_WRAPPED_SPOT_BASE_MAP",
-    "CarryAprDecomposition",
-    "FundingArbPlan",
-    "FundingArbSimulationResult",
-    "FundingHistoryMetrics",
-    "FundingHistoryPoint",
-    "HlMarketSnapshot",
-    "HyperliquidEndpointError",
-    "HyperliquidError",
-    "HyperliquidPayloadError",
-    "HyperliquidReadOnlyCollector",
-    "MakerBreakoutPlan",
-    "MakerBreakoutResult",
-    "SpotPerpUniverseEntry",
-    "canonical_perp_base_for_spot",
-    "decompose_carry_apr",
-    "fetch_funding_history",
-    "funding_ema_24h_apr",
-    "funding_ema_72h_apr",
-    "funding_ema_apr",
-    "funding_history_metrics",
-    "oi_zscore_14d",
-    "plan_funding_arb",
-    "plan_maker_breakout",
-    "select_spot_perp_universe",
-    "simulate_funding_arb",
-    "simulate_maker_breakout",
-    "validate_hyperliquid_url",
-    "validate_info_payload",
-]

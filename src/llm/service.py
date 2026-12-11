@@ -70,10 +70,8 @@ _FAILURE_BUDGET = "budget"
 _FAILURE_PROVIDER = "provider"
 _FAILURE_SCHEMA = "schema"
 
-
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
 
 @dataclass(frozen=True)
 class ServiceResult:
@@ -125,7 +123,6 @@ class ServiceResult:
         if not isinstance(self.fallback_events, tuple):
             raise ValueError("fallback_events must be a tuple")
 
-
 @dataclass
 class _TokenTotals:
     prompt_tokens: int = 0
@@ -156,7 +153,6 @@ class _TokenTotals:
             )
         )
 
-
 @dataclass(frozen=True)
 class _RepairOutcome:
     data: dict | None
@@ -169,14 +165,12 @@ class _RepairOutcome:
     halt: bool = False
     day: date | None = None
 
-
 class _HaltSignal(Exception):
     """A fresh UTC day is already HALT_INTEL; make zero further calls."""
 
     def __init__(self, day: date) -> None:
         super().__init__(f"HALT_INTEL on {day.isoformat()}")
         self.day = day
-
 
 class _BudgetRefused(BudgetExceededError):
     """A reservation was refused by the ledger (not an HTTP 402)."""
@@ -185,14 +179,12 @@ class _BudgetRefused(BudgetExceededError):
         super().__init__(message)
         self.day = day
 
-
 class _ProviderBudgetExceeded(BudgetExceededError):
     """The provider returned HTTP 402 for a specific reservation day."""
 
     def __init__(self, message: str, day: date) -> None:
         super().__init__(message)
         self.day = day
-
 
 class _MalformedAgyAttempt(Exception):
     """AGY returned a valid envelope but malformed inner model output."""
@@ -206,11 +198,9 @@ class _MalformedAgyAttempt(Exception):
         self.reservation = reservation
         self.error = error
 
-
 def _require_callable(value: Any, field_name: str) -> None:
     if value is not None and not callable(value):
         raise ValueError(f"{field_name} must be callable or None")
-
 
 def _as_utc(value: Any) -> datetime:
     if not isinstance(value, datetime):
@@ -218,7 +208,6 @@ def _as_utc(value: Any) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("clock must return a timezone-aware datetime")
     return value.astimezone(timezone.utc)
-
 
 class LLMService:
     """Role-separated hybrid router protected by a durable budget ledger."""
@@ -262,7 +251,6 @@ class LLMService:
         self._monotonic = monotonic or time.monotonic
         self._retry_window_seconds = float(retry_window_seconds)
 
-    # -- public API --------------------------------------------------------
     def call(
         self,
         role: Role,
@@ -363,8 +351,6 @@ class LLMService:
             next_spec = chain[index + 1] if index + 1 < len(chain) else None
             candidate_estimate = self._estimate(candidate, rendered_prompt, route)
 
-            # After a budget refusal, never try an equal-or-pricier
-            # OpenRouter fallback: only strictly cheaper candidates can fit.
             if (
                 candidate.provider == "openrouter"
                 and failed_openrouter_max_cost is not None
@@ -488,6 +474,10 @@ class LLMService:
                     self._remaining(exc.day),
                     transition_reason,
                 )
+                if candidate.provider == "antigravity" and "call_cap" in transition_reason.lower():
+                    break
+                if candidate.provider == "antigravity" and route.daily_call_cap is not None:
+                    break
                 continue
             except _MalformedAgyAttempt as malformed:
                 malformed_usage = malformed.error.usage or Usage(
@@ -550,8 +540,6 @@ class LLMService:
                         reason=last_transition_reason,
                         primary_estimate=primary_estimate,
                     )
-                # Malformed AGY output never switches models: stop the chain
-                # and degrade deterministically after the one repair.
                 schema_failure = True
                 last_failure_kind = _FAILURE_SCHEMA
                 last_transition_reason = (
@@ -651,7 +639,6 @@ class LLMService:
                 nonretryable_stop = True
                 break
 
-            # Tokens were spent: reconcile immediately, before validation.
             reconciled = self._ledger.reconcile(
                 reservation,
                 usage=response.usage,
@@ -711,8 +698,6 @@ class LLMService:
                         reason=last_transition_reason,
                         primary_estimate=primary_estimate,
                     )
-                # A schema failure never switches models; any repair failure
-                # stops the chain and degrades cleanly.
                 last_failure_kind = repair.failure_kind or _FAILURE_SCHEMA
                 if repair.failure_kind == _FAILURE_BUDGET:
                     budget_refused_any = True
@@ -747,7 +732,6 @@ class LLMService:
                 primary_estimate=primary_estimate,
             )
 
-        # -- chain exhausted -------------------------------------------------
         if budget_stop or (budget_refused_any and last_failure_kind == _FAILURE_BUDGET):
             return self._budget_terminal(
                 role=role,
@@ -786,8 +770,6 @@ class LLMService:
                 last_transition_reason or "provider chain stopped",
                 retryable=False,
             )
-        # No runnable candidate (e.g. all candidates were filtered or no
-        # client was configured) and no typed provider exception.
         return self._non_provider_terminal(
             role=role,
             rendered=rendered_prompt,
@@ -798,7 +780,6 @@ class LLMService:
             reason=last_transition_reason or "no_runnable_candidate",
         )
 
-    # -- dispatch ----------------------------------------------------------
     def _dispatch(
         self,
         candidate: ModelSpec,
@@ -863,7 +844,6 @@ class LLMService:
             allowed_model_aliases=candidate.canonical_aliases,
         )
 
-    # -- reservations + bounded transport retries --------------------------
     @staticmethod
     def _client_accepts_max_retries(client: Any) -> bool:
         try:
@@ -991,7 +971,6 @@ class LLMService:
                 if isinstance(exc, AgyClientError) and getattr(
                     exc, "malformed_model_output", False
                 ):
-                    # The AGY turn was consumed: reconcile before repair.
                     raise _MalformedAgyAttempt(reservation, exc) from None
                 if isinstance(exc, BudgetExceededError):
                     self._ledger.release(reservation, reason="provider_402")
@@ -1037,7 +1016,6 @@ class LLMService:
                 raise
             return reservation, response
 
-    # -- repair ------------------------------------------------------------
     def _repair_once(
         self,
         *,
@@ -1197,7 +1175,6 @@ class LLMService:
             day=reservation.day,
         )
 
-    # -- result builders ---------------------------------------------------
     def _success_result(
         self,
         *,
@@ -1440,7 +1417,6 @@ class LLMService:
             reason=reason,
         )
 
-    # -- misc helpers ------------------------------------------------------
     def _release_interrupted(
         self,
         reservation: Reservation,
@@ -1550,7 +1526,6 @@ class LLMService:
         )
         events.append(event)
         return event
-
 
 __all__ = [
     "DegradationMode",

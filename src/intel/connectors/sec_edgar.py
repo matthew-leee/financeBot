@@ -57,7 +57,6 @@ MATERIAL_8K_ITEMS = {
 }
 POISON_PILL_ITEMS = {"9.01"}
 
-
 @dataclass(frozen=True)
 class InsiderPurchase:
     issuer_cik: str
@@ -76,7 +75,6 @@ class InsiderPurchase:
     is_director: bool = False
     officer_title: str = ""
 
-
 @dataclass(frozen=True)
 class InsiderCluster:
     issuer_cik: str
@@ -91,7 +89,6 @@ class InsiderCluster:
     revision_id: str
     purchases: tuple[InsiderPurchase, ...] = ()
 
-
 @dataclass(frozen=True)
 class SecFetchResult:
     events: tuple[IntelEvent, ...] = ()
@@ -99,18 +96,14 @@ class SecFetchResult:
     clusters: tuple[InsiderCluster, ...] = ()
     errors: tuple[str, ...] = ()
 
-
 def _delay() -> float:
     return float(getattr(config, "API_CALL_DELAY_SECONDS", 1.0))
-
 
 def _connector() -> SecEdgarConnector:
     return SecEdgarConnector(http_get=lambda **_k: b"", sleeper=lambda _s: None)
 
-
 def _acceptance(raw: Any) -> datetime | None:
     return _connector()._parse_acceptance_datetime(raw)
-
 
 def _cik(value: Any) -> str | None:
     if value is None or isinstance(value, bool):
@@ -120,10 +113,8 @@ def _cik(value: Any) -> str | None:
     text = str(value).strip()
     return text.zfill(10) if text.isdigit() and int(text) > 0 else None
 
-
 def _get(mapping: Mapping[str, Any], *names: str) -> Any:
     return next((mapping[n] for n in names if n in mapping and mapping[n] is not None), None)
-
 
 def _items(raw: Any) -> tuple[str, ...]:
     if raw is None:
@@ -132,10 +123,8 @@ def _items(raw: Any) -> tuple[str, ...]:
         return tuple(str(i).strip() for i in raw if str(i).strip())
     return tuple(p.strip() for p in str(raw).split(",") if p.strip())
 
-
 def _material(items: Sequence[str]) -> bool:
     return any(i in MATERIAL_8K_ITEMS and i not in POISON_PILL_ITEMS for i in items)
-
 
 def _filing_date(raw: Any) -> datetime | None:
     if isinstance(raw, datetime):
@@ -151,7 +140,6 @@ def _filing_date(raw: Any) -> datetime | None:
         return None
     return datetime(base.year, base.month, base.day, tzinfo=timezone.utc)
 
-
 def _entity_by_cik(cik: str | None) -> str | None:
     if not cik:
         return None
@@ -161,7 +149,6 @@ def _entity_by_cik(cik: str | None) -> str | None:
         return None
     return found[0].entity_id if len(found) == 1 else None
 
-
 def _entity_by_ticker(ticker: str | None) -> str | None:
     if not ticker or not str(ticker).strip():
         return None
@@ -169,7 +156,6 @@ def _entity_by_ticker(ticker: str | None) -> str | None:
         return DEFAULT_ONTOLOGY.resolve_exact(str(ticker).strip()).entity_id
     except Exception:
         return None
-
 
 def _resolve_entity(entity_id, cik, ticker, mapping, errors, context) -> str | None:
     if entity_id is not None:
@@ -188,21 +174,15 @@ def _resolve_entity(entity_id, cik, ticker, mapping, errors, context) -> str | N
         or _fail(errors, context)
     )
 
-
 def _fail(errors, context) -> None:
     errors.append(f"{context}: cannot resolve entity (no entity_id/CIK/ticker)")
     return None
-
 
 def _utc(value, name) -> datetime | None:
     try:
         return ensure_utc(value, name)
     except Exception:
         return None
-
-
-# ---------------------------------------------------------------- 8-K parsing
-
 
 def _filings(payload: Any, errors: list[str]) -> list[dict[str, Any]]:
     if isinstance(payload, list):
@@ -241,7 +221,6 @@ def _filings(payload: Any, errors: list[str]) -> list[dict[str, Any]]:
         return [data]
     errors.append("unrecognized 8-K payload shape")
     return []
-
 
 def parse_8k_events(payload, *, issuer_cik=None, cik=None, ticker=None, entity_id=None,
                     cik_to_entity=None, retrieved_at=None, fallback_lag_days=FALLBACK_LAG_DAYS) -> SecFetchResult:
@@ -311,10 +290,6 @@ def parse_8k_events(payload, *, issuer_cik=None, cik=None, ticker=None, entity_i
             errors.append(f"{context}: invalid event ({exc}); skipped")
     return SecFetchResult(events=tuple(events), errors=tuple(errors))
 
-
-# ------------------------------------------------------------------ HTTP seams
-
-
 def _http(http_get, url, headers):
     try:
         return http_get(url=url, headers=headers)
@@ -324,7 +299,6 @@ def _http(http_get, url, headers):
         return http_get(url, headers)
     except TypeError:
         return http_get(url)
-
 
 def _decode(response, errors, context):
     if hasattr(response, "status_code") and isinstance(response.status_code, int) and response.status_code >= 400:
@@ -336,14 +310,12 @@ def _decode(response, errors, context):
         return _decode(response.text, errors, context)
     return response
 
-
 def _json_payload(response):
     if isinstance(response, (bytes, bytearray)):
         return json.loads(bytes(response).decode("utf-8"))
     if isinstance(response, str):
         return json.loads(response)
     return response
-
 
 def _ticker_cik(payload, symbols) -> dict[str, str]:
     mapping: dict[str, str] = {}
@@ -355,7 +327,6 @@ def _ticker_cik(payload, symbols) -> dict[str, str]:
                 if tick in wanted and norm:
                     mapping[tick] = norm
     return mapping
-
 
 def fetch_8k_events(*, cik=None, ciks=None, ticker=None, tickers=None, symbols=None, urls=None,
                     entity_id=None, cik_to_entity=None, http_get=None, sleeper=None,
@@ -421,22 +392,13 @@ def fetch_8k_events(*, cik=None, ciks=None, ticker=None, tickers=None, symbols=N
         errors.extend(result.errors)
     return SecFetchResult(events=tuple(events), errors=tuple(errors))
 
-
-# --------------------------------------------------------------- Form 4 parsing
-
-
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
-
 
 def _first(root, name):
     return next((e for e in root.iter() if _local(e.tag).casefold() == name.casefold()), None)
 
-
 def _text(element) -> str:
-    # Real SEC Form 4 schema wraps text in a <value> child, e.g.
-    # <transactionDate><value>2026-01-02</value></transactionDate> (F1);
-    # fall back to direct element text when <value> is absent.
     if element is None:
         return ""
     for child in element:
@@ -444,10 +406,8 @@ def _text(element) -> str:
             return "" if child.text is None else child.text.strip()
     return "" if element.text is None else element.text.strip()
 
-
 def _desc(root, name) -> str:
     return _text(_first(root, name))
-
 
 def _float(raw: str) -> float | None:
     try:
@@ -456,15 +416,12 @@ def _float(raw: str) -> float | None:
         return None
     return value if raw.strip() and math.isfinite(value) else None
 
-
 def _is_10b5_1(root) -> bool:
     return any(_local(e.tag).casefold() in {"aff10b5one", "is10b5one", "aff10b5_1"}
                and _text(e).casefold() in {"1", "true"} for e in root.iter())
 
-
 class _DisallowedXmlError(ValueError):
     """Raised by expat handlers on DOCTYPE/ENTITY declarations (F6b)."""
-
 
 def _reject_doctype_entities(xml_bytes: bytes) -> None:
     """F6b: expat-level DOCTYPE/ENTITY rejection for ALL encodings.
@@ -484,7 +441,6 @@ def _reject_doctype_entities(xml_bytes: bytes) -> None:
     expat_parser.UnparsedEntityDeclHandler = _deny
     expat_parser.ExternalEntityRefHandler = _deny
     expat_parser.Parse(xml_bytes, True)
-
 
 def parse_form4_xml(xml, *, issuer_cik=None, accession=None, acceptance_time=None,
                     retrieved_at=None, entity_id=None) -> SecFetchResult:
@@ -529,8 +485,6 @@ def parse_form4_xml(xml, *, issuer_cik=None, accession=None, acceptance_time=Non
         except ValueError as exc:
             errors.append(f"Form 4 malformed acceptanceDateTime ({exc})")
     retrieved_fixed = _utc(retrieved_at, "retrieved_at") if retrieved_at else None
-    # Real SEC schema: <aff10b5One> is a direct child of <ownershipDocument>
-    # (F2); the transaction-level check stays as a secondary OR.
     doc_10b5_1 = _is_10b5_1(root)
     tables = [(t, d) for name, d in (("nonDerivativeTable", False), ("derivativeTable", True))
               if (t := _first(root, name)) is not None]
@@ -563,9 +517,6 @@ def parse_form4_xml(xml, *, issuer_cik=None, accession=None, acceptance_time=Non
             price = _float(price_raw)
             if price_raw.strip() and price is None:
                 errors.append(f"{context}: malformed transactionPricePerShare {price_raw.strip()!r}; treated as missing")
-            # F3: never fall back to trade-date midnight -- Form 4 may be filed
-            # up to 2 business days after the trade. Conservative +3d lag,
-            # recorded; retrieved_at only if explicitly >= the conservative lag.
             conservative = datetime(txn_date.year, txn_date.month, txn_date.day, tzinfo=timezone.utc) + timedelta(days=3)
             if acceptance_fixed is not None:
                 effective_acceptance = acceptance_fixed
@@ -580,7 +531,6 @@ def parse_form4_xml(xml, *, issuer_cik=None, accession=None, acceptance_time=Non
                 accession=effective_accession, acceptance_time=ensure_utc(effective_acceptance, "acceptance_time"),
                 is_officer=is_officer, is_director=is_director, officer_title=officer_title))
     return SecFetchResult(purchases=tuple(purchases), errors=tuple(errors))
-
 
 def strip_sec_xsl_prefix(primary_document: str) -> str:
     """Strip a leading SEC ``xsl*`` stylesheet directory to return raw XML.
@@ -600,7 +550,6 @@ def strip_sec_xsl_prefix(primary_document: str) -> str:
         return "/".join(parts[1:])
     return cleaned
 
-
 def _normalize_form4_xml_url(url: str) -> str:
     """Normalize SEC Archives Form 4 URLs carrying ``/xsl*`` to raw XML.
 
@@ -618,7 +567,6 @@ def _normalize_form4_xml_url(url: str) -> str:
         r"(?i)(sec\.gov/Archives/edgar/data/.+?)/xsl[^/]+/", r"\1/", url, count=1
     )
     return normalized
-
 
 def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, symbols=None,
                           urls=None, xml_urls=None, url=None, xml_url=None, accession=None,
@@ -758,14 +706,9 @@ def fetch_form4_purchases(*, cik=None, ciks=None, ticker=None, tickers=None, sym
             errors.extend(result.errors)
     return SecFetchResult(purchases=tuple(purchases), errors=tuple(errors))
 
-
-# ------------------------------------------------------------------ Clustering
-
-
 def _insider_key(purchase: InsiderPurchase) -> tuple[str, str]:
     cik = _cik(purchase.insider_cik) if purchase.insider_cik else None
     return ("cik", cik) if cik else ("name", " ".join(re.sub(r"[^a-z0-9]+", " ", purchase.insider_name.casefold()).split()))
-
 
 def insider_purchase_clusters(purchases, *, window_days=14, min_distinct_insiders=2,
                               min_aggregate_usd=50_000.0, errors=None) -> tuple[InsiderCluster, ...]:
@@ -818,8 +761,6 @@ def insider_purchase_clusters(purchases, *, window_days=14, min_distinct_insider
             total = sum(float(p.aggregate_usd) for p, _ in members)
             if len(distinct) >= min_distinct_insiders and total >= min_aggregate_usd:
                 candidates.append((member_set, members))
-        # F5: emit every qualifying cluster(t) in anchor order; an earlier
-        # cluster(t) still stands when a later purchase extends it.
         for _member_set, members in candidates:
             distinct = {_insider_key(p) for p, _ in members}
             total = sum(float(p.aggregate_usd) for p, _ in members)
@@ -837,7 +778,6 @@ def insider_purchase_clusters(purchases, *, window_days=14, min_distinct_insider
                 purchases=tuple(p for p, _ in members)))
     clusters.sort(key=lambda c: (c.available_at, c.issuer_cik, c.revision_id))
     return tuple(clusters)
-
 
 def clusters_to_events(clusters, *, retrieved_at=None, entity_id=None, cik_to_entity=None, market_caps=None) -> tuple[IntelEvent, ...]:
     """One ``sec_form4`` IntelEvent per cluster (store-ready, idempotent)."""
@@ -930,7 +870,6 @@ def clusters_to_events(clusters, *, retrieved_at=None, entity_id=None, cik_to_en
             continue
     return tuple(events)
 
-
 def fetch_sec_shares_outstanding(cik, *, as_of=None, http_get=None, sleeper=None, delay_seconds=None) -> tuple[float | None, tuple[str, ...]]:
     """Read-only SEC companyfacts shares outstanding (PIT, fail-closed).
 
@@ -973,7 +912,6 @@ def fetch_sec_shares_outstanding(cik, *, as_of=None, http_get=None, sleeper=None
     facts = payload.get("facts")
     if not isinstance(facts, Mapping):
         return None, ("SEC companyfacts missing facts mapping",)
-    # Determine PIT cutoff date.
     as_of_date: date | None = None
     if as_of is not None:
         if isinstance(as_of, datetime):
@@ -982,8 +920,6 @@ def fetch_sec_shares_outstanding(cik, *, as_of=None, http_get=None, sleeper=None
         elif isinstance(as_of, date):
             as_of_date = as_of
         else:
-            # Unparseable as_of: fail closed but still try without PIT? Spec says
-            # as_of is aware datetime or date; anything else is invalid.
             return None, (f"invalid as_of {as_of!r}",)
 
     def _entries_for(namespace: str, concept: str) -> list:
@@ -1032,11 +968,6 @@ def fetch_sec_shares_outstanding(cik, *, as_of=None, http_get=None, sleeper=None
         if as_of_date is not None:
             if filed_date is None or filed_date > as_of_date:
                 continue
-        # Without PIT, missing filed still allows consideration but sorts low?
-        # Spec: enforce PIT only when as_of given; without it, require filed
-        # parseable to rank? Fail-closed philosophy: skip missing filed even
-        # without as_of if we cannot order? Keep: if filed missing and no PIT,
-        # skip to avoid picking unordered entry. This preserves determinism.
         if filed_date is None:
             continue
         val_raw = entry.get("val")  # type: ignore[attr-defined]
@@ -1056,7 +987,6 @@ def fetch_sec_shares_outstanding(cik, *, as_of=None, http_get=None, sleeper=None
     if best_val is None:
         return None, ("SEC companyfacts: no finite positive shares outstanding (PIT-filtered)",)
     return float(best_val), ()
-
 
 __all__ = ["FALLBACK_LAG_DAYS", "MATERIAL_8K_ITEMS", "PENDING_FILTER_VERSION", "POISON_PILL_ITEMS",
            "SEC_CONNECTOR_VERSION", "InsiderCluster", "InsiderPurchase", "SecFetchResult",

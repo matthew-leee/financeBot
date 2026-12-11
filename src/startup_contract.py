@@ -75,21 +75,12 @@ __all__ = [
     "verify_live_startup_contract",
 ]
 
-
-# The required live model roles. `train_dual.py` registers `expected_return`;
-# demanding anything else would make every live start abort.
 REQUIRED_LIVE_MODEL_ROLES: tuple[str, ...] = ("expected_return",)
 
-# Roles that are resolved WITHOUT an artifact, declared so they can never be
-# silently required (which would block startup) or silently dropped (which would
-# hide where the value comes from).
 DETERMINISTIC_ROLE_CONTRACT: dict[str, str] = {
     "regime": "deterministic: src/strategist.py _classify_regime(features); no artifact",
 }
 
-# Interday feature columns that are allowed to be absent without failing the
-# contract: each one depends on an optional upstream source (FRED/BLS/SEC/news)
-# whose absence is already encoded in the `<column>_missing` indicator.
 OPTIONAL_INTERDAY_FEATURE_COLUMNS: frozenset[str] = frozenset(
     {
         "curve_10y_2y",
@@ -102,11 +93,6 @@ OPTIONAL_INTERDAY_FEATURE_COLUMNS: frozenset[str] = frozenset(
         "fed_funds_rate",
         "filing_age_days",
         "news_intensity",
-        # SPEC-W3-10 Intel v2 features (like news/macro above): each is an
-        # optional upstream source whose absence is encoded in the
-        # ``intel:<field>_missing`` indicator. Stored cells for absent
-        # intel are NaN pre-indicator, so they must stay OFF the required
-        # set or every no-intel snapshot would fail feature coverage.
         "intel:entity_precision",
         "intel:novelty_weighted_count",
         "intel:material_8k_count_5d",
@@ -117,16 +103,11 @@ OPTIONAL_INTERDAY_FEATURE_COLUMNS: frozenset[str] = frozenset(
     }
 )
 
-# Remedy commands quoted in the abort message. Kept as constants so the tests
-# can assert the message stays actionable if the text is ever refactored.
 _REMEDY_FEATURE_STORE = "python build_feature_store.py"
 _REMEDY_TRAIN = "python train_dual.py"
 _REMEDY_RERUN = "python run_bot.py --engine dual"
 
-# Off-hours equity freshness window (SPEC-W6-06): 4 calendar days of
-# staleness covers Fri 16:00 ET -> Mon 09:30 ET plus 3-day holiday weekends.
 CLOSED_MARKET_EQUITY_MAX_STALENESS_SECONDS: int = 4 * 24 * 3600
-
 
 class StartupContractError(RuntimeError):
     """Raised when the live startup contract is not satisfied.
@@ -148,7 +129,6 @@ class StartupContractError(RuntimeError):
         super().__init__(message)
         self.problems = tuple(problems)
         self.coverage = coverage
-
 
 @dataclass(frozen=True)
 class CoverageReport:
@@ -175,7 +155,6 @@ class CoverageReport:
     missing_symbols: tuple[str, ...]
     as_of: datetime
 
-
 @dataclass(frozen=True)
 class StartupContractReport:
     """Successful contract verification evidence.
@@ -188,12 +167,6 @@ class StartupContractReport:
     registry_roles: tuple[str, ...]
     coverage: CoverageReport
     problems: tuple[str, ...]
-
-
-# ---------------------------------------------------------------------------
-# Public entrypoint
-# ---------------------------------------------------------------------------
-
 
 def verify_live_startup_contract(
     *,
@@ -355,7 +328,6 @@ def verify_live_startup_contract(
         problems=(),
     )
 
-
 def _scan_live_news(
     *,
     news_jsonl_path: Path,
@@ -440,12 +412,6 @@ def _scan_live_news(
 
     return problems
 
-
-# ---------------------------------------------------------------------------
-# Model role verification
-# ---------------------------------------------------------------------------
-
-
 def _model_role_problems(
     model_registry: Any, required_roles: tuple[str, ...]
 ) -> list[str]:
@@ -498,7 +464,6 @@ def _model_role_problems(
         )
     return problems
 
-
 def _registry_roles(model_registry: Any) -> tuple[str, ...]:
     """Best-effort list of registered roles (evidence only, never a gate)."""
     roles = getattr(model_registry, "roles", None)
@@ -508,12 +473,6 @@ def _registry_roles(model_registry: Any) -> tuple[str, ...]:
         return tuple(str(role) for role in roles())
     except Exception:  # noqa: BLE001 -- telemetry only; verify() is the gate
         return ()
-
-
-# ---------------------------------------------------------------------------
-# Price coverage (fresh only, invariant I3)
-# ---------------------------------------------------------------------------
-
 
 def _is_us_equity_regular_hours(as_of_utc: datetime) -> bool:
     """True iff ``as_of_utc`` falls in XNYS regular hours (Mon-Fri 09:30-16:00 ET)."""
@@ -525,7 +484,6 @@ def _is_us_equity_regular_hours(as_of_utc: datetime) -> bool:
         return False
     local_time = local.time()
     return time(9, 30) <= local_time < time(16, 0)
-
 
 def _is_crypto_symbol(symbol: str) -> bool:
     """True for crypto symbols; equities are False (delegates when available)."""
@@ -545,7 +503,6 @@ def _is_crypto_symbol(symbol: str) -> bool:
         for entry in (getattr(config, "CRYPTO_SYMBOLS", ()) or ())
     }
     return text in crypto_symbols
-
 
 def _scan_prices(
     *,
@@ -648,12 +605,6 @@ def _scan_prices(
     stalest_seconds = max(ages) if ages else math.inf
     return tuple(fresh), stalest_seconds, []
 
-
-# ---------------------------------------------------------------------------
-# Feature coverage (complete rows, invariant I5)
-# ---------------------------------------------------------------------------
-
-
 def _scan_features(
     *,
     feature_store: Any,
@@ -729,7 +680,6 @@ def _scan_features(
             complete.append(symbol)
     return tuple(complete), []
 
-
 def _required_feature_columns(frame: pd.DataFrame) -> tuple[str, ...]:
     """Feature columns a live interday row must populate.
 
@@ -756,7 +706,6 @@ def _required_feature_columns(frame: pd.DataFrame) -> tuple[str, ...]:
             seen.add(name)
     return tuple(required)
 
-
 def _row_is_complete(row: Any, required_columns: tuple[str, ...]) -> bool:
     """True when every required feature is present, finite and not flagged.
 
@@ -782,12 +731,6 @@ def _row_is_complete(row: Any, required_columns: tuple[str, ...]) -> bool:
             return False
     return True
 
-
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
-
-
 def _as_utc(moment: datetime) -> datetime:
     """Normalize to timezone-aware UTC; a naive datetime is assumed UTC.
 
@@ -801,7 +744,6 @@ def _as_utc(moment: datetime) -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc)
-
 
 def _normalize_symbols(symbols: Iterable[str]) -> tuple[str, ...]:
     """Strip, drop empties and de-duplicate the universe in order."""
@@ -817,7 +759,6 @@ def _normalize_symbols(symbols: Iterable[str]) -> tuple[str, ...]:
         seen.add(symbol)
     return tuple(normalized)
 
-
 def _format_age(seconds: float) -> str:
     """Human-readable age for the abort message."""
     if not math.isfinite(seconds):
@@ -827,7 +768,6 @@ def _format_age(seconds: float) -> str:
     if seconds >= 3600:
         return f"{seconds / 3600.0:.1f}h"
     return f"{seconds:.0f}s"
-
 
 def _format_failure(*, problems: list[str], coverage: CoverageReport) -> str:
     """Compose the operator-facing abort message (all problems + remedies)."""
