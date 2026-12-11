@@ -545,19 +545,37 @@ def execute_sweep_after_entries(
                 sgov_val = finite_or_none(getattr(v, "market_value", 0.0)) or 0.0
                 break
 
-    # Resolve quote if omitted
+    # Resolve quote if omitted (real Broker exposes get_quote returning {'bid','ask','timestamp'};
+    # test doubles may expose get_latest_quote returning {'bid','ask','age_seconds'}).
     bid, ask, age = sgov_bid, sgov_ask, sgov_quote_age_seconds
     ref = None if sgov_price is _UNSET else finite_or_none(sgov_price)
-    if (bid is None or ask is None) and hasattr(broker, "get_latest_quote"):
-        try:
-            q = broker.get_latest_quote(symbol)  # type: ignore[attr-defined]
-            if isinstance(q, dict):
-                bid = bid if bid is not None else finite_or_none(q.get("bid"))
-                ask = ask if ask is not None else finite_or_none(q.get("ask"))
-                if age is None and q.get("age_seconds") is not None:
-                    age = finite_or_none(q.get("age_seconds"))
-        except Exception:
-            pass
+    if bid is None or ask is None:
+        quote_fn = getattr(broker, "get_quote", None) or getattr(broker, "get_latest_quote", None)
+        if callable(quote_fn):
+            try:
+                q = quote_fn(symbol)
+                if isinstance(q, dict):
+                    q_bid = q.get("bid") if q.get("bid") is not None else q.get("bid_price")
+                    q_ask = q.get("ask") if q.get("ask") is not None else q.get("ask_price")
+                    q_age = q.get("age_seconds") if q.get("age_seconds") is not None else q.get("quote_age_seconds")
+                    q_ts = q.get("timestamp")
+                else:
+                    q_bid = getattr(q, "bid", None) or getattr(q, "bid_price", None)
+                    q_ask = getattr(q, "ask", None) or getattr(q, "ask_price", None)
+                    q_age = getattr(q, "age_seconds", None) or getattr(q, "quote_age_seconds", None)
+                    q_ts = getattr(q, "timestamp", None)
+                bid = bid if bid is not None else finite_or_none(q_bid)
+                ask = ask if ask is not None else finite_or_none(q_ask)
+                if age is None:
+                    if q_age is not None:
+                        age = finite_or_none(q_age)
+                    elif q_ts is not None:
+                        try:
+                            age = max(0.0, (as_of - to_utc(q_ts)).total_seconds())
+                        except Exception:
+                            pass
+            except Exception:
+                pass
 
     reserved_set = {str(x) for x in (reserved_buy_order_ids or ()) if x}
     extra_buy, pending_sgov_buy, pending_sgov_sell = _open_order_reserves_from_broker(
@@ -588,6 +606,10 @@ def execute_sweep_after_entries(
         config=config,
     )
     if plan.action == "hold" or plan.quantity <= 0 or plan.limit_price is None:
+        print(
+            f"[sweep] {symbol} hold: settled_cash={sc} reserve={effective_reserve:.2f} "
+            f"sgov_val={sgov_val:.2f} bid={bid} ask={ask} age={age} reasons={plan.reasons}"
+        )
         return SweepExecution(plan=plan, intent=None, submitted=False)
 
     cid = _deterministic_client_order_id(symbol, plan.action, plan.quantity, as_of)
@@ -609,7 +631,12 @@ def execute_sweep_after_entries(
     )
     try:
         res = submit(intent)
-    except Exception:
+    except Exception as exc:
+        print(f"[sweep] {symbol} {plan.action} qty={plan.quantity} submit error: {exc}")
         return SweepExecution(plan=plan, intent=intent, submitted=False, order_id=None, ambiguous=True)
     oid = str(res) if res else None
+    print(
+        f"[sweep] {symbol} {plan.action} qty={plan.quantity} limit={plan.limit_price:.4f} "
+        f"notional=${plan.notional:,.2f} order_id={oid} reasons={plan.reasons}"
+    )
     return SweepExecution(plan=plan, intent=intent, submitted=bool(oid), order_id=oid, ambiguous=(oid is None))

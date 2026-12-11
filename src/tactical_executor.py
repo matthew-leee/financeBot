@@ -1229,13 +1229,16 @@ class TacticalExecutor:
                     _add(sym)
             except Exception:  # noqa: BLE001
                 pass
-        for sym in getattr(config, "CORE_UNIVERSE", ()) or ():
-            _add(sym)
+        _is_apex = bool(getattr(self.strategist, "is_apex", False))
+        if not _is_apex:
+            for sym in getattr(config, "CORE_UNIVERSE", ()) or ():
+                _add(sym)
         _strat_cfg = getattr(self.strategist, "config", None)
         for sym in getattr(_strat_cfg, "core_universe", ()) or ():
             _add(sym)
-        for sym in getattr(config, "HEDGE_UNIVERSE", ()) or ():
-            _add(sym)
+        if not _is_apex:
+            for sym in getattr(config, "HEDGE_UNIVERSE", ()) or ():
+                _add(sym)
         if bool(getattr(config, "SWEEP_ENABLED", False)):
             _add(getattr(config, "SWEEP_SYMBOL", "SGOV"))
         return ordered
@@ -3105,7 +3108,10 @@ class TacticalExecutor:
         it through ``process_symbol`` (target weight ``None`` -> 0) would sell it
         on the next pass and churn the treasury position.
         """
-        symbols: set[str] = set(config.CORE_UNIVERSE) | set(config.HEDGE_UNIVERSE)
+        _is_apex = bool(getattr(self.strategist, "is_apex", False))
+        symbols: set[str] = (
+            set() if _is_apex else (set(config.CORE_UNIVERSE) | set(config.HEDGE_UNIVERSE))
+        )
         _strat_cfg = getattr(self.strategist, "config", None)
         for sym in getattr(_strat_cfg, "core_universe", ()) or ():
             symbols.add(sym)

@@ -14,10 +14,12 @@ Rebuilt from 708 LOC -> ~260 LOC fixing the LIVE production outage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -55,6 +57,105 @@ CORE_EQUITY_CIKS: dict[str, str] = {
 
 def _remaining(deadline_mono: float) -> float:
     return max(0.0, deadline_mono - time.monotonic())
+
+
+def _bounded_http_get(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 8.0,
+    method: str = "GET",
+    body: bytes | None = None,
+) -> bytes:
+    req_headers = {"User-Agent": "financeBot/1.0"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method=method, data=body)
+    with urllib.request.urlopen(req, timeout=min(float(timeout), 8.0)) as resp:  # noqa: S310
+        return resp.read()
+
+
+def _to_pit_news_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Convert a headline dict into a valid PointInTimeFeatureStore NewsEvent JSON row."""
+    eid = str(row.get("event_id") or row.get("id") or "")
+    avail = str(row.get("available_at") or format_utc_iso(datetime.now(timezone.utc)))
+    ev_time = str(row.get("event_time") or avail)
+    src = str(row.get("source") or "intel")
+    title = str(row.get("title") or "")
+    url = str(row.get("url") or "")
+    text_hash = str(row.get("text_hash") or hashlib.sha256(f"{src}|{title}|{url}".encode("utf-8")).hexdigest()[:24])
+    raw_entities = row.get("tickers") or row.get("entity_ids") or ()
+    tickers: list[str] = []
+    for ent in raw_entities:
+        s = str(ent or "").strip()
+        if not s:
+            continue
+        if s.startswith("equity:US:"):
+            s = s.split(":")[-1]
+        if s not in tickers:
+            tickers.append(s)
+    return {
+        "event_id": eid or text_hash,
+        "event_time": ev_time,
+        "available_at": avail,
+        "source": src,
+        "text_hash": text_hash,
+        "tickers": tickers,
+        "themes": list(row.get("themes") or ()),
+        "embedding": list(row.get("embedding") or ()),
+        "source_weight": float(row.get("source_weight", 1.0)),
+        "event_weight": float(row.get("event_weight", 1.0)),
+    }
+
+
+def _append_pit_news_jsonl(path: Path, headlines: list[dict[str, Any]]) -> int:
+    """Append NewsEvent-valid rows to feature_store/news.jsonl and sanitize corrupt legacy rows."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    valid_existing: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    had_corrupt = False
+    if path.exists():
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    had_corrupt = True
+                    continue
+                if isinstance(obj, dict) and obj.get("event_id") and obj.get("event_time") and obj.get("text_hash"):
+                    eid = str(obj["event_id"])
+                    if eid not in seen:
+                        seen.add(eid)
+                        valid_existing.append(obj)
+                else:
+                    had_corrupt = True
+        except OSError:
+            pass
+    new_rows: list[dict[str, Any]] = []
+    for h in headlines:
+        row = _to_pit_news_row(h)
+        eid = str(row["event_id"])
+        if eid in seen:
+            continue
+        seen.add(eid)
+        new_rows.append(row)
+    if had_corrupt:
+        # Atomically rewrite with only valid NewsEvent rows so PIT store never emits corrupt-line warnings.
+        tmp = path.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            for row in valid_existing + new_rows:
+                fh.write(json.dumps(row, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    elif new_rows:
+        with path.open("a", encoding="utf-8") as fh:
+            for row in new_rows:
+                fh.write(json.dumps(row, sort_keys=True) + "\n")
+    return len(new_rows)
 
 
 def _append_headlines_jsonl(path: Path, headlines: list[dict[str, Any]]) -> int:
@@ -170,16 +271,24 @@ def collect_live_intel(
         except Exception as exc:
             errors.append(f"sec_8k:{ent_id}:{type(exc).__name__}")
 
-    # Stage 4: FRED macro releases
-    if _remaining(deadline) > 10.0:
+    # Stage 4: FRED macro releases (DGS10, DGS2, DFII10, BAMLH0A0HYM2, FEDFUNDS -> PIT records for rate_guard!)
+    fred_pit_records: list[Any] = []
+    if _remaining(deadline) > 12.0:
         try:
-            fred = FredConnector(retrieved_at=now_utc, delay_seconds=0.0)
-            fred_records = (
-                fred.fetch_series_batch(("DGS10", "DGS2", "FEDFUNDS"), start=now_utc - timedelta(days=30), end=now_utc)
-                if hasattr(fred, "fetch_series_batch")
-                else ()
+            fred = FredConnector(
+                http_get=_bounded_http_get,
+                retrieved_at=now_utc,
+                delay_seconds=0.0,
             )
-            collected.extend(e for e in (fred_records or ()) if isinstance(e, IntelEvent))
+            fred_series = ("DGS10", "DGS2", "DFII10", "BAMLH0A0HYM2", "FEDFUNDS")
+            fred_records = fred.fetch_series(
+                series_ids=fred_series,
+                start=now_utc - timedelta(days=45),
+                end=now_utc,
+            )
+            fred_pit_records.extend(fred_records or ())
+            if getattr(fred.result, "errors", None):
+                errors.extend(f"fred:{e}" for e in fred.result.errors)
         except Exception as exc:
             errors.append(f"fred:{type(exc).__name__}")
 
@@ -208,7 +317,7 @@ def collect_live_intel(
             # FIX: Derive at real `now_utc` (NEVER now_utc + 25m!) and persist BOTH records & absence tombstones!
             mat = svc.derive_intel_features(symbols=target_syms + ["MACRO"], as_of=now_utc)
             pit_store = PointInTimeFeatureStore(str(fs_dir))
-            all_pit = list(mat.records) + list(getattr(mat, "absence_records", ()))
+            all_pit = list(mat.records) + list(getattr(mat, "absence_records", ())) + list(fred_pit_records)
             if all_pit:
                 pit_store.upsert_records(all_pit)
                 pit_store.save_to_disk()
@@ -231,8 +340,8 @@ def collect_live_intel(
             }
         )
     headlines_added = _append_headlines_jsonl(headlines_path, headlines)
-    # Also persist headlines to feature_store/news.jsonl so startup_contract sees live news!
-    _append_headlines_jsonl(fs_dir / "news.jsonl", headlines)
+    # Also persist valid NewsEvent rows to feature_store/news.jsonl so PIT store & startup_contract see clean live news!
+    _append_pit_news_jsonl(fs_dir / "news.jsonl", headlines)
 
     # ALWAYS atomically write live_news_status.json so watchdog never sees a dead timestamp!
     status_payload = {

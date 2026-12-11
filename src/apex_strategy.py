@@ -437,6 +437,8 @@ class ApexStrategist:
         schedule and E2 mean-reversion hold counters.
     """
 
+    is_apex: bool = True
+
     def __init__(
         self,
         *,

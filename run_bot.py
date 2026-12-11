@@ -250,16 +250,12 @@ def run_dual() -> None:
 
     startup_core_universe = _resolve_dual_universe()
     active_core_universe = startup_core_universe
-    if bool(getattr(config, "APEX_STRATEGY_ENABLED", True)):
-        from src.apex_strategy import DEFAULT_MACRO_PILLARS, DEFAULT_MR_SYMBOLS, is_banned_alpaca_symbol
+    apex_enabled = bool(getattr(config, "APEX_STRATEGY_ENABLED", True))
+    if apex_enabled:
+        from src.apex_strategy import DEFAULT_MACRO_PILLARS, DEFAULT_MR_SYMBOLS
 
         apex_syms = list(dict.fromkeys(list(DEFAULT_MACRO_PILLARS) + list(DEFAULT_MR_SYMBOLS)))
-        merged_u = list(
-            dict.fromkeys(
-                apex_syms + [s for s in startup_core_universe if not is_banned_alpaca_symbol(s)]
-            )
-        )
-        active_core_universe = tuple(merged_u)
+        active_core_universe = tuple(apex_syms)
     _universe_size = len(active_core_universe)
     effective_slots = resolve_effective_slots(policy, _universe_size)
     if effective_slots != int(policy.max_open_positions):
@@ -317,7 +313,7 @@ def run_dual() -> None:
         contract = verify_live_startup_contract(
             feature_store=feature_store,
             model_registry=model_registry,
-            symbols=list(startup_core_universe) + list(config.HEDGE_UNIVERSE),
+            symbols=list(active_core_universe) if apex_enabled else (list(startup_core_universe) + list(config.HEDGE_UNIVERSE)),
             as_of=datetime.now(timezone.utc),
             allow_closed_market_equity_close=True,
             hourly_bar_grace_seconds=3600,
@@ -418,9 +414,9 @@ def run_dual() -> None:
         account_sync=account_sync,
         account_sync_interval_seconds=config.ACCOUNT_SYNC_INTERVAL_SECONDS,
         risk_policy=policy,
-        enable_universe_hot_reload=True,
-        sentiment_path=config.DAILY_SENTIMENT_PATH,
-        catalyst_scanner=_build_catalyst_scanner(),
+        enable_universe_hot_reload=not apex_enabled,
+        sentiment_path=None if apex_enabled else config.DAILY_SENTIMENT_PATH,
+        catalyst_scanner=None if apex_enabled else _build_catalyst_scanner(),
     )
     if startup_sync_at is not None:
         executor._last_account_sync_at = startup_sync_at

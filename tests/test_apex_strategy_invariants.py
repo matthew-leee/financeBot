@@ -261,3 +261,121 @@ class TestApexStrategyInvariants:
         hl_targets, hl_active = compute_hl_carry_targets(f_df, cfg=cfg)
         assert set(hl_targets.keys()) == set(cfg.carry_coins)
         assert all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in hl_targets.values())
+
+
+# ---------------------------------------------------------------------------
+# Live Regular-Hours Regression Tests (Caught on First Live Market Open)
+# ---------------------------------------------------------------------------
+
+
+def test_sweep_uses_broker_get_quote_with_timestamp_contract():
+    """Live Broker exposes get_quote(symbol) -> {'bid','ask','timestamp'} (not get_latest_quote)."""
+    from datetime import datetime, timedelta, timezone
+    from src.treasury_sweep import execute_sweep_after_entries
+
+    now = datetime(2026, 12, 11, 15, 5, 0, tzinfo=timezone.utc)
+
+    class _ProdContractBroker:
+        def get_equity(self):
+            return 100_000.0
+
+        def get_withdrawable_cash(self):
+            return 95_000.0
+
+        def get_all_positions(self):
+            return {}
+
+        def list_open_orders(self):
+            return []
+
+        def get_quote(self, symbol: str):
+            assert symbol == "SGOV"
+            return {"bid": 100.54, "ask": 100.55, "timestamp": now - timedelta(seconds=2)}
+
+    submitted = []
+
+    def _submit(intent):
+        submitted.append(intent)
+        return "order-sgov-live-1"
+
+    res = execute_sweep_after_entries(
+        broker=_ProdContractBroker(),
+        now=now,
+        submit=_submit,
+        equity=100_000.0,
+        positions={},
+        open_order_notional=29_500.0,
+        market_open=True,
+    )
+    assert res.submitted is True
+    assert res.order_id == "order-sgov-live-1"
+    assert res.plan.action == "buy"
+    assert res.plan.quantity > 500
+    assert len(submitted) == 1
+    assert submitted[0].symbol == "SGOV"
+
+
+def test_apex_executor_universe_excludes_legacy_120_stocks_but_keeps_held_positions():
+    """ApexStrategist keeps processing & live-refresh universes tight while still unwinding legacy holdings."""
+    from types import SimpleNamespace
+    from src.apex_strategy import ApexStrategist
+    from src.tactical_executor import TacticalExecutor
+
+    ex = object.__new__(TacticalExecutor)
+    ex.strategist = SimpleNamespace(
+        is_apex=True,
+        config=SimpleNamespace(core_universe=("SPY", "QQQ", "XLF", "XLE", "IEF")),
+    )
+    ex.portfolio_manager = SimpleNamespace(
+        current_position_symbols=lambda: {"GOOGL", "SGOV"},
+        internal_fifo_symbols=lambda: set(),
+    )
+    ex._allocation = None
+
+    proc = ex.build_processing_universe(allocation=None)
+    assert {"SPY", "QQQ", "XLF", "XLE", "IEF", "GOOGL"} == proc
+    assert "SH" not in proc
+    assert "BITI" not in proc
+    assert "SGOV" not in proc
+    assert "NVDA" not in proc
+
+    snap = SimpleNamespace(positions={"GOOGL": object()})
+    refresh = set(ex._live_refresh_symbols(snap))
+    assert {"SPY", "QQQ", "XLF", "XLE", "IEF", "GOOGL", "SGOV"}.issubset(refresh)
+    assert "BITI" not in refresh
+    assert "NVDA" not in refresh
+    assert getattr(ApexStrategist, "is_apex", False) is True
+
+
+def test_intel_collector_writes_clean_pit_news_events_and_sanitizes_corrupt_lines(tmp_path):
+    """feature_store/news.jsonl must parse cleanly in PointInTimeFeatureStore with zero warnings."""
+    import json
+    from ops.intel_collector import _append_pit_news_jsonl
+    from src.data import PointInTimeFeatureStore
+
+    fs_dir = tmp_path / "feature_store"
+    fs_dir.mkdir()
+    news_path = fs_dir / "news.jsonl"
+    # Seed legacy corrupt row lacking event_id/event_time/text_hash
+    news_path.write_text(json.dumps({"id": "bad-legacy", "title": "old"}) + "\n", encoding="utf-8")
+
+    added = _append_pit_news_jsonl(
+        news_path,
+        [
+            {
+                "id": "alpaca-123",
+                "source": "alpaca_news",
+                "title": "Fed holds rates steady",
+                "url": "https://example.com/1",
+                "available_at": "2026-12-11T15:00:00+00:00",
+                "entity_ids": ["equity:US:SPY", "equity:US:IEF"],
+            }
+        ],
+    )
+    assert added == 1
+    store = PointInTimeFeatureStore(str(fs_dir))
+    store.load_from_disk()
+    lines = [json.loads(l) for l in news_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(lines) == 1
+    assert lines[0]["event_id"] == "alpaca-123"
+    assert lines[0]["tickers"] == ["SPY", "IEF"]
