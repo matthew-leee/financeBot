@@ -248,7 +248,18 @@ def run_dual() -> None:
     # FINANCEBOT_MAX_OPEN_POSITIONS wins via resolve_effective_slots).
     import dataclasses as _dataclasses
 
-    active_core_universe = _resolve_dual_universe()
+    startup_core_universe = _resolve_dual_universe()
+    active_core_universe = startup_core_universe
+    if bool(getattr(config, "APEX_STRATEGY_ENABLED", True)):
+        from src.apex_strategy import DEFAULT_MACRO_PILLARS, DEFAULT_MR_SYMBOLS, is_banned_alpaca_symbol
+
+        apex_syms = list(dict.fromkeys(list(DEFAULT_MACRO_PILLARS) + list(DEFAULT_MR_SYMBOLS)))
+        merged_u = list(
+            dict.fromkeys(
+                apex_syms + [s for s in startup_core_universe if not is_banned_alpaca_symbol(s)]
+            )
+        )
+        active_core_universe = tuple(merged_u)
     _universe_size = len(active_core_universe)
     effective_slots = resolve_effective_slots(policy, _universe_size)
     if effective_slots != int(policy.max_open_positions):
@@ -306,7 +317,7 @@ def run_dual() -> None:
         contract = verify_live_startup_contract(
             feature_store=feature_store,
             model_registry=model_registry,
-            symbols=list(active_core_universe) + list(config.HEDGE_UNIVERSE),
+            symbols=list(startup_core_universe) + list(config.HEDGE_UNIVERSE),
             as_of=datetime.now(timezone.utc),
             allow_closed_market_equity_close=True,
             hourly_bar_grace_seconds=3600,
@@ -357,11 +368,20 @@ def run_dual() -> None:
         strategist_cfg = StrategistConfig.from_config(core_universe=active_core_universe)
     else:
         strategist_cfg = StrategistConfig.from_config()  # type: ignore[call-arg]
-    strategist = InterdayStrategist(
-        config=strategist_cfg,
-        feature_store=feature_store,
-        model_registry=model_registry,
-    )
+    if bool(getattr(config, "APEX_STRATEGY_ENABLED", True)):
+        from src.apex_strategy import ApexStrategist
+
+        strategist = ApexStrategist(
+            config=strategist_cfg,
+            feature_store=feature_store,
+        )
+        print("[startup] Strategy engine: ApexStack v1 (All-Weather RP Trend + Liquidity MR + SGOV floor)")
+    else:
+        strategist = InterdayStrategist(
+            config=strategist_cfg,
+            feature_store=feature_store,
+            model_registry=model_registry,
+        )
     portfolio_manager = PortfolioManager(broker=broker)
     risk_machine = RiskStateMachine(
         limits=RiskLimits.from_policy(

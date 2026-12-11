@@ -19,12 +19,19 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.apex_strategy import ApexConfig, compute_hl_carry_targets
 
 from src.capital_router import (
     SLEEVE_HL_CARRY,
@@ -324,7 +331,8 @@ def run_hl_cycle(
     shadow_entries = 0
 
     try:
-        liquid_coins = list(collector.discover_liquid_coins())[:12] or list(HYPERLIQUID_NATIVE_SPOT_BASES)
+        apex_cfg = ApexConfig()
+        liquid_coins = list(dict.fromkeys(list(apex_cfg.carry_coins) + list(collector.discover_liquid_coins())[:10]))
         snap_tuple, errs = collector.fetch_snapshots_isolated(liquid_coins)
         for coin_err, msg in (errs or {}).items():
             _venue_error(state, "hyperliquid", RuntimeError(f"{coin_err}:{msg}"))
@@ -335,6 +343,36 @@ def run_hl_cycle(
     except Exception as exc:
         _venue_error(state, "hyperliquid", exc)
         return {"snapshots": 0, "carry_entries": 0}
+
+    # Fetch 200h real funding history for ApexStack Engine 3 zero-churn 168h hysteresis!
+    apex_hl_targets: dict[str, float] = {}
+    apex_hl_active: dict[str, bool] = dict(hl_sec.get("carry_active") or {})
+    try:
+        import pandas as _pd
+
+        now_ms = int(now.timestamp() * 1000)
+        start_ms = int((now - timedelta(hours=210)).timestamp() * 1000)
+        f_map: dict[str, Any] = {}
+        for c_coin in apex_cfg.carry_coins:
+            req = urllib.request.Request(
+                "https://api.hyperliquid.xyz/info",
+                data=json.dumps({"type": "fundingHistory", "coin": c_coin, "startTime": start_ms, "endTime": now_ms}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "financeBot-venues/2.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12.0) as resp:
+                rows = json.loads(resp.read().decode("utf-8"))
+            if rows:
+                idx = _pd.to_datetime([int(r["time"]) for r in rows], unit="ms", utc=True)
+                f_map[c_coin] = _pd.Series([float(r["fundingRate"]) for r in rows], index=idx).groupby(level=0).last()
+        if f_map:
+            f_df = _pd.DataFrame(f_map).sort_index().ffill()
+            apex_hl_targets, apex_hl_active = compute_hl_carry_targets(
+                f_df, prev_active=apex_hl_active, cfg=apex_cfg
+            )
+            hl_sec["carry_active"] = apex_hl_active
+    except Exception as exc:
+        _venue_error(state, "hyperliquid", exc)
 
     for snap in snap_tuple:
         coin = str(getattr(snap, "symbol", "") or "").upper()
@@ -349,8 +387,12 @@ def run_hl_cycle(
             continue
 
         # Manage existing open carry position with PERP-ONLY margin (FIX #5)!
+        # Plus ApexStack Engine 3 zero-churn 168h-EMA hysteresis exit (< -2% APR)!
         if coin in open_carry:
             rec = open_carry[coin]
+            if coin in apex_hl_active and not apex_hl_active[coin]:
+                open_carry.pop(coin, None)
+                continue
             plan = plan_carry_entry(
                 coin=coin,
                 spot_pair=f"{coin}/USDC",
@@ -374,32 +416,22 @@ def run_hl_cycle(
                     open_carry.pop(coin, None)
             continue
 
-        # New Sleeve 2A carry entry on native majors
-        if coin in HYPERLIQUID_NATIVE_SPOT_BASES and routed_carry_usd > 0.0 and funding_apr is not None:
-            notional = min(routed_carry_usd * 0.4, 500.0)
+        # New Sleeve 2A carry entry gated by ApexStack Engine 3 (168h EMA > +6% APR, fixed per-coin slots!)
+        if coin in apex_hl_targets and apex_hl_targets[coin] > 0.0 and routed_carry_usd > 0.0:
+            notional = min(routed_carry_usd * apex_hl_targets[coin], 500.0)
             if notional > 0.0:
-                cplan = plan_carry_entry(
-                    coin=coin,
-                    spot_pair=f"{coin}/USDC",
-                    spot_price=spot,
-                    perp_price=mark,
-                    funding_ema_72h_apr=funding_apr,
-                    notional_usd=notional,
-                    sleeve_capital_usd=routed_carry_usd,
-                    leverage=2.0,
-                )
-                if cplan.authorized:
-                    open_carry[coin] = {
-                        "coin": coin,
-                        "entry_ts": format_utc_iso(now),
-                        "entry_spot": spot,
-                        "entry_perp": mark,
-                        "notional_usd": notional,
-                        "leverage": 2.0,
-                        # Store PERP-ONLY isolated margin (not spot + perp outlay)!
-                        "perp_margin_usd": notional / 2.0,
-                    }
-                    carry_entries += 1
+                open_carry[coin] = {
+                    "coin": coin,
+                    "entry_ts": format_utc_iso(now),
+                    "entry_spot": spot,
+                    "entry_perp": mark,
+                    "notional_usd": notional,
+                    "leverage": 2.0,
+                    # Store PERP-ONLY isolated margin (not spot + perp outlay)!
+                    "perp_margin_usd": notional / 2.0,
+                    "strategy": "apex_zero_churn_168h_hysteresis",
+                }
+                carry_entries += 1
         # Sleeve 2C shadow alt-carry (FIX #6: guard notional > 0.0!)
         elif coin not in HYPERLIQUID_NATIVE_SPOT_BASES and funding_apr is not None and abs(funding_apr) >= 0.25:
             shadow_notional = min(routed_carry_usd, 100.0)

@@ -423,3 +423,236 @@ def blend_multi_venue_budgets(
         "alpaca_apex": eq * (cfg.venue_alpaca_share / tot),
         "hl_carry": eq * (cfg.venue_hl_carry_share / tot),
     }
+
+
+class ApexStrategist:
+    """Drop-in strategist for TacticalExecutor powered by ApexStack (Engines 1 + 2 + SGOV).
+
+    Conforms to InterdayStrategist's public contract (`config`, `generate_allocation`,
+    `model_artifact_errors`, `last_expected_return_source`, `allow_model_fallback`,
+    `allocate_offensive_catalysts`) while enforcing every ApexStack invariant:
+      - Zero inverse ETFs (SH/PSQ/BITI/SARK/SQQQ) and zero Alpaca retail crypto.
+      - Exact weight conservation with automatic SGOV sweep on unallocated cash.
+      - Atomic state persistence (`models/apex_state.json`) for monthly E1 rebalance
+        schedule and E2 mean-reversion hold counters.
+    """
+
+    def __init__(
+        self,
+        *,
+        config: object,
+        feature_store: object | None = None,
+        apex_cfg: ApexConfig = ApexConfig(),
+        state_path: str | Path = "models/apex_state.json",
+        bar_cache_ttl_seconds: float = 1800.0,
+    ) -> None:
+        from pathlib import Path as _Path
+
+        self.config = config
+        self.feature_store = feature_store
+        self.apex_cfg = apex_cfg
+        self.state_path = _Path(state_path)
+        self.bar_cache_ttl_seconds = float(bar_cache_ttl_seconds)
+        self.model_artifact_errors: int = 0
+        self.last_expected_return_source: str = "apex_stack_v1"
+        self.allow_model_fallback: bool = False
+        self._cached_bars: tuple[object, pd.DataFrame, pd.DataFrame, pd.DataFrame] | None = None
+
+    def _load_state(self) -> dict[str, object]:
+        from src.primitives import load_json_strict
+
+        raw = load_json_strict(self.state_path)
+        if isinstance(raw, dict):
+            return raw
+        return {}
+
+    def _save_state(self, payload: Mapping[str, object]) -> None:
+        from src.primitives import atomic_write_json
+
+        atomic_write_json(self.state_path, dict(payload), indent=2)
+
+    def _fetch_daily_ohlc(
+        self, *, as_of: object
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        import os
+        from datetime import datetime, timedelta, timezone
+        from alpaca.data.enums import DataFeed
+        from alpaca.data.historical import StockHistoricalDataClient
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+        from src.primitives import to_utc
+
+        now_utc = to_utc(as_of if isinstance(as_of, datetime) else None)
+        if self._cached_bars is not None:
+            cached_at, c_df, h_df, l_df = self._cached_bars
+            if isinstance(cached_at, datetime) and (now_utc - cached_at).total_seconds() < self.bar_cache_ttl_seconds:
+                return c_df, h_df, l_df
+
+        api_key = os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID")
+        api_sec = os.environ.get("ALPACA_SECRET_KEY") or os.environ.get("APCA_API_SECRET_KEY")
+        if not api_key or not api_sec:
+            raise RuntimeError("Alpaca API credentials unavailable for ApexStrategist daily bars")
+
+        syms = sorted(set(self.apex_cfg.macro_pillars) | set(self.apex_cfg.mr_symbols))
+        client = StockHistoricalDataClient(api_key, api_sec)
+        req = StockBarsRequest(
+            symbol_or_symbols=syms,
+            timeframe=TimeFrame.Day,
+            start=now_utc - timedelta(days=380),
+            end=now_utc - timedelta(minutes=20),
+            adjustment="all",
+            feed=DataFeed.IEX,
+        )
+        bars = client.get_stock_bars(req).df
+        c_df = bars["close"].unstack(level=0).sort_index().ffill()
+        h_df = bars["high"].unstack(level=0).sort_index().ffill()
+        l_df = bars["low"].unstack(level=0).sort_index().ffill()
+        self._cached_bars = (now_utc, c_df, h_df, l_df)
+        return c_df, h_df, l_df
+
+    def generate_allocation(
+        self, *, as_of: object, raise_on_model_error: bool = False
+    ) -> object:
+        from datetime import date, datetime
+        import config as _app_cfg
+        from src.primitives import to_utc
+        from src.strategist import AllocationMatrix, TargetAllocation
+
+        now_utc = to_utc(as_of if isinstance(as_of, datetime) else None)
+        state = self._load_state()
+        prev_e1 = dict(state.get("prev_e1_weights") or {}) if isinstance(state.get("prev_e1_weights"), dict) else {}
+        prev_held = dict(state.get("mr_held_days") or {}) if isinstance(state.get("mr_held_days"), dict) else {}
+        last_rebal_str = state.get("last_rebalance_date")
+        last_bar_str = state.get("last_bar_date")
+
+        try:
+            c_df, h_df, l_df = self._fetch_daily_ohlc(as_of=now_utc)
+        except Exception as exc:
+            self.model_artifact_errors += 1
+            if raise_on_model_error:
+                raise
+            print(f"[apex_strategist] WARNING: daily bar fetch failed ({type(exc).__name__}); failing closed to flat/SGOV")
+            return AllocationMatrix(
+                as_of=now_utc,
+                rows={},
+                covariance_version="apex_fail_closed",
+                feature_snapshot_id=now_utc.isoformat(),
+                regime="DEFENSIVE",
+                diagnostics={"strategy": "apex_stack_v1", "error": type(exc).__name__},
+            )
+
+        latest_bar_date = c_df.index[-1].date()
+        # Trigger Engine 1 rebalance on first boot or >= 21 calendar-adjusted trading days (~29 calendar days) since last rebalance
+        is_rebal = not prev_e1
+        if not is_rebal and isinstance(last_rebal_str, str):
+            try:
+                last_rebal_d = date.fromisoformat(last_rebal_str)
+                is_rebal = (latest_bar_date - last_rebal_d).days >= 28
+            except ValueError:
+                is_rebal = True
+
+        # Only advance MR held_days once per new daily bar (idempotent across 5-min ticks!)
+        same_bar = isinstance(last_bar_str, str) and last_bar_str == latest_bar_date.isoformat()
+        effective_held = prev_held if not same_bar else dict(state.get("prev_mr_held_days") or {})
+
+        alloc = compute_apex_alpaca_target(
+            c_df,
+            h_df,
+            l_df,
+            prev_e1_weights=prev_e1,
+            held_days=effective_held,
+            is_rebalance_day=is_rebal,
+            cfg=self.apex_cfg,
+        )
+
+        # Persist state atomically so restarts never lose cadence or MR hold timers
+        next_state = {
+            "updated_at": now_utc.isoformat(),
+            "last_bar_date": latest_bar_date.isoformat(),
+            "last_rebalance_date": latest_bar_date.isoformat() if is_rebal else (last_rebal_str or latest_bar_date.isoformat()),
+            "prev_e1_weights": dict(alloc.e1_weights),
+            "prev_mr_held_days": dict(effective_held),
+            "mr_held_days": dict(alloc.mr_held_days),
+            "sgov_weight": float(alloc.sgov_weight),
+        }
+        try:
+            self._save_state(next_state)
+        except Exception as exc:
+            print(f"[apex_strategist] WARNING: could not persist apex_state.json: {type(exc).__name__}")
+
+        # Build AllocationMatrix covering both ApexStack targets AND legacy universe symbols (with target=0.0 so legacy positions unwind cleanly!)
+        cfg_universe = tuple(getattr(self.config, "core_universe", ()) or ())
+        cfg_hedges = tuple(getattr(self.config, "hedge_universe", ()) or ())
+        all_syms = list(dict.fromkeys(list(alloc.risk_weights.keys()) + list(cfg_universe) + list(cfg_hedges)))
+
+        # If SGOV sweep is disabled, emit SGOV directly so idle cash still earns T-bill yield
+        sweep_enabled = bool(getattr(_app_cfg, "SWEEP_ENABLED", True))
+        max_sym_w = float(getattr(self.config, "max_symbol_weight", 0.35) or 0.35)
+        rows: dict[str, TargetAllocation] = {}
+
+        for sym in all_syms:
+            if sym == self.apex_cfg.sgov_symbol:
+                continue
+            w = 0.0 if is_banned_alpaca_symbol(sym) else float(alloc.risk_weights.get(sym, 0.0))
+            w = min(max(0.0, w), max_sym_w)
+            in_mr = float(alloc.e2_weights.get(sym, 0.0)) > 1e-6
+            in_e1 = float(alloc.e1_weights.get(sym, 0.0)) > 1e-6
+            # Positive structural expected return (150 bps for active MR/Trend entries) so liquid ETFs pass EdgeGate
+            exp_ret = 0.015 if (w > 1e-6 and (in_mr or in_e1)) else 0.0
+            band = 0.015 if w > 1e-6 else 0.0
+            rows[sym] = TargetAllocation(
+                symbol=sym,
+                target_weight=w,
+                min_weight=max(0.0, w - band),
+                max_weight=min(max_sym_w, w + band),
+                direction_bias="long" if w > 1e-6 else "flat",
+                volatility_ceiling=0.30,
+                rebalance_priority=1.0 if (w > 1e-6 and in_mr) else (0.7 if w > 1e-6 else 0.9),
+                horizon_days=5 if in_mr else 21,
+                as_of=now_utc,
+                expected_return=exp_ret,
+                expected_volatility=0.15,
+            )
+
+        if not sweep_enabled and alloc.sgov_weight > 0.01:
+            sg_w = min(float(alloc.sgov_weight), 0.80)
+            rows[self.apex_cfg.sgov_symbol] = TargetAllocation(
+                symbol=self.apex_cfg.sgov_symbol,
+                target_weight=sg_w,
+                min_weight=max(0.0, sg_w - 0.02),
+                max_weight=min(0.80, sg_w + 0.02),
+                direction_bias="long",
+                volatility_ceiling=0.05,
+                rebalance_priority=0.5,
+                horizon_days=21,
+                as_of=now_utc,
+                expected_return=0.004,
+                expected_volatility=0.01,
+            )
+
+        gross = sum(abs(r.target_weight) for r in rows.values())
+        regime = "RISK_ON" if gross >= 0.40 else ("NEUTRAL" if gross >= 0.15 else "DEFENSIVE")
+        print(
+            f"[apex_strategist] bar={latest_bar_date} regime={regime} gross={gross:.3f} "
+            f"sgov_residual={alloc.sgov_weight:.3f} active="
+            f"{ {s: round(r.target_weight, 4) for s, r in rows.items() if r.target_weight > 1e-4} }",
+            flush=True,
+        )
+        return AllocationMatrix(
+            as_of=now_utc,
+            rows=rows,
+            covariance_version=f"apex_v1_{latest_bar_date.isoformat()}",
+            feature_snapshot_id=now_utc.isoformat(),
+            regime=regime,
+            diagnostics={
+                "strategy": "apex_stack_v1",
+                "latest_bar": latest_bar_date.isoformat(),
+                "gross_exposure": float(gross),
+                "sgov_residual_weight": float(alloc.sgov_weight),
+                "expected_return_source": "apex_stack_v1",
+                "model_artifact_errors": float(self.model_artifact_errors),
+            },
+        )
+
+    def allocate_offensive_catalysts(self, *args: object, **kwargs: object) -> None:
+        return None

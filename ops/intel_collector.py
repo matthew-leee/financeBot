@@ -231,6 +231,8 @@ def collect_live_intel(
             }
         )
     headlines_added = _append_headlines_jsonl(headlines_path, headlines)
+    # Also persist headlines to feature_store/news.jsonl so startup_contract sees live news!
+    _append_headlines_jsonl(fs_dir / "news.jsonl", headlines)
 
     # ALWAYS atomically write live_news_status.json so watchdog never sees a dead timestamp!
     status_payload = {

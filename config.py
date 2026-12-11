@@ -476,6 +476,12 @@ SWEEP_ENABLED: bool = _env_flag_strict(
     aliases=("SWEEP_ENABLED",),
 )
 
+APEX_STRATEGY_ENABLED: bool = _env_flag_strict(
+    "FINANCEBOT_APEX_STRATEGY_ENABLED",
+    True,
+    aliases=("APEX_STRATEGY_ENABLED",),
+)
+
 SWEEP_MIN_CASH_BUFFER_ABS: float = 100.0
 SWEEP_MIN_CASH_BUFFER_PCT: float = 0.05
 
