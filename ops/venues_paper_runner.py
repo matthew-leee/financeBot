@@ -148,12 +148,18 @@ class PolymarketReadOnlyBookFetcher:
     def __init__(self, *, timeout_seconds: float = 10.0) -> None:
         self.timeout_seconds = float(timeout_seconds)
 
-    def fetch_book(self, token_id: str, *, now: datetime | None = None) -> BookSnapshot:
+    def fetch_book(
+        self, token_id: str, *, market_id: str | None = None, now: datetime | None = None
+    ) -> BookSnapshot:
+        import hashlib as _hashlib
+
         url = f"https://clob.polymarket.com/book?token_id={token_id}"
         validate_polymarket_url(url)
         req = urllib.request.Request(url, headers={"User-Agent": "financeBot-venues/2.0", "Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+            raw_bytes = resp.read()
+        payload = json.loads(raw_bytes.decode("utf-8"))
+        digest = _hashlib.sha256(raw_bytes).hexdigest()
         ts = to_utc(now)
         bids = tuple(
             sorted(
@@ -179,10 +185,13 @@ class PolymarketReadOnlyBookFetcher:
         )
         return BookSnapshot(
             venue="polymarket",
-            market_id=str(token_id),
+            market_id=str(market_id or token_id),
+            exchange_ts=ts,
             received_at=ts,
             bids=bids,
             asks=asks,
+            checksum=str(payload.get("hash") or digest),
+            raw_hash=digest,
         )
 
 
@@ -251,7 +260,7 @@ def run_pm_cycle(
         if _is_in_404_cooldown(cooldowns, token_id, now):
             continue
         try:
-            snap = fetcher.fetch_book(token_id, now=now)
+            snap = fetcher.fetch_book(token_id, market_id=mkt["market_id"], now=now)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 cooldowns[token_id] = format_utc_iso(now + timedelta(seconds=PM_404_COOLDOWN_SECONDS))
@@ -266,25 +275,29 @@ def run_pm_cycle(
         try:
             meta = MarketMeta(
                 market_id=mkt["market_id"],
+                question=str(mkt.get("question") or mkt["market_id"]),
+                resolution_rules=str(mkt.get("resolution_rules") or "Standard Polymarket resolution."),
+                close_time=now + timedelta(days=14),
                 cluster_id=mkt["category"],
+                yes_token_id=token_id,
                 category=mkt["category"],
-                end_time=now + timedelta(days=14),
             )
-            est = pm_engine.record_blind_estimate(
-                market_id=mkt["market_id"],
+            pm_engine.estimate_blind(
+                meta,
                 probability=BLIND_PRIOR_PROBABILITY,
-                half_width=BLIND_PRIOR_HALF_WIDTH,
-                model_id="blind_prior_v2",
-                estimated_at=now,
+                lower_bound=max(0.01, BLIND_PRIOR_PROBABILITY - BLIND_PRIOR_HALF_WIDTH),
+                rationale="forward-only blind prior",
+                evidence_event_ids=(),
+                model_or_rule="blind_prior_v2",
+                decided_at=now,
             )
             pos_list = pm_engine.on_book(
                 snap,
-                meta=meta,
-                estimate=est,
+                now=now,
                 equity_usd=routed_pm_equity,
                 requested_notional_usd=requested_notional,
-                caps=caps,
                 intel_cost_usd=0.0,
+                caps=caps,
             )
             opened += len(pos_list)
         except Exception as exc:
@@ -311,16 +324,27 @@ def run_hl_cycle(
     shadow_entries = 0
 
     try:
-        market_snaps = collector.poll_all(now=now)
+        liquid_coins = list(collector.discover_liquid_coins())[:12] or list(HYPERLIQUID_NATIVE_SPOT_BASES)
+        snap_tuple, errs = collector.fetch_snapshots_isolated(liquid_coins)
+        for coin_err, msg in (errs or {}).items():
+            _venue_error(state, "hyperliquid", RuntimeError(f"{coin_err}:{msg}"))
+        try:
+            spot_prices = collector.fetch_spot_market_prices()
+        except Exception:
+            spot_prices = {}
     except Exception as exc:
         _venue_error(state, "hyperliquid", exc)
         return {"snapshots": 0, "carry_entries": 0}
 
-    for coin, snap in market_snaps.items():
+    for snap in snap_tuple:
+        coin = str(getattr(snap, "symbol", "") or "").upper()
+        if not coin:
+            continue
         snapshots += 1
         mark = finite_or_none(getattr(snap, "mark_price", None))
-        spot = finite_or_none(getattr(snap, "spot_price", None)) or mark
-        funding_apr = finite_or_none(getattr(snap, "funding_apr", None))
+        spot = finite_or_none(spot_prices.get(coin)) or finite_or_none(getattr(snap, "oracle_price", None)) or mark
+        raw_funding = finite_or_none(getattr(snap, "funding_rate_hourly", None))
+        funding_apr = (raw_funding * 24.0 * 365.0) if raw_funding is not None else finite_or_none(getattr(snap, "funding_apr", None))
         if mark is None or mark <= 0.0 or spot is None or spot <= 0.0:
             continue
 
@@ -383,9 +407,8 @@ def run_hl_cycle(
                 try:
                     splan = plan_shadow_alt_carry(
                         coin=coin,
-                        mark_price=mark,
-                        funding_apr=funding_apr,
                         notional_usd=shadow_notional,
+                        leverage=2.0,
                     )
                     if getattr(splan, "authorized", False):
                         shadow_entries += 1
@@ -405,6 +428,7 @@ def run_once(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     moment = to_utc(now)
+    models_dir.mkdir(parents=True, exist_ok=True)
     state_path = models_dir / "venues_runner_state.json"
     state = load_runner_state(state_path)
     state["last_cycle_venue_errors"] = {"polymarket": 0, "kalshi": 0, "hyperliquid": 0}
@@ -414,34 +438,41 @@ def run_once(
     routed_hl_carry = float(alloc.allocations_usd.get(SLEEVE_HL_CARRY, 0.0))
     routed_hl_tsmom = float(alloc.allocations_usd.get(SLEEVE_HL_TSMOM, 0.0))
 
-    pm_engine = PolymarketPaperEngine(state_dir=models_dir / "pm_paper")
+    pm_engine = PolymarketPaperEngine(
+        blind_log_path=models_dir / "polymarket_blind_log.jsonl",
+        scoring_db_path=models_dir / "scoring.db",
+        positions_db_path=models_dir / "polymarket_positions.db",
+    )
     hl_engine = HlOffensivePaperEngine(
         state_path=models_dir / "hl_paper.db",
         hl_capital_usd=max(1.0, routed_hl_carry + routed_hl_tsmom),
     )
-
     try:
-        pm_markets = _discover_pm_markets(limit=50)
-    except Exception as exc:
-        _venue_error(state, "polymarket_discovery", exc)
-        pm_markets = []
+        try:
+            pm_markets = _discover_pm_markets(limit=25)
+        except Exception as exc:
+            _venue_error(state, "polymarket_discovery", exc)
+            pm_markets = []
 
-    run_pm_cycle(
-        state=state,
-        pm_engine=pm_engine,
-        fetcher=PolymarketReadOnlyBookFetcher(),
-        routed_pm_equity=routed_pm,
-        markets=pm_markets,
-        now=moment,
-    )
-    run_hl_cycle(
-        state=state,
-        hl_engine=hl_engine,
-        collector=HyperliquidReadOnlyCollector(),
-        routed_carry_usd=routed_hl_carry,
-        routed_tsmom_usd=routed_hl_tsmom,
-        now=moment,
-    )
+        run_pm_cycle(
+            state=state,
+            pm_engine=pm_engine,
+            fetcher=PolymarketReadOnlyBookFetcher(),
+            routed_pm_equity=routed_pm,
+            markets=pm_markets,
+            now=moment,
+        )
+        run_hl_cycle(
+            state=state,
+            hl_engine=hl_engine,
+            collector=HyperliquidReadOnlyCollector(),
+            routed_carry_usd=routed_hl_carry,
+            routed_tsmom_usd=routed_hl_tsmom,
+            now=moment,
+        )
+    finally:
+        pm_engine.close()
+        hl_engine.close()
 
     state["cycles"] = int(state.get("cycles", 0)) + 1
     state["last_cycle_at"] = format_utc_iso(moment)

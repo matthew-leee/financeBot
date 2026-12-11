@@ -86,6 +86,8 @@ def _append_headlines_jsonl(path: Path, headlines: list[dict[str, Any]]) -> int:
 def collect_live_intel(
     *,
     repo_root: Path = _REPO_ROOT,
+    models_dir: Path | None = None,
+    feature_store_dir: Path | None = None,
     symbols: list[str] | None = None,
     now: datetime | None = None,
     deadline_seconds: float = DEFAULT_DEADLINE_SECONDS,
@@ -93,19 +95,21 @@ def collect_live_intel(
     """Run one deadline-bounded intelligence collection & materialization pass."""
     now_utc = to_utc(now)
     deadline = time.monotonic() + max(10.0, float(deadline_seconds))
-    models_dir = repo_root / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    intel_db = models_dir / "intel_store.db"
-    status_path = models_dir / "live_news_status.json"
-    headlines_path = models_dir / "live_headlines.jsonl"
+    m_dir = Path(models_dir) if models_dir is not None else (Path(repo_root) / "models")
+    m_dir.mkdir(parents=True, exist_ok=True)
+    fs_dir = Path(feature_store_dir) if feature_store_dir is not None else (Path(repo_root) / "data" / "feature_store")
+    fs_dir.mkdir(parents=True, exist_ok=True)
+    intel_db = m_dir / "intel_store.db"
+    status_path = m_dir / "live_news_status.json"
+    headlines_path = m_dir / "live_headlines.jsonl"
 
     errors: list[str] = []
     collected: list[IntelEvent] = []
     headlines: list[dict[str, Any]] = []
     target_syms = list(symbols) if symbols else list(getattr(config, "CORE_UNIVERSE", ("AAPL", "MSFT", "NVDA")))
 
-    # Stage 1: Alpaca News (fast, highest signal)
-    if _remaining(deadline) > 15.0:
+    # Stage 1: Alpaca News (fast, highest signal; reads .items cleanly!)
+    if _remaining(deadline) > 10.0:
         try:
             alpaca_res = fetch_alpaca_news(
                 symbols=target_syms[:25],
@@ -113,15 +117,73 @@ def collect_live_intel(
                 end=now_utc,
                 limit=50,
             )
-            for item in getattr(alpaca_res, "events", alpaca_res) or ():
+            items = getattr(alpaca_res, "items", None)
+            if items is None:
+                items = getattr(alpaca_res, "events", ())
+            for item in items or ():
                 if isinstance(item, IntelEvent):
                     collected.append(item)
                 elif isinstance(item, dict):
                     headlines.append(item)
+                else:
+                    # AlpacaNewsItem / NewsEvent dataclass
+                    pub = to_utc(getattr(item, "published_at", None) or getattr(item, "available_at", None) or now_utc)
+                    url = str(getattr(item, "url", "") or "")
+                    title = str(getattr(item, "headline", None) or getattr(item, "title", None) or "")
+                    syms = tuple(getattr(item, "symbols", ()) or ())
+                    hid = str(getattr(item, "id", None) or getattr(item, "event_id", None) or f"alpaca:{hash((title, url))}")
+                    headlines.append(
+                        {
+                            "id": hid,
+                            "source": "alpaca_news",
+                            "title": title,
+                            "url": url,
+                            "available_at": format_utc_iso(pub),
+                            "entity_ids": [f"equity:US:{s}" for s in syms],
+                        }
+                    )
         except Exception as exc:
             errors.append(f"alpaca_news:{type(exc).__name__}")
 
-    # Stage 2: GDELT macro/news (bounded timeout)
+    # Stage 2: GPR daily index (fast, reliable, 120+ daily observations!)
+    if _remaining(deadline) > 10.0:
+        try:
+            gpr_res = fetch_gpr(
+                start=now_utc - timedelta(days=300),
+                end=now_utc,
+                source_url=UPSTREAM_GPR_XLS_URL,
+                retrieved_at=now_utc,
+                delay=0.0,
+            )
+            collected.extend(e for e in (getattr(gpr_res, "events", ()) or ()) if isinstance(e, IntelEvent))
+        except Exception as exc:
+            errors.append(f"gpr:{type(exc).__name__}")
+
+    # Stage 3: SEC 8-K filings (bounded per-CIK loop checking deadline)
+    for ent_id, cik in CORE_EQUITY_CIKS.items():
+        if _remaining(deadline) < 12.0:
+            errors.append("sec_8k:deadline_reached")
+            break
+        try:
+            sec_res = fetch_8k_events(cik=cik, entity_id=ent_id, retrieved_at=now_utc, delay_seconds=0.0)
+            collected.extend(e for e in (getattr(sec_res, "events", ()) or ()) if isinstance(e, IntelEvent))
+        except Exception as exc:
+            errors.append(f"sec_8k:{ent_id}:{type(exc).__name__}")
+
+    # Stage 4: FRED macro releases
+    if _remaining(deadline) > 10.0:
+        try:
+            fred = FredConnector(retrieved_at=now_utc, delay_seconds=0.0)
+            fred_records = (
+                fred.fetch_series_batch(("DGS10", "DGS2", "FEDFUNDS"), start=now_utc - timedelta(days=30), end=now_utc)
+                if hasattr(fred, "fetch_series_batch")
+                else ()
+            )
+            collected.extend(e for e in (fred_records or ()) if isinstance(e, IntelEvent))
+        except Exception as exc:
+            errors.append(f"fred:{type(exc).__name__}")
+
+    # Stage 5: GDELT macro/news LAST (rate-limited HTTP 429 can stall; never starves fast feeds!)
     if _remaining(deadline) > 20.0:
         try:
             gdelt_res = fetch_gdelt_events(
@@ -131,43 +193,9 @@ def collect_live_intel(
                 retrieved_at=now_utc,
                 delay=0.0,
             )
-            collected.extend(e for e in (getattr(gdelt_res, "events", gdelt_res) or ()) if isinstance(e, IntelEvent))
+            collected.extend(e for e in (getattr(gdelt_res, "events", ()) or ()) if isinstance(e, IntelEvent))
         except Exception as exc:
             errors.append(f"gdelt:{type(exc).__name__}")
-
-    # Stage 3: GPR daily index (bounded)
-    if _remaining(deadline) > 15.0:
-        try:
-            gpr_res = fetch_gpr(
-                start=now_utc - timedelta(days=45),
-                end=now_utc,
-                source_url=UPSTREAM_GPR_XLS_URL,
-                retrieved_at=now_utc,
-                delay=0.0,
-            )
-            collected.extend(e for e in (getattr(gpr_res, "events", gpr_res) or ()) if isinstance(e, IntelEvent))
-        except Exception as exc:
-            errors.append(f"gpr:{type(exc).__name__}")
-
-    # Stage 4: FRED macro releases
-    if _remaining(deadline) > 15.0:
-        try:
-            fred = FredConnector(retrieved_at=now_utc, delay_seconds=0.0)
-            fred_records = fred.fetch_series_batch(("DGS10", "DGS2", "FEDFUNDS"), start=now_utc - timedelta(days=30), end=now_utc) if hasattr(fred, "fetch_series_batch") else ()
-            collected.extend(e for e in (fred_records or ()) if isinstance(e, IntelEvent))
-        except Exception as exc:
-            errors.append(f"fred:{type(exc).__name__}")
-
-    # Stage 5: SEC 8-K filings (bounded per-CIK loop checking deadline)
-    for ent_id, cik in CORE_EQUITY_CIKS.items():
-        if _remaining(deadline) < 15.0:
-            errors.append("sec_8k:deadline_reached")
-            break
-        try:
-            sec_res = fetch_8k_events(cik=cik, entity_id=ent_id, retrieved_at=now_utc, delay_seconds=0.0)
-            collected.extend(e for e in (getattr(sec_res, "events", sec_res) or ()) if isinstance(e, IntelEvent))
-        except Exception as exc:
-            errors.append(f"sec_8k:{ent_id}:{type(exc).__name__}")
 
     # Stage 6: Persist to WAL-mode IntelStore & materialize PIT records at REAL now_utc!
     inserted = 0
@@ -179,7 +207,7 @@ def collect_live_intel(
             svc = IntelService(intel_store=store)
             # FIX: Derive at real `now_utc` (NEVER now_utc + 25m!) and persist BOTH records & absence tombstones!
             mat = svc.derive_intel_features(symbols=target_syms + ["MACRO"], as_of=now_utc)
-            pit_store = PointInTimeFeatureStore(getattr(config, "FEATURE_STORE_PATH", "data/feature_store"))
+            pit_store = PointInTimeFeatureStore(str(fs_dir))
             all_pit = list(mat.records) + list(getattr(mat, "absence_records", ()))
             if all_pit:
                 pit_store.upsert_records(all_pit)

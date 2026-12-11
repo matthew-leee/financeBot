@@ -112,7 +112,7 @@ class ReconciledCall:
     overrun: bool
     reconciled_at: datetime
     reason: str | None = None
-    estimate_drift: Decimal = _ZERO
+    estimate_drift: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,16 +183,18 @@ def _is_banned_model(model_id: str) -> bool:
 
 
 _SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS budget_days (
     day TEXT PRIMARY KEY,
     limit_usd TEXT NOT NULL,
     spent_usd TEXT NOT NULL,
     reserved_usd TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    refusal_count INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS reservations (
+CREATE TABLE IF NOT EXISTS calls (
     call_id TEXT PRIMARY KEY,
     day TEXT NOT NULL,
     role TEXT NOT NULL,
@@ -200,18 +202,32 @@ CREATE TABLE IF NOT EXISTS reservations (
     model_id TEXT NOT NULL,
     reserved_usd TEXT NOT NULL,
     max_cost_usd TEXT NOT NULL,
+    prompt_tokens INTEGER,
+    cached_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    completion_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    provider_cost_usd TEXT,
     cost_usd TEXT,
+    savings_usd TEXT,
     status TEXT NOT NULL,
     reason TEXT,
     created_at TEXT NOT NULL,
     reconciled_at TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_res_day_role ON reservations(day, role, status);
+CREATE TABLE IF NOT EXISTS day_state (
+    day TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    budget_refusals INTEGER NOT NULL,
+    last_reason TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calls_day_role ON calls(day, role, status);
 """
 
 
 class BudgetLedger:
-    """Atomic WAL-mode SQLite daily budget & role-call-cap ledger."""
+    """Atomic WAL-mode SQLite daily budget & role-call-cap ledger (production schema v1)."""
 
     def __init__(
         self,
@@ -235,6 +251,13 @@ class BudgetLedger:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(_SCHEMA_SQL)
+        self._conn.execute(
+            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1')"
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
 
     @property
     def daily_limit_usd(self) -> Decimal:
@@ -247,25 +270,47 @@ class BudgetLedger:
         row = self._conn.execute("SELECT * FROM budget_days WHERE day = ?", (day_str,)).fetchone()
         if row is None:
             self._conn.execute(
-                "INSERT INTO budget_days(day, limit_usd, spent_usd, reserved_usd, mode, refusal_count, updated_at) "
-                "VALUES (?, ?, '0', '0', ?, 0, ?)",
-                (day_str, str(self._daily_limit_usd), DegradationMode.NORMAL.value, now_iso),
+                "INSERT INTO budget_days(day, limit_usd, spent_usd, reserved_usd, updated_at) "
+                "VALUES (?, ?, '0', '0', ?)",
+                (day_str, str(self._daily_limit_usd), now_iso),
             )
             row = self._conn.execute("SELECT * FROM budget_days WHERE day = ?", (day_str,)).fetchone()
         assert row is not None
         return row
 
+    def _get_day_state(self, day_str: str) -> tuple[DegradationMode, int]:
+        row = self._conn.execute("SELECT mode, budget_refusals FROM day_state WHERE day = ?", (day_str,)).fetchone()
+        if row is None:
+            return DegradationMode.NORMAL, 0
+        return DegradationMode(str(row["mode"])), int(row["budget_refusals"])
+
+    def _set_day_state_locked(
+        self, day_str: str, mode: DegradationMode, refusals: int, reason: str | None, now_iso: str
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO day_state(day, mode, budget_refusals, last_reason, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(day) DO UPDATE SET
+                mode = excluded.mode,
+                budget_refusals = excluded.budget_refusals,
+                last_reason = excluded.last_reason,
+                updated_at = excluded.updated_at
+            """,
+            (day_str, mode.value, int(refusals), reason, now_iso),
+        )
+
     def _effective_limit(self, row: sqlite3.Row) -> Decimal:
         return min(to_decimal(row["limit_usd"], "limit_usd"), self._daily_limit_usd)
 
     def _recompute_day_totals_locked(self, day_str: str, now_iso: str) -> sqlite3.Row:
-        row = self._ensure_day_row(day_str, now_iso)
+        self._ensure_day_row(day_str, now_iso)
         spent_rows = self._conn.execute(
-            "SELECT cost_usd FROM reservations WHERE day = ? AND status = 'reconciled' AND cost_usd IS NOT NULL",
+            "SELECT cost_usd FROM calls WHERE day = ? AND status = 'reconciled' AND cost_usd IS NOT NULL",
             (day_str,),
         ).fetchall()
         res_rows = self._conn.execute(
-            "SELECT reserved_usd FROM reservations WHERE day = ? AND status = 'reserved'",
+            "SELECT reserved_usd FROM calls WHERE day = ? AND status = 'reserved'",
             (day_str,),
         ).fetchall()
         spent = sum((to_decimal(r["cost_usd"], "cost_usd") for r in spent_rows), _ZERO)
@@ -290,13 +335,13 @@ class BudgetLedger:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 rows = self._conn.execute(
-                    "SELECT call_id, day, created_at FROM reservations WHERE status = 'reserved'"
+                    "SELECT call_id, day, created_at FROM calls WHERE status = 'reserved'"
                 ).fetchall()
                 for row in rows:
                     created = parse_utc_iso(row["created_at"])
                     if created is None or created <= cutoff:
                         self._conn.execute(
-                            "UPDATE reservations SET status = 'expired', reason = 'orphan_expired', reconciled_at = ? WHERE call_id = ?",
+                            "UPDATE calls SET status = 'expired', reason = 'orphan_expired', reconciled_at = ? WHERE call_id = ?",
                             (now_iso, row["call_id"]),
                         )
                         expired += 1
@@ -339,14 +384,14 @@ class BudgetLedger:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 row = self._recompute_day_totals_locked(day_str, now_iso)
-                mode = DegradationMode(str(row["mode"]))
+                mode, _ = self._get_day_state(day_str)
                 if mode is DegradationMode.HALT_INTEL:
                     raise HaltIntelError(f"HALT_INTEL active for {day_str}")
 
                 if daily_call_cap is not None:
                     used_calls = int(
                         self._conn.execute(
-                            "SELECT COUNT(*) FROM reservations WHERE day = ? AND role = ? AND status IN ('reserved', 'reconciled')",
+                            "SELECT COUNT(*) FROM calls WHERE day = ? AND role = ? AND status IN ('reserved', 'reconciled')",
                             (day_str, str(role)),
                         ).fetchone()[0]
                     )
@@ -367,7 +412,7 @@ class BudgetLedger:
                 try:
                     self._conn.execute(
                         """
-                        INSERT INTO reservations (
+                        INSERT INTO calls (
                             call_id, day, role, provider, model_id, reserved_usd,
                             max_cost_usd, cost_usd, status, reason, created_at, reconciled_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'reserved', NULL, ?, NULL)
@@ -408,23 +453,49 @@ class BudgetLedger:
         now_utc = to_utc(self._clock())
         now_iso = format_utc_iso(now_utc)
         actual = compute_actual_cost_usd(usage, model)
+        savings = max(_ZERO, reservation.reserved_usd - actual)
+        estimate_drift = actual > reservation.reserved_usd
         day_str = reservation.day.isoformat()
         overrun = False
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.execute(
-                    "UPDATE reservations SET status = 'reconciled', cost_usd = ?, reconciled_at = ? WHERE call_id = ?",
-                    (str(actual), now_iso, reservation.call_id),
+                    """
+                    UPDATE calls SET
+                        status = 'reconciled',
+                        prompt_tokens = ?,
+                        cached_tokens = ?,
+                        cache_write_tokens = ?,
+                        completion_tokens = ?,
+                        reasoning_tokens = ?,
+                        provider_cost_usd = ?,
+                        cost_usd = ?,
+                        savings_usd = ?,
+                        reconciled_at = ?
+                    WHERE call_id = ?
+                    """,
+                    (
+                        int(usage.prompt_tokens),
+                        int(usage.cached_tokens),
+                        int(usage.cache_write_tokens),
+                        int(usage.completion_tokens),
+                        int(usage.reasoning_tokens),
+                        str(usage.provider_cost_usd) if usage.provider_cost_usd is not None else None,
+                        str(actual),
+                        str(savings),
+                        now_iso,
+                        reservation.call_id,
+                    ),
                 )
                 row = self._recompute_day_totals_locked(day_str, now_iso)
                 eff_limit = self._effective_limit(row)
                 spent = to_decimal(row["spent_usd"], "spent_usd")
                 if spent > eff_limit:
                     overrun = True
-                    self._conn.execute(
-                        "UPDATE budget_days SET mode = ?, updated_at = ? WHERE day = ?",
-                        (DegradationMode.HALT_INTEL.value, now_iso, day_str),
+                    _, refusals = self._get_day_state(day_str)
+                    self._set_day_state_locked(
+                        day_str, DegradationMode.HALT_INTEL, refusals, "daily_limit_overrun", now_iso
                     )
                 self._conn.execute("COMMIT")
             except Exception:
@@ -446,11 +517,11 @@ class BudgetLedger:
             reasoning_tokens=int(usage.reasoning_tokens),
             provider_cost_usd=usage.provider_cost_usd,
             cost_usd=actual,
-            savings_usd=max(_ZERO, reservation.reserved_usd - actual),
+            savings_usd=savings,
             status="reconciled",
             overrun=overrun,
             reconciled_at=now_utc,
-            estimate_drift=actual - reservation.reserved_usd,
+            estimate_drift=estimate_drift,
         )
 
     def release(self, reservation: Reservation, *, reason: str) -> None:
@@ -460,7 +531,7 @@ class BudgetLedger:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.execute(
-                    "UPDATE reservations SET status = 'released', reason = ?, reconciled_at = ? "
+                    "UPDATE calls SET status = 'released', reason = ?, reconciled_at = ? "
                     "WHERE call_id = ? AND status = 'reserved'",
                     (str(reason), now_iso, reservation.call_id),
                 )
@@ -487,15 +558,12 @@ class BudgetLedger:
                 row = self._recompute_day_totals_locked(day_str, now_iso)
                 eff_limit = self._effective_limit(row)
                 spent = to_decimal(row["spent_usd"], "spent_usd")
-                refusals = int(row["refusal_count"]) + 1
-                mode = DegradationMode(str(row["mode"]))
+                mode, cur_refusals = self._get_day_state(day_str)
+                refusals = cur_refusals + 1
                 # Only escalate to HALT_INTEL on real daily-cap exhaustion (SPEC-W7-07j).
                 if spent >= eff_limit and refusals >= HALT_REFUSAL_THRESHOLD:
                     mode = DegradationMode.HALT_INTEL
-                self._conn.execute(
-                    "UPDATE budget_days SET refusal_count = ?, mode = ?, updated_at = ? WHERE day = ?",
-                    (refusals, mode.value, now_iso, day_str),
-                )
+                self._set_day_state_locked(day_str, mode, refusals, str(reason), now_iso)
                 self._conn.execute("COMMIT")
                 return mode
             except Exception:
@@ -504,7 +572,6 @@ class BudgetLedger:
 
     def day_totals(self, day: date) -> DayTotals:
         day_str = day.isoformat()
-        now_iso = format_utc_iso(to_utc(self._clock()))
         with self._lock:
             row = self._conn.execute("SELECT * FROM budget_days WHERE day = ?", (day_str,)).fetchone()
             if row is None:
@@ -521,9 +588,10 @@ class BudgetLedger:
             spent = to_decimal(row["spent_usd"], "spent_usd")
             reserved = to_decimal(row["reserved_usd"], "reserved_usd")
             remaining = max(_ZERO, eff_limit - spent - reserved)
+            mode, _ = self._get_day_state(day_str)
             calls = int(
                 self._conn.execute(
-                    "SELECT COUNT(*) FROM reservations WHERE day = ? AND status IN ('reserved', 'reconciled')",
+                    "SELECT COUNT(*) FROM calls WHERE day = ? AND status IN ('reserved', 'reconciled')",
                     (day_str,),
                 ).fetchone()[0]
             )
@@ -533,7 +601,7 @@ class BudgetLedger:
                 spent_usd=spent,
                 reserved_usd=reserved,
                 remaining_usd=remaining,
-                mode=DegradationMode(str(row["mode"])),
+                mode=mode,
                 call_count=calls,
             )
 
