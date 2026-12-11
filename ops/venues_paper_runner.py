@@ -280,24 +280,26 @@ def run_pm_cycle(
         if requested_notional <= 0.0 or not (snap.bids or snap.asks):
             continue
         try:
-            meta = MarketMeta(
+            existing_meta = pm_engine.markets.get(mkt["market_id"])
+            meta = existing_meta if existing_meta is not None else MarketMeta(
                 market_id=mkt["market_id"],
                 question=str(mkt.get("question") or mkt["market_id"]),
                 resolution_rules=str(mkt.get("resolution_rules") or "Standard Polymarket resolution."),
-                close_time=now + timedelta(days=14),
+                close_time=datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc),
                 cluster_id=mkt["category"],
                 yes_token_id=token_id,
                 category=mkt["category"],
             )
-            pm_engine.estimate_blind(
-                meta,
-                probability=BLIND_PRIOR_PROBABILITY,
-                lower_bound=max(0.01, BLIND_PRIOR_PROBABILITY - BLIND_PRIOR_HALF_WIDTH),
-                rationale="forward-only blind prior",
-                evidence_event_ids=(),
-                model_or_rule="blind_prior_v2",
-                decided_at=now,
-            )
+            if not pm_engine.blind_estimates_for(mkt["market_id"]):
+                pm_engine.estimate_blind(
+                    meta,
+                    probability=BLIND_PRIOR_PROBABILITY,
+                    lower_bound=max(0.01, BLIND_PRIOR_PROBABILITY - BLIND_PRIOR_HALF_WIDTH),
+                    rationale="forward-only blind prior",
+                    evidence_event_ids=(),
+                    model_or_rule="blind_prior_v2",
+                    decided_at=now,
+                )
             pos_list = pm_engine.on_book(
                 snap,
                 now=now,

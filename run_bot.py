@@ -374,6 +374,7 @@ def run_dual() -> None:
         strategist = ApexStrategist(
             config=strategist_cfg,
             feature_store=feature_store,
+            model_registry=model_registry,
         )
         print("[startup] Strategy engine: ApexStack v1 (All-Weather RP Trend + Liquidity MR + SGOV floor)")
     else:

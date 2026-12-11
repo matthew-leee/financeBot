@@ -442,6 +442,7 @@ class ApexStrategist:
         *,
         config: object,
         feature_store: object | None = None,
+        model_registry: object | None = None,
         apex_cfg: ApexConfig = ApexConfig(),
         state_path: str | Path = "models/apex_state.json",
         bar_cache_ttl_seconds: float = 1800.0,
@@ -450,6 +451,7 @@ class ApexStrategist:
 
         self.config = config
         self.feature_store = feature_store
+        self.model_registry = model_registry
         self.apex_cfg = apex_cfg
         self.state_path = _Path(state_path)
         self.bar_cache_ttl_seconds = float(bar_cache_ttl_seconds)
