@@ -13,13 +13,14 @@ import json
 from pathlib import Path
 
 from src.dashboard_v16_data import load_dashboard_snapshot
+from src.primitives import json_dumps_strict
 
 _REPO_ROOT = Path(__file__).resolve().parent
 
 
 def build_command_center_html(snap: dict) -> str:
     """Render the self-contained 60fps Soviet Constructivist interactive command center."""
-    data_json = json.dumps(snap, allow_nan=False).replace("</", "<\\/")
+    data_json = json_dumps_strict(snap).replace("</", "<\\/")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>

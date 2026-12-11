@@ -17,7 +17,13 @@ import numpy as np
 import pandas as pd
 
 import config
-from src.primitives import canonical_symbol, finite_or_none, is_crypto_asset, require_nonnegative
+from src.primitives import (
+    canonical_symbol,
+    finite_or_none,
+    is_crypto_asset,
+    quantize_equity_limit_price,
+    require_nonnegative,
+)
 
 BPS_PER_UNIT = 1e4
 _ROUND_DIGITS = 6
@@ -370,8 +376,12 @@ def shape_limit_prices_and_costs(
             or urg < float(config.URGENCY_MARKETABLE_THRESHOLD)
             or spread_bps > float(config.MARKETABLE_MAX_SPREAD_BPS)
         )
-        limit_buy = _round_price(passive_buy if passive else marketable_buy)
-        limit_sell = _round_price(passive_sell if passive else marketable_sell)
+        passive_buy = quantize_equity_limit_price(passive_buy, "buy", symbol=symbol)
+        marketable_buy = quantize_equity_limit_price(marketable_buy, "buy", symbol=symbol)
+        passive_sell = quantize_equity_limit_price(passive_sell, "sell", symbol=symbol)
+        marketable_sell = quantize_equity_limit_price(marketable_sell, "sell", symbol=symbol)
+        limit_buy = passive_buy if passive else marketable_buy
+        limit_sell = passive_sell if passive else marketable_sell
 
     return LimitShape(
         bid=bid_val,
@@ -380,10 +390,10 @@ def shape_limit_prices_and_costs(
         mid=mid,
         spread_bps=spread_bps,
         half_spread_bps=half_spread_bps,
-        passive_limit_price_buy=None if passive_buy is None else _round_price(passive_buy),
-        marketable_limit_price_buy=None if marketable_buy is None else _round_price(marketable_buy),
-        passive_limit_price_sell=None if passive_sell is None else _round_price(passive_sell),
-        marketable_limit_price_sell=None if marketable_sell is None else _round_price(marketable_sell),
+        passive_limit_price_buy=passive_buy,
+        marketable_limit_price_buy=marketable_buy,
+        passive_limit_price_sell=passive_sell,
+        marketable_limit_price_sell=marketable_sell,
         limit_price_buy=limit_buy,
         limit_price_sell=limit_sell,
         commission_bps_round_trip=_round_bps(2.0 * model.commission_bps_for(symbol)),

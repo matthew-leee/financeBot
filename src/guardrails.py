@@ -80,7 +80,7 @@ def _atomic_write_json(path: str | os.PathLike[str], payload: dict) -> None:
     tmp_path = f"{target}.tmp.{os.getpid()}"
     try:
         with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
+            json.dump(payload, fh, indent=2, allow_nan=False)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)

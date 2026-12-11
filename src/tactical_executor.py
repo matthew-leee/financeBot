@@ -108,6 +108,13 @@ from src.edge import (
 from src.execution import is_crypto_asset
 from src.guardrails import RiskState
 from src.model_io import ModelArtifactError
+from src.primitives import (
+    atomic_write_json,
+    format_utc_iso,
+    is_treasury_sweep_symbol,
+    json_dumps_strict,
+    sanitize_json_value,
+)
 from src.rate_guard import (
     evaluate_rate_guard,
     guard_reason_for_symbol,
@@ -875,9 +882,10 @@ class TacticalExecutor:
         system1_gate: object | None = None,
         live_market_data_refresh: bool = False,
         live_snapshot_path: str | None = None,
-        store_persist_interval_seconds: float = 900.0,
+        store_persist_interval_seconds: float = 600.0,
         account_sync: object | None = None,
-        account_sync_interval_seconds: float = 900.0,
+        account_sync_interval_seconds: float = 600.0,
+        broker_heartbeat_path: str | None = None,
         risk_policy: object | None = None,
         enable_universe_hot_reload: bool = False,
         sentiment_path: str | None = None,
@@ -932,6 +940,11 @@ class TacticalExecutor:
         self.last_rolling_anchor_ts: datetime | None = None
         self.live_market_data_refresh: bool = bool(live_market_data_refresh)
         self.live_snapshot_path: str | None = live_snapshot_path
+        self.broker_heartbeat_path: str | None = (
+            broker_heartbeat_path
+            if broker_heartbeat_path is not None
+            else getattr(config, "BROKER_HEARTBEAT_PATH", "models/broker_truth_heartbeat.json")
+        )
         self.store_persist_interval_seconds: float = max(
             0.0, float(store_persist_interval_seconds)
         )
@@ -943,7 +956,7 @@ class TacticalExecutor:
                 0.0, float(account_sync_interval_seconds)
             )
         except (TypeError, ValueError):
-            self.account_sync_interval_seconds = 900.0
+            self.account_sync_interval_seconds = 600.0
         self._last_account_sync_at: datetime | None = None
         self._risk_policy: object | None = risk_policy
         self.enable_universe_hot_reload: bool = bool(enable_universe_hot_reload)
@@ -1523,7 +1536,28 @@ class TacticalExecutor:
         positions = getattr(snapshot, "positions", None) or {}
         pos_count = len(positions) if isinstance(positions, dict) else 0
         api_err = float(getattr(metrics, "api_error_rate", 1.0))
-        market_open = self._equity_market_open(self._to_utc(now))
+        now_utc = self._to_utc(now)
+        market_open = self._equity_market_open(now_utc)
+        if self.broker_heartbeat_path:
+            try:
+                atomic_write_json(
+                    self.broker_heartbeat_path,
+                    sanitize_json_value(
+                        {
+                            "updated_at": format_utc_iso(now_utc),
+                            "broker_available": True,
+                            "equity": equity,
+                            "positions": pos_count,
+                            "submitted": len(submitted),
+                            "risk_state": state_str,
+                            "api_error_rate": api_err,
+                            "data_staleness_seconds": staleness,
+                            "market_open": market_open,
+                        }
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 -- heartbeat write must not crash loop
+                print(f"[executor] WARNING: failed to write broker heartbeat: {exc}")
         print(
             f"[telemetry] engine=dual equity={equity:.2f} "
             f"positions={pos_count} submitted={len(submitted)} "
@@ -1670,10 +1704,38 @@ class TacticalExecutor:
         equity = float(getattr(snapshot, "equity", 0.0))
         hwm = self._high_watermark_equity(equity)
         drawdown = (equity / hwm - 1.0) if hwm > _EPS else 0.0
-        largest = 0.0
         weights = getattr(snapshot, "internal_weights", {}) or {}
-        if weights:
-            largest = max(abs(w) for w in weights.values())
+        risk_weights = {
+            sym: float(w)
+            for sym, w in weights.items()
+            if not is_treasury_sweep_symbol(sym)
+        }
+        largest = max((abs(w) for w in risk_weights.values()), default=0.0)
+        raw_gross = float(getattr(snapshot, "gross_exposure", 0.0))
+        raw_net = float(getattr(snapshot, "net_exposure", 0.0))
+        treasury_weights = [
+            float(w) for sym, w in weights.items() if is_treasury_sweep_symbol(sym)
+        ]
+        if not treasury_weights and equity > _EPS:
+            positions_map = getattr(snapshot, "positions", None) or {}
+            if isinstance(positions_map, dict):
+                for sym, pos in positions_map.items():
+                    if is_treasury_sweep_symbol(sym):
+                        mv = self._finite_float(getattr(pos, "market_value", None))
+                        if mv is not None:
+                            treasury_weights.append(mv / equity)
+        treasury_abs = sum(abs(w) for w in treasury_weights)
+        treasury_signed = sum(treasury_weights)
+        risk_gross = (
+            max(0.0, raw_gross - treasury_abs)
+            if math.isfinite(raw_gross)
+            else raw_gross
+        )
+        risk_net = (
+            (raw_net - treasury_signed)
+            if math.isfinite(raw_net)
+            else raw_net
+        )
 
         rolling_pnl, window_complete = self.rolling_pnl_status(snapshot, now)
         open_orders = self._open_order_count()
@@ -1699,8 +1761,8 @@ class TacticalExecutor:
             high_watermark_equity=hwm,
             rolling_24h_pnl=rolling_pnl,
             drawdown=drawdown,
-            gross_exposure=float(getattr(snapshot, "gross_exposure", 0.0)),
-            net_exposure=float(getattr(snapshot, "net_exposure", 0.0)),
+            gross_exposure=risk_gross,
+            net_exposure=risk_net,
             largest_symbol_weight=largest,
             data_staleness_seconds=staleness,
             major_reconciliation_breaks=majors,
@@ -2021,7 +2083,7 @@ class TacticalExecutor:
             with open(tmp_path, "w", encoding="utf-8") as fh:
                 for ts, equity in samples:
                     fh.write(
-                        json.dumps(
+                        json_dumps_strict(
                             {
                                 "ts": self._to_utc(ts).isoformat(),
                                 "equity": float(equity),
@@ -3939,7 +4001,7 @@ class TacticalExecutor:
             f"limit_price_buy={breakdown.limit_price_buy} "
             f"limit_price_sell={breakdown.limit_price_sell} "
             f"reasons={reasons_text} "
-            f"breakdown_json={json.dumps(breakdown.to_dict(), sort_keys=True)}"
+            f"breakdown_json={json_dumps_strict(breakdown.to_dict(), sort_keys=True)}"
         )
 
     def _entry_gates_pass(

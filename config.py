@@ -612,13 +612,14 @@ EQUITY_CURVE_PATH: str = "models/equity_curve.jsonl"
 ROLLING_PNL_WINDOW_HOURS: int = 24
 EQUITY_CURVE_MAX_SAMPLES: int = 288
 ACCOUNT_LEDGER_PATH: str = "models/account_ledger.db"
+BROKER_HEARTBEAT_PATH: str = "models/broker_truth_heartbeat.json"
 _account_sync_interval_raw: float = _env_float(
-    "FINANCEBOT_ACCOUNT_SYNC_INTERVAL_SECONDS", 900.0
+    "FINANCEBOT_ACCOUNT_SYNC_INTERVAL_SECONDS", 600.0
 )
 ACCOUNT_SYNC_INTERVAL_SECONDS: float = (
     _account_sync_interval_raw
     if math.isfinite(_account_sync_interval_raw) and _account_sync_interval_raw > 0
-    else 900.0
+    else 600.0
 )
 del _account_sync_interval_raw
 

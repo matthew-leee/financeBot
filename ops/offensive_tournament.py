@@ -35,6 +35,8 @@ from urllib.parse import quote
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.primitives import json_dumps_strict
+
 __all__ = [
     "LedgerStatus",
     "TournamentScorecard",
@@ -571,7 +573,7 @@ def run_loop(
             scorecard = _loop_once(models_dir)
             if output_json:
                 Path(output_json).write_text(
-                    json.dumps(scorecard.to_dict(), indent=2, sort_keys=True) + "\n",
+                    json_dumps_strict(scorecard.to_dict(), indent=2, sort_keys=True) + "\n",
                     encoding="utf-8",
                 )
             deadline = time.monotonic() + interval
@@ -616,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
     scorecard = build_scorecard(args.models_dir)
     if args.output_json:
         Path(args.output_json).write_text(
-            json.dumps(scorecard.to_dict(), indent=2, sort_keys=True) + "\n",
+            json_dumps_strict(scorecard.to_dict(), indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
     if args.output_md:
@@ -624,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.format == "markdown":
         print(render_markdown(scorecard), end="")
     else:
-        print(json.dumps(scorecard.to_dict(), indent=2, sort_keys=True))
+        print(json_dumps_strict(scorecard.to_dict(), indent=2, sort_keys=True))
     return 0
 
 

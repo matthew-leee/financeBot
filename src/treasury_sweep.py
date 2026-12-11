@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 import config
 from src.edge import SymbolCostModel, shape_limit_prices_and_costs
-from src.primitives import canonical_symbol, finite_or_none, to_utc
+from src.primitives import canonical_symbol, finite_or_none, quantize_equity_limit_price, to_utc
 
 MARKET_TIMEZONE = ZoneInfo("America/New_York")
 MARKET_OPEN_TIME = time(9, 30)
@@ -360,8 +360,7 @@ def plan_sweep(
 
     if obligation_deficit >= min_order_usd and pos_val > 0.0:
         raw_sell = shape.marketable_limit_price_sell or shape.limit_price_sell or bid
-        sell_tick = Decimal("0.01") if raw_sell >= 1.0 else Decimal("0.0001")
-        sell_price = float(Decimal(f"{float(raw_sell):.8f}").quantize(sell_tick, rounding=ROUND_CEILING))
+        sell_price = quantize_equity_limit_price(raw_sell, "sell", symbol=symbol) if raw_sell and raw_sell > 0.0 else 0.0
         if sell_price <= 0.0:
             return _hold("invalid_sell_price", settled_cash=sc, operating_buffer=operating_buffer, order_reserve=total_reserve)
         held_qty = (
@@ -409,8 +408,7 @@ def plan_sweep(
         raw_buy = ask
     else:
         raw_buy = shape.passive_limit_price_buy or shape.limit_price_buy or bid
-    buy_tick = Decimal("0.01") if raw_buy >= 1.0 else Decimal("0.0001")
-    buy_price = float(Decimal(f"{float(raw_buy):.8f}").quantize(buy_tick, rounding=ROUND_FLOOR))
+    buy_price = quantize_equity_limit_price(raw_buy, "buy", symbol=symbol) if raw_buy and raw_buy > 0.0 else 0.0
     if buy_budget < min_order_usd or buy_price <= 0.0:
         reason = "sgov_cap_reached" if cap_headroom < min_order_usd else "below_min_order"
         return _hold(

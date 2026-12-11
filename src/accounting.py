@@ -1410,6 +1410,41 @@ class AccountingLedger:
         ]
         return max(parsed_times) if parsed_times else None
 
+    def record_sync_heartbeat(self, synced_at: datetime | None = None) -> str:
+        """Persist the timestamp of the last verified broker sync in ``metadata``.
+
+        Even when a sync finds zero new activities (all duplicates), updating
+        ``metadata['last_synced_at']`` proves broker-sync liveness durably in
+        SQLite and advances the database file mtime.
+        """
+        if self._readonly:
+            raise AccountingReadOnlyError(
+                "record_sync_heartbeat is unavailable on a read-only ledger."
+            )
+        stamp = _datetime_text(datetime.now(timezone.utc) if synced_at is None else synced_at)
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO metadata(key, value) VALUES('last_synced_at', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (stamp,),
+            )
+        if self._metadata is not None:
+            self._metadata["last_synced_at"] = stamp
+        return stamp
+
+    def last_synced_at(self) -> datetime | None:
+        """Aware UTC timestamp of the last verified broker sync, or None."""
+        row = self._conn.execute(
+            "SELECT value FROM metadata WHERE key = 'last_synced_at'"
+        ).fetchone()
+        if row is None or not row["value"]:
+            return None
+        try:
+            ts, _ = _parse_timestamp(str(row["value"]), "last_synced_at")
+            return ts
+        except (AccountingValidationError, ValueError, TypeError):
+            return None
+
     def set_fill_references(self, references: Mapping[str, Any]) -> int:
         """Record order-arrival reference prices for known FILL activities.
 

@@ -522,6 +522,9 @@ class AccountActivitySync:
             unreconciled = result.unreconciled
             activities_count += len(page)
             pages += 1
+        record_hb = getattr(self.ledger, "record_sync_heartbeat", None)
+        if callable(record_hb):
+            record_hb()
         return SyncResult(
             scope=scope,
             pages=pages,

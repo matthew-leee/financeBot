@@ -15,7 +15,7 @@ import math
 import os
 import tempfile
 from datetime import date, datetime, time, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -249,3 +249,65 @@ def load_json_strict(path: str | os.PathLike[str]) -> Any | None:
         return None
     with target.open("r", encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def is_treasury_sweep_symbol(symbol: object) -> bool:
+    """Return True iff ``symbol`` is the active cash-equivalent treasury sweep ETF.
+
+    Only returns True while ``config.SWEEP_ENABLED`` is True so that disabling the
+    treasury sweep immediately restores standard single-symbol and net-exposure
+    risk limits on that symbol (fail-closed).
+    """
+    if not bool(getattr(config, "SWEEP_ENABLED", False)):
+        return False
+    sweep_sym = str(getattr(config, "SWEEP_SYMBOL", "") or "").strip()
+    if not sweep_sym:
+        return False
+    cand = str(symbol or "").strip()
+    if not cand:
+        return False
+    return canonical_symbol(cand) == canonical_symbol(sweep_sym)
+
+
+def quantize_equity_limit_price(price: float, side: str, *, symbol: str = "") -> float:
+    """Quantize a limit price to SEC Rule 612 tick increments for US equities.
+
+    US equity prices >= $1.00 use $0.01 ticks; prices < $1.00 use $0.0001 ticks.
+    Rounds conservatively (``ROUND_FLOOR`` for buys, ``ROUND_CEILING`` for sells)
+    so an order never breaches the caller's price limit and never triggers broker
+    sub-penny rejections (Alpaca 42210000). Crypto symbols retain 8-decimal precision.
+    """
+    val = require_positive(price, "limit_price")
+    side_norm = str(side or "").strip().lower()
+    if side_norm not in ("buy", "sell"):
+        raise ValueError(f"side must be 'buy' or 'sell', got {side!r}")
+    if symbol and (is_crypto_asset(symbol) or "/" in str(symbol)):
+        return round(val, 8)
+    d = Decimal(f"{val:.8f}")
+    tick = Decimal("0.01") if d >= Decimal("1.00") else Decimal("0.0001")
+    rounding = ROUND_FLOOR if side_norm == "buy" else ROUND_CEILING
+    q = d.quantize(tick, rounding=rounding)
+    if q <= Decimal("0"):
+        q = tick
+    return float(q)
+
+
+def sanitize_json_value(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/±Inf) with None for RFC-8259 JSON."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [sanitize_json_value(v) for v in value]
+    return value
+
+
+def json_dumps_strict(value: Any, **kwargs: Any) -> str:
+    """Serialize ``value`` as guaranteed RFC-8259 compliant JSON (no NaN/Infinity)."""
+    kwargs.pop("allow_nan", None)
+    return json.dumps(sanitize_json_value(value), allow_nan=False, **kwargs)

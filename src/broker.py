@@ -125,21 +125,10 @@ def _paper_live_ledger_path(base: str, *, paper: bool) -> str:
     return f"{prefix}{tail}.{mode}"
 
 def _quantize_equity_limit_price(price: float, side: str) -> float:
-    """SEC Rule 612 tick-size quantization for US equities.
+    """SEC Rule 612 tick-size quantization for US equities (shared primitive)."""
+    from src.primitives import quantize_equity_limit_price
 
-    Prices >= $1.00 must be in $0.01 increments; sub-dollar prices in $0.0001
-    increments. Rounds conservatively (FLOOR for buy, CEILING for sell) so we
-    never breach the caller's price cap or trigger Alpaca 42210000 rejections.
-    """
-    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
-
-    d = Decimal(f"{float(price):.8f}")
-    tick = Decimal("0.01") if d >= Decimal("1.00") else Decimal("0.0001")
-    rounding = ROUND_FLOOR if side == "buy" else ROUND_CEILING
-    q = d.quantize(tick, rounding=rounding)
-    if q <= Decimal("0"):
-        q = tick
-    return float(q)
+    return quantize_equity_limit_price(price, side)
 
 
 def _resolve_time_in_force(*, symbol: str, post_only: bool, tif: object):

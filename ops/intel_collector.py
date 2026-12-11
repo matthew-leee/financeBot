@@ -38,7 +38,7 @@ from src.intel.models import IntelEvent
 from src.intel.service import IntelService
 from src.intel.store import IntelStore
 from src.macro import FredConnector
-from src.primitives import atomic_write_json, format_utc_iso, to_utc
+from src.primitives import atomic_write_json, format_utc_iso, json_dumps_strict, to_utc
 
 DEFAULT_DEADLINE_SECONDS = 110.0
 
@@ -147,14 +147,14 @@ def _append_pit_news_jsonl(path: Path, headlines: list[dict[str, Any]]) -> int:
         tmp = path.with_suffix(".jsonl.tmp")
         with tmp.open("w", encoding="utf-8") as fh:
             for row in valid_existing + new_rows:
-                fh.write(json.dumps(row, sort_keys=True) + "\n")
+                fh.write(json_dumps_strict(row, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
     elif new_rows:
         with path.open("a", encoding="utf-8") as fh:
             for row in new_rows:
-                fh.write(json.dumps(row, sort_keys=True) + "\n")
+                fh.write(json_dumps_strict(row, sort_keys=True) + "\n")
     return len(new_rows)
 
 
@@ -179,7 +179,7 @@ def _append_headlines_jsonl(path: Path, headlines: list[dict[str, Any]]) -> int:
                 continue
             if hid:
                 seen.add(hid)
-            fh.write(json.dumps(row, sort_keys=True) + "\n")
+            fh.write(json_dumps_strict(row, sort_keys=True) + "\n")
             added += 1
     return added
 
@@ -364,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deadline-seconds", type=float, default=DEFAULT_DEADLINE_SECONDS)
     args = parser.parse_args(argv)
     res = collect_live_intel(deadline_seconds=args.deadline_seconds)
-    print(json.dumps(res, sort_keys=True))
+    print(json_dumps_strict(res, sort_keys=True))
     return 0
 
 

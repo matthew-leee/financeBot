@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import urllib.error
@@ -21,12 +22,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import quote
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.primitives import finite_or_none, parse_utc_iso, to_utc
+from src.primitives import finite_or_none, json_dumps_strict, parse_utc_iso, to_utc
 
 DEFAULT_UNIT = "financebot.service"
 DEFAULT_VENUES_UNIT = "financebot-venues-runner.service"
@@ -147,11 +149,19 @@ def _mapping_has_positions(mapping: dict[str, Any]) -> bool:
 
 
 def detect_positions_open(paths: Iterable[Path | str]) -> tuple[bool | None, str]:
-    """Inspect candidate inventory/portfolio JSON files; detects BOTH long and short positions."""
+    """Inspect candidate inventory/portfolio JSON files newest-first; detects BOTH long and short positions."""
+    candidates: list[tuple[float, Path]] = []
     for raw in paths:
         p = Path(raw)
         if not p.exists() or not p.is_file():
             continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        candidates.append((mtime, p))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _mtime, p in candidates:
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -159,6 +169,83 @@ def detect_positions_open(paths: Iterable[Path | str]) -> tuple[bool | None, str
         if isinstance(data, dict):
             return _mapping_has_positions(data), p.name
     return None, "none"
+
+
+_FUTURE_SKEW_TOLERANCE_SECONDS = 60.0
+
+
+def _read_heartbeat_ts(
+    path: Path,
+    *,
+    now_utc: datetime,
+    require_broker_available: bool = False,
+    require_symbols: bool = False,
+) -> datetime | None:
+    """Parse verified heartbeat timestamp; fails closed on missing/corrupt/unhealthy/future files."""
+    if not path.exists() or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if require_broker_available and data.get("broker_available") is not True:
+        return None
+    if require_symbols:
+        sym_count = finite_or_none(data.get("symbol_count"))
+        if sym_count is None or sym_count <= 0:
+            return None
+    ts = parse_utc_iso(data.get("updated_at"))
+    if ts is None:
+        return None
+    if (now_utc - ts).total_seconds() < -_FUTURE_SKEW_TOLERANCE_SECONDS:
+        return None
+    return ts
+
+
+def _read_ledger_sync_ts(path: Path, *, now_utc: datetime) -> datetime | None:
+    """Read verified ``metadata.last_synced_at`` from an accounting SQLite DB (read-only)."""
+    if not path.exists() or not path.is_file() or path.suffix != ".db":
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{quote(str(path.resolve()))}?mode=ro", uri=True, timeout=2.0)
+        row = conn.execute("SELECT value FROM metadata WHERE key = 'last_synced_at'").fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    if row is None or not row[0]:
+        return None
+    ts = parse_utc_iso(row[0])
+    if ts is None:
+        return None
+    if (now_utc - ts).total_seconds() < -_FUTURE_SKEW_TOLERANCE_SECONDS:
+        return None
+    return ts
+
+
+def _newest_valid_ts(
+    entries: Iterable[tuple[datetime | None, str | None]],
+    *,
+    now_utc: datetime,
+) -> tuple[datetime | None, str | None]:
+    best_ts: datetime | None = None
+    best_src: str | None = None
+    for ts, src in entries:
+        if ts is None:
+            continue
+        if (now_utc - ts).total_seconds() < -_FUTURE_SKEW_TOLERANCE_SECONDS:
+            continue
+        if best_ts is None or ts > best_ts:
+            best_ts = ts
+            best_src = src
+    return best_ts, best_src
 
 
 def _newest_mtime(paths: Iterable[Path]) -> tuple[datetime | None, str | None]:
@@ -240,11 +327,31 @@ def evaluate_bot_health(
     active, state_detail = read_service_active(unit=unit)
     models_dir = repo_root / "models"
     positions_open, pos_src = detect_positions_open(
-        [models_dir / "inventory_state.json", models_dir / "portfolio_state.json"]
+        [models_dir / "portfolio_state.json", models_dir / "inventory_state.json"]
     )
-    broker_candidates = [models_dir / "portfolio_state.json"] + sorted(models_dir.glob("account_ledger*.db*"))
-    broker_ts, broker_src = _newest_mtime(broker_candidates)
-    data_ts, data_src = _newest_mtime([repo_root / "data" / "feature_store" / "records.jsonl"])
+    broker_entries: list[tuple[datetime | None, str | None]] = []
+    hb_path = models_dir / "broker_truth_heartbeat.json"
+    hb_ts = _read_heartbeat_ts(hb_path, now_utc=now_utc, require_broker_available=True)
+    if hb_ts is not None:
+        broker_entries.append((hb_ts, str(hb_path)))
+    ledger_dbs = sorted(models_dir.glob("account_ledger*.db"))
+    for db_path in ledger_dbs:
+        sync_ts = _read_ledger_sync_ts(db_path, now_utc=now_utc)
+        if sync_ts is not None:
+            broker_entries.append((sync_ts, f"{db_path}#last_synced_at"))
+    broker_mtime_ts, broker_mtime_src = _newest_mtime(
+        [models_dir / "portfolio_state.json"] + sorted(models_dir.glob("account_ledger*.db*"))
+    )
+    broker_entries.append((broker_mtime_ts, broker_mtime_src))
+    broker_ts, broker_src = _newest_valid_ts(broker_entries, now_utc=now_utc)
+
+    snap_path = models_dir / "live_market_snapshot.json"
+    snap_ts = _read_heartbeat_ts(snap_path, now_utc=now_utc, require_symbols=True)
+    records_ts, records_src = _newest_mtime([repo_root / "data" / "feature_store" / "records.jsonl"])
+    data_ts, data_src = _newest_valid_ts(
+        [(snap_ts, str(snap_path)), (records_ts, records_src)],
+        now_utc=now_utc,
+    )
 
     reasons: list[str] = []
     severity = "ok"
@@ -253,11 +360,12 @@ def evaluate_bot_health(
     if active is False:
         reasons.append(f"service_{state_detail}")
         severity, exit_code = "critical", 2
-    if broker_ts is not None and (now_utc - broker_ts).total_seconds() > BROKER_MAX_AGE and positions_open:
+    broker_age = (now_utc - broker_ts).total_seconds() if broker_ts is not None else None
+    if positions_open and (broker_age is None or broker_age > BROKER_MAX_AGE):
         reasons.append("stale_broker_truth")
         severity, exit_code = "critical", 2
-    if data_ts is not None:
-        data_age = (now_utc - data_ts).total_seconds()
+    data_age = (now_utc - data_ts).total_seconds() if data_ts is not None else None
+    if data_age is not None:
         if positions_open and data_age > DATA_CRITICAL_AGE_WITH_POSITIONS:
             reasons.append("stale_market_data_with_positions")
             severity, exit_code = "critical", 2
@@ -277,7 +385,9 @@ def evaluate_bot_health(
             "positions_open": positions_open,
             "positions_source": pos_src,
             "broker_truth_source": broker_src,
+            "broker_truth_age_seconds": None if broker_age is None else round(broker_age, 1),
             "market_data_source": data_src,
+            "market_data_age_seconds": None if data_age is None else round(data_age, 1),
         },
     )
 
@@ -321,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=Path(args.repo_root),
         news_status_path=Path(args.news_status_path) if args.news_status_path else None,
     )
-    print(json.dumps(verdict, sort_keys=True))
+    print(json_dumps_strict(verdict, sort_keys=True))
     return int(verdict["exit_code"])
 
 

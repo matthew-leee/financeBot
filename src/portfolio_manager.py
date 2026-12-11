@@ -131,6 +131,33 @@ class PortfolioSnapshot:
             return 0.0
         return pos.market_value / self.equity
 
+    @property
+    def risk_internal_weights(self) -> dict[str, float]:
+        """Weights of risky positions only (excludes active cash-equivalent treasury sweep)."""
+        from src.primitives import is_treasury_sweep_symbol
+
+        return {
+            sym: w
+            for sym, w in self.internal_weights.items()
+            if not is_treasury_sweep_symbol(sym)
+        }
+
+    @property
+    def risk_gross_exposure(self) -> float:
+        """Gross exposure of risky positions only (excludes active treasury sweep)."""
+        return float(sum(abs(w) for w in self.risk_internal_weights.values()))
+
+    @property
+    def risk_net_exposure(self) -> float:
+        """Net exposure of risky positions only (excludes active treasury sweep)."""
+        return float(sum(self.risk_internal_weights.values()))
+
+    @property
+    def risk_largest_symbol_weight(self) -> float:
+        """Largest single-symbol absolute weight among risky positions only."""
+        rw = self.risk_internal_weights
+        return float(max((abs(w) for w in rw.values()), default=0.0))
+
 @dataclass(frozen=True)
 class ReconciliationDiff:
     """Difference between broker truth and internal FIFO state."""
