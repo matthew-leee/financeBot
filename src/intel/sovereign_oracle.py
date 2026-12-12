@@ -1258,11 +1258,11 @@ def run_ai_general_staff_brief(
             "items_scanned": int(total_items_scanned),
             "human_minutes_equivalent": human_minutes,
             "speedup_vs_human": int(round((human_minutes * 60.0) / total_sec)),
-            "headline_directive": str(data.get("headline_directive") or det_fallback["headline_directive"])[:220],
-            "scout_findings": [str(x)[:220] for x in (data.get("scout_findings") or det_fallback["scout_findings"])[:4]],
-            "hidden_second_order_risk": str(data.get("hidden_second_order_risk") or det_fallback["hidden_second_order_risk"])[:320],
-            "red_team_attack": str(data.get("red_team_attack") or det_fallback["red_team_attack"])[:320],
-            "command_posture": str(data.get("command_posture") or det_fallback["command_posture"])[:320],
+            "headline_directive": str(data.get("headline_directive") or det_fallback["headline_directive"])[:280],
+            "scout_findings": [str(x)[:320] for x in (data.get("scout_findings") or det_fallback["scout_findings"])[:4]],
+            "hidden_second_order_risk": str(data.get("hidden_second_order_risk") or det_fallback["hidden_second_order_risk"])[:650],
+            "red_team_attack": str(data.get("red_team_attack") or det_fallback["red_team_attack"])[:650],
+            "command_posture": str(data.get("command_posture") or det_fallback["command_posture"])[:650],
         }
     except Exception:
         ai_ms = round((time.monotonic() - t0) * 1000.0, 1)
