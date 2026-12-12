@@ -87,7 +87,16 @@ def generate_daily_sentiment(
     dry_run: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Score live headlines per symbol through the budgeted LLMService."""
-    target_syms = [canonical_symbol(s) for s in (symbols or list(config.CORE_UNIVERSE))]
+    if symbols is None:
+        try:
+            from ops.intel_collector import resolve_collector_universe
+
+            raw_syms = resolve_collector_universe()
+        except Exception:
+            raw_syms = list(config.CORE_UNIVERSE)
+    else:
+        raw_syms = list(symbols)
+    target_syms = [canonical_symbol(s) for s in raw_syms if canonical_symbol(s)]
     target_set = set(target_syms)
     headlines = load_live_headlines(headlines_path, limit=120)
     if not headlines:

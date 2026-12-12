@@ -420,3 +420,96 @@ def test_sgov_plan_sweep_emits_valid_penny_limit_price():
     assert plan.limit_price is not None
     assert abs(plan.limit_price * 100.0 - round(plan.limit_price * 100.0)) < 1e-9
     assert plan.limit_price == 100.55
+
+
+def test_intel_collector_resolves_full_universe_not_only_aapl_msft(tmp_path):
+    """Media engine must pull from the bot's full universe (ApexStack ETFs + active_universe.json), not only AAPL/MSFT."""
+    import json
+    from ops.intel_collector import resolve_collector_universe
+
+    (tmp_path / "active_universe.json").write_text(
+        json.dumps({"symbols": ["NVDA", "TSLA", "JPM", "AMZN", "XLE", "AAPL", "MSFT"]}),
+        encoding="utf-8",
+    )
+    universe = resolve_collector_universe(repo_root=tmp_path)
+    assert len(universe) > 10
+    for required in ("SPY", "QQQ", "XLE", "IEF", "SGOV", "NVDA", "TSLA", "JPM", "AMZN", "AAPL", "MSFT"):
+        assert required in universe
+
+
+def test_intel_collector_batches_alpaca_news_across_full_universe(tmp_path, monkeypatch):
+    """Stage 1 must batch >25 tickers (no [:25] truncation), preserve real news_id/created_at, and dedupe cleanly."""
+    import json
+    from datetime import datetime, timezone
+    import ops.intel_collector as ic
+    from src.intel.connectors.alpaca_news import AlpacaNewsFetchResult, AlpacaNewsItem
+
+    syms = [f"SYM{i:02d}" for i in range(60)]
+    seen_batches: list[list[str]] = []
+    pub_time = datetime(2026, 12, 11, 18, 30, 0, tzinfo=timezone.utc)
+
+    def _fake_fetch_alpaca_news(*, symbols=None, **kwargs):
+        batch = list(symbols or ())
+        seen_batches.append(batch)
+        # Return one unique item per batch + one shared duplicate across batches
+        items = [
+            AlpacaNewsItem(
+                news_id=f"nid-{batch[0]}",
+                headline=f"Headline for {batch[0]} and {batch[-1]}",
+                summary="summary",
+                source="benzinga",
+                author="wire",
+                url=f"https://example.com/{batch[0]}",
+                symbols=(batch[0], batch[-1]),
+                created_at=pub_time,
+                updated_at=pub_time,
+            ),
+            AlpacaNewsItem(
+                news_id="nid-shared-dup",
+                headline="Market wrap",
+                summary="summary",
+                source="benzinga",
+                author="wire",
+                url="https://example.com/shared",
+                symbols=("SPY",),
+                created_at=pub_time,
+                updated_at=pub_time,
+            ),
+        ]
+        return AlpacaNewsFetchResult(items=tuple(items), errors=())
+
+    class _EmptyRes:
+        events = ()
+        records = ()
+        errors = ()
+
+    monkeypatch.setattr(ic, "fetch_alpaca_news", _fake_fetch_alpaca_news)
+    monkeypatch.setattr(ic, "fetch_gpr", lambda **kw: _EmptyRes())
+    monkeypatch.setattr(ic, "fetch_8k_events", lambda **kw: _EmptyRes())
+    monkeypatch.setattr(ic, "fetch_gdelt_events", lambda **kw: _EmptyRes())
+    monkeypatch.setattr(ic, "FredConnector", lambda **kw: type("_F", (), {"fetch_series": lambda self, **k: [], "result": _EmptyRes()})())
+
+    status = ic.collect_live_intel(
+        repo_root=tmp_path,
+        models_dir=tmp_path / "models",
+        feature_store_dir=tmp_path / "data" / "feature_store",
+        symbols=syms,
+        now=datetime(2026, 12, 12, 1, 0, 0, tzinfo=timezone.utc),
+    )
+    # 60 symbols at batch_size=25 -> 3 batches covering ALL 60 symbols (zero truncation!)
+    assert len(seen_batches) == 3
+    assert sum(len(b) for b in seen_batches) == 60
+    assert status["universe_size"] == 60
+    assert status["alpaca_batches"] == 3
+    # 3 unique batch items + 1 deduped shared item = 4 total
+    assert status["alpaca_items_fetched"] == 4
+    assert status["alpaca_tickers_count"] >= 6
+
+    # Verify deterministic alpaca:<news_id> & true created_at timestamp in live_headlines.jsonl
+    rows = [json.loads(l) for l in (tmp_path / "models" / "live_headlines.jsonl").read_text().splitlines() if l.strip()]
+    ids = {r["id"] for r in rows}
+    assert "alpaca:nid-SYM00" in ids
+    assert "alpaca:nid-SYM25" in ids
+    assert "alpaca:nid-SYM50" in ids
+    assert "alpaca:nid-shared-dup" in ids
+    assert all(r["available_at"] == "2026-12-11T18:30:00.000000Z" for r in rows)

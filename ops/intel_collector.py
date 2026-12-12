@@ -41,6 +41,88 @@ from src.macro import FredConnector
 from src.primitives import atomic_write_json, format_utc_iso, json_dumps_strict, to_utc
 
 DEFAULT_DEADLINE_SECONDS = 110.0
+ALPACA_NEWS_BATCH_SIZE = 25
+
+
+def _apex_priority_symbols() -> tuple[str, ...]:
+    """Live ApexStack ETFs + SGOV treasury sweep symbol (fetched in dedicated batch 1)."""
+    try:
+        from src.apex_strategy import DEFAULT_MACRO_PILLARS, DEFAULT_MR_SYMBOLS
+
+        ordered = list(DEFAULT_MACRO_PILLARS) + list(DEFAULT_MR_SYMBOLS)
+    except Exception:
+        ordered = ["SPY", "QQQ", "EFA", "GLD", "XLE", "IEF", "IWM", "XLK", "XLF"]
+    sweep_sym = str(getattr(config, "SWEEP_SYMBOL", "SGOV") or "SGOV").strip().upper()
+    if sweep_sym:
+        ordered.append(sweep_sym)
+    return tuple(dict.fromkeys(s.strip().upper() for s in ordered if isinstance(s, str) and s.strip()))
+
+
+def resolve_collector_universe(repo_root: Path = _REPO_ROOT) -> list[str]:
+    """Resolve the bot's FULL live trading universe (ApexStack ETFs + active_universe.json + core).
+
+    Previously ops/intel_collector.py defaulted to config.CORE_UNIVERSE
+    (('AAPL', 'MSFT', 'BTC/USD', 'ETH/USD')), which caused Alpaca News to only
+    pull AAPL and MSFT headlines while ignoring active_universe.json and ApexStack ETFs.
+    """
+    ordered: list[str] = list(_apex_priority_symbols())
+
+    # Load full active_universe.json (respecting FINANCEBOT_UNIVERSE_FILE override)
+    env_file = os.environ.get("FINANCEBOT_UNIVERSE_FILE", "").strip()
+    default_rel = str(getattr(config, "ACTIVE_UNIVERSE_PATH", "active_universe.json") or "active_universe.json")
+    candidates: list[Path] = []
+    if env_file:
+        candidates.append(Path(env_file))
+    p_rel = Path(default_rel)
+    candidates.append(p_rel if p_rel.is_absolute() else (Path(repo_root) / p_rel))
+    if p_rel.is_absolute():
+        candidates.append(Path(repo_root) / p_rel.name)
+    else:
+        candidates.append(p_rel)
+
+    for cand in candidates:
+        if cand.exists():
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                raw_syms = (
+                    raw.get("symbols") or raw.get("core_universe") or []
+                    if isinstance(raw, dict)
+                    else (raw if isinstance(raw, list) else [])
+                )
+                for s in raw_syms:
+                    if isinstance(s, str) and s.strip():
+                        ordered.append(s.strip().upper())
+                break
+            except (OSError, ValueError):
+                continue
+
+    for s in getattr(config, "CORE_UNIVERSE", ()) or ():
+        if isinstance(s, str) and s.strip():
+            ordered.append(s.strip().upper())
+
+    return list(dict.fromkeys(ordered))
+
+
+def _build_alpaca_news_batches(
+    target_syms: list[str],
+    *,
+    priority_syms: tuple[str, ...] = (),
+    batch_size: int = ALPACA_NEWS_BATCH_SIZE,
+) -> list[list[str]]:
+    """Split universe into bounded batches, giving priority ETFs their own batch so mega-caps don't drown them out."""
+    clean = list(dict.fromkeys(s.strip().upper() for s in target_syms if isinstance(s, str) and s.strip()))
+    if not clean:
+        return []
+    size = max(1, int(batch_size))
+    prio_set = {s.strip().upper() for s in priority_syms if isinstance(s, str) and s.strip()}
+    prio_batch = [s for s in clean if s in prio_set]
+    rest = [s for s in clean if s not in prio_set]
+    batches: list[list[str]] = []
+    for i in range(0, len(prio_batch), size):
+        batches.append(prio_batch[i : i + size])
+    for i in range(0, len(rest), size):
+        batches.append(rest[i : i + size])
+    return batches
 
 # FIX: Canonical 'equity:US:<TICKER>' IDs for ALL 8 core equities (previously 6 were bare tickers and dropped!)
 CORE_EQUITY_CIKS: dict[str, str] = {
@@ -207,17 +289,36 @@ def collect_live_intel(
     errors: list[str] = []
     collected: list[IntelEvent] = []
     headlines: list[dict[str, Any]] = []
-    target_syms = list(symbols) if symbols else list(getattr(config, "CORE_UNIVERSE", ("AAPL", "MSFT", "NVDA")))
+    target_syms = (
+        list(dict.fromkeys(s.strip().upper() for s in symbols if isinstance(s, str) and s.strip()))
+        if symbols is not None
+        else resolve_collector_universe(repo_root=Path(repo_root))
+    )
 
-    # Stage 1: Alpaca News (fast, highest signal; reads .items cleanly!)
-    if _remaining(deadline) > 10.0:
+    # Stage 1: Alpaca News across the FULL bot universe (batched so no symbol is truncated and ETFs aren't drowned out)
+    alpaca_batches_run = 0
+    alpaca_items_seen: set[str] = set()
+    alpaca_tickers_seen: set[str] = set()
+    news_batches = _build_alpaca_news_batches(
+        target_syms,
+        priority_syms=_apex_priority_symbols() if symbols is None else (),
+        batch_size=ALPACA_NEWS_BATCH_SIZE,
+    )
+    for batch_idx, sym_batch in enumerate(news_batches):
+        if _remaining(deadline) <= 15.0:
+            errors.append(f"alpaca_news:deadline_reached_at_batch_{batch_idx}")
+            break
         try:
             alpaca_res = fetch_alpaca_news(
-                symbols=target_syms[:25],
+                symbols=sym_batch,
                 start=now_utc - timedelta(hours=24),
                 end=now_utc,
                 limit=50,
+                delay=0.15 if batch_idx > 0 else 0.0,
             )
+            alpaca_batches_run += 1
+            for err in getattr(alpaca_res, "errors", ()) or ():
+                errors.append(f"alpaca_news:{err}")
             items = getattr(alpaca_res, "items", None)
             if items is None:
                 items = getattr(alpaca_res, "events", ())
@@ -225,14 +326,45 @@ def collect_live_intel(
                 if isinstance(item, IntelEvent):
                     collected.append(item)
                 elif isinstance(item, dict):
+                    hid = str(item.get("id") or item.get("event_id") or "")
+                    if hid and hid in alpaca_items_seen:
+                        continue
+                    if hid:
+                        alpaca_items_seen.add(hid)
                     headlines.append(item)
+                    for ent in item.get("entity_ids") or item.get("symbols") or ():
+                        tok = str(ent).split(":")[-1].strip().upper()
+                        if tok:
+                            alpaca_tickers_seen.add(tok)
                 else:
-                    # AlpacaNewsItem / NewsEvent dataclass
-                    pub = to_utc(getattr(item, "published_at", None) or getattr(item, "available_at", None) or now_utc)
+                    # AlpacaNewsItem exposes news_id, created_at, headline, symbols, url
+                    raw_nid = (
+                        getattr(item, "news_id", None)
+                        or getattr(item, "id", None)
+                        or getattr(item, "event_id", None)
+                    )
+                    pub_raw = (
+                        getattr(item, "created_at", None)
+                        or getattr(item, "published_at", None)
+                        or getattr(item, "available_at", None)
+                        or now_utc
+                    )
+                    pub = to_utc(pub_raw)
                     url = str(getattr(item, "url", "") or "")
                     title = str(getattr(item, "headline", None) or getattr(item, "title", None) or "")
-                    syms = tuple(getattr(item, "symbols", ()) or ())
-                    hid = str(getattr(item, "id", None) or getattr(item, "event_id", None) or f"alpaca:{hash((title, url))}")
+                    syms = tuple(
+                        str(s).strip().upper()
+                        for s in (getattr(item, "symbols", ()) or ())
+                        if isinstance(s, str) and s.strip()
+                    )
+                    if raw_nid:
+                        hid = str(raw_nid) if str(raw_nid).startswith("alpaca:") else f"alpaca:{raw_nid}"
+                    else:
+                        hid = "alpaca:" + hashlib.sha256(f"{title}|{url}".encode("utf-8")).hexdigest()[:24]
+                    if hid in alpaca_items_seen:
+                        continue
+                    alpaca_items_seen.add(hid)
+                    alpaca_tickers_seen.update(syms)
                     headlines.append(
                         {
                             "id": hid,
@@ -244,7 +376,7 @@ def collect_live_intel(
                         }
                     )
         except Exception as exc:
-            errors.append(f"alpaca_news:{type(exc).__name__}")
+            errors.append(f"alpaca_news:batch_{batch_idx}:{type(exc).__name__}")
 
     # Stage 2: GPR daily index (fast, reliable, 120+ daily observations!)
     if _remaining(deadline) > 10.0:
@@ -344,9 +476,18 @@ def collect_live_intel(
     _append_pit_news_jsonl(fs_dir / "news.jsonl", headlines)
 
     # ALWAYS atomically write live_news_status.json so watchdog never sees a dead timestamp!
+    source_counts: dict[str, int] = {"alpaca_news": len(alpaca_items_seen), "fred": len(fred_pit_records)}
+    for ev in collected:
+        source_counts[ev.source] = source_counts.get(ev.source, 0) + 1
     status_payload = {
         "updated_at": format_utc_iso(now_utc),
-        "healthy": len(collected) > 0 or len(errors) == 0,
+        "healthy": (len(collected) > 0 or len(alpaca_items_seen) > 0) or len(errors) == 0,
+        "universe_size": len(target_syms),
+        "alpaca_batches": alpaca_batches_run,
+        "alpaca_items_fetched": len(alpaca_items_seen),
+        "alpaca_tickers_count": len(alpaca_tickers_seen),
+        "alpaca_tickers_sample": sorted(alpaca_tickers_seen)[:30],
+        "counts": source_counts,
         "collected_count": len(collected),
         "inserted_count": inserted,
         "headlines_added": headlines_added,
