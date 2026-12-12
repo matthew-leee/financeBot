@@ -297,6 +297,7 @@ def collect_live_intel(
     )
 
     # Stage 1: Alpaca News across the FULL bot universe (batched so no symbol is truncated and ETFs aren't drowned out)
+    t_alpaca0 = time.monotonic()
     alpaca_batches_run = 0
     alpaca_items_seen: set[str] = set()
     alpaca_tickers_seen: set[str] = set()
@@ -379,7 +380,10 @@ def collect_live_intel(
         except Exception as exc:
             errors.append(f"alpaca_news:batch_{batch_idx}:{type(exc).__name__}")
 
+    alpaca_ms = round((time.monotonic() - t_alpaca0) * 1000.0, 1)
+
     # Stage 2: GPR daily index (fast, reliable, 120+ daily observations!)
+    t_gpr0 = time.monotonic()
     if _remaining(deadline) > 10.0:
         try:
             gpr_res = fetch_gpr(
@@ -392,8 +396,10 @@ def collect_live_intel(
             collected.extend(e for e in (getattr(gpr_res, "events", ()) or ()) if isinstance(e, IntelEvent))
         except Exception as exc:
             errors.append(f"gpr:{type(exc).__name__}")
+    gpr_ms = round((time.monotonic() - t_gpr0) * 1000.0, 1)
 
     # Stage 3: SEC 8-K filings (bounded per-CIK loop checking deadline)
+    t_sec0 = time.monotonic()
     for ent_id, cik in CORE_EQUITY_CIKS.items():
         if _remaining(deadline) < 12.0:
             errors.append("sec_8k:deadline_reached")
@@ -403,8 +409,10 @@ def collect_live_intel(
             collected.extend(e for e in (getattr(sec_res, "events", ()) or ()) if isinstance(e, IntelEvent))
         except Exception as exc:
             errors.append(f"sec_8k:{ent_id}:{type(exc).__name__}")
+    sec_ms = round((time.monotonic() - t_sec0) * 1000.0, 1)
 
     # Stage 4: Expanded FRED macro & central-bank liquidity releases (15 series -> PIT records for rate_guard + Sovereign Oracle!)
+    t_fred0 = time.monotonic()
     fred_pit_records: list[Any] = []
     if _remaining(deadline) > 15.0:
         try:
@@ -423,8 +431,10 @@ def collect_live_intel(
                 errors.extend(f"fred:{e}" for e in fred.result.errors)
         except Exception as exc:
             errors.append(f"fred:{type(exc).__name__}")
+    fred_ms = round((time.monotonic() - t_fred0) * 1000.0, 1)
 
     # Stage 5: GDELT macro/news LAST (bounded 6s timeout & fail-loud error reporting so outages are never hidden!)
+    t_gdelt0 = time.monotonic()
     if _remaining(deadline) > 22.0:
         try:
             def _gdelt_http_get(url: str, *, headers: dict[str, str] | None = None, timeout: float = 6.0) -> bytes:
@@ -443,6 +453,7 @@ def collect_live_intel(
                 errors.append(f"gdelt:{str(g_err)[:120]}")
         except Exception as exc:
             errors.append(f"gdelt:{type(exc).__name__}")
+    gdelt_ms = round((time.monotonic() - t_gdelt0) * 1000.0, 1)
 
     # Stage 6: Persist to WAL-mode IntelStore & materialize PIT records at REAL now_utc!
     inserted = 0
@@ -501,7 +512,7 @@ def collect_live_intel(
                     "label": "FRED 15-SERIES MACRO",
                     "kind": "LIQUIDITY / RATES",
                     "items": len(fred_pit_records),
-                    "latency_ms": 0.0,
+                    "latency_ms": fred_ms,
                     "status": "OK" if fred_pit_records else "ERR",
                     "latest": f"{len(ORACLE_FRED_SERIES)} series · {len(fred_pit_records)} PIT obs",
                 },
@@ -510,7 +521,7 @@ def collect_live_intel(
                     "label": f"ALPACA NEWS ({len(target_syms)} SYMS)",
                     "kind": "MARKET WIRE",
                     "items": len(alpaca_items_seen),
-                    "latency_ms": 0.0,
+                    "latency_ms": alpaca_ms,
                     "status": "OK" if alpaca_items_seen else "WARN",
                     "latest": f"{len(alpaca_items_seen)} items · {len(alpaca_tickers_seen)} tickers",
                 },
@@ -519,7 +530,7 @@ def collect_live_intel(
                     "label": "CALDARA-IACOVIELLO GPR",
                     "kind": "GEOPOLITICS",
                     "items": gpr_cnt,
-                    "latency_ms": 0.0,
+                    "latency_ms": gpr_ms,
                     "status": "OK" if gpr_cnt > 0 else "WARN",
                     "latest": f"GPR shock z={gpr_shock_z_live:+.2f}" if gpr_shock_z_live is not None else f"{gpr_cnt} daily obs",
                 },
@@ -528,7 +539,7 @@ def collect_live_intel(
                     "label": "SEC EDGAR 8-K",
                     "kind": "CORP FILINGS",
                     "items": sec_cnt,
-                    "latency_ms": 0.0,
+                    "latency_ms": sec_ms,
                     "status": "OK" if sec_cnt > 0 else "WARN",
                     "latest": f"{sec_cnt} material filings",
                 },
@@ -537,7 +548,7 @@ def collect_live_intel(
                     "label": "GDELT GLOBAL SHOCK",
                     "kind": "GLOBAL NEWS",
                     "items": gdelt_cnt,
-                    "latency_ms": 6000.0 if gdelt_has_err else 0.0,
+                    "latency_ms": gdelt_ms,
                     "status": "OK" if gdelt_cnt > 0 else ("ERR" if gdelt_has_err else "WARN"),
                     "latest": "Upstream timeout (degraded safely)" if gdelt_has_err else f"{gdelt_cnt} events",
                 },
@@ -548,7 +559,7 @@ def collect_live_intel(
                 gpr_shock_z=gpr_shock_z_live,
                 current_etf_prices=etf_prices_live,
                 models_dir=m_dir,
-                enable_ai_brief=bool(os.environ.get("OPENROUTER_API_KEY", "").strip()),
+                enable_ai_brief=bool((os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()),
                 external_streams=ext_streams,
                 news_headlines=headlines,
             )
