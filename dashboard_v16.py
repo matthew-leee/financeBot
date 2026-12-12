@@ -474,13 +474,84 @@ function render() {{
   </div>
 
   <div class="tab-pane ${{state.tab==='intel'?'active':''}}">
+    ${{(() => {{
+      const O = S.sovereign_oracle || {{}};
+      const F = O.forces || {{}};
+      const M = O.macro_snapshot || {{}};
+      const P = O.polymarket_odds || {{}};
+      const CM = O.causal_etf_matrix || {{}};
+      const ST = O.scenario_tree || [];
+      const CH = O.multi_hop_chains || [];
+      const BR = O.brier_scorecard || {{}};
+      const flags = O.inflection_flags || [];
+      const forceRows = [
+        ['LIQUIDITY', F.liquidity],
+        ['GROWTH / CREDIT', F.growth_credit],
+        ['INFLATION / OIL', F.inflation_energy],
+        ['POLICY STANCE', F.policy_stance],
+        ['GEOPOLITICS / LAW', F.geopolitics_law]
+      ];
+      const cmRows = Object.entries(CM).sort((a,b) => (b[1].score||0) - (a[1].score||0));
+      return `
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-hd">
+          <div class="sec-title"><span class="sec-num red">ORACLE</span> SOVEREIGN ORACLE v3 // POLITICAL-ECONOMIC BUREAU</div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <span class="tag red">${{esc(O.regime || 'BOOTING')}}</span>
+            <span class="tag on">BRIER: ${{BR.mean_brier_score != null ? BR.mean_brier_score : 'PENDING ('+(BR.pending_predictions||0)+')'}}</span>
+          </div>
+        </div>
+        <div class="mini-stats" style="grid-template-columns:repeat(5,1fr);margin-bottom:10px">
+          <div class="ms"><div class="lbl">US Net Liquidity</div><div class="v">${{M.net_liq_b != null ? '$'+(M.net_liq_b/1000).toFixed(2)+'T' : '—'}}</div></div>
+          <div class="ms"><div class="lbl">Fed Hike (Poly)</div><div class="v" style="color:var(--red)">${{P.fed_hike_prob != null ? (P.fed_hike_prob*100).toFixed(1)+'%' : '—'}}</div></div>
+          <div class="ms"><div class="lbl">Geo Risk (Poly)</div><div class="v" style="color:var(--red)">${{P.geopolitical_escalation_prob != null ? (P.geopolitical_escalation_prob*100).toFixed(1)+'%' : '—'}}</div></div>
+          <div class="ms"><div class="lbl">WTI / VIX</div><div class="v">${{M.wti_oil != null ? '$'+Number(M.wti_oil).toFixed(1) : '—'}} / ${{M.vix != null ? Number(M.vix).toFixed(1) : '—'}}</div></div>
+          <div class="ms"><div class="lbl">Real 10Y / HY OAS</div><div class="v">${{M.dfii10 != null ? Number(M.dfii10).toFixed(2)+'%' : '—'}} / ${{M.hy_oas != null ? Number(M.hy_oas).toFixed(2)+'%' : '—'}}</div></div>
+        </div>
+        ${{flags.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">${{flags.map(fl=>`<span class="tag ochre">⚡ ${{esc(fl)}}</span>`).join('')}}</div>` : ''}}
+        <div class="grid2" style="gap:12px">
+          <div>
+            <div class="mono" style="font-size:10.5px;font-weight:700;margin-bottom:6px;text-transform:uppercase">CROSS-ASSET CAUSAL TRANSMISSION (SCORE / DEFENSIVE TILT)</div>
+            ${{cmRows.map(([sym, info]) => {{
+              const sc = Number(info.score || 0);
+              const col = sc >= 0 ? 'var(--teal)' : 'var(--red)';
+              return `<div class="pnl-row"><span class="pnl-sym">${{esc(sym)}}</span>
+                <div class="pnl-bar-wrap"><div class="pnl-bar" style="width:${{Math.min(100,Math.abs(sc))}}%;background:${{col}}"></div></div>
+                <span class="mono" style="width:110px;text-align:right;font-weight:700;color:${{col}}">${{sc>=0?'+':''}}${{sc.toFixed(0)}} (${{Number(info.defensive_tilt||1).toFixed(2)}}×)</span></div>`;
+            }}).join('')}}
+          </div>
+          <div>
+            <div class="mono" style="font-size:10.5px;font-weight:700;margin-bottom:6px;text-transform:uppercase">BRANCHING WORLD-FUTURE SCENARIO TREE (100.0%)</div>
+            ${{ST.map(s => `<div style="padding:5px 0;border-bottom:1.5px dashed var(--ink);font-size:11.5px">
+              <div style="display:flex;justify-content:space-between;font-weight:700"><span>${{esc(s.label)}}</span><span class="mono" style="color:var(--red)">${{s.probability_pct}}%</span></div>
+              <div class="mono" style="font-size:10px;color:var(--muted)">${{esc(s.expression)}} // TRIPWIRE: ${{esc(s.tripwire)}}</div>
+            </div>`).join('')}}
+          </div>
+        </div>
+      </div>
+
+      ${{CH.length ? `<div class="card" style="margin-bottom:14px">
+        <div class="card-hd"><div class="sec-title"><span class="sec-num">4-HOP</span> INDIRECT CAUSAL INTELLIGENCE CHAINS & RED-TEAM AUDIT</div><span class="mono" style="font-size:10.5px;font-weight:700">LAW: ${{(O.feed_counts||{{}}).federal_register||0}} · CB: ${{(O.feed_counts||{{}}).central_banks||0}} · POLY: ${{(O.feed_counts||{{}}).polymarket_macro||0}}</span></div>
+        <div class="grid2" style="gap:12px">
+          ${{CH.slice(0,2).map(ch => `<div style="border:2px solid var(--ink);padding:10px;background:var(--bg)">
+            <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px">
+              <b style="font-size:12px">${{esc(ch.title)}}</b>
+              <span class="tag on">${{Math.round((ch.confidence||0.6)*100)}}%</span>
+            </div>
+            ${{(ch.hops||[]).map(h => `<div style="font-size:11px;margin-bottom:4px;line-height:1.35">▸ ${{esc(h)}}</div>`).join('')}}
+            <div class="mono" style="font-size:10px;color:var(--red);margin-top:6px;padding-top:5px;border-top:1.5px solid var(--ink)"><b>RED-TEAM:</b> ${{esc(ch.red_team||'')}}</div>
+            <div class="mono" style="font-size:10px;color:var(--teal);margin-top:3px"><b>EXPRESSION:</b> ${{esc(ch.expression||'')}} // <b>TRIPWIRE:</b> ${{esc(ch.tripwire||'')}}</div>
+          </div>`).join('')}}
+        </div>
+      </div>` : ''}}`;
+    }})()}}
     <div class="card" style="margin-bottom:14px">
       <div class="card-hd"><div class="sec-title"><span class="sec-num">SYS</span> SYSTEMD SERVICES & WATCHDOG</div><span class="mono" style="font-size:10.5px;font-weight:700">EVENTS: ${{(S.intel_health.events||0).toLocaleString()}} // NEWS AGE: ${{Math.round((S.news_health.detail||{{}}).age_seconds||0)}}S</span></div>
       <div class="unit-grid">${{(S.systemd_units||[]).map(u => `<div class="unit"><div><div class="mono" style="font-size:11.5px;font-weight:700">${{esc(u.unit.replace('.service',''))}}</div><div style="font-size:9.5px;color:var(--muted);text-transform:uppercase" class="mono">${{esc(u.kind)}}</div></div><span class="tag ${{u.healthy?'on':'red'}}">${{esc(u.state)}}</span></div>`).join('')}}</div>
     </div>
     <div class="card">
       <div class="card-hd">
-        <div class="sec-title"><span class="sec-num red">NEWS</span> LIVE INTELLIGENCE DISPATCH (${{hFiltered.length}})</div>
+        <div class="sec-title"><span class="sec-num red">NEWS</span> LIVE PRIMARY LAW, CENTRAL BANK & MARKET DISPATCH (${{hFiltered.length}})</div>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
           <div class="seg">${{srcs.map(s=>`<button class="${{state.newsSrc===s?'active':''}}" onclick="setNewsSrc('${{esc(s)}}')">${{esc(s)}}</button>`).join('')}}</div>
           <input class="search" placeholder="FILTER DISPATCHES..." value="${{esc(state.newsQ)}}" oninput="setNewsQ(this.value)" />

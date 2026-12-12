@@ -560,6 +560,17 @@ FRED_SERIES: dict[str, tuple[str, str, float]] = {
     "BAMLH0A0HYM2": ("HY_OAS", "spread_pct", 1.0),
     "CPIAUCSL": ("CPI", "index", 21.0),
     "FEDFUNDS": ("FEDFUNDS", "rate", 14.0),
+    # Sovereign Oracle Tier-0 Leading Macro & Liquidity Plumbing (all free St. Louis Fed)
+    "T10YIE": ("US10Y_BREAKEVEN", "inflation_pct", 1.0),
+    "T10Y2Y": ("US_2S10S", "slope_pct", 1.0),
+    "DTWEXBGS": ("USD_BROAD", "index", 4.0),
+    "VIXCLS": ("VIX", "index", 1.0),
+    "DCOILWTICO": ("WTI_OIL", "usd_bbl", 3.0),
+    "NFCI": ("NFCI", "index", 5.0),
+    "ICSA": ("JOBLESS_CLAIMS", "count", 5.0),
+    "WALCL": ("FED_BALANCE_SHEET", "usd_millions", 2.0),
+    "WTREGEN": ("US_TGA", "usd_millions", 2.0),
+    "RRPONTSYD": ("FED_RRP", "usd_billions", 1.0),
 }
 
 RATE_GUARD_SYMBOLS: tuple[str, ...] = ("TLT", "IEF", "LQD", "HYG")

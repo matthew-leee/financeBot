@@ -36,6 +36,7 @@ from src.intel.connectors.gpr import UPSTREAM_GPR_XLS_URL, fetch_gpr
 from src.intel.connectors.sec_edgar import fetch_8k_events
 from src.intel.models import IntelEvent
 from src.intel.service import IntelService
+from src.intel.sovereign_oracle import ORACLE_FRED_SERIES, run_sovereign_oracle
 from src.intel.store import IntelStore
 from src.macro import FredConnector
 from src.primitives import atomic_write_json, format_utc_iso, json_dumps_strict, to_utc
@@ -403,19 +404,18 @@ def collect_live_intel(
         except Exception as exc:
             errors.append(f"sec_8k:{ent_id}:{type(exc).__name__}")
 
-    # Stage 4: FRED macro releases (DGS10, DGS2, DFII10, BAMLH0A0HYM2, FEDFUNDS -> PIT records for rate_guard!)
+    # Stage 4: Expanded FRED macro & central-bank liquidity releases (15 series -> PIT records for rate_guard + Sovereign Oracle!)
     fred_pit_records: list[Any] = []
-    if _remaining(deadline) > 12.0:
+    if _remaining(deadline) > 15.0:
         try:
             fred = FredConnector(
                 http_get=_bounded_http_get,
                 retrieved_at=now_utc,
                 delay_seconds=0.0,
             )
-            fred_series = ("DGS10", "DGS2", "DFII10", "BAMLH0A0HYM2", "FEDFUNDS")
             fred_records = fred.fetch_series(
-                series_ids=fred_series,
-                start=now_utc - timedelta(days=45),
+                series_ids=ORACLE_FRED_SERIES,
+                start=now_utc - timedelta(days=90),
                 end=now_utc,
             )
             fred_pit_records.extend(fred_records or ())
@@ -424,23 +424,31 @@ def collect_live_intel(
         except Exception as exc:
             errors.append(f"fred:{type(exc).__name__}")
 
-    # Stage 5: GDELT macro/news LAST (rate-limited HTTP 429 can stall; never starves fast feeds!)
-    if _remaining(deadline) > 20.0:
+    # Stage 5: GDELT macro/news LAST (bounded 6s timeout & fail-loud error reporting so outages are never hidden!)
+    if _remaining(deadline) > 22.0:
         try:
+            def _gdelt_http_get(url: str, *, headers: dict[str, str] | None = None, timeout: float = 6.0) -> bytes:
+                return _bounded_http_get(url, headers=headers, timeout=min(float(timeout), 6.0))
+
             gdelt_res = fetch_gdelt_events(
                 query="Federal Reserve OR inflation OR tariffs OR semiconductor",
                 start=now_utc - timedelta(hours=24),
                 end=now_utc,
                 retrieved_at=now_utc,
+                http_get=_gdelt_http_get,
                 delay=0.0,
             )
             collected.extend(e for e in (getattr(gdelt_res, "events", ()) or ()) if isinstance(e, IntelEvent))
+            for g_err in getattr(gdelt_res, "errors", ()) or ():
+                errors.append(f"gdelt:{str(g_err)[:120]}")
         except Exception as exc:
             errors.append(f"gdelt:{type(exc).__name__}")
 
     # Stage 6: Persist to WAL-mode IntelStore & materialize PIT records at REAL now_utc!
     inserted = 0
     pit_written = 0
+    gpr_shock_z_live: float | None = None
+    etf_prices_live: dict[str, float] = {}
     try:
         store = IntelStore(intel_db)
         try:
@@ -448,6 +456,13 @@ def collect_live_intel(
             svc = IntelService(intel_store=store)
             # FIX: Derive at real `now_utc` (NEVER now_utc + 25m!) and persist BOTH records & absence tombstones!
             mat = svc.derive_intel_features(symbols=target_syms + ["MACRO"], as_of=now_utc)
+            for rec in mat.records:
+                if getattr(rec, "field", None) == "intel:gpr_shock_z" and getattr(rec, "value", None) is not None:
+                    try:
+                        gpr_shock_z_live = float(rec.value)
+                        break
+                    except (TypeError, ValueError):
+                        pass
             pit_store = PointInTimeFeatureStore(str(fs_dir))
             all_pit = list(mat.records) + list(getattr(mat, "absence_records", ())) + list(fred_pit_records)
             if all_pit:
@@ -458,6 +473,49 @@ def collect_live_intel(
             store.close()
     except Exception as exc:
         errors.append(f"store_or_materialize:{type(exc).__name__}:{exc}")
+
+    # Read latest ETF prices from models/live_market_snapshot.json for Sovereign Oracle Brier tracking
+    try:
+        snap_path = m_dir / "live_market_snapshot.json"
+        if snap_path.exists():
+            snap_raw = json.loads(snap_path.read_text(encoding="utf-8"))
+            for sym, row in (snap_raw.get("symbols") or {}).items():
+                if isinstance(row, dict):
+                    px = row.get("last_price") or row.get("close") or row.get("price")
+                    if isinstance(px, (int, float)) and px > 0:
+                        etf_prices_live[str(sym).upper()] = float(px)
+    except Exception:
+        pass
+
+    # Stage 7: Sovereign Oracle v3 Tier-0 Synthesis (Federal Register, Fed/ECB/BoJ/SEC RSS, Polymarket Macro, arXiv, 5-Force Brain, 4-Hop Chains, Brier Ledger)
+    oracle_state: dict[str, Any] = {}
+    if _remaining(deadline) > 10.0:
+        try:
+            oracle_state = run_sovereign_oracle(
+                now=now_utc,
+                fred_records=fred_pit_records,
+                gpr_shock_z=gpr_shock_z_live,
+                current_etf_prices=etf_prices_live,
+                models_dir=m_dir,
+            )
+            for o_err in oracle_state.get("errors") or ():
+                errors.append(f"oracle:{o_err}")
+            # Mirror primary law, central bank, and Polymarket macro items into the unified media wire
+            pw = oracle_state.get("primary_wire") or {}
+            for bucket in ("federal_register", "central_banks", "frontier_science"):
+                for item in pw.get(bucket) or ():
+                    headlines.append(
+                        {
+                            "id": item.get("item_id"),
+                            "source": item.get("source"),
+                            "title": item.get("title"),
+                            "url": item.get("url"),
+                            "available_at": item.get("published_at"),
+                            "entity_ids": ["MACRO"],
+                        }
+                    )
+        except Exception as exc:
+            errors.append(f"sovereign_oracle:{type(exc).__name__}")
 
     # Record headlines from newly collected events
     for ev in collected:
@@ -479,6 +537,9 @@ def collect_live_intel(
     source_counts: dict[str, int] = {"alpaca_news": len(alpaca_items_seen), "fred": len(fred_pit_records)}
     for ev in collected:
         source_counts[ev.source] = source_counts.get(ev.source, 0) + 1
+    for k, v in (oracle_state.get("feed_counts") or {}).items():
+        if k != "fred_records":
+            source_counts[f"oracle_{k}"] = int(v)
     status_payload = {
         "updated_at": format_utc_iso(now_utc),
         "healthy": (len(collected) > 0 or len(alpaca_items_seen) > 0) or len(errors) == 0,
@@ -487,6 +548,8 @@ def collect_live_intel(
         "alpaca_items_fetched": len(alpaca_items_seen),
         "alpaca_tickers_count": len(alpaca_tickers_seen),
         "alpaca_tickers_sample": sorted(alpaca_tickers_seen)[:30],
+        "oracle_regime": oracle_state.get("regime"),
+        "oracle_inflection_flags": oracle_state.get("inflection_flags") or [],
         "counts": source_counts,
         "collected_count": len(collected),
         "inserted_count": inserted,

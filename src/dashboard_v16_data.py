@@ -340,4 +340,5 @@ def load_dashboard_snapshot(repo_root: Path) -> dict[str, Any]:
         "news_health": news,
         "intel_health": load_intel_store_health(models / "intel_store.db"),
         "headlines": load_live_headlines(models / "live_headlines.jsonl", limit=60),
+        "sovereign_oracle": _read_json(models / "sovereign_oracle_state.json") or {},
     }
