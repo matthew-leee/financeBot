@@ -144,7 +144,9 @@ def generate_daily_sentiment(
     if dry_run:
         return {}
 
-    svc = LLMService(router=Router.from_config(), ledger=BudgetLedger(ledger_path))
+    from src.llm.client import OpenRouterClient
+
+    svc = LLMService(router=Router(), ledger=BudgetLedger(ledger_path), openrouter_client=OpenRouterClient())
     res = svc.call("sentiment", rendered, deterministic_fallback=lambda: {"sentiments": []})
     if not res.ok or not isinstance(res.data, dict):
         print(f"[sentiment] LLMService returned non-ok ({res.source}); preserving existing sentiment file.")

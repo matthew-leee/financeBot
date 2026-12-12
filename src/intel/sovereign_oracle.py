@@ -1206,6 +1206,7 @@ def run_ai_general_staff_brief(
 
     t0 = time.monotonic()
     try:
+        from src.llm.client import OpenRouterClient
         from src.llm.ledger import BudgetLedger
         from src.llm.prompts import RenderedPrompt
         from src.llm.router import Router
@@ -1237,7 +1238,11 @@ def run_ai_general_staff_brief(
             prefix_hash=hashlib.sha256(b"sovereign_oracle_brief_v3").hexdigest(),
             prompt_hash=hashlib.sha256(prompt_body.encode("utf-8")).hexdigest(),
         )
-        svc = LLMService(router=Router.from_config(), ledger=BudgetLedger(models_dir / "llm_budget_ledger.db"))
+        svc = LLMService(
+            router=Router(),
+            ledger=BudgetLedger(models_dir / "llm_budget_ledger.db"),
+            openrouter_client=OpenRouterClient(timeout_seconds=18.0),
+        )
         res = svc.call("digestor", rendered, deterministic_fallback=lambda: det_fallback)
         ai_ms = round((time.monotonic() - t0) * 1000.0, 1)
         total_sec = max(0.2, (ingest_ms + ai_ms) / 1000.0)
