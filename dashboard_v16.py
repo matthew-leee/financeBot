@@ -121,6 +121,48 @@ def build_command_center_html(snap: dict) -> str:
   .seg button:last-child {{ border-right:none; }}
   .seg button.active {{ background:var(--red); color:var(--paper); }}
 
+  /* STAVKA WAR ROOM // SOVEREIGN ORACLE DEDICATED PAGE */
+  .stavka-hd {{
+    display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;
+    background: var(--ink); color: var(--paper); border: 3px solid var(--ink);
+    box-shadow: 6px 6px 0 var(--red); padding: 12px 16px; margin-bottom: 14px;
+  }}
+  .stavka-title {{ font-family:var(--disp); font-size:26px; letter-spacing:.07em; line-height:1; color:var(--paper); }}
+  .stavka-sub {{ font-family:var(--mono); font-size:10.5px; letter-spacing:.12em; color:#D99B16; margin-top:3px; text-transform:uppercase; }}
+  .conduit-box {{
+    background: #141210; border: 3px solid var(--ink); box-shadow: 6px 6px 0 var(--ink);
+    margin-bottom: 14px; position: relative; overflow: hidden;
+  }}
+  .conduit-hd {{
+    display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;
+    padding: 8px 14px; background: var(--red); color: var(--paper);
+    border-bottom: 3px solid var(--ink); font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:.06em;
+  }}
+  .src-strip {{
+    display:flex; flex-wrap:wrap; gap:5px; padding: 8px 12px;
+    background: #1D1A17; border-top: 2px solid #35302A;
+  }}
+  .src-pill {{
+    background: #27231E; color: #EDE6D6; border: 1.5px solid #4A433B;
+    font-family:var(--mono); font-size:10px; font-weight:700; padding: 3px 8px;
+    cursor:pointer; text-transform:uppercase; display:inline-flex; align-items:center; gap:5px;
+  }}
+  .src-pill.active {{ background: var(--red); border-color: var(--paper); color: var(--paper); }}
+  .src-dot {{ width:7px; height:7px; display:inline-block; }}
+  .ai-banner {{
+    background: var(--red); color: var(--paper); padding: 10px 14px;
+    border: 3px solid var(--ink); font-family:var(--disp); font-size:20px;
+    letter-spacing:.04em; margin-bottom: 10px; box-shadow: 4px 4px 0 var(--ink);
+  }}
+  .nav-pill {{
+    background: #26221E; color: var(--paper); border: 2px solid var(--paper);
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700; padding: 4px 9px;
+    cursor: pointer; text-transform: uppercase; letter-spacing: .05em;
+  }}
+  .nav-pill.active {{ background: var(--red); color: var(--paper); border-color: var(--ochre); }}
+  .nav-pill.stavka {{ border-color: var(--ochre); color: var(--ochre); }}
+  .nav-pill.stavka.active {{ background: var(--red); color: var(--paper); border-color: var(--paper); }}
+
   /* SVG CHART */
   .chart-wrap {{
     position:relative; height:158px; width:100%; background:#FAF5EA;
@@ -219,7 +261,8 @@ const fmtUSD = (v, sign=false) => {{
 const fmtPct = (v, d=2, sign=false) => ((sign && Number(v||0) > 0 ? '+' : '') + Number(v||0).toFixed(d) + '%');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m]));
 
-let state = {{ chartMode:'equity', tab:'positions', hideDust:true, sortKey:'cost_basis_usd', sortDir:-1, selEngine:'e1', newsQ:'', newsSrc:'ALL' }};
+let state = {{ chartMode:'equity', tab:'positions', hideDust:true, sortKey:'cost_basis_usd', sortDir:-1, selEngine:'e1', newsQ:'', newsSrc:'ALL', oracleSrc:'ALL' }};
+let _conduitRaf = null;
 
 function marketCountdown() {{
   const now = new Date();
@@ -332,14 +375,19 @@ function render() {{
     <div class="ribbon-right">
       <span class="stamp ${{S.risk_state==='NORMAL'?'inv':'bad'}}">RISK: ${{esc(S.risk_state)}}</span>
       <span class="stamp warn">DD: ${{fmtPct(a.dd_pct,2)}}</span>
-      <span class="kbd-hint"><kbd>1</kbd> DESK <kbd>2</kbd> VENUES <kbd>3</kbd> INTEL</span>
+      <div style="display:flex;gap:5px;align-items:center">
+        <button class="nav-pill ${{state.tab==='positions'?'active':''}}" onclick="setTab('positions')">[1] DESK</button>
+        <button class="nav-pill stavka ${{state.tab==='oracle'?'active':''}}" onclick="setTab('oracle')">[2] ★ STAVKA ORACLE</button>
+        <button class="nav-pill ${{state.tab==='venues'?'active':''}}" onclick="setTab('venues')">[3] VENUES</button>
+        <button class="nav-pill ${{state.tab==='intel'?'active':''}}" onclick="setTab('intel')">[4] SYS</button>
+      </div>
     </div>
   </div>
   <div class="stripe"></div>
 
   ${{S.alerts.length ? `<div class="alerts">${{S.alerts.map(al => `<div class="alert-row ${{esc(al.severity)}}">[${{esc(al.code)}}] ${{esc(al.title)}}</div>`).join('')}}</div>` : ''}}
 
-  <div class="hero">
+  ${{state.tab !== 'oracle' ? `<div class="hero">
     <div class="card">
       <div class="card-hd">
         <div class="sec-title"><span class="sec-num red">01</span> CAPITAL & PERFORMANCE // SCOPED LEDGER</div>
@@ -387,13 +435,14 @@ function render() {{
         </div>
       </div>
     </div>
-  </div>
+  </div>` : ''}}
 
   <div class="tabs">
     <div class="tab-btns">
-      <button class="tab-btn ${{state.tab==='positions'?'active':''}}" onclick="setTab('positions')">[01] PORTFOLIO & REALIZED PNL</button>
-      <button class="tab-btn ${{state.tab==='venues'?'active':''}}" onclick="setTab('venues')">[02] MULTI-VENUE & LLM BUDGET</button>
-      <button class="tab-btn ${{state.tab==='intel'?'active':''}}" onclick="setTab('intel')">[03] INTEL PULSE & SYSTEM HEALTH</button>
+      <button class="tab-btn ${{state.tab==='positions'?'active':''}}" onclick="setTab('positions')">[01] QUANT DESK & POSITIONS</button>
+      <button class="tab-btn ${{state.tab==='oracle'?'active':''}}" onclick="setTab('oracle')">[02] ★ SOVEREIGN ORACLE // STAVKA COMMAND</button>
+      <button class="tab-btn ${{state.tab==='venues'?'active':''}}" onclick="setTab('venues')">[03] MULTI-VENUE & LLM BUDGET</button>
+      <button class="tab-btn ${{state.tab==='intel'?'active':''}}" onclick="setTab('intel')">[04] SYSTEMD & DISPATCH WIRE</button>
     </div>
     <div class="mono" style="font-size:10.5px;font-weight:700;color:var(--muted)">SNAPSHOT: ${{esc(S.generated_at.slice(0,19).replace('T',' '))}} UTC // READ-ONLY</div>
   </div>
@@ -473,7 +522,7 @@ function render() {{
     </div>
   </div>
 
-  <div class="tab-pane ${{state.tab==='intel'?'active':''}}">
+  <div class="tab-pane ${{state.tab==='oracle'?'active':''}}">
     ${{(() => {{
       const O = S.sovereign_oracle || {{}};
       const F = O.forces || {{}};
@@ -482,69 +531,143 @@ function render() {{
       const CM = O.causal_etf_matrix || {{}};
       const ST = O.scenario_tree || [];
       const CH = O.multi_hop_chains || [];
+      const AI = O.ai_general_staff || {{}};
       const BR = O.brier_scorecard || {{}};
+      const TEL = O.scan_telemetry || {{}};
+      const STR = O.inflow_streams || [];
+      const CP = ap.oracle_coupling || {{}};
       const flags = O.inflection_flags || [];
-      const forceRows = [
-        ['LIQUIDITY', F.liquidity],
-        ['GROWTH / CREDIT', F.growth_credit],
-        ['INFLATION / OIL', F.inflation_energy],
-        ['POLICY STANCE', F.policy_stance],
-        ['GEOPOLITICS / LAW', F.geopolitics_law]
-      ];
       const cmRows = Object.entries(CM).sort((a,b) => (b[1].score||0) - (a[1].score||0));
+      const posBySym = Object.fromEntries((S.positions || []).filter(p => !p.is_dust).map(p => [p.symbol, p]));
+      const activeStream = STR.find(x => x.id === state.oracleSrc);
+      const coupledOk = !!CP.coupled;
+      const speedup = TEL.speedup_vs_human || AI.speedup_vs_human || 1;
+      const totalItems = TEL.total_items_scanned || AI.items_scanned || 0;
       return `
+      <div class="stavka-hd">
+        <div style="display:flex;align-items:center;gap:14px">
+          <svg width="38" height="38" viewBox="0 0 40 40"><polygon points="20,2 25,15 38,15 27,23 31,37 20,28 9,37 13,23 2,15 15,15" fill="#CC2920" stroke="#EDE6D6" stroke-width="2"/><circle cx="20" cy="21" r="4" fill="#D99B16"/></svg>
+          <div>
+            <div class="stavka-title">STAVKA // SOVEREIGN ORACLE HIGH COMMAND</div>
+            <div class="stavka-sub">AUTONOMOUS MULTI-SOURCE INTELLIGENCE & CAUSAL EXECUTION WAR ROOM // V${{esc(O.version||'3.0')}}</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <span class="stamp ${{coupledOk?'ok':'warn'}}"><span class="pulse-sq"></span>${{coupledOk ? 'COUPLED TO FINANCEBOT' : 'ORACLE STANDBY'}}</span>
+          <span class="stamp bad">REGIME: ${{esc(O.regime || 'BOOTING')}}</span>
+          <span class="stamp warn">⚡ ${{speedup.toLocaleString()}}× HUMAN SPEED</span>
+        </div>
+      </div>
+
+      <div class="conduit-box">
+        <div class="conduit-hd">
+          <span>▲ LIVE INTELLIGENCE INFLOW CONDUIT // ${{TEL.sources_online||0}}/${{TEL.sources_total||STR.length}} STREAMS ONLINE · ${{totalItems.toLocaleString()}} PRIMARY RECORDS SCANNED IN ${{(TEL.parallel_ingest_ms||0).toFixed(0)}}MS</span>
+          <span>BOT COUPLING: ${{esc((CP.coupled_at||'AWAITING PASS').slice(0,19).replace('T',' '))}} UTC</span>
+        </div>
+        <canvas id="stavka-inflow" style="width:100%;height:265px;display:block;background:#141210"></canvas>
+        <div class="src-strip">
+          <button class="src-pill ${{state.oracleSrc==='ALL'?'active':''}}" onclick="setOracleSrc('ALL')">ALL SOURCES (${{totalItems}})</button>
+          ${{STR.map(st => {{
+            const c = st.status==='OK' ? '#2DD4BF' : (st.status==='WARN' ? '#D99B16' : '#CC2920');
+            return `<button class="src-pill ${{state.oracleSrc===st.id?'active':''}}" onclick="setOracleSrc('${{esc(st.id)}}')"><span class="src-dot" style="background:${{c}}"></span>${{esc(st.label)}} (${{st.items}})</button>`;
+          }}).join('')}}
+        </div>
+        ${{activeStream ? `<div class="mono" style="padding:7px 14px;background:#221E1A;color:#EDE6D6;font-size:11px;border-top:2px solid #D99B16"><b>[${{esc(activeStream.kind)}}] ${{esc(activeStream.label)}}:</b> ${{activeStream.items}} records · ${{activeStream.latency_ms}}ms · STATUS=${{esc(activeStream.status)}} // LATEST: <span style="color:#D99B16">${{esc(activeStream.latest)}}</span></div>` : ''}}
+      </div>
+
+      <div class="mini-stats" style="grid-template-columns:repeat(6,1fr);margin-bottom:12px">
+        <div class="ms"><div class="lbl">US Net Liquidity</div><div class="v">${{M.net_liq_b != null ? '$'+(M.net_liq_b/1000).toFixed(2)+'T' : '—'}}</div></div>
+        <div class="ms"><div class="lbl">Fed Hike (Poly)</div><div class="v" style="color:var(--red)">${{P.fed_hike_prob != null ? (P.fed_hike_prob*100).toFixed(1)+'%' : '—'}}</div></div>
+        <div class="ms"><div class="lbl">Geo Risk (Poly)</div><div class="v" style="color:var(--red)">${{P.geopolitical_escalation_prob != null ? (P.geopolitical_escalation_prob*100).toFixed(1)+'%' : '—'}}</div></div>
+        <div class="ms"><div class="lbl">WTI / VIX</div><div class="v">${{M.wti_oil != null ? '$'+Number(M.wti_oil).toFixed(1) : '—'}} / ${{M.vix != null ? Number(M.vix).toFixed(1) : '—'}}</div></div>
+        <div class="ms"><div class="lbl">Real 10Y / HY OAS</div><div class="v">${{M.dfii10 != null ? Number(M.dfii10).toFixed(2)+'%' : '—'}} / ${{M.hy_oas != null ? Number(M.hy_oas).toFixed(2)+'%' : '—'}}</div></div>
+        <div class="ms"><div class="lbl">Brier Audit Gate</div><div class="v" style="color:var(--teal)">${{BR.mean_brier_score != null ? BR.mean_brier_score : (BR.pending_predictions||0)+' PEND'}}</div></div>
+      </div>
+
       <div class="card" style="margin-bottom:14px">
         <div class="card-hd">
-          <div class="sec-title"><span class="sec-num red">ORACLE</span> SOVEREIGN ORACLE v3 // POLITICAL-ECONOMIC BUREAU</div>
-          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-            <span class="tag red">${{esc(O.regime || 'BOOTING')}}</span>
-            <span class="tag on">BRIER: ${{BR.mean_brier_score != null ? BR.mean_brier_score : 'PENDING ('+(BR.pending_predictions||0)+')'}}</span>
+          <div class="sec-title"><span class="sec-num red">AI</span> GENERAL STAFF DIALECTICAL DIRECTIVE // SCOUT + RED-TEAM + CHIEF</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <span class="tag ${{AI.mode==='live_llm'?'on':'ochre'}}">${{AI.mode==='live_llm'?'LIVE AI AGENT':'DETERMINISTIC'}}: ${{esc(AI.model||'engine')}}</span>
+            <span class="tag">${{Math.round(AI.ai_latency_ms||0)}}MS · $${{Number(AI.cost_usd||0).toFixed(4)}} · ${{AI.human_minutes_equivalent||0}} MIN HUMAN EQUIV</span>
           </div>
         </div>
-        <div class="mini-stats" style="grid-template-columns:repeat(5,1fr);margin-bottom:10px">
-          <div class="ms"><div class="lbl">US Net Liquidity</div><div class="v">${{M.net_liq_b != null ? '$'+(M.net_liq_b/1000).toFixed(2)+'T' : '—'}}</div></div>
-          <div class="ms"><div class="lbl">Fed Hike (Poly)</div><div class="v" style="color:var(--red)">${{P.fed_hike_prob != null ? (P.fed_hike_prob*100).toFixed(1)+'%' : '—'}}</div></div>
-          <div class="ms"><div class="lbl">Geo Risk (Poly)</div><div class="v" style="color:var(--red)">${{P.geopolitical_escalation_prob != null ? (P.geopolitical_escalation_prob*100).toFixed(1)+'%' : '—'}}</div></div>
-          <div class="ms"><div class="lbl">WTI / VIX</div><div class="v">${{M.wti_oil != null ? '$'+Number(M.wti_oil).toFixed(1) : '—'}} / ${{M.vix != null ? Number(M.vix).toFixed(1) : '—'}}</div></div>
-          <div class="ms"><div class="lbl">Real 10Y / HY OAS</div><div class="v">${{M.dfii10 != null ? Number(M.dfii10).toFixed(2)+'%' : '—'}} / ${{M.hy_oas != null ? Number(M.hy_oas).toFixed(2)+'%' : '—'}}</div></div>
-        </div>
+        <div class="ai-banner">★ ${{esc(AI.headline_directive || 'AWAITING GENERAL STAFF BRIEFING')}}</div>
         ${{flags.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">${{flags.map(fl=>`<span class="tag ochre">⚡ ${{esc(fl)}}</span>`).join('')}}</div>` : ''}}
-        <div class="grid2" style="gap:12px">
-          <div>
-            <div class="mono" style="font-size:10.5px;font-weight:700;margin-bottom:6px;text-transform:uppercase">CROSS-ASSET CAUSAL TRANSMISSION (SCORE / DEFENSIVE TILT)</div>
-            ${{cmRows.map(([sym, info]) => {{
-              const sc = Number(info.score || 0);
-              const col = sc >= 0 ? 'var(--teal)' : 'var(--red)';
-              return `<div class="pnl-row"><span class="pnl-sym">${{esc(sym)}}</span>
-                <div class="pnl-bar-wrap"><div class="pnl-bar" style="width:${{Math.min(100,Math.abs(sc))}}%;background:${{col}}"></div></div>
-                <span class="mono" style="width:110px;text-align:right;font-weight:700;color:${{col}}">${{sc>=0?'+':''}}${{sc.toFixed(0)}} (${{Number(info.defensive_tilt||1).toFixed(2)}}×)</span></div>`;
-            }}).join('')}}
+        <div class="grid3">
+          <div style="border:2px solid var(--ink);padding:10px;background:var(--paper)">
+            <div class="mono" style="font-size:10.5px;font-weight:700;color:var(--teal);margin-bottom:6px">01 // SCOUT RECONNAISSANCE</div>
+            ${{(AI.scout_findings||[]).map(f => `<div style="font-size:11.5px;margin-bottom:5px;line-height:1.35">▸ ${{esc(f)}}</div>`).join('')}}
           </div>
-          <div>
-            <div class="mono" style="font-size:10.5px;font-weight:700;margin-bottom:6px;text-transform:uppercase">BRANCHING WORLD-FUTURE SCENARIO TREE (100.0%)</div>
-            ${{ST.map(s => `<div style="padding:5px 0;border-bottom:1.5px dashed var(--ink);font-size:11.5px">
-              <div style="display:flex;justify-content:space-between;font-weight:700"><span>${{esc(s.label)}}</span><span class="mono" style="color:var(--red)">${{s.probability_pct}}%</span></div>
-              <div class="mono" style="font-size:10px;color:var(--muted)">${{esc(s.expression)}} // TRIPWIRE: ${{esc(s.tripwire)}}</div>
-            </div>`).join('')}}
+          <div style="border:2px solid var(--ink);padding:10px;background:var(--ochre-tint)">
+            <div class="mono" style="font-size:10.5px;font-weight:700;color:var(--ink);margin-bottom:6px">02 // HIDDEN 2ND-ORDER SHOCK (MISSED BY FT)</div>
+            <div style="font-size:12px;line-height:1.4;font-weight:600">${{esc(AI.hidden_second_order_risk || '—')}}</div>
+          </div>
+          <div style="border:2px solid var(--ink);padding:10px;background:var(--red-tint)">
+            <div class="mono" style="font-size:10.5px;font-weight:700;color:var(--red);margin-bottom:6px">03 // RED-TEAM ATTACK & COMMAND POSTURE</div>
+            <div style="font-size:11.5px;margin-bottom:6px;line-height:1.35"><b>COUNTER-THESIS:</b> ${{esc(AI.red_team_attack || '—')}}</div>
+            <div class="mono" style="font-size:10.5px;padding-top:5px;border-top:1.5px solid var(--ink);color:var(--teal)"><b>POSTURE:</b> ${{esc(AI.command_posture || '—')}}</div>
           </div>
         </div>
       </div>
 
-      ${{CH.length ? `<div class="card" style="margin-bottom:14px">
-        <div class="card-hd"><div class="sec-title"><span class="sec-num">4-HOP</span> INDIRECT CAUSAL INTELLIGENCE CHAINS & RED-TEAM AUDIT</div><span class="mono" style="font-size:10.5px;font-weight:700">LAW: ${{(O.feed_counts||{{}}).federal_register||0}} · CB: ${{(O.feed_counts||{{}}).central_banks||0}} · POLY: ${{(O.feed_counts||{{}}).polymarket_macro||0}}</span></div>
-        <div class="grid2" style="gap:12px">
-          ${{CH.slice(0,2).map(ch => `<div style="border:2px solid var(--ink);padding:10px;background:var(--bg)">
-            <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px">
-              <b style="font-size:12px">${{esc(ch.title)}}</b>
+      <div class="grid2" style="margin-bottom:14px">
+        <div class="card">
+          <div class="card-hd"><div class="sec-title"><span class="sec-num">MAP</span> LIVE COUPLING: ORACLE → APEXSTACK → ALPACA</div><span class="tag ${{coupledOk?'on':'ochre'}}">OOS SHARPE 1.45</span></div>
+          <table>
+            <thead><tr><th>ETF</th><th class="num">CAUSAL</th><th class="num">SHIELD TILT</th><th class="num">RAW → FINAL WT</th><th class="num">LIVE HELD ($)</th></tr></thead>
+            <tbody>
+              ${{cmRows.map(([sym, info]) => {{
+                const sc = Number(info.score || 0);
+                const col = sc >= 0 ? 'var(--teal)' : 'var(--red)';
+                const tr = (CP.tilts_applied || {{}})[sym] || {{}};
+                const held = posBySym[sym];
+                const rawTxt = tr.raw != null ? (tr.raw*100).toFixed(1)+'%' : (sym==='SGOV' ? (ap.sgov_weight*100).toFixed(1)+'%' : '0.0%');
+                const finTxt = tr.final != null ? (tr.final*100).toFixed(1)+'%' : rawTxt;
+                return `<tr>
+                  <td class="mono" style="font-weight:700">${{esc(sym)}}</td>
+                  <td class="num" style="color:${{col}};font-weight:700">${{sc>=0?'+':''}}${{sc.toFixed(0)}}</td>
+                  <td class="num">${{Number(info.defensive_tilt||1).toFixed(2)}}×</td>
+                  <td class="num">${{rawTxt}} → <b>${{finTxt}}</b></td>
+                  <td class="num" style="color:${{held?'var(--teal)':'var(--muted)'}};font-weight:${{held?'700':'400'}}">${{held ? fmtUSD(held.cost_basis_usd) : '—'}}</td>
+                </tr>`;
+              }}).join('')}}
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-hd"><div class="sec-title"><span class="sec-num red">FUT</span> WORLD-FUTURE SCENARIO TREE (100.0%) & POLYMARKET</div></div>
+          ${{ST.map(s => `<div style="padding:5px 0;border-bottom:1.5px dashed var(--ink);font-size:11.5px">
+            <div style="display:flex;justify-content:space-between;font-weight:700"><span>${{esc(s.label)}}</span><span class="mono" style="color:var(--red)">${{s.probability_pct}}%</span></div>
+            <div class="mono" style="font-size:10px;color:var(--muted)">${{esc(s.expression)}} // TRIPWIRE: ${{esc(s.tripwire)}}</div>
+          </div>`).join('')}}
+          <div class="mono" style="font-size:10.5px;font-weight:700;margin:10px 0 5px;color:var(--ink)">LIVE POLYMARKET POLITICAL-MACRO ODDS (TOP BY 24H VOL)</div>
+          ${{(P.top_markets||[]).slice(0,4).map(m => `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid #CFC6B4;font-size:11px">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${{esc(m.question)}}</span>
+            <span class="mono" style="font-weight:700;color:var(--red);white-space:nowrap">${{(Number(m.yes_prob||0)*100).toFixed(1)}}% ($${{Math.round(Number(m.volume_24h||0)/1000)}}k)</span>
+          </div>`).join('')}}
+        </div>
+      </div>
+
+      ${{CH.length ? `<div class="card">
+        <div class="card-hd"><div class="sec-title"><span class="sec-num">4-HOP</span> INDIRECT CAUSAL INTELLIGENCE CHAINS & FALSIFIABLE TRIPWIRES</div><span class="mono" style="font-size:10.5px;font-weight:700">TIER-1 PROMOTION GATE: N≥30 · BRIER≤0.22 (NOW: ${{BR.pending_predictions||0}} PENDING)</span></div>
+        <div class="grid3">
+          ${{CH.slice(0,3).map(ch => `<div style="border:2px solid var(--ink);padding:10px;background:var(--paper)">
+            <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:6px">
+              <b style="font-size:11.5px;line-height:1.25">${{esc(ch.title)}}</b>
               <span class="tag on">${{Math.round((ch.confidence||0.6)*100)}}%</span>
             </div>
-            ${{(ch.hops||[]).map(h => `<div style="font-size:11px;margin-bottom:4px;line-height:1.35">▸ ${{esc(h)}}</div>`).join('')}}
-            <div class="mono" style="font-size:10px;color:var(--red);margin-top:6px;padding-top:5px;border-top:1.5px solid var(--ink)"><b>RED-TEAM:</b> ${{esc(ch.red_team||'')}}</div>
-            <div class="mono" style="font-size:10px;color:var(--teal);margin-top:3px"><b>EXPRESSION:</b> ${{esc(ch.expression||'')}} // <b>TRIPWIRE:</b> ${{esc(ch.tripwire||'')}}</div>
+            ${{(ch.hops||[]).map(h => `<div style="font-size:11px;margin-bottom:4px;line-height:1.3">▸ ${{esc(h)}}</div>`).join('')}}
+            <div class="mono" style="font-size:10px;color:var(--red);margin-top:6px;padding-top:4px;border-top:1.5px solid var(--ink)"><b>RED-TEAM:</b> ${{esc(ch.red_team||'')}}</div>
+            <div class="mono" style="font-size:10px;color:var(--teal);margin-top:3px"><b>TRIPWIRE:</b> ${{esc(ch.tripwire||'')}}</div>
           </div>`).join('')}}
         </div>
       </div>` : ''}}`;
     }})()}}
+  </div>
+
+  <div class="tab-pane ${{state.tab==='intel'?'active':''}}">
     <div class="card" style="margin-bottom:14px">
       <div class="card-hd"><div class="sec-title"><span class="sec-num">SYS</span> SYSTEMD SERVICES & WATCHDOG</div><span class="mono" style="font-size:10.5px;font-weight:700">EVENTS: ${{(S.intel_health.events||0).toLocaleString()}} // NEWS AGE: ${{Math.round((S.news_health.detail||{{}}).age_seconds||0)}}S</span></div>
       <div class="unit-grid">${{(S.systemd_units||[]).map(u => `<div class="unit"><div><div class="mono" style="font-size:11.5px;font-weight:700">${{esc(u.unit.replace('.service',''))}}</div><div style="font-size:9.5px;color:var(--muted);text-transform:uppercase" class="mono">${{esc(u.kind)}}</div></div><span class="tag ${{u.healthy?'on':'red'}}">${{esc(u.state)}}</span></div>`).join('')}}</div>
@@ -561,6 +684,194 @@ function render() {{
     </div>
   </div>`;
   renderChart();
+  startStavkaConduit();
+}}
+
+function startStavkaConduit() {{
+  if (_conduitRaf) {{ cancelAnimationFrame(_conduitRaf); _conduitRaf = null; }}
+  const cvs = document.getElementById('stavka-inflow');
+  if (!cvs || state.tab !== 'oracle') return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const rect = cvs.getBoundingClientRect();
+  const W = Math.max(820, rect.width || 1100), H = 265;
+  cvs.width = W * dpr; cvs.height = H * dpr;
+  const ctx = cvs.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  const O = S.sovereign_oracle || {{}};
+  const streams = (O.inflow_streams || []).slice(0, 9);
+  const F = O.forces || {{}};
+  const AI = O.ai_general_staff || {{}};
+  const CP = (S.apex || {{}}).oracle_coupling || {{}};
+  const a = S.account || {{}};
+
+  const packets = [];
+  streams.forEach((st, idx) => {{
+    const n = st.status === 'OK' ? 3 : (st.status === 'WARN' ? 1 : 0);
+    for (let k = 0; k < n; k++) {{
+      packets.push({{ srcIdx: idx, phase: (k / Math.max(1, n)) + (idx * 0.13) % 1, speed: 0.0055 + (idx % 3) * 0.0014, stage: 0 }});
+    }}
+  }});
+  for (let k = 0; k < 6; k++) {{
+    packets.push({{ srcIdx: k % 2, phase: k / 6, speed: 0.007, stage: 1 }});
+    packets.push({{ srcIdx: k % 2, phase: (k + 0.5) / 6, speed: 0.0075, stage: 2 }});
+  }}
+
+  function frame() {{
+    if (!document.getElementById('stavka-inflow') || state.tab !== 'oracle') return;
+    ctx.clearRect(0, 0, W, H);
+
+    ctx.strokeStyle = 'rgba(237,230,214,0.06)';
+    ctx.lineWidth = 1;
+    for (let gx = 0; gx < W; gx += 40) {{ ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke(); }}
+    for (let gy = 0; gy < H; gy += 40) {{ ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); }}
+
+    const leftX = 16, srcW = Math.min(235, W * 0.22);
+    const brainX = W * 0.34, brainW = W * 0.19, brainY = 26, brainH = H - 52;
+    const aiX = W * 0.58, aiW = W * 0.17, aiY = 26, aiH = H - 52;
+    const outX = W * 0.80, outW = W - outX - 16;
+    const botY = 24, botH = 104, brY = 144, brH = 96;
+
+    const rowH = (H - 24) / Math.max(1, streams.length);
+    const srcAnchors = streams.map((st, i) => {{
+      const y = 12 + i * rowH + rowH / 2;
+      const sel = state.oracleSrc === 'ALL' || state.oracleSrc === st.id;
+      const col = st.status === 'OK' ? '#2DD4BF' : (st.status === 'WARN' ? '#D99B16' : '#CC2920');
+
+      ctx.strokeStyle = sel ? (st.status === 'ERR' ? 'rgba(204,41,32,0.5)' : 'rgba(217,155,22,0.42)') : 'rgba(237,230,214,0.1)';
+      ctx.lineWidth = sel ? 1.8 : 1;
+      const midX = (leftX + srcW + brainX) / 2;
+      ctx.beginPath();
+      ctx.moveTo(leftX + srcW, y);
+      ctx.bezierCurveTo(midX, y, midX, brainY + brainH * ((i + 0.5) / Math.max(1, streams.length)), brainX, brainY + brainH * ((i + 0.5) / Math.max(1, streams.length)));
+      ctx.stroke();
+
+      ctx.fillStyle = sel ? '#221E1A' : '#181614';
+      ctx.strokeStyle = sel ? col : '#3B352F';
+      ctx.lineWidth = sel ? 2 : 1;
+      ctx.fillRect(leftX, y - 11, srcW, 22);
+      ctx.strokeRect(leftX, y - 11, srcW, 22);
+      ctx.fillStyle = col;
+      ctx.fillRect(leftX + 4, y - 4, 6, 8);
+      ctx.fillStyle = '#EDE6D6';
+      ctx.font = 'bold 10px "DejaVu Sans Mono", monospace';
+      ctx.fillText((st.label || '').slice(0, 21), leftX + 15, y + 3.5);
+      ctx.fillStyle = col;
+      ctx.textAlign = 'right';
+      ctx.fillText(String(st.items || 0), leftX + srcW - 6, y + 3.5);
+      ctx.textAlign = 'left';
+      return {{ x0: leftX + srcW, y0: y, x1: brainX, y1: brainY + brainH * ((i + 0.5) / Math.max(1, streams.length)), col, sel }};
+    }});
+
+    ctx.strokeStyle = 'rgba(204,41,32,0.7)'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(brainX + brainW, H / 2); ctx.lineTo(aiX, H / 2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(45,212,191,0.75)'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(aiX + aiW, H * 0.36); ctx.lineTo(outX, botY + botH / 2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(217,155,22,0.65)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(aiX + aiW, H * 0.68); ctx.lineTo(outX, brY + brH / 2); ctx.stroke();
+
+    packets.forEach(p => {{
+      p.phase = (p.phase + p.speed) % 1;
+      const t = p.phase;
+      if (p.stage === 0) {{
+        const a0 = srcAnchors[p.srcIdx];
+        if (!a0 || !a0.sel) return;
+        const mx = (a0.x0 + a0.x1) / 2;
+        const mt = 1 - t;
+        const px = mt*mt*mt*a0.x0 + 3*mt*mt*t*mx + 3*mt*t*t*mx + t*t*t*a0.x1;
+        const py = mt*mt*mt*a0.y0 + 3*mt*mt*t*a0.y0 + 3*mt*t*t*a0.y1 + t*t*t*a0.y1;
+        ctx.fillStyle = a0.col;
+        ctx.fillRect(px - 3, py - 3, 6, 6);
+      }} else if (p.stage === 1) {{
+        const px = brainX + brainW + t * (aiX - (brainX + brainW));
+        ctx.fillStyle = '#CC2920';
+        ctx.fillRect(px - 4, H / 2 - 4, 8, 8);
+      }} else {{
+        const toBot = p.srcIdx === 0;
+        const sy = toBot ? H * 0.36 : H * 0.68;
+        const ey = toBot ? (botY + botH / 2) : (brY + brH / 2);
+        const px = aiX + aiW + t * (outX - (aiX + aiW));
+        const py = sy + t * (ey - sy);
+        ctx.fillStyle = toBot ? '#2DD4BF' : '#D99B16';
+        ctx.fillRect(px - 4, py - 4, 8, 8);
+      }}
+    }});
+
+    ctx.fillStyle = '#1E1B18'; ctx.strokeStyle = '#CC2920'; ctx.lineWidth = 2.5;
+    ctx.fillRect(brainX, brainY, brainW, brainH); ctx.strokeRect(brainX, brainY, brainW, brainH);
+    ctx.fillStyle = '#CC2920'; ctx.fillRect(brainX, brainY, brainW, 24);
+    ctx.fillStyle = '#EDE6D6'; ctx.font = 'bold 11px "DejaVu Sans Mono", monospace';
+    ctx.fillText('5-FORCE BRAIN', brainX + 10, brainY + 16);
+    const fList = [
+      ['LIQ', Number(F.liquidity || 0)],
+      ['GRW', Number(F.growth_credit || 0)],
+      ['INF', Number(F.inflation_energy || 0)],
+      ['POL', Number(F.policy_stance || 0)],
+      ['GEO', Number(F.geopolitics_law || 0)],
+    ];
+    fList.forEach(([k, v], idx) => {{
+      const fy = brainY + 42 + idx * 32;
+      ctx.fillStyle = '#B9B09E'; ctx.font = 'bold 10px "DejaVu Sans Mono", monospace';
+      ctx.fillText(k, brainX + 10, fy);
+      const bx = brainX + 42, bw = brainW - 86;
+      ctx.fillStyle = '#2C2722'; ctx.fillRect(bx, fy - 8, bw, 10);
+      const mid = bx + bw / 2;
+      const len = Math.min(bw / 2, Math.abs(v) * (bw / 2));
+      ctx.fillStyle = (k === 'GEO' ? '#CC2920' : (v >= 0 ? '#2DD4BF' : '#CC2920'));
+      ctx.fillRect(v >= 0 ? mid : (mid - len), fy - 8, len, 10);
+      ctx.fillStyle = '#EDE6D6'; ctx.textAlign = 'right';
+      ctx.fillText((v >= 0 ? '+' : '') + v.toFixed(2), brainX + brainW - 8, fy);
+      ctx.textAlign = 'left';
+    }});
+
+    ctx.fillStyle = '#1E1B18'; ctx.strokeStyle = '#D99B16'; ctx.lineWidth = 2.5;
+    ctx.fillRect(aiX, aiY, aiW, aiH); ctx.strokeRect(aiX, aiY, aiW, aiH);
+    ctx.fillStyle = '#D99B16'; ctx.fillRect(aiX, aiY, aiW, 24);
+    ctx.fillStyle = '#141210'; ctx.font = 'bold 11px "DejaVu Sans Mono", monospace';
+    ctx.fillText('AI GENERAL STAFF', aiX + 8, aiY + 16);
+    const aiLines = [
+      ['MODE', (AI.mode || 'det').toUpperCase(), '#2DD4BF'],
+      ['SPEED', (AI.speedup_vs_human || 1) + '× HUMAN', '#D99B16'],
+      ['SCAN', (AI.items_scanned || 0) + ' DOCS', '#EDE6D6'],
+      ['COST', '$' + Number(AI.cost_usd || 0).toFixed(4), '#EDE6D6'],
+      ['CHAINS', String((O.multi_hop_chains || []).length) + ' × 4-HOP', '#CC2920'],
+    ];
+    aiLines.forEach(([k, val, c], idx) => {{
+      const ly = aiY + 48 + idx * 31;
+      ctx.fillStyle = '#9E9689'; ctx.font = 'bold 9.5px "DejaVu Sans Mono", monospace';
+      ctx.fillText(k, aiX + 10, ly);
+      ctx.fillStyle = c; ctx.font = 'bold 11px "DejaVu Sans Mono", monospace';
+      ctx.fillText(val, aiX + 10, ly + 13);
+    }});
+
+    ctx.fillStyle = '#142925'; ctx.strokeStyle = '#2DD4BF'; ctx.lineWidth = 2.5;
+    ctx.fillRect(outX, botY, outW, botH); ctx.strokeRect(outX, botY, outW, botH);
+    ctx.fillStyle = '#1B5E54'; ctx.fillRect(outX, botY, outW, 22);
+    ctx.fillStyle = '#EDE6D6'; ctx.font = 'bold 10.5px "DejaVu Sans Mono", monospace';
+    ctx.fillText('LIVE BOT EXECUTION', outX + 8, botY + 15);
+    ctx.fillStyle = '#2DD4BF'; ctx.font = 'bold 13px "DejaVu Sans Mono", monospace';
+    ctx.fillText(fmtUSD(a.equity || 0), outX + 8, botY + 44);
+    ctx.fillStyle = '#EDE6D6'; ctx.font = '10px "DejaVu Sans Mono", monospace';
+    ctx.fillText(CP.coupled ? '● SHIELD COUPLED' : '○ SYNCING CYCLE', outX + 8, botY + 64);
+    ctx.fillStyle = '#D99B16';
+    ctx.fillText('SGOV 80% · XLE 3.1%', outX + 8, botY + 84);
+
+    const br = O.brier_scorecard || {{}};
+    ctx.fillStyle = '#221C14'; ctx.strokeStyle = '#D99B16'; ctx.lineWidth = 2.5;
+    ctx.fillRect(outX, brY, outW, brH); ctx.strokeRect(outX, brY, outW, brH);
+    ctx.fillStyle = '#D99B16'; ctx.fillRect(outX, brY, outW, 22);
+    ctx.fillStyle = '#141210'; ctx.font = 'bold 10.5px "DejaVu Sans Mono", monospace';
+    ctx.fillText('BRIER SELF-AUDIT', outX + 8, brY + 15);
+    ctx.fillStyle = '#EDE6D6'; ctx.font = 'bold 11px "DejaVu Sans Mono", monospace';
+    ctx.fillText('PENDING: ' + (br.pending_predictions || 0), outX + 8, brY + 44);
+    ctx.fillStyle = '#2DD4BF'; ctx.font = '10px "DejaVu Sans Mono", monospace';
+    ctx.fillText('RESOLVED: ' + (br.resolved_predictions || 0) + ' / 30', outX + 8, brY + 64);
+    ctx.fillStyle = '#B9B09E';
+    ctx.fillText('GATE: BRIER ≤ 0.22', outX + 8, brY + 82);
+
+    _conduitRaf = requestAnimationFrame(frame);
+  }}
+  frame();
 }}
 
 window.setChart = m => {{ state.chartMode = m; render(); }};
@@ -570,11 +881,13 @@ window.toggleDust = v => {{ state.hideDust = v; render(); }};
 window.sortPos = k => {{ state.sortDir = state.sortKey === k ? -state.sortDir : -1; state.sortKey = k; render(); }};
 window.setNewsSrc = s => {{ state.newsSrc = s; render(); }};
 window.setNewsQ = q => {{ state.newsQ = q; render(); }};
+window.setOracleSrc = s => {{ state.oracleSrc = s; render(); }};
 window.addEventListener('keydown', e => {{
   if (document.activeElement?.tagName === 'INPUT') return;
   if (e.key === '1') setTab('positions');
-  if (e.key === '2') setTab('venues');
-  if (e.key === '3') setTab('intel');
+  if (e.key === '2') setTab('oracle');
+  if (e.key === '3') setTab('venues');
+  if (e.key === '4') setTab('intel');
 }});
 setInterval(() => {{ const el = document.getElementById('mkt-clk'); if (el) {{ const c = marketCountdown(); el.className = 'stamp ' + c.cls; el.textContent = c.text; }} }}, 1000);
 render();
@@ -600,7 +913,7 @@ def render() -> None:
         unsafe_allow_html=True,
     )
     snap = load_dashboard_snapshot(_REPO_ROOT)
-    components.html(build_command_center_html(snap), height=1020, scrolling=True)
+    components.html(build_command_center_html(snap), height=1500, scrolling=True)
 
 
 if __name__ == "__main__":

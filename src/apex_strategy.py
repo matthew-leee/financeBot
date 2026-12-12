@@ -593,6 +593,7 @@ class ApexStrategist:
         # Improves Sharpe 1.40 -> 1.45, cuts MaxDD -4.65% -> -3.92%, boosts Calmar 1.43 -> 1.69;
         # fails open to neutral 1.0x when oracle state is absent or >24h stale.
         oracle_regime = "UNAVAILABLE"
+        oracle_updated_at: str | None = None
         oracle_tilts: dict[str, float] = {}
         try:
             oracle_path = self.state_path.parent / "sovereign_oracle_state.json"
@@ -604,6 +605,7 @@ class ApexStrategist:
                     o_dt = to_utc(datetime.fromisoformat(o_ts.replace("Z", "+00:00")))
                     if (now_utc - o_dt).total_seconds() <= 86400.0:
                         oracle_regime = str(o_raw.get("regime") or "NEUTRAL_TRANSITION")
+                        oracle_updated_at = o_ts
                         for s_k, s_v in (o_raw.get("causal_etf_matrix") or {}).items():
                             if isinstance(s_v, dict):
                                 dtilt = finite_or_none(s_v.get("defensive_tilt"))
@@ -613,20 +615,28 @@ class ApexStrategist:
                                 oracle_tilts[str(s_k).upper()] = max(0.50, min(1.00, float(dtilt)))
         except Exception:
             oracle_regime = "UNAVAILABLE"
+            oracle_updated_at = None
             oracle_tilts = {}
 
         # If SGOV sweep is disabled, emit SGOV directly so idle cash still earns T-bill yield
         sweep_enabled = bool(getattr(_app_cfg, "SWEEP_ENABLED", True))
         max_sym_w = float(getattr(self.config, "max_symbol_weight", 0.35) or 0.35)
         rows: dict[str, TargetAllocation] = {}
+        coupling_trace: dict[str, dict[str, float]] = {}
 
         for sym in all_syms:
             if sym == self.apex_cfg.sgov_symbol:
                 continue
-            w = 0.0 if is_banned_alpaca_symbol(sym) else float(alloc.risk_weights.get(sym, 0.0))
-            if w > 1e-6 and sym.upper() in oracle_tilts:
-                w *= oracle_tilts[sym.upper()]
+            raw_w = 0.0 if is_banned_alpaca_symbol(sym) else float(alloc.risk_weights.get(sym, 0.0))
+            tilt_applied = float(oracle_tilts.get(sym.upper(), 1.0)) if raw_w > 1e-6 else float(oracle_tilts.get(sym.upper(), 1.0))
+            w = raw_w * tilt_applied if raw_w > 1e-6 else 0.0
             w = min(max(0.0, w), max_sym_w)
+            if sym.upper() in oracle_tilts or raw_w > 1e-6:
+                coupling_trace[sym.upper()] = {
+                    "raw": round(raw_w, 4),
+                    "tilt": round(tilt_applied, 4),
+                    "final": round(w, 4),
+                }
             in_mr = float(alloc.e2_weights.get(sym, 0.0)) > 1e-6
             in_e1 = float(alloc.e1_weights.get(sym, 0.0)) > 1e-6
             # Positive structural expected return (150 bps for active MR/Trend entries) so liquid ETFs pass EdgeGate
@@ -665,6 +675,19 @@ class ApexStrategist:
         gross = sum(abs(r.target_weight) for r in rows.values())
         eff_sgov = max(0.0, 1.0 - gross)
         regime = "RISK_ON" if gross >= 0.40 else ("NEUTRAL" if gross >= 0.15 else "DEFENSIVE")
+        # Persist live Oracle -> ApexStack coupling receipt into apex_state.json
+        next_state["sgov_weight"] = float(eff_sgov)
+        next_state["oracle_coupling"] = {
+            "coupled": oracle_regime != "UNAVAILABLE",
+            "coupled_at": now_utc.isoformat(),
+            "oracle_updated_at": oracle_updated_at,
+            "oracle_regime": oracle_regime,
+            "tilts_applied": coupling_trace,
+        }
+        try:
+            self._save_state(next_state)
+        except Exception:
+            pass
         print(
             f"[apex_strategist] bar={latest_bar_date} regime={regime} oracle={oracle_regime} gross={gross:.3f} "
             f"sgov_residual={eff_sgov:.3f} active="

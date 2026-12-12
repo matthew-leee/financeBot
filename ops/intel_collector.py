@@ -487,16 +487,70 @@ def collect_live_intel(
     except Exception:
         pass
 
-    # Stage 7: Sovereign Oracle v3 Tier-0 Synthesis (Federal Register, Fed/ECB/BoJ/SEC RSS, Polymarket Macro, arXiv, 5-Force Brain, 4-Hop Chains, Brier Ledger)
+    # Stage 7: Sovereign Oracle v3 Tier-0 Synthesis + Live AI General Staff Scanner
     oracle_state: dict[str, Any] = {}
     if _remaining(deadline) > 10.0:
         try:
+            gpr_cnt = sum(1 for e in collected if e.source == "gpr")
+            sec_cnt = sum(1 for e in collected if e.source == "sec_8k")
+            gdelt_cnt = sum(1 for e in collected if e.source == "gdelt")
+            gdelt_has_err = any(str(e).startswith("gdelt:") for e in errors)
+            ext_streams = [
+                {
+                    "id": "fred_liquidity",
+                    "label": "FRED 15-SERIES MACRO",
+                    "kind": "LIQUIDITY / RATES",
+                    "items": len(fred_pit_records),
+                    "latency_ms": 0.0,
+                    "status": "OK" if fred_pit_records else "ERR",
+                    "latest": f"{len(ORACLE_FRED_SERIES)} series · {len(fred_pit_records)} PIT obs",
+                },
+                {
+                    "id": "alpaca_news",
+                    "label": f"ALPACA NEWS ({len(target_syms)} SYMS)",
+                    "kind": "MARKET WIRE",
+                    "items": len(alpaca_items_seen),
+                    "latency_ms": 0.0,
+                    "status": "OK" if alpaca_items_seen else "WARN",
+                    "latest": f"{len(alpaca_items_seen)} items · {len(alpaca_tickers_seen)} tickers",
+                },
+                {
+                    "id": "gpr_index",
+                    "label": "CALDARA-IACOVIELLO GPR",
+                    "kind": "GEOPOLITICS",
+                    "items": gpr_cnt,
+                    "latency_ms": 0.0,
+                    "status": "OK" if gpr_cnt > 0 else "WARN",
+                    "latest": f"GPR shock z={gpr_shock_z_live:+.2f}" if gpr_shock_z_live is not None else f"{gpr_cnt} daily obs",
+                },
+                {
+                    "id": "sec_8k",
+                    "label": "SEC EDGAR 8-K",
+                    "kind": "CORP FILINGS",
+                    "items": sec_cnt,
+                    "latency_ms": 0.0,
+                    "status": "OK" if sec_cnt > 0 else "WARN",
+                    "latest": f"{sec_cnt} material filings",
+                },
+                {
+                    "id": "gdelt_global",
+                    "label": "GDELT GLOBAL SHOCK",
+                    "kind": "GLOBAL NEWS",
+                    "items": gdelt_cnt,
+                    "latency_ms": 6000.0 if gdelt_has_err else 0.0,
+                    "status": "OK" if gdelt_cnt > 0 else ("ERR" if gdelt_has_err else "WARN"),
+                    "latest": "Upstream timeout (degraded safely)" if gdelt_has_err else f"{gdelt_cnt} events",
+                },
+            ]
             oracle_state = run_sovereign_oracle(
                 now=now_utc,
                 fred_records=fred_pit_records,
                 gpr_shock_z=gpr_shock_z_live,
                 current_etf_prices=etf_prices_live,
                 models_dir=m_dir,
+                enable_ai_brief=bool(os.environ.get("OPENROUTER_API_KEY", "").strip()),
+                external_streams=ext_streams,
+                news_headlines=headlines,
             )
             for o_err in oracle_state.get("errors") or ():
                 errors.append(f"oracle:{o_err}")

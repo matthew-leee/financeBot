@@ -312,6 +312,7 @@ def load_dashboard_snapshot(repo_root: Path) -> dict[str, Any]:
             "mr_held_days": mr_held or {},
             "blended_targets": targets,
             "sgov_weight": sgov_w,
+            "oracle_coupling": (apex or {}).get("oracle_coupling") or {},
         },
         "venues": {
             "cycles": int((venues or {}).get("cycles") or 0),
