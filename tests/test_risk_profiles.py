@@ -7,9 +7,7 @@ from src import guardrails
 from src.guardrails import (
     RiskConfigurationError,
     can_open_new_position,
-    check_circuit_breaker,
     clamp_position_size,
-    record_equity_anchor,
     resolve_daily_loss_threshold,
     resolve_position_cap,
     resolve_risk_policy,
@@ -134,17 +132,6 @@ def test_legacy_guardrail_calls_retain_old_behavior():
     assert clamp_position_size(10.0, 2.0) == 2.5
     assert can_open_new_position(config.MAX_OPEN_POSITIONS - 1) is True
     assert can_open_new_position(config.MAX_OPEN_POSITIONS) is False
-
-
-def test_dynamic_breach_raises_system_exit(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
-    monkeypatch.setenv("FINANCEBOT_RISK_PROFILE", "micro_live")
-    policy = resolve_risk_policy()
-    record_equity_anchor(10_000.0)
-    threshold = resolve_daily_loss_threshold(policy, 10_000.0)  # -50
-    with pytest.raises(SystemExit) as exc:
-        check_circuit_breaker(10_000.0 + threshold - 0.01, loss_limit=threshold)
-    assert exc.value.code == 1
 
 
 # --- growth_live: sized for $10k-30k equity, evidence-gated -----------------

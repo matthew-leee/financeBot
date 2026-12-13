@@ -303,6 +303,18 @@ class IntelStore:
 
     def series_as_of(self, entity_id: str, field: str, as_of: datetime) -> pd.Series:
         events = self.events_as_of(as_of, entity_ids=[entity_id] if entity_id != "MACRO" else None)
+        if not events and entity_id != "MACRO":
+            # Macro series such as GPR have empty entity_ids=() and tag series/field in raw.
+            events = tuple(
+                ev
+                for ev in self.events_as_of(as_of)
+                if not ev.entity_ids
+                and (
+                    ev.raw.get("series") == entity_id
+                    or ev.raw.get("field") == field
+                    or field in ev.raw
+                )
+            )
         points: list[tuple[datetime, float]] = []
         for ev in events:
             val = ev.raw.get(field)
@@ -346,6 +358,8 @@ class IntelStore:
     def insert_rejected(self, verdict: FilterVerdict) -> None:
         if not isinstance(verdict, FilterVerdict):
             raise TypeError(f"Expected FilterVerdict, got {type(verdict).__name__}")
+        if verdict.passed:
+            raise ValueError("Cannot insert a passing FilterVerdict into rejected")
         gates = [
             {
                 "gate": g.gate,

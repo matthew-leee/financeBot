@@ -36,7 +36,6 @@ import pytest
 
 import config
 import src.guardrails as guardrails
-from src import execution
 from src.guardrails import (
     ALLOW_UNEARNED_PROMOTION_ENV,
     BREAKER_STEP_DOWN_PROFILE,
@@ -153,83 +152,6 @@ class _Snapshot:
 # ---------------------------------------------------------------------------
 # I1 / I5: the trip is persisted (fsync + os.replace) BEFORE the exit
 # ---------------------------------------------------------------------------
-
-def test_trip_persists_before_exit(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
-    guardrails.record_equity_anchor(10_000.0)
-
-    events: list[str] = []
-    real_fsync = os.fsync
-    real_replace = os.replace
-
-    def _fsync(fd):
-        events.append("fsync")
-        return real_fsync(fd)
-
-    def _replace(src, dst):
-        events.append("replace")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(os, "fsync", _fsync)
-    monkeypatch.setattr(os, "replace", _replace)
-
-    observed: dict = {}
-
-    def _fake_exit(code):
-        path = _state_path()
-        observed["code"] = code
-        observed["exists"] = path.exists()
-        observed["payload"] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-        observed["events"] = list(events)
-        raise SystemExit(code)
-
-    monkeypatch.setattr(sys, "exit", _fake_exit)
-
-    broker = _FakeBroker()
-    policy = guardrails._RISK_PROFILES["research"]  # -$10 daily limit, no pct
-    with pytest.raises(SystemExit) as exc:
-        execution._enforce_circuit_breaker(broker, policy, _Snapshot(9_000.0))
-
-    assert exc.value.code == 1
-    # The trip was already on disk at the moment of exit (I1) -- not after it.
-    assert observed["code"] == 1
-    assert observed["exists"] is True
-    assert observed["events"][-2:] == ["fsync", "replace"]
-
-    payload = observed["payload"]
-    assert payload["schema_version"] == 2
-    assert payload["state"] == "KILL_PROCESS"
-
-    breaker = payload["breaker"]
-    pnl = 9_000.0 - 10_000.0
-    assert breaker["trip_count"] == 1
-    assert breaker["last_pnl"] == pytest.approx(pnl)  # I5: what fired, survives
-    assert breaker["last_limit"] == pytest.approx(-10.0)
-    assert breaker["step_down_profile"] == BREAKER_STEP_DOWN_PROFILE == "soak"
-    tripped_at = datetime.fromisoformat(breaker["tripped_at"])
-    quarantine_until = datetime.fromisoformat(breaker["quarantine_until"])
-    assert quarantine_until - tripped_at == timedelta(seconds=DAY)
-    assert datetime.fromisoformat(breaker["last_trip_window_start"]) == tripped_at
-    assert broker.cancel_all_called == 1
-
-    # No torn temp file survives a completed trip.
-    assert not list(tmp_path.glob("risk_state.json.tmp.*"))
-
-
-def test_legacy_check_circuit_breaker_persists_trip(tmp_path, monkeypatch):
-    """The legacy guardrail entry point must also leave a durable quarantine."""
-    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
-    guardrails.record_equity_anchor(1_000.0)
-
-    with pytest.raises(SystemExit) as exc:
-        guardrails.check_circuit_breaker(900.0, loss_limit=-10.0)
-
-    assert exc.value.code == 1
-    payload = _read_state()
-    assert payload["state"] == "KILL_PROCESS"
-    assert payload["breaker"]["trip_count"] == 1
-    assert payload["breaker"]["last_pnl"] == pytest.approx(-100.0)
-    assert payload["breaker"]["last_limit"] == pytest.approx(-10.0)
 
 
 def test_kill_with_unknown_rolling_pnl_persists_none_not_zero_and_retains_reason():
@@ -821,105 +743,17 @@ def _failing_replace_for(target: Path):
     return _replace
 
 
-def test_enforce_circuit_breaker_primary_write_failure_still_quarantines(
-    tmp_path, monkeypatch
-):
-    """The reviewed gap: a failed risk_state.json write re-armed the bot cleanly.
-
-    ``_enforce_circuit_breaker`` must still leave a durable trip in the companion
-    latch, and the next boot (``resolve_risk_policy``) must step down to ``soak``.
-    """
-    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
-    guardrails.record_equity_anchor(10_000.0)
-
-    monkeypatch.setattr(os, "replace", _failing_replace_for(_state_path()))
-
-    broker = _FakeBroker()
-    policy = guardrails._RISK_PROFILES["research"]  # -$10 daily limit
-    with pytest.raises(SystemExit) as exc:
-        execution._enforce_circuit_breaker(broker, policy, _Snapshot(9_000.0))
-    assert exc.value.code == 1
-    assert broker.cancel_all_called == 1
-
-    # The primary risk state could not be written at all...
-    assert not _state_path().exists()
-    # ...but the trip is durable in the independent latch.
-    latch = _read_latch()
-    assert latch["state"] == "KILL_PROCESS"
-    assert latch["breaker"]["trip_count"] == 1
-    assert latch["breaker"]["last_pnl"] == pytest.approx(-1000.0)
-    assert latch["breaker"]["last_limit"] == pytest.approx(-10.0)
-    assert latch["breaker"]["step_down_profile"] == BREAKER_STEP_DOWN_PROFILE
-    # No torn temp file leaks from the failed primary write.
-    assert not list(tmp_path.glob("risk_state.json.tmp.*"))
-
-    # The restart must NOT re-arm growth_live: the latch alone enforces quarantine.
-    monkeypatch.setenv("FINANCEBOT_RISK_PROFILE", "growth_live")
-    monkeypatch.setenv(ALLOW_UNEARNED_PROMOTION_ENV, "true")
-    restarted = resolve_risk_policy(now=datetime.now(timezone.utc) + timedelta(hours=1))
-    assert restarted.profile == BREAKER_STEP_DOWN_PROFILE
-    assert restarted.profile != "growth_live"
-    assert restarted.max_position_size_abs == 5.00
-
-    status = load_breaker_status(now=datetime.now(timezone.utc) + timedelta(hours=1))
-    assert status["quarantined"] is True
-    assert status["kill_process"] is True
-    assert status["breaker_state_path"] == str(_latch_path())
-
-
-def test_legacy_check_circuit_breaker_primary_write_failure_still_quarantines(
-    tmp_path, monkeypatch
-):
-    """Same guarantee for the legacy ``check_circuit_breaker`` entry point."""
-    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
-    guardrails.record_equity_anchor(1_000.0)
-
-    monkeypatch.setattr(os, "replace", _failing_replace_for(_state_path()))
-
-    with pytest.raises(SystemExit) as exc:
-        guardrails.check_circuit_breaker(900.0, loss_limit=-10.0)
-    assert exc.value.code == 1
-
-    assert not _state_path().exists()
-    latch = _read_latch()
-    assert latch["state"] == "KILL_PROCESS"
-    assert latch["breaker"]["trip_count"] == 1
-    assert latch["breaker"]["last_pnl"] == pytest.approx(-100.0)
-
-    monkeypatch.setenv("FINANCEBOT_RISK_PROFILE", "small_live")
-    monkeypatch.setenv(ALLOW_UNEARNED_PROMOTION_ENV, "true")
-    assert (
-        resolve_risk_policy(now=datetime.now(timezone.utc) + timedelta(minutes=5)).profile
-        == BREAKER_STEP_DOWN_PROFILE
-    )
-    # The promotion gate sees the latch quarantine as well.
-    with pytest.raises(PromotionEvidenceError) as gate_exc:
-        verify_promotion_evidence(
-            "growth_live", accounting_db_path=str(tmp_path / "no-ledger.db")
-        )
-    assert "QUARANTINE active" in str(gate_exc.value)
-
-
 def test_latch_only_trip_resumes_the_ladder(tmp_path, monkeypatch):
     """A restart reads the latch's trip_count, so the ladder never restarts at 1."""
-    # The legacy 24h anchor must be on disk BEFORE the primary risk-state write is
-    # broken: the trip has to fire while ONLY ``risk_state.json`` is unwritable,
-    # so the latch is the sole durable witness of trip #1.
-    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
-    guardrails.record_equity_anchor(1_602.0)
-    assert Path(config.STATE_PATH).exists()
-
     monkeypatch.setattr(os, "replace", _failing_replace_for(_state_path()))
-    with pytest.raises(SystemExit) as exc:
-        guardrails.check_circuit_breaker(100.0, loss_limit=-750.0)  # pnl = -1502
-    assert exc.value.code == 1
+    breaker1 = persist_breaker_trip(pnl=-1502.0, limit=-750.0)
+    assert breaker1["trip_count"] == 1
     assert _read_latch()["breaker"]["trip_count"] == 1
     assert _read_latch()["breaker"]["last_pnl"] == pytest.approx(-1502.0)
     assert not _state_path().exists()
 
     # Replace works again: a second trip continues the ladder from the latch.
     monkeypatch.undo()
-    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
     monkeypatch.setattr(config, "RISK_STATE_PATH", str(tmp_path / "risk_state.json"))
     monkeypatch.setattr(config, "BREAKER_STATE_PATH", str(tmp_path / "breaker_state.json"))
     monkeypatch.setattr(
@@ -959,10 +793,9 @@ def test_both_writes_failing_writes_emergency_sentinel(tmp_path, monkeypatch):
 
     monkeypatch.setenv("FINANCEBOT_RISK_PROFILE", "growth_live")
     monkeypatch.setenv(ALLOW_UNEARNED_PROMOTION_ENV, "true")
-    assert (
-        resolve_risk_policy(now=datetime.now(timezone.utc) + timedelta(minutes=1)).profile
-        == BREAKER_STEP_DOWN_PROFILE
-    )
+    with pytest.raises(SystemExit) as sys_exc:
+        resolve_risk_policy(now=datetime.now(timezone.utc) + timedelta(minutes=1))
+    assert sys_exc.value.code == 1
     with pytest.raises(PromotionEvidenceError) as gate_exc:
         verify_promotion_evidence(
             "growth_live", accounting_db_path=str(tmp_path / "no-ledger.db")

@@ -155,6 +155,16 @@ def settlement_date(trade_date: date, *, lag: int | None = None) -> date:
     return cur
 
 
+def is_trading_day(day: date) -> bool:
+    """Public alias for ``is_nyse_trading_day``."""
+    return is_nyse_trading_day(day)
+
+
+def next_trading_day(day: date) -> date:
+    """Next NYSE trading day after ``day``."""
+    return settlement_date(day, lag=1)
+
+
 # ---------------------------------------------------------------------------
 # Plan & Intent data structures
 # ---------------------------------------------------------------------------
@@ -212,6 +222,39 @@ class SweepExecution:
     ambiguous: bool = False
 
 
+def build_sweep_order_intent(
+    plan: SweepPlan,
+    *,
+    time_in_force: str = "day",
+) -> SweepOrderIntent:
+    """Convert an actionable ``SweepPlan`` into a ``SweepOrderIntent`` (fail-closed)."""
+    if plan.action == "hold" or plan.quantity <= 0 or plan.limit_price is None:
+        raise ValueError(
+            f"Cannot build SweepOrderIntent for non-actionable plan: action={plan.action!r}, qty={plan.quantity}"
+        )
+    tif = str(time_in_force or "").strip().lower()
+    if tif != "day":
+        raise ValueError(f"Sweep orders require day time_in_force, got {time_in_force!r}")
+    as_of = plan.as_of or datetime.now(timezone.utc)
+    cid = _deterministic_client_order_id(plan.symbol, plan.action, plan.quantity, as_of)
+    return SweepOrderIntent(
+        symbol=plan.symbol,
+        side=plan.action,
+        quantity=plan.quantity,
+        order_style="limit",
+        limit_price=float(plan.limit_price),
+        notional=float(plan.notional),
+        time_in_force=tif,
+        source="sgov_sweep",
+        client_order_id=cid,
+        as_of=plan.as_of,
+        reduce_only=(plan.action == "sell"),
+        reference_price=plan.reference_price,
+        all_in_cost_bps=plan.all_in_cost_bps,
+        reasons=plan.reasons,
+    )
+
+
 def reset_sweep_idempotency_state() -> None:
     """No-op compatibility hook: planner is now 100% pure and stateless."""
     return None
@@ -219,6 +262,13 @@ def reset_sweep_idempotency_state() -> None:
 
 def _cfg(cfg: Any, name: str, default: Any) -> Any:
     return getattr(cfg, name, default)
+
+
+def _cfg_first(cfg: Any, names: tuple[str, ...], default: Any) -> Any:
+    for name in names:
+        if hasattr(cfg, name):
+            return getattr(cfg, name)
+    return default
 
 
 def _deterministic_client_order_id(symbol: str, side: str, qty: int, now: datetime) -> str:
@@ -341,10 +391,16 @@ def plan_sweep(
     if shape.spread_bps > max_spread + 1e-9:
         return _hold("spread_too_wide", settled_cash=sc, unsettled_proceeds=unsettled)
 
-    buffer_abs = float(_cfg(config, "SWEEP_CASH_BUFFER_USD", 500.0))
-    buffer_pct = float(_cfg(config, "SWEEP_CASH_BUFFER_PCT", 0.05))
+    buffer_abs = float(
+        _cfg_first(config, ("SWEEP_MIN_CASH_BUFFER_ABS", "SWEEP_CASH_BUFFER_USD"), 100.0)
+    )
+    buffer_pct = float(
+        _cfg_first(config, ("SWEEP_MIN_CASH_BUFFER_PCT", "SWEEP_CASH_BUFFER_PCT"), 0.05)
+    )
     operating_buffer = max(buffer_abs, eq * buffer_pct)
-    min_order_usd = float(_cfg(config, "SWEEP_MIN_ORDER_USD", 200.0))
+    min_order_usd = float(
+        _cfg_first(config, ("SWEEP_MIN_NOTIONAL", "SWEEP_MIN_ORDER_USD"), 100.0)
+    )
     max_alloc_pct = float(_cfg(config, "SWEEP_MAX_ALLOCATION_PCT", 0.80))
 
     total_reserve = oor + pfr
@@ -457,17 +513,116 @@ def plan_sweep(
     )
 
 
+_QUOTE_TS_ALIASES: tuple[str, ...] = (
+    "timestamp",
+    "quote_timestamp",
+    "quote_as_of",
+    "quote_ts",
+    "as_of",
+    "ts",
+)
+_QUOTE_AGE_ALIASES: tuple[str, ...] = ("quote_age_seconds", "age_seconds")
+
+
+def _parse_strict_utc_ts(value: object) -> datetime | None:
+    """Parse an aware UTC timestamp; naive datetimes and unparseable values fail closed."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value.astimezone(timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _quote_attr(q: object, name: str) -> object:
+    return q.get(name) if isinstance(q, dict) else getattr(q, name, None)
+
+
+def _resolve_broker_sgov_quote(
+    broker: object,
+    symbol: str,
+    *,
+    now: datetime,
+    max_age_seconds: float,
+) -> tuple[float | None, float | None, float | None, str | None, datetime | None]:
+    """Resolve SGOV quote + worst timestamp/age across all aliases (SPEC-W2-05 I5)."""
+    as_of = to_utc(now)
+    quote_fn = getattr(broker, "get_quote", None) or getattr(broker, "get_latest_quote", None)
+    if not callable(quote_fn):
+        return None, None, None, "missing_quote", None
+    try:
+        q = quote_fn(symbol)
+    except Exception:
+        return None, None, None, "missing_quote", None
+    if q is None:
+        return None, None, None, "missing_quote", None
+
+    bid = finite_or_none(_quote_attr(q, "bid") if _quote_attr(q, "bid") is not None else _quote_attr(q, "bid_price"))
+    ask = finite_or_none(_quote_attr(q, "ask") if _quote_attr(q, "ask") is not None else _quote_attr(q, "ask_price"))
+    if bid is None or ask is None or bid <= 0.0 or ask <= 0.0:
+        return bid, ask, None, "missing_quote", None
+    if ask < bid:
+        return bid, ask, None, "crossed_quote", None
+
+    stamps: list[datetime] = []
+    for name in _QUOTE_TS_ALIASES:
+        raw_ts = _quote_attr(q, name)
+        if raw_ts is None:
+            continue
+        parsed = _parse_strict_utc_ts(raw_ts)
+        if parsed is None:
+            return bid, ask, None, "stale_quote", None
+        stamps.append(parsed)
+
+    worst_ts: datetime | None = None
+    ts_age: float | None = None
+    if stamps:
+        future = [s for s in stamps if s > as_of]
+        worst_ts = max(future) if future else min(stamps)
+        ts_age = (as_of - worst_ts).total_seconds()
+
+    stated_ages: list[float] = []
+    for name in _QUOTE_AGE_ALIASES:
+        raw_age = _quote_attr(q, name)
+        if raw_age is None:
+            continue
+        age_val = finite_or_none(raw_age)
+        if age_val is None:
+            return bid, ask, None, "stale_quote", worst_ts
+        stated_ages.append(age_val)
+
+    stated_age: float | None = None
+    if stated_ages:
+        negatives = [a for a in stated_ages if a < 0.0]
+        stated_age = min(negatives) if negatives else max(stated_ages)
+
+    candidates = [a for a in (ts_age, stated_age) if a is not None]
+    if not candidates:
+        return bid, ask, None, "stale_quote", worst_ts
+    neg_cands = [a for a in candidates if a < 0.0]
+    effective_age = min(neg_cands) if neg_cands else max(candidates)
+    if effective_age < 0.0 or effective_age > float(max_age_seconds):
+        return bid, ask, effective_age, "stale_quote", worst_ts
+    return bid, ask, effective_age, None, worst_ts
+
+
 def _open_order_reserves_from_broker(
     broker: object,
     *,
     sweep_symbol: str,
     reserved_ids: set[str],
-) -> tuple[float, float, int]:
+) -> tuple[float, float, int] | None:
     """Read open venue orders once; return (extra_buy_notional, pending_sgov_buy_notional, pending_sgov_sell_qty).
 
-    Crucial invariant fix: pending SGOV buys are ALWAYS counted in ``pending_sgov_buy_notional``
-    even if their order ID is also in ``reserved_ids``, AND any open buy NOT in ``reserved_ids``
-    is added to ``extra_buy_notional`` so SGOV buys can NEVER be double-excluded!
+    Returns ``None`` on any failed or incomplete open-order read so callers fail
+    closed instead of treating an error as an empty open book (SPEC-W2-05 I1).
     """
     extra_buy = 0.0
     sgov_buy = 0.0
@@ -476,9 +631,17 @@ def _open_order_reserves_from_broker(
     if not callable(lister):
         return 0.0, 0.0, 0
     try:
-        orders = lister() or []
+        orders = lister()
     except Exception:
-        return 0.0, 0.0, 0
+        return None
+    if orders is None:
+        return None
+    ok_fn = getattr(broker, "last_open_orders_ok", None)
+    if callable(ok_fn):
+        if ok_fn() is not True:
+            return None
+    elif hasattr(broker, "_last_open_orders_ok") and getattr(broker, "_last_open_orders_ok") is not True:
+        return None
     for order in orders:
         if isinstance(order, dict):
             sym = canonical_symbol(order.get("symbol", ""))
@@ -533,20 +696,65 @@ def execute_sweep_after_entries(
     symbol = canonical_symbol(_cfg(config, "SWEEP_SYMBOL", "SGOV")) or "SGOV"
     as_of = to_utc(now)
 
+    # Mandatory fill-truth ledger proof whenever broker exposes get_accounting_ledger()
+    # (even when settled_cash is caller-supplied: SPEC-W2-05 I2 BROKEN REAL GETTER).
+    unsettled_from_ledger = 0.0
+    ledger_getter = getattr(broker, "get_accounting_ledger", None)
+    if callable(ledger_getter):
+        try:
+            ledger = ledger_getter()
+        except Exception:
+            plan = SweepPlan(action="hold", symbol=symbol, reasons=("settled_cash_unavailable",), as_of=as_of)
+            return SweepExecution(plan=plan, intent=None, submitted=False)
+        if ledger is None:
+            plan = SweepPlan(action="hold", symbol=symbol, reasons=("settled_cash_unavailable",), as_of=as_of)
+            return SweepExecution(plan=plan, intent=None, submitted=False)
+        unsettled_fn = getattr(ledger, "unsettled_proceeds", None)
+        if callable(unsettled_fn):
+            try:
+                u_val = finite_or_none(unsettled_fn())
+            except Exception:
+                u_val = None
+            if u_val is None or u_val < 0.0:
+                plan = SweepPlan(action="hold", symbol=symbol, reasons=("settled_cash_unavailable",), as_of=as_of)
+                return SweepExecution(plan=plan, intent=None, submitted=False)
+            unsettled_from_ledger = u_val
+
     # Resolve equity & settled cash fail-closed
     eq = finite_or_none(equity)
     if eq is None and hasattr(broker, "get_equity"):
-        eq = finite_or_none(broker.get_equity())  # type: ignore[attr-defined]
+        try:
+            eq = finite_or_none(broker.get_equity())  # type: ignore[attr-defined]
+        except Exception:
+            plan = SweepPlan(action="hold", symbol=symbol, reasons=("settled_cash_unavailable",), as_of=as_of)
+            return SweepExecution(plan=plan, intent=None, submitted=False)
+
     sc = finite_or_none(settled_cash)
-    if sc is None and hasattr(broker, "get_withdrawable_cash"):
-        sc = finite_or_none(broker.get_withdrawable_cash())  # type: ignore[attr-defined]
+    withdrawable_getter = getattr(broker, "get_withdrawable_cash", None)
+    if callable(withdrawable_getter):
+        try:
+            broker_sc = finite_or_none(withdrawable_getter())
+        except Exception:
+            plan = SweepPlan(action="hold", symbol=symbol, reasons=("settled_cash_unavailable",), as_of=as_of)
+            return SweepExecution(plan=plan, intent=None, submitted=False)
+        if broker_sc is None:
+            plan = SweepPlan(action="hold", symbol=symbol, reasons=("settled_cash_unavailable",), as_of=as_of)
+            return SweepExecution(plan=plan, intent=None, submitted=False)
+        sc = broker_sc if sc is None else min(sc, broker_sc)
 
     # Resolve SGOV held position
     sgov_val = 0.0
     sgov_qty = 0
-    pos_map = positions if isinstance(positions, dict) else (
-        broker.get_all_positions() if hasattr(broker, "get_all_positions") else {}  # type: ignore[attr-defined]
-    )
+    if isinstance(positions, dict):
+        pos_map = positions
+    elif hasattr(broker, "get_all_positions"):
+        try:
+            pos_map = broker.get_all_positions()  # type: ignore[attr-defined]
+        except Exception:
+            plan = SweepPlan(action="hold", symbol=symbol, settled_cash=sc or 0.0, reasons=("positions_unavailable",), as_of=as_of)
+            return SweepExecution(plan=plan, intent=None, submitted=False)
+    else:
+        pos_map = {}
     if isinstance(pos_map, dict):
         for k, v in pos_map.items():
             if canonical_symbol(k) == symbol:
@@ -554,42 +762,41 @@ def execute_sweep_after_entries(
                 sgov_val = finite_or_none(getattr(v, "market_value", 0.0)) or 0.0
                 break
 
-    # Resolve quote if omitted (real Broker exposes get_quote returning {'bid','ask','timestamp'};
-    # test doubles may expose get_latest_quote returning {'bid','ask','age_seconds'}).
+    # Resolve quote via strict alias-aware resolver when not caller-supplied
     bid, ask, age = sgov_bid, sgov_ask, sgov_quote_age_seconds
     ref = None if sgov_price is _UNSET else finite_or_none(sgov_price)
     if bid is None or ask is None:
-        quote_fn = getattr(broker, "get_quote", None) or getattr(broker, "get_latest_quote", None)
-        if callable(quote_fn):
-            try:
-                q = quote_fn(symbol)
-                if isinstance(q, dict):
-                    q_bid = q.get("bid") if q.get("bid") is not None else q.get("bid_price")
-                    q_ask = q.get("ask") if q.get("ask") is not None else q.get("ask_price")
-                    q_age = q.get("age_seconds") if q.get("age_seconds") is not None else q.get("quote_age_seconds")
-                    q_ts = q.get("timestamp")
-                else:
-                    q_bid = getattr(q, "bid", None) or getattr(q, "bid_price", None)
-                    q_ask = getattr(q, "ask", None) or getattr(q, "ask_price", None)
-                    q_age = getattr(q, "age_seconds", None) or getattr(q, "quote_age_seconds", None)
-                    q_ts = getattr(q, "timestamp", None)
-                bid = bid if bid is not None else finite_or_none(q_bid)
-                ask = ask if ask is not None else finite_or_none(q_ask)
-                if age is None:
-                    if q_age is not None:
-                        age = finite_or_none(q_age)
-                    elif q_ts is not None:
-                        try:
-                            age = max(0.0, (as_of - to_utc(q_ts)).total_seconds())
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+        max_age = float(_cfg(config, "MAX_DATA_STALENESS_SECONDS", 900.0))
+        q_bid, q_ask, q_age, q_reason, _q_ts = _resolve_broker_sgov_quote(
+            broker, symbol, now=as_of, max_age_seconds=max_age
+        )
+        bid = bid if bid is not None else q_bid
+        ask = ask if ask is not None else q_ask
+        age = age if age is not None else q_age
+        if q_reason is not None:
+            plan = SweepPlan(
+                action="hold",
+                symbol=symbol,
+                settled_cash=sc if sc is not None else 0.0,
+                reasons=(q_reason,),
+                as_of=as_of,
+            )
+            return SweepExecution(plan=plan, intent=None, submitted=False)
 
     reserved_set = {str(x) for x in (reserved_buy_order_ids or ()) if x}
-    extra_buy, pending_sgov_buy, pending_sgov_sell = _open_order_reserves_from_broker(
+    reserves = _open_order_reserves_from_broker(
         broker, sweep_symbol=symbol, reserved_ids=reserved_set
     )
+    if reserves is None:
+        plan = SweepPlan(
+            action="hold",
+            symbol=symbol,
+            settled_cash=sc if sc is not None else 0.0,
+            reasons=("open_order_reserve_unavailable",),
+            as_of=as_of,
+        )
+        return SweepExecution(plan=plan, intent=None, submitted=False)
+    extra_buy, pending_sgov_buy, pending_sgov_sell = reserves
     base_reserve = finite_or_none(open_order_notional)
     if base_reserve is None:
         plan = SweepPlan(action="hold", symbol=symbol, reasons=("unknown_open_order_notional",), as_of=as_of)
@@ -611,6 +818,7 @@ def execute_sweep_after_entries(
         sgov_bid=bid,
         sgov_ask=ask,
         quote_age_seconds=age,
+        unsettled_proceeds=unsettled_from_ledger,
         pending_sgov_buy_notional=pending_sgov_buy,
         config=config,
     )

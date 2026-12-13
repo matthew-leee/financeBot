@@ -233,12 +233,14 @@ def _discover_pm_markets(*, limit: int = 50, timeout: float = 10.0) -> list[dict
                 tokens = []
         if not isinstance(tokens, list) or not tokens:
             continue
+        raw_close = item.get("endDate") or item.get("end_date_iso") or item.get("close_time")
         out.append(
             {
                 "market_id": str(item.get("id") or tokens[0]),
                 "token_id": str(tokens[0]),
                 "question": str(item.get("question") or ""),
                 "category": str(item.get("category") or "other"),
+                "close_time": raw_close,
             }
         )
     return out
@@ -262,9 +264,19 @@ def run_pm_cycle(
     requested_notional = max(0.0, routed_pm_equity * caps.max_market_pct)
     snapshots = 0
     opened = 0
+    skipped_missing_close_time = 0
     for mkt in markets:
         token_id = mkt["token_id"]
         if _is_in_404_cooldown(cooldowns, token_id, now):
+            continue
+        existing_meta = pm_engine.markets.get(mkt["market_id"])
+        close_dt = (
+            existing_meta.close_time
+            if existing_meta is not None
+            else parse_utc_iso(mkt.get("close_time"))
+        )
+        if close_dt is None or close_dt <= now:
+            skipped_missing_close_time += 1
             continue
         try:
             snap = fetcher.fetch_book(token_id, market_id=mkt["market_id"], now=now)
@@ -280,12 +292,11 @@ def run_pm_cycle(
         if requested_notional <= 0.0 or not (snap.bids or snap.asks):
             continue
         try:
-            existing_meta = pm_engine.markets.get(mkt["market_id"])
             meta = existing_meta if existing_meta is not None else MarketMeta(
                 market_id=mkt["market_id"],
                 question=str(mkt.get("question") or mkt["market_id"]),
                 resolution_rules=str(mkt.get("resolution_rules") or "Standard Polymarket resolution."),
-                close_time=datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc),
+                close_time=close_dt,
                 cluster_id=mkt["category"],
                 yes_token_id=token_id,
                 category=mkt["category"],
@@ -313,7 +324,12 @@ def run_pm_cycle(
             _venue_error(state, "polymarket", exc)
     pm_sec["snapshots"] = int(pm_sec.get("snapshots", 0)) + snapshots
     pm_sec["positions_opened"] = int(pm_sec.get("positions_opened", 0)) + opened
-    return {"snapshots": snapshots, "opened": opened}
+    pm_sec["skipped_missing_close_time"] = int(pm_sec.get("skipped_missing_close_time", 0)) + skipped_missing_close_time
+    return {
+        "snapshots": snapshots,
+        "opened": opened,
+        "skipped_missing_close_time": skipped_missing_close_time,
+    }
 
 
 def run_hl_cycle(

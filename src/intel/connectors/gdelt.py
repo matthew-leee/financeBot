@@ -190,6 +190,10 @@ def _revision_id(natural_key: str) -> str:
 def _build_context_url(query: str, *, max_records: int) -> str:
     """Build a real-time GDELT Context 2.0 query URL (minutes-fresh, not 15m CSV)."""
     clean_q = " ".join(query.strip().split())
+    if re.search(r"\bOR\b", clean_q, re.IGNORECASE) and not (
+        clean_q.startswith("(") and clean_q.endswith(")")
+    ):
+        clean_q = f"({clean_q})"
     params = {
         "query": clean_q,
         "format": "json",

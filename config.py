@@ -187,7 +187,6 @@ if not (0.0 < SELL_THRESHOLD < BUY_THRESHOLD < 1.0):
 
 MODEL_PATH: str = "models/model.json"
 FEATURE_META_PATH: str = "models/feature_meta.json"
-STATE_PATH: str = "models/bot_state.json"
 INVENTORY_STATE_PATH: str = "models/inventory_state.json"
 DAILY_SENTIMENT_PATH: str = "daily_sentiment.json"
 TRADES_LOG_PATH: str = "trades_log.csv"
@@ -424,9 +423,10 @@ TRAIN_LOOKBACK_DAYS: int = 720
 
 PAPER: bool = _env_flag("FINANCEBOT_PAPER", _env_flag("ALPACA_PAPER", True))
 
-ENGINE: str = _env_choice("FINANCEBOT_ENGINE", "legacy", ("legacy", "dual"))
+ENGINE: str = _env_choice("FINANCEBOT_ENGINE", "dual", ("dual",))
 
 CORE_UNIVERSE: tuple[str, ...] = tuple(EQUITY_SYMBOLS + CRYPTO_SYMBOLS)
+DEFAULT_CORE_UNIVERSE: tuple[str, ...] = tuple(EQUITY_SYMBOLS + CRYPTO_SYMBOLS)
 HEDGE_UNIVERSE: tuple[str, ...] = tuple(INVERSE_SAFE_LIST)
 
 FEATURE_STORE_PATH: str = "data/feature_store"

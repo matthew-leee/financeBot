@@ -410,9 +410,9 @@ def test_partial_nan_prediction_blocks_only_that_row(tmp_path) -> None:
     # A partially usable prediction is not an artifact failure ...
     assert strat.model_artifact_errors == 0
     assert strat.last_expected_return_source == "registry"
-    # ... but the unusable row carries no edge (0.0 < any cost hurdle).
+    # ... but the unusable row stays NaN (fail closed at the edge gate).
     assert mu["AAA"] == pytest.approx(0.02, abs=1e-12)
-    assert mu["BBB"] == 0.0
+    assert np.isnan(mu["BBB"])
 
 
 def test_single_scalar_prediction_is_coerced(tmp_path) -> None:

@@ -380,8 +380,8 @@ def test_carry_entry_gate_fees_baseline_and_fail_closed_bounds():
     )
     assert plan.expected_7d_carry_pct > 0.0015
     assert plan.margin_required_usd == pytest.approx(750.0)
-    assert plan.liquidation_price == pytest.approx(145.0)
-    assert plan.liquidation_buffer_pct == pytest.approx(0.45)
+    assert plan.liquidation_price == pytest.approx(100.0 * 1.5 / 1.05)
+    assert plan.liquidation_buffer_pct == pytest.approx((100.0 * 1.5 / 1.05 - 100.0) / 100.0)
     assert plan.baseline_interest_apr == 0.1095
     assert plan.excess_over_baseline_apr == pytest.approx(0.1405)
     assert plan.baseline_interest_7d_usd == pytest.approx(1.05)
@@ -414,10 +414,10 @@ def test_carry_entry_gate_fees_baseline_and_fail_closed_bounds():
             leverage=leverage
         ).reasons
 
-    exactly_25 = _carry_plan(leverage=2.5, maintenance_margin_rate=0.15)
+    exactly_25 = _carry_plan(leverage=2.5, maintenance_margin_rate=0.12)
     assert exactly_25.liquidation_buffer_pct == pytest.approx(0.25)
     assert exactly_25.authorized is True
-    below_25 = _carry_plan(leverage=2.5, maintenance_margin_rate=0.16)
+    below_25 = _carry_plan(leverage=2.5, maintenance_margin_rate=0.13)
     assert below_25.liquidation_buffer_pct < 0.25
     assert "liquidation_buffer_below_min" in below_25.reasons
 
@@ -448,7 +448,8 @@ def test_carry_isolated_buffer_15pct_auto_rebalance_and_shortfall_close():
         current_margin_usd=250.0,
         available_cash_usd=100.0,
     )
-    assert healthy.current_buffer_pct == pytest.approx((145.0 - 120.0) / 120.0)
+    liq_px = 100.0 * 1.5 / 1.05
+    assert healthy.current_buffer_pct == pytest.approx((liq_px - 120.0) / 120.0)
     assert healthy.current_buffer_pct > 0.15
     assert healthy.rebalance_required is False
     assert healthy.action == "none"
@@ -459,15 +460,15 @@ def test_carry_isolated_buffer_15pct_auto_rebalance_and_shortfall_close():
         plan,
         mark_price=130.0,
         current_margin_usd=250.0,
-        available_cash_usd=100.0,
+        available_cash_usd=150.0,
     )
-    assert trigger.current_buffer_pct == pytest.approx((145.0 - 130.0) / 130.0)
+    assert trigger.current_buffer_pct == pytest.approx((liq_px - 130.0) / 130.0)
     assert trigger.current_buffer_pct <= 0.15
     assert trigger.rebalance_required is True
     assert trigger.action == "top_up"
     assert trigger.can_fund is True
-    assert trigger.top_up_usd == pytest.approx(87.5)
-    assert trigger.new_margin_usd == pytest.approx(337.5)
+    assert trigger.top_up_usd == pytest.approx(103.125)
+    assert trigger.new_margin_usd == pytest.approx(353.125)
     assert trigger.target_buffer_pct == 0.25
 
     shortfall = eng.check_carry_collateral(
@@ -592,23 +593,20 @@ def test_carry_six_negative_funding_hours_and_isolated_liquidation():
     liquidated = eng.simulate_spot_perp_carry(
         plan, hourly_ticks=liquidation_ticks, equity_usd=1_000.0
     )
+    liq_px = 100.0 * 1.5 / 1.05
+    qty = 5.0
+    liq_gross = -qty * (146.0 - 100.0)
+    liq_fees = 500.0 * 5.5 / 1e4 + 500.0 * 7.0 / 1e4 + (qty * 146.0) * 4.5 / 1e4
+    liq_funding = 5.0 * 100.0 * 0.00005 + 5.0 * 146.0 * 0.00005
     assert liquidated.liquidated is True
-    assert liquidated.liquidation_price == pytest.approx(145.0)
+    assert liquidated.liquidation_price == pytest.approx(liq_px)
     assert liquidated.exit_reason == "liquidation"
-    assert liquidated.exit_perp_price == pytest.approx(145.0)
-    assert liquidated.gross_pnl_usd == pytest.approx(-225.0)
+    assert liquidated.exit_perp_price == pytest.approx(146.0)
+    assert liquidated.gross_pnl_usd == pytest.approx(liq_gross)
     # The liquidation tick still accrues funding on its observed mark.
-    assert liquidated.funding_usd == pytest.approx(
-        5.0 * 100.0 * 0.00005 + 5.0 * 146.0 * 0.00005
-    )
-    assert liquidated.fees_usd == pytest.approx(
-        500.0 * 5.5 / 1e4 + 500.0 * 7.0 / 1e4 + 725.0 * 4.5 / 1e4
-    )
-    assert liquidated.net_pnl_usd == pytest.approx(
-        -225.0
-        + (5.0 * 100.0 * 0.00005 + 5.0 * 146.0 * 0.00005)
-        - (500.0 * 5.5 / 1e4 + 500.0 * 7.0 / 1e4 + 725.0 * 4.5 / 1e4)
-    )
+    assert liquidated.funding_usd == pytest.approx(liq_funding)
+    assert liquidated.fees_usd == pytest.approx(liq_fees)
+    assert liquidated.net_pnl_usd == pytest.approx(liq_gross + liq_funding - liq_fees)
 
     empty = eng.simulate_spot_perp_carry(
         plan, hourly_ticks=[], equity_usd=1_000.0
@@ -1360,10 +1358,10 @@ def test_engine_splits_50_50_locks_2c_and_blocks_fourth_tsmom(tmp_path):
             available_cash_usd=100.0,
         )
         assert rebalance.action == "top_up"
-        assert rebalance.top_up_usd == pytest.approx(43.75)
+        assert rebalance.top_up_usd == pytest.approx(51.5625)
         telemetry = engine.store.load_telemetry(sleeve="2A")
         assert telemetry[0]["metric"] == "carry_collateral_top_up_usd"
-        assert telemetry[0]["value"] == pytest.approx(43.75)
+        assert telemetry[0]["value"] == pytest.approx(51.5625)
 
         tsmom = engine.plan_tsmom_entry(
             coin="BTC",

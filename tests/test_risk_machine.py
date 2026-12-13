@@ -10,8 +10,6 @@ from src.guardrails import (
     RiskMetrics,
     RiskState,
     RiskStateMachine,
-    check_circuit_breaker,
-    record_equity_anchor,
 )
 
 
@@ -114,11 +112,3 @@ def test_recovery_is_gradual_one_level(tmp_path) -> None:
     later = datetime(2026, 6, 1, tzinfo=timezone.utc) + timedelta(seconds=config.RISK_COOLDOWN_SECONDS + 1)
     decision = m.evaluate(_metrics(as_of=later))
     assert decision.state == RiskState.REDUCE_RISK
-
-
-def test_legacy_circuit_breaker_still_raises(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(config, "STATE_PATH", str(tmp_path / "bot_state.json"))
-    record_equity_anchor(100.0)
-    with pytest.raises(SystemExit) as exc:
-        check_circuit_breaker(100.0 + config.DAILY_LOSS_LIMIT - 0.01)
-    assert exc.value.code == 1

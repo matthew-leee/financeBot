@@ -178,8 +178,14 @@ def compute_actual_cost_usd(usage: Usage, model: ModelSpec) -> Decimal:
 
 
 def _is_banned_model(model_id: str) -> bool:
-    banned = {str(m).strip().lower() for m in getattr(config, "BANNED_MODELS", ())}
-    return str(model_id or "").strip().lower() in banned
+    from src.llm.router import BANNED_MODELS as _ROUTER_BANNED
+
+    norm = str(model_id or "").strip().lower()
+    banned = {str(m).strip().lower() for m in getattr(config, "BANNED_MODELS", ()) or ()}
+    banned.update(str(m).strip().lower() for m in _ROUTER_BANNED)
+    if norm in banned:
+        return True
+    return any(b and (b in norm or norm in b) and "glm-5.3-flash" in b and "glm-5.3-flash" in norm for b in banned)
 
 
 _SCHEMA_SQL = """

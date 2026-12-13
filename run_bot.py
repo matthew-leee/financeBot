@@ -1,15 +1,13 @@
 """
 Live bot entrypoint.
 
-Run:  python run_bot.py                 # engine from FINANCEBOT_ENGINE or legacy
-      python run_bot.py --engine legacy # explicit legacy engine
-      python run_bot.py --engine dual   # new dual-horizon engine (strategist +
-                                         # tactical executor + risk state machine)
+Run:  python run_bot.py                 # dual-horizon engine
+      python run_bot.py --engine dual   # explicit dual-horizon engine
 
-Requires a trained model (run `python train.py` first) and the Windows env vars
+Requires a trained model (`python train_dual.py`) and env vars
 APCA_API_KEY_ID / APCA_API_SECRET_KEY.
 
-The dual engine additionally verifies the LIVE STARTUP CONTRACT before any
+The dual engine verifies the LIVE STARTUP CONTRACT before any
 broker is constructed (SPEC-W1-07): the required model role (`expected_return`)
 must be registered and loadable, and enough of the live universe must have a
 fresh price plus a complete interday feature row
@@ -17,9 +15,8 @@ fresh price plus a complete interday feature row
 remediation (`python build_feature_store.py`, `python train_dual.py`) and exits
 with `SystemExit(1)` before capital is ever reachable.
 
-The safe default remains the legacy engine unless FINANCEBOT_ENGINE=dual or
---engine dual is provided. Paper trading remains the default unless
-FINANCEBOT_PAPER=false (or ALPACA_PAPER=false) is explicitly set.
+Paper trading remains the default unless FINANCEBOT_PAPER=false (or
+ALPACA_PAPER=false) is explicitly set.
 """
 
 from __future__ import annotations
@@ -28,7 +25,6 @@ import argparse
 from datetime import datetime, timedelta, timezone
 
 import config
-from src.execution import run as run_legacy
 
 
 def _build_live_account_sync(broker) -> object | None:
@@ -246,12 +242,16 @@ def run_dual() -> None:
         raise SystemExit(1)
     # SPEC-W7-07b T1.2: uncapped universe-following slots (explicit owner
     # FINANCEBOT_MAX_OPEN_POSITIONS wins via resolve_effective_slots).
+    import os as _os
     import dataclasses as _dataclasses
 
     startup_core_universe = _resolve_dual_universe()
     active_core_universe = startup_core_universe
     apex_enabled = bool(getattr(config, "APEX_STRATEGY_ENABLED", True))
-    if apex_enabled:
+    _default_core = tuple(getattr(config, "DEFAULT_CORE_UNIVERSE", config.CORE_UNIVERSE))
+    _custom_core = tuple(config.CORE_UNIVERSE) != _default_core
+    _explicit_universe_file = bool(_os.environ.get("FINANCEBOT_UNIVERSE_FILE", "").strip())
+    if apex_enabled and not _custom_core and not _explicit_universe_file:
         from src.apex_strategy import DEFAULT_MACRO_PILLARS, DEFAULT_MR_SYMBOLS
 
         apex_syms = list(dict.fromkeys(list(DEFAULT_MACRO_PILLARS) + list(DEFAULT_MR_SYMBOLS)))
@@ -423,45 +423,16 @@ def run_dual() -> None:
     executor.run_forever()
 
 
-def _gate_legacy_profile() -> None:
-    """
-    Startup gate: promotion-gated risk profiles must show earned evidence.
-
-    Resolves the immutable policy (also validating all env overrides) and, for
-    evidence-gated profiles like growth_live, verifies the operator-local
-    trade logs prove a qualifying track record BEFORE any broker is built.
-    Fails closed with SystemExit(1) -- identical philosophy to the dual
-    engine's empty-store gate.
-    """
-    from src.guardrails import (
-        PromotionEvidenceError,
-        resolve_risk_policy,
-        verify_promotion_evidence,
-    )
-
-    policy = resolve_risk_policy()
-    try:
-        verify_promotion_evidence(policy.profile)
-    except PromotionEvidenceError as exc:
-        print(f"[startup] ABORT -- {exc}")
-        raise SystemExit(1)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="financeBot live entrypoint")
     parser.add_argument(
         "--engine",
-        choices=("legacy", "dual"),
+        choices=("dual",),
         default=config.ENGINE,
-        help="Which trading engine to run (default: FINANCEBOT_ENGINE or legacy).",
+        help="Trading engine to run (sole supported engine: dual).",
     )
-    args = parser.parse_args()
-
-    if args.engine == "dual":
-        run_dual()
-    else:
-        _gate_legacy_profile()
-        run_legacy()
+    parser.parse_args()
+    run_dual()
 
 
 if __name__ == "__main__":

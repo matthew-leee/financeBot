@@ -21,7 +21,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import quote
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +29,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.primitives import finite_or_none, json_dumps_strict, parse_utc_iso, to_utc
+from src.treasury_sweep import is_equity_market_open
 
 DEFAULT_UNIT = "financebot.service"
 DEFAULT_VENUES_UNIT = "financebot-venues-runner.service"
@@ -291,6 +292,44 @@ def evaluate_news_health(
     return CheckVerdict("news", True, "ok", 0, ("healthy",), {"age_seconds": round(age, 1)})
 
 
+def probe_dashboard_health(
+    url: str = DEFAULT_DASHBOARD_HEALTH_URL,
+    *,
+    timeout: float = 5.0,
+    http_get: Callable[[str, float], tuple[int, str]] | None = None,
+) -> tuple[bool, int | None, str]:
+    """Read-only HTTP health probe returning ``(healthy, status_code, body)``."""
+    try:
+        if http_get is not None:
+            status_code, raw_body = http_get(url, timeout)
+            body = str(raw_body or "").strip()
+            status = int(status_code) if status_code is not None else None
+        else:
+            with urllib.request.urlopen(url, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 200))
+                body = resp.read(256).decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return False, None, ""
+    healthy = status == 200 and body.lower() == "ok"
+    return healthy, status, body
+
+
+def parse_duration_seconds(raw: str) -> float:
+    """Parse durations like '31m', '900s', '2h', or plain seconds."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        raise ValueError("empty duration")
+    multipliers = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+    unit = text[-1]
+    if unit in multipliers:
+        val = float(text[:-1].strip()) * multipliers[unit]
+    else:
+        val = float(text)
+    if val < 0.0:
+        raise ValueError(f"negative duration: {raw!r}")
+    return val
+
+
 def evaluate_dashboard_health(
     *,
     unit: str = DEFAULT_DASHBOARD_UNIT,
@@ -301,15 +340,9 @@ def evaluate_dashboard_health(
     reasons: list[str] = []
     if active is False:
         reasons.append(f"dashboard_unit_{state_detail}")
-    http_ok = False
-    http_status: int | None = None
-    try:
-        with urllib.request.urlopen(health_url, timeout=timeout) as resp:
-            http_status = int(getattr(resp, "status", 200))
-            body = resp.read(64).decode("utf-8", errors="ignore").strip().lower()
-            http_ok = http_status == 200 and body == "ok"
-    except (OSError, urllib.error.URLError):
-        http_ok = False
+    http_ok, http_status, _body = probe_dashboard_health(
+        url=health_url, timeout=timeout
+    )
     if not http_ok:
         reasons.append("dashboard_http_unhealthy")
     if reasons:
@@ -322,6 +355,8 @@ def evaluate_bot_health(
     repo_root: Path,
     unit: str = DEFAULT_UNIT,
     now: datetime | None = None,
+    loop_heartbeat_path: Path | None = None,
+    max_telemetry_age_seconds: float = TELEMETRY_MAX_AGE,
 ) -> CheckVerdict:
     now_utc = to_utc(now)
     active, state_detail = read_service_active(unit=unit)
@@ -345,6 +380,14 @@ def evaluate_bot_health(
     broker_entries.append((broker_mtime_ts, broker_mtime_src))
     broker_ts, broker_src = _newest_valid_ts(broker_entries, now_utc=now_utc)
 
+    loop_hb = Path(loop_heartbeat_path) if loop_heartbeat_path is not None else (models_dir / "bot_loop_heartbeat.json")
+    loop_ts = _read_heartbeat_ts(loop_hb, now_utc=now_utc)
+    loop_age = (now_utc - loop_ts).total_seconds() if loop_ts is not None else None
+    loop_fresh = (
+        loop_age is not None and 0.0 <= loop_age <= float(max_telemetry_age_seconds)
+    )
+    market_open = is_equity_market_open(now_utc)
+
     snap_path = models_dir / "live_market_snapshot.json"
     snap_ts = _read_heartbeat_ts(snap_path, now_utc=now_utc, require_symbols=True)
     records_ts, records_src = _newest_mtime([repo_root / "data" / "feature_store" / "records.jsonl"])
@@ -362,13 +405,17 @@ def evaluate_bot_health(
         severity, exit_code = "critical", 2
     broker_age = (now_utc - broker_ts).total_seconds() if broker_ts is not None else None
     if positions_open and (broker_age is None or broker_age > BROKER_MAX_AGE):
-        reasons.append("stale_broker_truth")
-        severity, exit_code = "critical", 2
+        if (active is True) and (not market_open) and loop_fresh:
+            reasons.append("upstream_maintenance_market_closed")
+        else:
+            reasons.append("stale_broker_truth")
+            severity, exit_code = "critical", 2
     data_age = (now_utc - data_ts).total_seconds() if data_ts is not None else None
     if data_age is not None:
         if positions_open and data_age > DATA_CRITICAL_AGE_WITH_POSITIONS:
-            reasons.append("stale_market_data_with_positions")
-            severity, exit_code = "critical", 2
+            if not ((active is True) and (not market_open) and loop_fresh):
+                reasons.append("stale_market_data_with_positions")
+                severity, exit_code = "critical", 2
         elif data_age > DATA_MAX_AGE and exit_code < 1:
             reasons.append("stale_market_data")
             severity, exit_code = "warn", 1
@@ -382,6 +429,9 @@ def evaluate_bot_health(
         detail={
             "unit": unit,
             "unit_state": state_detail,
+            "market_open": market_open,
+            "loop_heartbeat_fresh": loop_fresh,
+            "loop_heartbeat_age_seconds": None if loop_age is None else round(loop_age, 1),
             "positions_open": positions_open,
             "positions_source": pos_src,
             "broker_truth_source": broker_src,
@@ -392,10 +442,42 @@ def evaluate_bot_health(
     )
 
 
-def run_once(*, repo_root: Path, news_status_path: Path | None = None) -> dict[str, Any]:
+def run_once(
+    *,
+    repo_root: Path,
+    models_dir: Path | None = None,
+    news_status_path: Path | None = None,
+    simulate_silence_seconds: float | None = None,
+    check_venues: bool = False,
+) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
-    bot_v = evaluate_bot_health(repo_root=repo_root, now=now)
-    news_path = news_status_path or (repo_root / "models" / "live_news_status.json")
+    if simulate_silence_seconds is not None:
+        age = float(simulate_silence_seconds)
+        if age > TELEMETRY_MAX_AGE:
+            verdict = CheckVerdict(
+                "bot", False, "critical", 2, ("simulated_silence",),
+                {"telemetry_age_seconds": round(age, 1), "threshold_seconds": TELEMETRY_MAX_AGE},
+            )
+        else:
+            verdict = CheckVerdict(
+                "bot", True, "ok", 0, ("healthy",),
+                {"telemetry_age_seconds": round(age, 1), "threshold_seconds": TELEMETRY_MAX_AGE},
+            )
+        checks = [verdict]
+        if check_venues:
+            checks.append(CheckVerdict("venues", True, "ok", 0, ("healthy",), {"simulated": True}))
+        return {
+            "event": "watchdog_verdict",
+            "now": now.isoformat(),
+            "healthy": verdict.healthy,
+            "severity": verdict.severity,
+            "exit_code": verdict.exit_code,
+            "reasons": list(verdict.reasons),
+            "checks": {c.name: c.to_dict() for c in checks},
+        }
+    m_dir = Path(models_dir) if models_dir is not None else (Path(repo_root) / "models")
+    bot_v = evaluate_bot_health(repo_root=repo_root, now=now, loop_heartbeat_path=m_dir / "bot_loop_heartbeat.json")
+    news_path = news_status_path or (m_dir / "live_news_status.json")
     news_v = evaluate_news_health(news_status_path=news_path, now=now)
     dash_v = evaluate_dashboard_health()
     venues_active, venues_detail = read_service_active(unit=DEFAULT_VENUES_UNIT)
@@ -425,11 +507,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="financeBot dead-man's-switch watchdog")
     parser.add_argument("--once", action="store_true", help="Run one check and exit")
     parser.add_argument("--repo-root", default=os.getcwd(), help="Repository root directory")
+    parser.add_argument("--models-dir", default=None, help="Override models directory")
     parser.add_argument("--news-status-path", default=None, help="Override live_news_status.json path")
+    parser.add_argument("--simulate-silence", default=None, help="Synthetic telemetry silence duration (e.g. '31m')")
+    parser.add_argument("--no-alert", action="store_true", help="Suppress external webhook alerting")
+    parser.add_argument("--check-venues", action="store_true", help="Include venues service status check")
     args = parser.parse_args(argv)
+    sim_seconds = parse_duration_seconds(args.simulate_silence) if args.simulate_silence else None
     verdict = run_once(
         repo_root=Path(args.repo_root),
+        models_dir=Path(args.models_dir) if args.models_dir else None,
         news_status_path=Path(args.news_status_path) if args.news_status_path else None,
+        simulate_silence_seconds=sim_seconds,
+        check_venues=bool(args.check_venues),
     )
     print(json_dumps_strict(verdict, sort_keys=True))
     return int(verdict["exit_code"])

@@ -39,7 +39,6 @@ from src.edge import (
     evaluate_net_edge,
     slippage_bps_one_way,
 )
-from src.replay import CostModel, _execute_fill
 from src.tactical_executor import (
     TacticalSignal,
     convert_weight_delta_to_order_intent,
@@ -834,146 +833,6 @@ def test_exit_is_market_and_ungated() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "spread_bps,commission_bps,venue_bps,atr_bps,symbol",
-    [
-        (2.0, config.EQUITY_COMMISSION_BPS, 0.0, None, "AAA"),
-        (5.0, config.EQUITY_COMMISSION_BPS, 0.0, 0.0, "AAA"),
-        (12.5, config.EQUITY_COMMISSION_BPS, 1.5, 40.0, "AAA"),
-        (5.0, config.CRYPTO_COMMISSION_BPS, 0.0, 250.0, "BTC/USD"),
-        (20.0, 2.5, 0.75, 900.0, "XYZ"),
-        # ATR well above the slippage floor: the ATR term, not the floor, prices
-        # both the live hurdle and the replay.
-        (8.0, config.EQUITY_COMMISSION_BPS, 0.5, 500.0, "AAA"),
-    ],
-)
-def test_live_and_replay_cost_formulas_agree(
-    spread_bps: float,
-    commission_bps: float,
-    venue_bps: float,
-    atr_bps: float | None,
-    symbol: str,
-) -> None:
-    live_costs = SymbolCostModel(
-        commission_bps=commission_bps,
-        venue_fee_bps=venue_bps,
-        per_symbol_commission_bps={},
-    )
-    half = spread_bps / 2.0 / 10_000.0
-    breakdown = evaluate_net_edge(
-        expected_return=0.0500,
-        horizon_days=1,
-        reference_price=MID,
-        bid=MID * (1.0 - half),
-        ask=MID * (1.0 + half),
-        atr_bps=atr_bps,
-        urgency=0.2,
-        symbol=symbol,
-        costs=live_costs,
-        quote_age_seconds=0.0,
-    )
-    # The replay model takes the live FLOOR and the live ATR coefficient -- it
-    # must NOT be handed a pre-baked one-way slippage number, or the ATR
-    # scaling would be paid once instead of twice.
-    replay_costs = CostModel(
-        spread_bps=spread_bps,
-        commission_bps=commission_bps,
-        slippage_bps=live_costs.slippage_min_bps,
-        k_atr=live_costs.k_atr,
-        venue_fee_bps=venue_bps,
-        safety_margin_bps=live_costs.safety_margin_bps,
-        per_symbol_commission_bps={},
-    )
-
-    assert replay_costs.round_trip_cost_bps(symbol, atr_bps=atr_bps) == pytest.approx(
-        breakdown.all_in_cost_bps, abs=1e-9
-    )
-    assert replay_costs.round_trip_cost_bps(symbol, atr_bps=atr_bps) == pytest.approx(
-        live_costs.all_in_round_trip_bps(
-            spread_bps=spread_bps, atr_bps=atr_bps, symbol=symbol
-        ),
-        abs=1e-9,
-    )
-    # The projection back to the live model keeps the same inputs.
-    projected = replay_costs.to_symbol_cost_model()
-    assert projected.k_atr == pytest.approx(live_costs.k_atr)
-    assert projected.slippage_min_bps == pytest.approx(live_costs.slippage_min_bps)
-    assert projected.all_in_round_trip_bps(
-        spread_bps=spread_bps, atr_bps=atr_bps, symbol=symbol
-    ) == pytest.approx(breakdown.all_in_cost_bps, abs=1e-9)
-    # And the same additive formula is what both of them call.
-    assert all_in_round_trip_cost_bps(
-        spread_bps=spread_bps,
-        commission_bps_per_side=commission_bps,
-        slippage_bps_per_side=live_costs.slippage_bps_one_way(atr_bps),
-        safety_margin_bps=live_costs.safety_margin_bps,
-        venue_fee_bps_per_side=venue_bps,
-    ) == pytest.approx(breakdown.all_in_cost_bps, abs=1e-9)
-
-
-def test_replay_fill_price_and_slippage_reflect_atr_bps() -> None:
-    """F2: ``execution_price`` / ``_execute_fill`` price the supplied ATR."""
-    live = SymbolCostModel()
-    replay = CostModel(
-        spread_bps=5.0,
-        commission_bps=live.commission_bps,
-        slippage_bps=live.slippage_min_bps,
-        k_atr=live.k_atr,
-        venue_fee_bps=live.venue_fee_bps,
-    )
-    one_way_bps = 2.5 + live.slippage_bps_one_way(500.0)  # 2.5 + 50 = 52.5
-    assert live.slippage_bps_one_way(500.0) == pytest.approx(50.0)
-
-    assert replay.execution_price("buy", MID) == pytest.approx(MID * 1.00045)
-    assert replay.execution_price("buy", MID, atr_bps=500.0) == pytest.approx(
-        MID * (1.0 + one_way_bps / 10_000.0)
-    )
-    assert replay.execution_price("sell", MID, atr_bps=500.0) == pytest.approx(
-        MID * (1.0 - one_way_bps / 10_000.0)
-    )
-    # A missing/negative ATR pays the floor, never zero.
-    assert replay.slippage_bps_for("AAA", atr_bps=0.0) == pytest.approx(
-        live.slippage_min_bps
-    )
-    assert replay.slippage_bps_for("AAA", atr_bps=None) == pytest.approx(
-        live.slippage_min_bps
-    )
-    assert replay.slippage_bps_for("AAA", atr_bps=-5.0) == pytest.approx(
-        live.slippage_min_bps
-    )
-
-    trade = _execute_fill(
-        decision_time=pd.Timestamp("2026-01-05 14:30", tz="UTC"),
-        ts=pd.Timestamp("2026-01-05 15:30", tz="UTC"),
-        symbol="AAA",
-        side="buy",
-        qty=10.0,
-        reference_price=MID,
-        costs=replay,
-        target_weight=0.5,
-        atr_bps=500.0,
-    )
-
-    assert trade["price"] == pytest.approx(MID * (1.0 + one_way_bps / 10_000.0))
-    assert trade["slippage"] == pytest.approx(10.0 * MID * 50.0 / 10_000.0)
-    assert trade["spread"] == pytest.approx(10.0 * MID * 2.5 / 10_000.0)
-    assert trade["total_cost"] == pytest.approx(
-        trade["commission"] + trade["spread"] + trade["slippage"] + trade["venue_fee"]
-    )
-
-    floored = _execute_fill(
-        decision_time=pd.Timestamp("2026-01-05 14:30", tz="UTC"),
-        ts=pd.Timestamp("2026-01-05 15:30", tz="UTC"),
-        symbol="AAA",
-        side="buy",
-        qty=10.0,
-        reference_price=MID,
-        costs=replay,
-        target_weight=0.5,
-    )
-    assert floored["slippage"] == pytest.approx(10.0 * MID * 2.0 / 10_000.0)
-
-
 def test_participation_cap() -> None:
     assert cap_quantity_by_participation(100.0, 1_000.0) == pytest.approx(20.0)
     assert cap_quantity_by_participation(100.0, 100.0, 0.02) == pytest.approx(2.0)
@@ -1179,11 +1038,10 @@ def test_hardcoded_cost_scanner_bites() -> None:
 
 def test_no_hardcoded_30_50_bps_cost_constants_outside_config() -> None:
     """SPEC-W2-04/07: every venue cost number lives in ``config.py``."""
-    sources = sorted((PROJECT_ROOT / "src").glob("*.py"))
-    sources += [PROJECT_ROOT / "backtest.py", PROJECT_ROOT / "research_replay.py"]
+    sources = sorted((PROJECT_ROOT / "src").glob("*.py")) + sorted((PROJECT_ROOT / "ops").glob("*.py"))
     offenders: list[str] = []
     for path in sources:
-        if path.name == "config.py":
+        if not path.exists() or path.name == "config.py":
             continue
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if line.strip().startswith("#"):
@@ -1495,95 +1353,6 @@ def test_negative_quote_age_and_future_timestamp_fail_closed(tmp_path) -> None:
     assert "stale_quote" in breakdown.reasons
 
 
-def test_live_and_replay_causal_atr_agree_on_a_moving_close_frame() -> None:
-    """I6: ONE causal ATR definition for live and replay, even as close moves."""
-    from src.edge import ATR_LOOKBACK_BARS, causal_atr_bps
-    from src.execution import _causal_atr_bps_from_bars
-    from src.replay import _causal_atr_bps as replay_causal_atr_bps
-
-    index = pd.date_range("2026-01-05 14:00", periods=4, freq="h", tz="UTC")
-    bars = pd.DataFrame(
-        {
-            # close CHANGES every bar: normalising the whole window by the last
-            # close (the retired live formula) would give a different number.
-            "close": [100.0, 105.0, 110.5, 120.0],
-            "high": [101.0, 107.0, 113.0, 123.0],
-            "low": [99.0, 103.0, 108.0, 117.0],
-            "volume": [1_000.0] * 4,
-        },
-        index=index,
-    )
-
-    live = _causal_atr_bps_from_bars(bars, lookback=ATR_LOOKBACK_BARS)
-    replay = replay_causal_atr_bps(bars, index[-1], lookback=ATR_LOOKBACK_BARS)
-    shared = causal_atr_bps(bars, index[-1], lookback=ATR_LOOKBACK_BARS)
-
-    assert live is not None and replay is not None and shared is not None
-    assert replay == pytest.approx(live, abs=1e-9)
-    assert shared == pytest.approx(live, abs=1e-9)
-    # Per-bar true range in bps of THAT bar's OWN close, averaged over the bars:
-    #   bar0: 2/100      bar1: max(4, |107-100|)/105
-    #   bar2: max(5, |113-105|)/110.5      bar3: max(6, |123-110.5|)/120
-    expected_bps = (
-        (2.0 / 100.0 + 7.0 / 105.0 + 8.0 / 110.5 + 12.5 / 120.0)
-        / 4.0
-        * 10_000.0
-    )
-    assert live == pytest.approx(expected_bps, abs=1e-9)
-    # ... which is NOT the retired live formula (whole window over the LAST
-    # close): that one would have reported 614.58 bps for this frame.
-    retired_live_bps = ((2.0 + 7.0 + 8.0 + 12.5) / 4.0) / 120.0 * 10_000.0
-    assert retired_live_bps == pytest.approx(614.5833333, abs=1e-6)
-    assert live != pytest.approx(retired_live_bps, abs=1e-3)
-
-    # Causal: a decision at bar 1 cannot see bars 2-3.
-    early_live = _causal_atr_bps_from_bars(bars.iloc[:2], lookback=ATR_LOOKBACK_BARS)
-    early_replay = replay_causal_atr_bps(bars, index[1])
-    assert early_live == pytest.approx(early_replay, abs=1e-9)
-    assert early_live == pytest.approx(
-        (2.0 / 100.0 + 7.0 / 105.0) / 2.0 * 10_000.0, abs=1e-9
-    )
-
-    # One bar is not a statistic: both report "no ATR" (=> the slippage floor).
-    assert _causal_atr_bps_from_bars(bars.iloc[:1]) is None
-    assert replay_causal_atr_bps(bars, index[0]) is None
-
-    # A close-only frame has no honest range on either side.
-    close_only = bars[["close"]]
-    assert _causal_atr_bps_from_bars(close_only) is None
-    assert replay_causal_atr_bps(close_only, index[-1]) is None
-
-
-def test_live_and_replay_causal_atr_agree_at_2625_bps() -> None:
-    """A frame whose every bar is a 2625 bps true range => 2625 bps everywhere."""
-    from src.edge import causal_atr_bps
-    from src.execution import _causal_atr_bps_from_bars
-    from src.replay import _causal_atr_bps as replay_causal_atr_bps
-
-    closes = [100.0, 101.0, 102.0, 103.0]
-    # d = 0.13125 * close => true range = 0.2625 * close = 2625 bps of that close.
-    half_range = [close * 0.13125 for close in closes]
-    index = pd.date_range("2026-01-05 14:00", periods=4, freq="h", tz="UTC")
-    bars = pd.DataFrame(
-        {
-            "close": closes,
-            "high": [c + d for c, d in zip(closes, half_range)],
-            "low": [c - d for c, d in zip(closes, half_range)],
-            "volume": [1_000.0] * 4,
-        },
-        index=index,
-    )
-
-    live = _causal_atr_bps_from_bars(bars)
-    replay = replay_causal_atr_bps(bars, index[-1])
-    shared = causal_atr_bps(bars, index[-1])
-
-    assert live == pytest.approx(2_625.0, abs=1e-6)
-    assert replay == pytest.approx(2_625.0, abs=1e-6)
-    assert shared == pytest.approx(2_625.0, abs=1e-6)
-    assert live == replay == shared
-
-
 def test_crypto_commission_defaults_to_the_crypto_rate() -> None:
     """I6: a crypto pair is never priced commission-free by a default model."""
     model = SymbolCostModel()
@@ -1702,27 +1471,6 @@ def test_causal_atr_is_none_when_the_latest_bar_is_corrupt() -> None:
     )
     assert causal_atr_bps(published, index[2]) == pytest.approx(20.0)
     assert causal_atr_bps(published, index[3]) is None
-
-
-def test_fractional_artifact_horizon_is_not_truncated() -> None:
-    """0A-4a: ``1.9`` days of metadata is not ``1`` day of hurdle.
-
-    The artifact's ``horizon_days`` scales the entry hurdle
-    (``MIN_TRADE_EDGE_BPS * horizon``), so silently truncating a fractional
-    value would invent a hurdle the model never declared. Lives here because
-    ``src.edge`` is the consumer of that horizon.
-    """
-    from src.model_io import _meta_horizon_days
-
-    assert _meta_horizon_days(1.9) is None
-    assert _meta_horizon_days(-0.5) is None
-    assert _meta_horizon_days(2.0) == 2
-    assert _meta_horizon_days(3) == 3
-    assert _meta_horizon_days("3") == 3
-    assert _meta_horizon_days("1.9") is None
-    assert _meta_horizon_days(None) is None
-    assert _meta_horizon_days(True) is None
-    assert _meta_horizon_days(0) is None
 
 
 # ---------------------------------------------------------------------------

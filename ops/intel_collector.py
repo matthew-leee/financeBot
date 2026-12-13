@@ -146,7 +146,7 @@ def _bounded_http_get(
     url: str,
     *,
     headers: dict[str, str] | None = None,
-    timeout: float = 8.0,
+    timeout: float = 20.0,
     method: str = "GET",
     body: bytes | None = None,
 ) -> bytes:
@@ -154,7 +154,8 @@ def _bounded_http_get(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers, method=method, data=body)
-    with urllib.request.urlopen(req, timeout=min(float(timeout), 8.0)) as resp:  # noqa: S310
+    eff_timeout = max(1.0, min(float(timeout), 30.0))
+    with urllib.request.urlopen(req, timeout=eff_timeout) as resp:  # noqa: S310
         return resp.read()
 
 
@@ -433,12 +434,13 @@ def collect_live_intel(
             errors.append(f"fred:{type(exc).__name__}")
     fred_ms = round((time.monotonic() - t_fred0) * 1000.0, 1)
 
-    # Stage 5: GDELT macro/news LAST (bounded 6s timeout & fail-loud error reporting so outages are never hidden!)
+    # Stage 5: GDELT macro/news LAST (bounded up to 20s for slow TLS handshake & fail-loud error reporting)
     t_gdelt0 = time.monotonic()
-    if _remaining(deadline) > 22.0:
+    if _remaining(deadline) > 15.0:
         try:
-            def _gdelt_http_get(url: str, *, headers: dict[str, str] | None = None, timeout: float = 6.0) -> bytes:
-                return _bounded_http_get(url, headers=headers, timeout=min(float(timeout), 6.0))
+            def _gdelt_http_get(url: str, *, headers: dict[str, str] | None = None, timeout: float = 20.0) -> bytes:
+                gdelt_timeout = min(20.0, max(5.0, _remaining(deadline) - 8.0))
+                return _bounded_http_get(url, headers=headers, timeout=min(float(timeout), gdelt_timeout))
 
             gdelt_res = fetch_gdelt_events(
                 query="Federal Reserve OR inflation OR tariffs OR semiconductor",
@@ -477,9 +479,7 @@ def collect_live_intel(
             pit_store = PointInTimeFeatureStore(str(fs_dir))
             all_pit = list(mat.records) + list(getattr(mat, "absence_records", ())) + list(fred_pit_records)
             if all_pit:
-                pit_store.upsert_records(all_pit)
-                pit_store.save_to_disk()
-                pit_written = len(all_pit)
+                pit_written = pit_store.append_records_to_disk(all_pit)
         finally:
             store.close()
     except Exception as exc:
@@ -595,6 +595,8 @@ def collect_live_intel(
             }
         )
     headlines_added = _append_headlines_jsonl(headlines_path, headlines)
+    if (fs_dir / "live_headlines.jsonl") != headlines_path:
+        _append_headlines_jsonl(fs_dir / "live_headlines.jsonl", headlines)
     # Also persist valid NewsEvent rows to feature_store/news.jsonl so PIT store & startup_contract see clean live news!
     _append_pit_news_jsonl(fs_dir / "news.jsonl", headlines)
 
@@ -605,9 +607,36 @@ def collect_live_intel(
     for k, v in (oracle_state.get("feed_counts") or {}).items():
         if k != "fred_records":
             source_counts[f"oracle_{k}"] = int(v)
+
+    degraded_feeds: list[str] = []
+    if not fred_pit_records or any(str(e).startswith("fred:") for e in errors):
+        degraded_feeds.append("fred_liquidity")
+    if any(str(e).startswith("alpaca_news:") for e in errors):
+        degraded_feeds.append("alpaca_news")
+    if any(str(e).startswith("gpr:") for e in errors):
+        degraded_feeds.append("gpr")
+    if any(str(e).startswith("sec_8k:") for e in errors):
+        degraded_feeds.append("sec_8k")
+    if any(str(e).startswith("gdelt:") for e in errors):
+        degraded_feeds.append("gdelt_global")
+    if any(str(e).startswith(("oracle:", "sovereign_oracle:")) for e in errors):
+        degraded_feeds.append("oracle")
+    store_errors = [e for e in errors if str(e).startswith("store_or_materialize:")]
+    if store_errors:
+        degraded_feeds.append("pit_store")
+
+    # Static historical GPR events alone must NEVER launder a run into healthy=True
+    live_signal_ok = (
+        len(alpaca_items_seen) > 0
+        or source_counts.get("sec_8k", 0) > 0
+        or source_counts.get("gdelt", 0) > 0
+    ) and len(fred_pit_records) > 0
+    healthy = (len(store_errors) == 0) and live_signal_ok
+
     status_payload = {
         "updated_at": format_utc_iso(now_utc),
-        "healthy": (len(collected) > 0 or len(alpaca_items_seen) > 0) or len(errors) == 0,
+        "healthy": healthy,
+        "degraded_feeds": degraded_feeds,
         "universe_size": len(target_syms),
         "alpaca_batches": alpaca_batches_run,
         "alpaca_items_fetched": len(alpaca_items_seen),

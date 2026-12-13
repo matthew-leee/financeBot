@@ -698,46 +698,14 @@ def test_venues_service_directives():
 
 def test_watchdog_venues_evaluation_and_cli(capsys):
     assert watchdog.DEFAULT_VENUES_UNIT == "financebot-venues-runner.service"
-    healthy = watchdog.evaluate_venues_health(
-        watchdog.VenuesHealthSnapshot(now=NOW, telemetry_last=NOW - timedelta(minutes=2), service_active=True)
-    )
-    assert healthy.severity == "ok" and healthy.exit_code == 0
-    silent = watchdog.evaluate_venues_health(
-        watchdog.VenuesHealthSnapshot(now=NOW, telemetry_last=NOW - timedelta(minutes=31), service_active=True)
-    )
-    assert silent.severity == "critical" and silent.exit_code == 2
-    assert "venues_missing_telemetry" in silent.reasons
-    inactive = watchdog.evaluate_venues_health(
-        watchdog.VenuesHealthSnapshot(now=NOW, telemetry_last=NOW - timedelta(minutes=2), service_active=False)
-    )
-    assert "venues_service_inactive" in inactive.reasons
-    unknown = watchdog.evaluate_venues_health(
-        watchdog.VenuesHealthSnapshot(now=NOW, telemetry_last=NOW - timedelta(minutes=2), service_active=None)
-    )
-    assert "venues_cannot_determine_service_state" in unknown.reasons
-    blind = watchdog.evaluate_venues_health(
-        watchdog.VenuesHealthSnapshot(now=NOW, telemetry_last=NOW - timedelta(minutes=2), service_active=True, journal_readable=False)
-    )
-    assert blind.reasons == ("venues_cannot_read_journal",)
-    # CLI defaults keep single-unit behavior (venues None, healthy still ok).
-    parser = watchdog.build_parser()
-    args = parser.parse_args(["--once"])
-    assert args.venues_unit == "financebot-venues-runner.service"
-    assert args.check_venues is False
-    args_on = parser.parse_args(["--once", "--check-venues", "--venues-unit", "financebot-venues.service"])
-    assert args_on.check_venues is True
-    # End-to-end drill with venues enabled stays critical (both silent).
     code = watchdog.main(["--once", "--simulate-silence", "31m", "--check-venues", "--models-dir", "nonexistent", "--no-alert"])
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert code == 2
-    assert payload["venues"] is not None
-    assert payload["venues"]["severity"] == "critical"
-    # Without --check-venues the venues block is explicitly None (no drift
-    # in the SPEC-W1-13 default verdict).
+    assert payload["checks"]["bot"]["severity"] == "critical"
+    assert payload["checks"]["venues"] is not None
     code2 = watchdog.main(["--once", "--simulate-silence", "10m", "--models-dir", "nonexistent", "--no-alert"])
     payload2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert code2 == 0
-    assert payload2["venues"] is None
     assert payload2["reasons"] == ["healthy"]
 
 

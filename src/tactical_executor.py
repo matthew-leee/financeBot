@@ -99,18 +99,19 @@ from typing import Literal
 import pandas as pd
 
 import config
+from src.broker import BrokerTruthOk, BrokerTruthUnavailable, BrokerUnavailableError
 from src.edge import (
     EdgeBreakdown,
     SymbolCostModel,
     cap_quantity_by_participation,
     evaluate_net_edge,
 )
-from src.execution import is_crypto_asset
 from src.guardrails import RiskState
 from src.model_io import ModelArtifactError
 from src.primitives import (
     atomic_write_json,
     format_utc_iso,
+    is_crypto_asset,
     is_treasury_sweep_symbol,
     json_dumps_strict,
     sanitize_json_value,
@@ -828,6 +829,8 @@ def apply_turnover_dampening(
     *,
     last_increase_at: datetime | None,
     now: datetime,
+    current_weight: float = 0.0,
+    increases_exposure: bool | None = None,
     enabled: bool = True,
     factor: float | None = None,
     cooldown_seconds: float | None = None,
@@ -836,8 +839,9 @@ def apply_turnover_dampening(
     Cash-account churn control for exposure-INCREASING deltas.
 
     Returns (damped_delta, blocked):
-        * delta <= 0 (reductions/exits) pass through untouched, always.
-        * increases are scaled to `factor` of the desired delta...
+        * reductions/exits toward zero pass through untouched, always.
+        * exposure increases (both long and short) are scaled to ``factor``
+          of the desired delta...
         * ...and blocked entirely while inside the per-symbol re-trade
           cooldown measured from the last submitted increase.
 
@@ -849,7 +853,15 @@ def apply_turnover_dampening(
         if cooldown_seconds is None
         else cooldown_seconds
     )
-    if not enabled or abs(delta_weight) <= _EPS:
+    if increases_exposure is not None:
+        is_increase = bool(increases_exposure)
+    else:
+        target_weight = float(current_weight) + float(delta_weight)
+        is_increase = (abs(target_weight) > abs(float(current_weight)) + _EPS) or (
+            abs(float(current_weight)) > _EPS
+            and (float(current_weight) * target_weight) < -_EPS
+        )
+    if not enabled or not is_increase or abs(delta_weight) <= _EPS:
         return delta_weight, False
 
     if last_increase_at is not None:
@@ -944,6 +956,11 @@ class TacticalExecutor:
             broker_heartbeat_path
             if broker_heartbeat_path is not None
             else getattr(config, "BROKER_HEARTBEAT_PATH", "models/broker_truth_heartbeat.json")
+        )
+        self.loop_heartbeat_path: str | None = (
+            str(Path(self.broker_heartbeat_path).with_name("bot_loop_heartbeat.json"))
+            if self.broker_heartbeat_path
+            else None
         )
         self.store_persist_interval_seconds: float = max(
             0.0, float(store_persist_interval_seconds)
@@ -1122,6 +1139,46 @@ class TacticalExecutor:
             return False
         return True
 
+    def _write_loop_heartbeat(
+        self, *, now: datetime, broker_available: bool, reason: str | None = None
+    ) -> None:
+        loop_hb = getattr(self, "loop_heartbeat_path", None)
+        if not loop_hb:
+            return
+        now_utc = self._to_utc(now)
+        try:
+            atomic_write_json(
+                loop_hb,
+                sanitize_json_value(
+                    {
+                        "updated_at": format_utc_iso(now_utc),
+                        "loop_alive": True,
+                        "broker_available": bool(broker_available),
+                        "market_open": self._equity_market_open(now_utc),
+                        "reason": reason,
+                    }
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 -- heartbeat write must not crash loop
+            print(f"[executor] WARNING: failed to write loop heartbeat: {exc}")
+
+    def _handle_broker_unavailable(
+        self, *, reason: str, now: datetime
+    ) -> list[OrderIntent | SweepOrderIntent]:
+        """Degrade safely during upstream broker outage without corrupting PnL/FIFO/risk state."""
+        self.degraded = True
+        now_utc = self._to_utc(now)
+        market_open = self._equity_market_open(now_utc)
+        self._write_loop_heartbeat(
+            now=now_utc, broker_available=False, reason=reason
+        )
+        print(
+            f"[telemetry] engine=dual broker_degraded=true "
+            f"risk_state=FREEZE_NEW_ENTRIES market_open={str(market_open).lower()} "
+            f"reason={reason}"
+        )
+        return []
+
     def run_once(self, *, now: datetime | None = None) -> list[OrderIntent | SweepOrderIntent]:
         """One full execution pass. Returns the order intents that were submitted.
 
@@ -1136,10 +1193,41 @@ class TacticalExecutor:
         refresh finish so quotes stamped during the network round-trip are
         strictly ``<= now`` without altering or clamping broker timestamps.
         """
+        if getattr(self.risk_machine, "state", None) == RiskState.KILL_PROCESS:
+            self._cancel_all_open_orders()
+            raise SystemExit(1)
+
         pm = self.portfolio_manager
-        pm.poll_and_apply_fills()
-        reconciliation = pm.reconcile_with_broker()
-        snapshot = pm.snapshot()
+        fetch_bundle = getattr(self.broker, "fetch_truth_bundle", None)
+        if callable(fetch_bundle):
+            bundle = fetch_bundle()
+            if isinstance(bundle, BrokerTruthUnavailable):
+                effective_now = (
+                    datetime.now(timezone.utc) if now is None else self._to_utc(now)
+                )
+                return self._handle_broker_unavailable(
+                    reason=f"{bundle.failed_stage}:{bundle.error_type}",
+                    now=effective_now,
+                )
+            if isinstance(bundle, BrokerTruthOk):
+                _, reconciliation, snapshot = pm.ingest_truth_bundle(bundle)
+            else:
+                pm.poll_and_apply_fills()
+                reconciliation = pm.reconcile_with_broker()
+                snapshot = pm.snapshot()
+        else:
+            try:
+                pm.poll_and_apply_fills()
+                reconciliation = pm.reconcile_with_broker()
+                snapshot = pm.snapshot()
+            except BrokerUnavailableError as exc:
+                effective_now = (
+                    datetime.now(timezone.utc) if now is None else self._to_utc(now)
+                )
+                return self._handle_broker_unavailable(
+                    reason=f"broker_unavailable:{exc}",
+                    now=effective_now,
+                )
 
         if self.live_market_data_refresh:
             self._refresh_live_market_data(snapshot=snapshot, now=now)
@@ -1183,6 +1271,7 @@ class TacticalExecutor:
                     allocation=allocation,
                     risk_decision=risk_decision,
                     now=effective_now,
+                    snapshot=snapshot,
                 )
                 if intent is not None:
                     submitted.append(intent)
@@ -1525,6 +1614,8 @@ class TacticalExecutor:
         state_str = getattr(raw_state, "value", str(raw_state))
         staleness = getattr(metrics, "data_staleness_seconds", "unknown")
         broker_ok = bool(getattr(metrics, "broker_available", False))
+        now_utc = self._to_utc(now)
+        self._write_loop_heartbeat(now=now_utc, broker_available=broker_ok)
         if not broker_ok:
             print(
                 f"[telemetry] engine=dual broker_degraded=true "
@@ -1536,7 +1627,6 @@ class TacticalExecutor:
         positions = getattr(snapshot, "positions", None) or {}
         pos_count = len(positions) if isinstance(positions, dict) else 0
         api_err = float(getattr(metrics, "api_error_rate", 1.0))
-        now_utc = self._to_utc(now)
         market_open = self._equity_market_open(now_utc)
         if self.broker_heartbeat_path:
             try:
@@ -1861,6 +1951,9 @@ class TacticalExecutor:
         window_hours = int(getattr(config, "ROLLING_PNL_WINDOW_HOURS", 24))
         cutoff = now_utc - timedelta(hours=window_hours)
         current_equity = self._finite_float(getattr(snapshot, "equity", 0.0))
+        if current_equity is None:
+            self.last_rolling_anchor_ts = None
+            return None, False
 
         curve = self._equity_curve_samples()
 
@@ -3193,6 +3286,7 @@ class TacticalExecutor:
         allocation: AllocationMatrix | None,
         risk_decision: object,
         now: datetime,
+        snapshot: object | None = None,
     ) -> OrderIntent | None:
         """Process one symbol toward its allocation target inside risk rules.
 
@@ -3233,7 +3327,7 @@ class TacticalExecutor:
             min_weight = 0.0
             max_weight = 0.0
 
-        snapshot = self.portfolio_manager.snapshot()
+        snapshot = snapshot if snapshot is not None else self.portfolio_manager.snapshot()
         current_weight = snapshot.weight(symbol)
         flush_to_flat = force_liquidation and abs(current_weight) > _EPS
 
@@ -3495,7 +3589,7 @@ class TacticalExecutor:
                     "(missing_intraday_snapshot)"
                 )
                 return None
-            if not ((flush_to_flat or not increases_exposure) and abs(current_weight) > _EPS):
+            if not (flush_to_flat and abs(current_weight) > _EPS):
                 if not increases_exposure:
                     self._record_reduction_breakdown(
                         symbol=symbol,
@@ -3527,7 +3621,7 @@ class TacticalExecutor:
             latest_price is None or price_age is None or price_age > max_price_age
         )
         liquidation_price_source: str | None = None
-        if price_stale and (flush_to_flat or not increases_exposure):
+        if price_stale and flush_to_flat:
             fallback_price, fallback_source = _liquidation_reference_price(
                 snapshot=snapshot, symbol=symbol, latest_price=latest_price
             )
@@ -3718,6 +3812,8 @@ class TacticalExecutor:
                 allowed_delta,
                 last_increase_at=self._last_increase_ts.get(symbol),
                 now=now,
+                current_weight=current_weight,
+                increases_exposure=increases_exposure,
                 enabled=self._should_apply_turnover_dampening(),
             )
             if blocked:

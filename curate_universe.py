@@ -148,7 +148,13 @@ def curate_universe(
             prompt_hash=hashlib.sha256(payload_text.encode()).hexdigest(),
         )
         try:
-            svc = LLMService(router=Router.from_config(), ledger=BudgetLedger(ledger_path))
+            from src.llm.client import OpenRouterClient
+
+            svc = LLMService(
+                router=Router(),
+                ledger=BudgetLedger(ledger_path),
+                openrouter_client=OpenRouterClient(),
+            )
             res = svc.call("curator", rendered, deterministic_fallback=lambda: {"symbols": deterministic_pick})
             if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("symbols"), list):
                 selected = validate_selection(

@@ -256,7 +256,7 @@ def test_config_env_defaults_are_safe(monkeypatch) -> None:
     monkeypatch.delenv("FINANCEBOT_ENGINE", raising=False)
     reloaded = importlib.reload(config)
     assert reloaded.PAPER is True
-    assert reloaded.ENGINE == "legacy"
+    assert reloaded.ENGINE == "dual"
 
 
 def test_config_env_invalid_paper_value_stays_safe(monkeypatch) -> None:
@@ -508,8 +508,8 @@ def test_settled_cash_caps_the_treasury_sweep_at_cash_minus_unsettled(
 
     assert execution.plan.action == "buy"
     assert execution.plan.settled_cash == 400.0
-    # buffer max(100, 5% x 1000) = 100 -> 300 investable -> 3 whole shares.
-    assert execution.plan.quantity == 3
+    # buffer max(100, 5% x 1000) = 100 -> 300 investable -> floor(300 / ask=100.01) = 2 whole shares.
+    assert execution.plan.quantity == 2
     assert len(submitted) == 1
     assert float(submitted[0].notional) <= 300.0 + 1e-9
 
@@ -677,7 +677,8 @@ def test_get_quote_preserves_every_timestamp_and_stated_age_alias(
     present alias is preserved and the WORST one governs, which both the entry
     hurdle and the sweep's SGOV resolver must grade as ``stale_quote``.
     """
-    from src import execution, treasury_sweep
+    from src import tactical_executor, treasury_sweep
+    from src.edge import SymbolCostModel, evaluate_net_edge
 
     broker = _broker(monkeypatch)
     now = datetime.now(timezone.utc)
@@ -709,15 +710,24 @@ def test_get_quote_preserves_every_timestamp_and_stated_age_alias(
     assert age is not None and age > float(config.MAX_DATA_STALENESS_SECONDS)
 
     # (2) The entry hurdle refuses the buy for the very same reason.
-    breakdown, block_reason, _snapshot = execution._evaluate_entry_edge(
-        "AAPL",
-        100.0,
-        broker=broker,
+    effective_age = tactical_executor._effective_quote_age_seconds(
+        reported, 1.0, now=now
+    )
+    breakdown = evaluate_net_edge(
         expected_return=0.02,
         horizon_days=1,
-        now=now,
+        reference_price=100.0,
+        bid=reported.get("bid"),
+        ask=reported.get("ask"),
+        atr_bps=20.0,
+        urgency=0.5,
+        symbol="AAPL",
+        costs=SymbolCostModel(),
+        quote_age_seconds=effective_age,
+        direction=1.0,
     )
-    assert block_reason == "stale_quote"
+    assert not breakdown.allowed
+    assert "stale_quote" in breakdown.reasons
     assert breakdown.allowed is False
 
 

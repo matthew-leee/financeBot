@@ -1,149 +1,110 @@
-"""Sentiment generator robustness: sanitize / self-correct / salvage layers."""
+"""Sentiment generator tests: strict JSON parsing, score validation, and LLMService wiring."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-import config
 from generate_sentiment import (
     _extract_json,
-    _salvage_entries,
-    _sanitize_json,
-    generate,
+    _parse_score,
+    generate_daily_sentiment,
+    validate_sentiment_payload,
 )
 
-CONTEXTS = {"SPY": {}, "QQQ": {}, "AAPL": {}}
-GOOD = json.dumps(
-    {
-        "SPY": {"score": 5.2, "summary": "flat"},
-        "QQQ": {"score": 6.4, "summary": "up"},
-        "AAPL": {"score": 4.1, "summary": "down"},
+
+def test_extract_json_strips_surrounding_prose():
+    raw = 'Here is the JSON:\n{"sentiments": [{"symbol": "SPY", "score": 6.5, "reason": "ok"}]}\nDone.'
+    parsed = _extract_json(raw)
+    assert parsed["sentiments"][0]["symbol"] == "SPY"
+
+    with pytest.raises(ValueError):
+        _extract_json("### no json ###")
+
+
+def test_parse_score_rejects_bool_nan_and_out_of_range():
+    assert _parse_score(True) is None
+    assert _parse_score(False) is None
+    assert _parse_score(float("nan")) is None
+    assert _parse_score(float("inf")) is None
+    assert _parse_score(0.5) is None
+    assert _parse_score(10.5) is None
+    assert _parse_score("7.25") == pytest.approx(7.25)
+
+
+def test_validate_sentiment_payload_canonicalizes_and_filters():
+    raw = {
+        "sentiments": [
+            {"symbol": "aapl", "score": 7.5, "reason": "earnings beat"},
+            {"symbol": "FAKE", "score": 8.0, "reason": "not allowed"},
+            {"symbol": "SPY", "score": True, "reason": "bool rejected"},
+            {"symbol": "QQQ", "score": 4.2, "reason": "rates"},
+        ]
     }
-)
+    validated = validate_sentiment_payload(raw, {"AAPL", "SPY", "QQQ"})
+    assert set(validated.keys()) == {"AAPL", "QQQ"}
+    assert validated["AAPL"]["score"] == pytest.approx(7.5)
 
 
-class FakeResponse(dict):
-    """Shape-compatible stand-in for a chat-completions payload."""
-
-
-def _payload(content: str) -> FakeResponse:
-    return FakeResponse(choices=[{"message": {"content": content}}])
-
-
-def test_sanitize_repairs_trailing_commas_exact_failure_shape():
-    # Reproduces the live failure: Gemini output with trailing commas ->
-    # "Expecting ',' delimiter" under strict json.loads.
-    bad = """{
-  "SPY": {"score": 5.2, "summary": "flat",},
-  "QQQ": {"score": 5.2,"summary": "x",},
-}"""
-    with pytest.raises(json.JSONDecodeError):
-        json.loads(bad)
-    out = _extract_json(bad)
-    assert set(out) == {"SPY", "QQQ"}
-
-
-def test_self_correction_retry_recovers(tmp_path, monkeypatch):
-    monkeypatch.setenv(config.LLM_API_KEY_ENV, "dummy-key-for-tests")
-    monkeypatch.setattr(
-        "generate_sentiment._momentum_context",
-        lambda sym, lookback_days: {"last_close": 100.0, "ret_5d_pct": 0.5,
-                                    "ret_20d_pct": 1.0, "ann_vol_pct": 12.0},
+def test_generate_daily_sentiment_preserves_existing_file_on_fallback(tmp_path: Path, monkeypatch):
+    headlines = tmp_path / "live_headlines.jsonl"
+    headlines.write_text(
+        json.dumps({"id": "h1", "title": "SPY rallies on cool CPI", "source": "alpaca"}) + "\n",
+        encoding="utf-8",
     )
-    calls = []
+    out_path = tmp_path / "daily_sentiment.json"
+    prior = {"SPY": {"score": 6.0, "reason": "prior"}}
+    out_path.write_text(json.dumps(prior), encoding="utf-8")
 
-    def transport(url, *, headers, body):
-        calls.append(body["messages"])
-        if len(calls) == 1:
-            return _payload("{ oops not json")
-        return _payload(GOOD)
+    class _FakeSvc:
+        def __init__(self, **_kwargs):
+            pass
 
-    out = str(tmp_path / "ds.json")
-    report = generate(universe=list(CONTEXTS), out_path=out, transport=transport)
-    assert len(calls) == 2
-    assert report["SPY"]["score"] == 5.2
-    # Self-correction message appended on the retry round.
-    assert "invalid JSON" in calls[1][-1]["content"]
-    on_disk = json.loads(open(out).read())
-    assert on_disk == report
+        def call(self, role, rendered, deterministic_fallback=None):
+            assert role == "sentiment"
+            return SimpleNamespace(ok=False, source="deterministic_fallback", data=deterministic_fallback())
 
-
-def test_salvage_yields_partial_report_from_garbage(tmp_path, monkeypatch):
-    monkeypatch.setenv(config.LLM_API_KEY_ENV, "dummy-key-for-tests")
-    monkeypatch.setattr(
-        "generate_sentiment._momentum_context",
-        lambda sym, lookback_days: {"last_close": 100.0, "ret_5d_pct": 0.5,
-                                    "ret_20d_pct": 1.0, "ann_vol_pct": 12.0},
+    monkeypatch.setattr("generate_sentiment.LLMService", _FakeSvc)
+    res = generate_daily_sentiment(
+        symbols=["SPY"],
+        headlines_path=headlines,
+        output_path=out_path,
+        ledger_path=tmp_path / "llm_budget_ledger.db",
     )
-    # Two independent JSON objects + prose: slicing yields "Extra data"
-    # (uncorrectable), so all attempts must fail before salvage kicks in.
-    always_bad = (
-        'noise {"AAPL": {"score": 7.0, "summary": "up"}} middle '
-        '{"QQQ": {"score": 3.5, "summary": "down"}} end'
+    assert res == {}
+    assert json.loads(out_path.read_text(encoding="utf-8")) == prior
+
+
+def test_generate_daily_sentiment_writes_atomically_when_llm_succeeds(tmp_path: Path, monkeypatch):
+    headlines = tmp_path / "live_headlines.jsonl"
+    headlines.write_text(
+        json.dumps({"id": "h1", "title": "SPY strong breadth", "source": "alpaca"}) + "\n",
+        encoding="utf-8",
     )
-    transport_calls = []
+    out_path = tmp_path / "daily_sentiment.json"
 
-    def transport(url, *, headers, body):
-        transport_calls.append(1)
-        return _payload(always_bad)
+    class _FakeSvc:
+        def __init__(self, **_kwargs):
+            pass
 
-    out = str(tmp_path / "ds.json")
-    report = generate(universe=list(CONTEXTS), out_path=out, transport=transport)
-    assert len(transport_calls) == int(config.SENTIMENT_LLM_MAX_ATTEMPTS)
-    # Salvage accepted the one recoverable entry; others -> neutral-pass.
-    assert set(report) == {"AAPL", "QQQ"}  # both fragments salvaged
-    assert report["AAPL"]["score"] == 7.0
-    assert report["QQQ"]["score"] == 3.5
-    assert json.loads(open(out).read()) == report
+        def call(self, role, rendered, deterministic_fallback=None):
+            return SimpleNamespace(
+                ok=True,
+                source="live_llm",
+                data={"sentiments": [{"symbol": "SPY", "score": 8.1, "reason": "breadth"}]},
+            )
 
-
-def test_total_garbage_keeps_previous_file_and_fails(tmp_path):
-    prior = {"SPY": {"date": "2026-08-01", "score": 9.9, "summary": "old"}}
-    out = tmp_path / "ds.json"
-    out.write_text(json.dumps(prior), encoding="utf-8")
-
-    def transport(url, *, headers, body):
-        return _payload("### no json at all ###")
-
-    with pytest.raises(RuntimeError):
-        generate(universe=list(CONTEXTS), out_path=str(out), transport=transport)
-
-    assert json.loads(out.read_text()) == prior  # fail-closed preserved
-
-
-def test_missing_key_fails_before_network(tmp_path):
-    import os
-
-    saved = os.environ.pop(config.LLM_API_KEY_ENV, None)
-    try:
-        def transport(url, **kw):  # pragma: no cover - must never be reached
-            raise AssertionError("network call attempted without key")
-
-        with pytest.raises(RuntimeError):
-            generate(universe=["SPY"], out_path=str(tmp_path / "x.json"), transport=transport)
-    finally:
-        if saved is not None:
-            os.environ[config.LLM_API_KEY_ENV] = saved
-
-
-def test_request_body_has_headroom_and_reasoning_off(tmp_path, monkeypatch):
-    monkeypatch.setenv(config.LLM_API_KEY_ENV, "dummy-key-for-tests")
-    monkeypatch.setattr(
-        "generate_sentiment._momentum_context",
-        lambda sym, lookback_days: {"last_close": 1.0, "ret_5d_pct": 0.0,
-                                    "ret_20d_pct": 0.0, "ann_vol_pct": 10.0},
+    monkeypatch.setattr("generate_sentiment.LLMService", _FakeSvc)
+    res = generate_daily_sentiment(
+        symbols=["SPY"],
+        headlines_path=headlines,
+        output_path=out_path,
+        ledger_path=tmp_path / "llm_budget_ledger.db",
     )
-    captured: dict = {}
-
-    def transport(url, *, headers, body):
-        captured.update(body)
-        return _payload(GOOD)
-
-    generate(universe=list(CONTEXTS), out_path=str(tmp_path / "ds.json"), transport=transport)
-    assert captured["max_tokens"] >= 8000
-    assert captured["reasoning_effort"] == "low"
-    assert captured["model"] == config.LLM_MODEL
-    assert "deepseek-v4.1-flash-1017" in captured["model"]
-    assert "glm-5.3-flash" not in captured["model"]
+    assert res == {"SPY": {"score": 8.1, "reason": "breadth"}}
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["SPY"]["score"] == pytest.approx(8.1)
+    assert "updated_at" in written

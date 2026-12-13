@@ -1142,14 +1142,27 @@ def run_ai_general_staff_brief(
     Caches cleanly by input digest + 45m TTL so budget stays near $0 while delivering
     real live multi-source AI synthesis much faster than any human analyst desk.
     """
+    def _q_bucket(val: object, step: float = 0.05) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return None
+        return round(round(fval / step) * step, 4)
+
     payload = {
         "regime": regime,
         "forces": dict(forces),
-        "macro": {k: v for k, v in macro_snap.items() if v is not None},
+        "macro": {
+            k: (round(float(v), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+            for k, v in macro_snap.items()
+            if v is not None
+        },
         "polymarket": {
-            "fed_hike": poly_odds.get("fed_hike_prob"),
-            "fed_cut": poly_odds.get("fed_cut_prob"),
-            "geo_escalation": poly_odds.get("geopolitical_escalation_prob"),
+            "fed_hike": _q_bucket(poly_odds.get("fed_hike_prob")),
+            "fed_cut": _q_bucket(poly_odds.get("fed_cut_prob")),
+            "geo_escalation": _q_bucket(poly_odds.get("geopolitical_escalation_prob")),
             "top": [m.get("question", "")[:90] for m in (poly_odds.get("top_markets") or [])[:5]],
         },
         "federal_register": [x.title[:110] for x in law_items[:5]],
@@ -1222,18 +1235,18 @@ def run_ai_general_staff_brief(
                 {
                     "role": "system",
                     "content": (
-                        "You are the Chief Intelligence Officer of a sovereign macro quant fund "
-                        "(surpassing Financial Times and The Economist). Synthesize the live primary "
-                        "law, central bank (Fed/ECB/BoJ/SEC), FRED liquidity, Polymarket odds, science, "
-                        "and multi-ticker news into a razor-sharp, non-obvious JSON briefing with "
-                        "second/third-order causal insight and a ruthless Red-Team counter-thesis. "
-                        "Return JSON only matching the exact schema."
+                        "You are the Chief Intelligence Officer of a sovereign macro quant fund. "
+                        "Synthesize live primary law, central banks (Fed/ECB/BoJ/SEC), FRED liquidity, "
+                        "Polymarket odds, science, and market news into a concise JSON briefing with keys: "
+                        "headline_directive (str), scout_findings (list of <=3 short bullets), "
+                        "hidden_second_order_risk (str), red_team_attack (str), command_posture (str). "
+                        "Keep each string field <= 2 concise sentences. Return a single valid JSON object only."
                     ),
                 },
                 {"role": "user", "content": prompt_body},
             ),
             json_schema=schema,
-            response_format={"type": "json_schema", "json_schema": {"name": "sovereign_oracle_brief", "schema": schema}},
+            response_format={"type": "json_object"},
             cache_control=(),
             prefix_hash=hashlib.sha256(b"sovereign_oracle_brief_v3").hexdigest(),
             prompt_hash=hashlib.sha256(prompt_body.encode("utf-8")).hexdigest(),

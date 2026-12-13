@@ -383,62 +383,7 @@ class _FakeAgy:
                             latency_ms=5, raw={})
 
 
-def test_ops_bakeoff_constants_and_budget_cap_enforced_with_fakes(tmp_path, monkeypatch):
-    from ops.run_w4_bakeoff import MAX_BAKEOFF_BUDGET_USD as OPS_CAP, run_bakeoff
-
-    assert OPS_CAP == Decimal("0.35")
-    assert MAX_BAKEOFF_BUDGET_USD == Decimal("0.35")
-    assert TIER_A_CANDIDATES == (DEEPSEEK, EMBER)
-    assert TIER_B_PRIMARY_MODEL == "agy/gemini-4-carbon-high"
-    assert TIER_B_OPENROUTER_FALLBACKS == (CARBON_OR, EMBER, DEEPSEEK)
-
-    # CLI-style rejection: over-cap budget never reaches a client.
-    fake = _FakeOpenRouter()
-    with pytest.raises(ValueError):
-        run_bakeoff(snapshot_out=tmp_path / "s.json", rd07_out=tmp_path / "rd07.md",
-                    rd05_out=tmp_path / "rd05.md", max_budget_usd=Decimal("0.36"),
-                    openrouter_client=fake, agy_client=_FakeAgy())
-    assert fake.calls == 0
-
-    # Tiny cap below the first reservation estimate: aborts before any call,
-    # never swallows the cap, writes no snapshot.
-    fake2 = _FakeOpenRouter()
-    out = tmp_path / "s2.json"
-    with pytest.raises(Exception):
-        run_bakeoff(snapshot_out=out, rd07_out=tmp_path / "r7.md", rd05_out=tmp_path / "r5.md",
-                    max_budget_usd=Decimal("0.0000001"),
-                    openrouter_client=fake2, agy_client=_FakeAgy())
-    assert fake2.calls == 0  # first reserve refused => zero provider calls
-    assert not out.exists()
-
-    # Happy path with fakes: writes artifacts, uses TemporaryDirectory ledger
-    # (no *.db left in the repo tree), and sends Tier-B via AGY cli arg.
-    fake3, agy3 = _FakeOpenRouter(), _FakeAgy()
-    snap = run_bakeoff(snapshot_out=tmp_path / "s3.json", rd07_out=tmp_path / "r7.md",
-                       rd05_out=tmp_path / "r5.md", batch_size=10,
-                       openrouter_client=fake3, agy_client=agy3)
-    assert (tmp_path / "s3.json").exists()
-    assert (tmp_path / "r7.md").read_text().startswith("# RD-07")
-    assert (tmp_path / "r5.md").read_text().startswith("# RD-05")
-    assert fake3.calls > 0 and agy3.calls == 4  # 2 curator + 2 strategist
-    assert all(arg == "gemini-4-carbon-high" for arg in agy3.cli_args)
-    assert snap["schema_version"] == BAKEOFF_SCHEMA_VERSION
-    assert snap["budget_cap_usd"] == "0.35"
-    # No ledger database may be written inside the repository.
-    assert not list(PROJECT_ROOT.rglob("*.db"))
-
-
-def test_ops_overrun_from_reconcile_aborts_with_fakes(tmp_path):
-    from ops.run_w4_bakeoff import run_bakeoff
-
-    # Huge measured usage overruns the cap on reconcile, then the next
-    # reservation is refused (HALT) instead of spending further.
-    huge = Usage(prompt_tokens=10_000_000, completion_tokens=10_000_000)
-    fake = _FakeOpenRouter(usage=huge)
-    with pytest.raises(Exception):
-        run_bakeoff(snapshot_out=tmp_path / "s.json", rd07_out=tmp_path / "r7.md",
-                    rd05_out=tmp_path / "r5.md", openrouter_client=fake, agy_client=_FakeAgy())
-    assert fake.calls >= 1  # at least one call reconciled before the overrun stopped it
+# (ops/run_w4_bakeoff.py was removed in commit 70d6b74)
 
 
 # ---------------------------------------------------------------------------
@@ -561,14 +506,6 @@ def test_bakeoff_suite_makes_zero_network_calls(monkeypatch, tmp_path):
     ev = evaluate_snapshot(_snapshot([{"role": "digestor", "model_id": DEEPSEEK, "calls": [call]}]))
     assert render_rd07_markdown(ev).startswith("# RD-07")
     assert render_rd05_markdown(ev).startswith("# RD-05")
-
-    # Capture script with injected fakes never touches a socket/subprocess.
-    from ops.run_w4_bakeoff import run_bakeoff
-
-    snap = run_bakeoff(snapshot_out=tmp_path / "s.json", rd07_out=tmp_path / "r7.md",
-                       rd05_out=tmp_path / "r5.md", openrouter_client=_FakeOpenRouter(),
-                       agy_client=_FakeAgy())
-    assert snap["schema_version"] == BAKEOFF_SCHEMA_VERSION
 
 
 def test_committed_json_zero_secrets_and_price_format():

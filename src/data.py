@@ -1102,6 +1102,76 @@ class PointInTimeFeatureStore:
 
         return _os.path.join(self.storage_path, config.PIT_NEWS_FILENAME)
 
+    def append_records_to_disk(self, records: Iterable[PointInTimeRecord]) -> int:
+        """Append only new/updated PIT records in O(k) without rewriting historical JSONL.
+
+        Cleanly avoids loading and rewriting hundreds of megabytes of historical
+        feature records inside low-memory collector cycles, and prunes orphaned
+        ``records_*.tmp`` files older than 1 hour.
+        """
+        import fcntl
+        import json as _json
+        import os as _os
+        import time as _time
+
+        valid_records: list[PointInTimeRecord] = []
+        for rec in records:
+            conf = float(rec.confidence)
+            if not (0.0 <= conf <= 1.0):
+                continue
+            norm = PointInTimeRecord(
+                event_time=_to_utc(rec.event_time),
+                available_at=_to_utc(rec.available_at),
+                source=rec.source,
+                entity_id=rec.entity_id,
+                field=rec.field,
+                value=rec.value,
+                revision_id=rec.revision_id,
+                confidence=conf,
+                retrieved_at=(
+                    _to_utc(rec.retrieved_at) if rec.retrieved_at is not None else None
+                ),
+            )
+            valid_records.append(norm)
+
+        self.upsert_records(valid_records)
+        if not valid_records:
+            return 0
+
+        written = 0
+        try:
+            _os.makedirs(self.storage_path, exist_ok=True)
+            now_epoch = _time.time()
+            try:
+                for name in _os.listdir(self.storage_path):
+                    if name.startswith("records_") and name.endswith(".tmp"):
+                        orphan = _os.path.join(self.storage_path, name)
+                        try:
+                            if now_epoch - _os.path.getmtime(orphan) > 3600.0:
+                                _os.unlink(orphan)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+            lines = [
+                _json.dumps(_pit_record_payload(rec)) + "\n" for rec in valid_records
+            ]
+            with open(f"{self.records_path}.lock", "a+", encoding="utf-8") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    with open(self.records_path, "a", encoding="utf-8") as fh:
+                        fh.writelines(lines)
+                        fh.flush()
+                        _os.fsync(fh.fileno())
+                        written = len(lines)
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        except Exception as exc:  # noqa: BLE001 -- persistence must not crash collector
+            print(f"[pit] Failed to append records: {exc}")
+            return 0
+        return written
+
     def save_to_disk(self) -> int:
         """
         Persist all records + news to JSONL under storage_path (atomic replace).

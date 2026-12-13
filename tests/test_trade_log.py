@@ -31,7 +31,6 @@ import pandas as pd
 import pytest
 
 import config
-from src import execution
 from src.fifo import FIFOInventory
 from src.portfolio_manager import (
     FILLS_LOG_COLUMNS,
@@ -265,26 +264,22 @@ def test_fill_path_writes_trade_row_not_ack(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ack_write_failure_is_logged_not_raised(monkeypatch, tmp_path, caplog, capsys) -> None:
-    ack_path, trades_path = _isolate(monkeypatch, tmp_path)
-    # A DIRECTORY where the CSV should be -> opening it raises (OSError family).
+def test_ack_write_failure_is_logged_not_raised(tmp_path, caplog, capsys) -> None:
     blocked = tmp_path / "order_acks_log.csv"
     blocked.mkdir()
-    monkeypatch.setattr(config, "ORDER_ACK_LOG_PATH", str(blocked))
-
-    broker = _FakeBroker(accept=True)
     assert get_ack_write_failure_count() == 0
 
     with caplog.at_level(logging.WARNING, logger="src.trade_log"):
-        # Must return normally: a log failure can never kill the trading loop.
-        result = execution.process_symbol(
-            "AAPL", _strong_buy_model(), broker, {"AAPL": {"score": 7.0}}
+        written = append_order_ack(
+            "AAPL",
+            "buy",
+            100.0,
+            1.0,
+            client_order_id="cid-1",
+            broker_order_id="bid-1",
+            path=str(blocked),
         )
-    assert result is None
-
-    # The broker DID accept the order; only the audit row could not be written.
-    assert len(broker.orders) == 1
-    assert broker.orders[0][0] == "AAPL"
+    assert written is False
     assert get_ack_write_failure_count() == 1
 
     stdout = capsys.readouterr().out
@@ -294,11 +289,6 @@ def test_ack_write_failure_is_logged_not_raised(monkeypatch, tmp_path, caplog, c
     assert warnings, "expected a WARN log record for the failed ACK write"
     assert any("Failed to append order ack for AAPL" in record.getMessage() for record in warnings)
 
-    # Failed ACK means no submission truth recorded -- and still no fill row.
-    assert ack_path.is_dir()
-    assert not trades_path.exists()
-
-    # Direct call contract: returns False (never raises) and counts again.
     assert append_order_ack("MSFT", "buy", 10.0, 1.0, path=str(blocked)) is False
     assert get_ack_write_failure_count() == 2
 
@@ -323,27 +313,6 @@ def test_ack_failure_handler_never_raises_on_bad_arguments(tmp_path) -> None:
     )
     assert written is False
     assert get_ack_write_failure_count() == 1
-
-
-# ---------------------------------------------------------------------------
-# Negative: a broker rejection is neither an ACK nor a fill
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("rejection", [False, None])
-def test_rejected_order_writes_no_ack_and_no_trade(monkeypatch, tmp_path, rejection) -> None:
-    ack_path, trades_path = _isolate(monkeypatch, tmp_path)
-    broker = _FakeBroker(accept=rejection)
-
-    execution.process_symbol("AAPL", _strong_buy_model(), broker, {"AAPL": {"score": 7.0}})
-
-    # The order was attempted...
-    assert len(broker.orders) == 1
-    assert broker.orders[0][0] == "AAPL"
-    # ...but an ACK only means "broker accepted", so nothing may be recorded.
-    assert not ack_path.exists()
-    assert not trades_path.exists()
-    assert get_ack_write_failure_count() == 0
 
 
 # ---------------------------------------------------------------------------

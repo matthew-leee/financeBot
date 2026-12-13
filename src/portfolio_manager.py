@@ -27,9 +27,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import config
+from src.broker import BrokerTruthOk, BrokerUnavailableError
 from src.fifo import FIFOInventory
 from src.primitives import atomic_write_json, canonical_symbol, finite_or_none
 from src.trade_log import TRADE_LOG_COLUMNS
+
+
+class PortfolioStateCorruptError(RuntimeError):
+    """Raised when persisted portfolio_state.json exists but cannot be parsed."""
 
 _FLAT_EPS = 1e-12
 
@@ -413,6 +418,9 @@ class PortfolioManager:
             raw_positions = list(fn())
         except Exception as exc:  # noqa: BLE001 -- unknown truth, keep reserves
             print(f"[pm] Failed to fetch broker positions: {exc}")
+            return None
+        ok_fn = getattr(self.broker, "last_positions_ok", None)
+        if callable(ok_fn) and ok_fn() is False:
             return None
         quantities: dict[str, float] = {}
         for raw in raw_positions:
@@ -936,7 +944,17 @@ class PortfolioManager:
             open_orders = list(raw_open)
         except Exception:  # noqa: BLE001 -- fail closed
             return False
+        return self._reconcile_pending_orders_list(
+            open_orders, broker_quantities=broker_quantities
+        )
 
+    def _reconcile_pending_orders_list(
+        self,
+        open_orders: list,
+        *,
+        broker_quantities: dict[str, float] | None = None,
+    ) -> bool:
+        """Core pending-order reconciliation against a verified open-order list."""
         open_order_ids: set[str] = set()
         open_reduce_symbols: dict[str, set[str]] = {}
         for order in open_orders:
@@ -1083,26 +1101,53 @@ class PortfolioManager:
 
         return changed
 
-    def reconcile_with_broker(self) -> list[ReconciliationDiff]:
-        """Compare broker positions to internal FIFO positions."""
-        broker_positions = self._broker_positions()
+    def _reconcile_positions_and_diffs(
+        self,
+        broker_positions: dict[str, BrokerPosition],
+        *,
+        open_orders_override: list | None = None,
+    ) -> list[ReconciliationDiff]:
+        """Reconcile pending orders and compare verified broker positions to FIFO."""
+        broker_quantities = {sym: float(pos.quantity) for sym, pos in broker_positions.items()}
         pending_qty_before = dict(self._pending_reduce_qty)
         pending_orders_before = {
             k: dict(v) for k, v in self._pending_reduce_orders.items()
         }
-        self._sync_pending_reductions()
+        for sym in list(self._pending_reduce_qty):
+            now_abs = abs(broker_quantities.get(sym, 0.0))
+            signed_previous = self._broker_position_qty_seen.get(sym)
+            previous = None if signed_previous is None else abs(signed_previous)
+            if now_abs <= _FLAT_EPS:
+                self._forget_pending_reduction(sym)
+                continue
+            reserved = float(self._pending_reduce_qty[sym])
+            if previous is not None and now_abs < previous - 1e-12:
+                reserved -= previous - now_abs
+            reserved = min(reserved, now_abs)
+            if reserved <= 1e-9:
+                self._forget_pending_reduction(sym)
+            else:
+                self._pending_reduce_qty[sym] = reserved
+        self._broker_position_qty_seen = {
+            sym: float(qty) for sym, qty in broker_quantities.items()
+        }
         sync_changed = (
             self._pending_reduce_qty != pending_qty_before
             or self._pending_reduce_orders != pending_orders_before
         )
-        broker_quantities = self._broker_position_quantities()
-        reconciled_changed = self._reconcile_pending_orders_with_broker_open_book(
-            broker_quantities=broker_quantities
+        reconciled_changed = (
+            self._reconcile_pending_orders_with_open_orders(
+                open_orders_override, broker_quantities=broker_quantities
+            )
+            if open_orders_override is not None
+            else self._reconcile_pending_orders_with_broker_open_book(
+                broker_quantities=broker_quantities
+            )
         )
         if sync_changed or reconciled_changed:
             self._save_state()
-        internal = self.fifo.positions()
 
+        internal = self.fifo.positions()
         all_symbols = set(broker_positions) | set(internal)
         minor_threshold = max(config.MAX_RECONCILIATION_QTY_DIFF, _DUST_THRESHOLD)
 
@@ -1145,19 +1190,46 @@ class PortfolioManager:
             )
         return diffs
 
+    def _reconcile_pending_orders_with_open_orders(
+        self, raw_open: list, *, broker_quantities: dict[str, float] | None = None
+    ) -> bool:
+        """Reconcile pending buys / reductions against a pre-fetched verified open book."""
+        if (
+            not self._pending_buy_notional
+            and not self._pending_reduce_orders
+            and not self._pending_reduce_qty
+        ):
+            return False
+        return self._reconcile_pending_orders_list(
+            list(raw_open), broker_quantities=broker_quantities
+        )
+
+    def reconcile_with_broker(self) -> list[ReconciliationDiff]:
+        """Compare broker positions to internal FIFO positions.
+
+        Fails closed when broker positions cannot be proven (returns ``[]``
+        without wiping pending orders or emitting false MAJOR breaks).
+        """
+        broker_positions = self._broker_positions_strict()
+        if broker_positions is None:
+            print(
+                "[pm] broker positions unavailable; skipping reconciliation "
+                "(preserving FIFO & pending orders)."
+            )
+            return []
+        return self._reconcile_positions_and_diffs(broker_positions)
+
     def major_break_count(self, diffs: list[ReconciliationDiff]) -> int:
         return sum(1 for d in diffs if d.severity == "major")
 
-    def snapshot(self) -> PortfolioSnapshot:
-        """Return a broker-truth portfolio snapshot."""
-        positions = self._broker_positions()
-        equity = self._broker_equity()
-        if equity is None:
-            equity = sum(p.market_value for p in positions.values())
-        cash = self._broker_cash()
-        if cash is None:
-            cash = equity - sum(p.market_value for p in positions.values())
-
+    def _build_snapshot(
+        self,
+        *,
+        positions: dict[str, BrokerPosition],
+        equity: float,
+        cash: float,
+        as_of: datetime | None = None,
+    ) -> PortfolioSnapshot:
         gross = sum(abs(p.market_value) for p in positions.values())
         net = sum(p.market_value for p in positions.values())
         unrealized = sum(p.unrealized_pnl for p in positions.values())
@@ -1165,9 +1237,8 @@ class PortfolioManager:
             sym: (p.market_value / equity if equity else 0.0)
             for sym, p in positions.items()
         }
-
         return PortfolioSnapshot(
-            as_of=_to_utc(None),
+            as_of=_to_utc(as_of),
             equity=float(equity),
             cash=float(cash),
             positions=positions,
@@ -1177,6 +1248,65 @@ class PortfolioManager:
             realized_pnl=self.realized_pnl,
             unrealized_pnl=float(unrealized),
         )
+
+    def snapshot(self) -> PortfolioSnapshot:
+        """Return a broker-truth portfolio snapshot; raise BrokerUnavailableError if unproven."""
+        positions = self._broker_positions_strict()
+        if positions is None:
+            raise BrokerUnavailableError("broker positions unavailable")
+        equity = self._broker_equity()
+        account_ok_fn = getattr(self.broker, "last_account_ok", None)
+        if callable(account_ok_fn) and account_ok_fn() is False:
+            raise BrokerUnavailableError("broker account unavailable")
+        cash = self._broker_cash()
+        if callable(account_ok_fn) and account_ok_fn() is False:
+            raise BrokerUnavailableError("broker account unavailable")
+        if equity is None:
+            if cash is not None:
+                equity = float(cash) + sum(p.market_value for p in positions.values())
+            elif positions:
+                equity = sum(p.market_value for p in positions.values())
+            else:
+                raise BrokerUnavailableError("broker equity unavailable")
+        if not math.isfinite(float(equity)) or float(equity) <= 0.0:
+            raise BrokerUnavailableError(f"broker equity non-positive or non-finite: {equity!r}")
+        if cash is None:
+            cash = float(equity) - sum(p.market_value for p in positions.values())
+        return self._build_snapshot(positions=positions, equity=float(equity), cash=float(cash))
+
+    def ingest_truth_bundle(
+        self, bundle: BrokerTruthOk
+    ) -> tuple[list[BrokerFill], list[ReconciliationDiff], PortfolioSnapshot]:
+        """Atomically apply fills, reconcile, and build snapshot from one verified BrokerTruthOk."""
+        fills = [self.normalize_broker_fill(raw) for raw in bundle.recent_fills]
+        fills.sort(key=lambda fill: (_to_utc(fill.filled_at), fill.fill_id))
+        applied: list[BrokerFill] = []
+        for fill in fills:
+            if fill.fill_id in self.processed_fill_ids:
+                continue
+            self.apply_fill(fill)
+            self.processed_fill_ids.add(fill.fill_id)
+            if fill.side == "buy":
+                self._release_pending_buy(
+                    fill.order_id,
+                    filled_qty=fill.filled_qty,
+                    filled_price=fill.filled_price,
+                )
+            applied.append(fill)
+        if applied:
+            self._save_state()
+
+        positions = self._parse_broker_positions(bundle.positions)
+        diffs = self._reconcile_positions_and_diffs(
+            positions, open_orders_override=list(bundle.open_orders)
+        )
+        snap = self._build_snapshot(
+            positions=positions,
+            equity=float(bundle.equity),
+            cash=float(bundle.cash),
+            as_of=bundle.fetched_at,
+        )
+        return applied, diffs, snap
 
     def current_position_symbols(self) -> set[str]:
         """Symbols with a nonzero broker position.
@@ -1270,14 +1400,9 @@ class PortfolioManager:
             print(f"[pm] Order submission failed: {exc}")
             return None
 
-    def _broker_positions(self) -> dict[str, BrokerPosition]:
-        try:
-            raw_positions = list(self.broker.get_all_positions())
-        except Exception as exc:  # noqa: BLE001
-            print(f"[pm] Failed to fetch broker positions: {exc}")
-            return {}
+    def _parse_broker_positions(self, raw_positions: object) -> dict[str, BrokerPosition]:
         out: dict[str, BrokerPosition] = {}
-        for raw in raw_positions:
+        for raw in raw_positions or ():
             if isinstance(raw, BrokerPosition):
                 symbol = _canonical_symbol(raw.symbol)
                 out[symbol] = BrokerPosition(
@@ -1303,6 +1428,22 @@ class PortfolioManager:
                 unrealized_pnl=float(_get(raw, "unrealized_pl") or _get(raw, "unrealized_pnl") or 0.0),
             )
         return out
+
+    def _broker_positions_strict(self) -> dict[str, BrokerPosition] | None:
+        """Fetch and parse broker positions, returning None on any broker error."""
+        try:
+            raw_positions = list(self.broker.get_all_positions())
+        except Exception as exc:  # noqa: BLE001
+            print(f"[pm] Failed to fetch broker positions: {exc}")
+            return None
+        ok_fn = getattr(self.broker, "last_positions_ok", None)
+        if callable(ok_fn) and ok_fn() is False:
+            return None
+        return self._parse_broker_positions(raw_positions)
+
+    def _broker_positions(self) -> dict[str, BrokerPosition]:
+        positions = self._broker_positions_strict()
+        return positions if positions is not None else {}
 
     def _broker_position_qty(self, symbol: str) -> float:
         positions = self._broker_positions()
@@ -1361,8 +1502,17 @@ class PortfolioManager:
         if not self.state_path or not os.path.exists(self.state_path):
             return
         try:
+            if os.path.getsize(self.state_path) == 0:
+                return
+        except OSError as exc:
+            raise PortfolioStateCorruptError(
+                f"Cannot stat portfolio state {self.state_path}: {exc}"
+            ) from exc
+        try:
             with open(self.state_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+            if not isinstance(data, dict):
+                raise ValueError(f"expected JSON object, got {type(data).__name__}")
             self.processed_fill_ids = set(data.get("processed_fill_ids", []))
             self.realized_pnl = float(data.get("realized_pnl", 0.0))
             self._order_ref_price = {
@@ -1386,8 +1536,10 @@ class PortfolioManager:
             }
             if "fifo" in data:
                 self.fifo = FIFOInventory.from_dict(data["fifo"])
-        except Exception:  # noqa: BLE001 -- corrupt state -> start conservative
-            pass
+        except Exception as exc:
+            raise PortfolioStateCorruptError(
+                f"Corrupt portfolio state at {self.state_path}: {type(exc).__name__}: {exc}"
+            ) from exc
 
     def _save_state(self) -> None:
         try:

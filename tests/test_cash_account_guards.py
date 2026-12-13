@@ -256,10 +256,21 @@ def test_reductions_never_dampened_even_inside_cooldown() -> None:
         -0.05,
         last_increase_at=NOW - timedelta(seconds=10),
         now=NOW,
+        current_weight=0.10,
         factor=0.25,
         cooldown_seconds=900.0,
     )
     assert damped == -0.05 and not blocked
+
+    short_cover, cover_blocked = apply_turnover_dampening(
+        0.05,
+        last_increase_at=NOW - timedelta(seconds=10),
+        now=NOW,
+        current_weight=-0.10,
+        factor=0.25,
+        cooldown_seconds=900.0,
+    )
+    assert short_cover == 0.05 and not cover_blocked
 
 
 def test_increase_scaled_by_factor() -> None:

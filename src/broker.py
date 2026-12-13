@@ -145,6 +145,36 @@ def _resolve_time_in_force(*, symbol: str, post_only: bool, tif: object):
     del post_only  # equity TIF does not change; kept for the explicit contract
     return tif.DAY  # type: ignore[attr-defined]
 
+class BrokerUnavailableError(RuntimeError):
+    """Raised when broker truth cannot be proven complete and fresh."""
+
+
+@dataclass(frozen=True)
+class BrokerTruthOk:
+    """Verified single-pass bundle of broker account, positions, open orders, and fills."""
+
+    fetched_at: datetime
+    equity: float
+    cash: float
+    positions: tuple[object, ...]
+    open_orders: tuple[object, ...]
+    recent_fills: tuple[dict, ...]
+    account_id: str | None = None
+
+
+@dataclass(frozen=True)
+class BrokerTruthUnavailable:
+    """Explicit failure sentinel when any leg of broker truth cannot be read."""
+
+    fetched_at: datetime
+    failed_stage: str
+    error_type: str
+    detail: str
+
+
+BrokerTruthBundle = BrokerTruthOk | BrokerTruthUnavailable
+
+
 @dataclass(frozen=True)
 class BrokerRiskSnapshot:
     """
@@ -195,7 +225,10 @@ class Broker:
         self._last_order_id: str | None = None
         self._last_client_order_id: str | None = None
         self.accounting_ledger: object | None = None
+        self._last_account_ok: bool = True
+        self._last_positions_ok: bool = True
         self._last_open_orders_ok: bool = True
+        self._last_fills_ok: bool = True
         self._last_submit_ambiguous: bool = False
         self._call_log: deque[int] = deque(maxlen=_API_ERROR_WINDOW)  # 1=error 0=ok
         self._available: bool = True
@@ -282,14 +315,31 @@ class Broker:
         self._cached_account_id = value
         return value
 
+    def last_account_ok(self) -> bool:
+        """True when the most recent account read succeeded with finite equity/cash."""
+        return bool(getattr(self, "_last_account_ok", True))
+
+    def last_positions_ok(self) -> bool:
+        """True when the most recent open-positions read succeeded."""
+        return bool(getattr(self, "_last_positions_ok", True))
+
+    def last_fills_ok(self) -> bool:
+        """True when the most recent recent-fills read succeeded."""
+        return bool(getattr(self, "_last_fills_ok", True))
+
     def get_equity(self) -> "float | None":
         """Current account equity, or None on failure."""
         self._throttle()
         try:
             acct = self._client.get_account()
+            val = float(acct.equity)
+            if not math.isfinite(val):
+                raise ValueError(f"non-finite equity: {acct.equity!r}")
+            self._last_account_ok = True
             self._note(True, health=True)
-            return float(acct.equity)
+            return val
         except Exception as exc:  # noqa: BLE001
+            self._last_account_ok = False
             self._note(False, health=True)
             print(f"[broker] get_equity failed: {exc}")
             return None
@@ -299,9 +349,14 @@ class Broker:
         self._throttle()
         try:
             acct = self._client.get_account()
+            val = float(acct.cash)
+            if not math.isfinite(val):
+                raise ValueError(f"non-finite cash: {acct.cash!r}")
+            self._last_account_ok = True
             self._note(True, health=True)
-            return float(acct.cash)
+            return val
         except Exception as exc:  # noqa: BLE001
+            self._last_account_ok = False
             self._note(False, health=True)
             print(f"[broker] get_cash failed: {exc}")
             return None
@@ -646,13 +701,15 @@ class Broker:
         return result
 
     def get_open_positions(self) -> list:
-        """List of open positions; empty list on failure."""
+        """List of open positions; empty list on failure (see ``last_positions_ok()``)."""
         self._throttle()
         try:
             positions = list(self._client.get_all_positions())
+            self._last_positions_ok = True
             self._note(True, health=True)
             return positions
         except Exception as exc:  # noqa: BLE001
+            self._last_positions_ok = False
             self._note(False, health=True)
             print(f"[broker] get_open_positions failed: {exc}")
             return []
@@ -958,26 +1015,8 @@ class Broker:
 
         return out
 
-    def list_recent_fills(self, limit: int = 100) -> list:
-        """
-        Return recent per-fill execution events as normalized dicts.
-
-        Sourced from Alpaca's account activities (FILL) feed, which gives one
-        row per (partial) fill with a unique id -- exactly what the portfolio
-        manager needs for idempotent, fill-truth FIFO accounting. Each dict is
-        pre-shaped to the PortfolioManager.normalize_broker_fill contract.
-        """
-        self._throttle()
-        try:
-            raw = self._client.get(
-                "/account/activities/FILL", data={"page_size": int(limit)}
-            )
-            self._note(True, health=True)
-        except Exception as exc:  # noqa: BLE001
-            self._note(False, health=True)
-            print(f"[broker] list_recent_fills failed: {exc}")
-            return []
-
+    def _normalize_fill_activities(self, raw: object) -> list[dict]:
+        """Normalize raw Alpaca FILL activities into PortfolioManager fill dicts."""
         if isinstance(raw, list):
             activities = raw
         elif isinstance(raw, dict):
@@ -985,7 +1024,7 @@ class Broker:
         else:
             activities = []
 
-        fills: list = []
+        fills: list[dict] = []
         for act in activities:
             if isinstance(act, dict):
                 get = act.get
@@ -1009,6 +1048,121 @@ class Broker:
                 print(f"[broker] skipping malformed fill activity: {exc}")
                 continue
         return fills
+
+    def list_recent_fills(self, limit: int = 100) -> list:
+        """
+        Return recent per-fill execution events as normalized dicts.
+
+        Sourced from Alpaca's account activities (FILL) feed, which gives one
+        row per (partial) fill with a unique id -- exactly what the portfolio
+        manager needs for idempotent, fill-truth FIFO accounting. Each dict is
+        pre-shaped to the PortfolioManager.normalize_broker_fill contract.
+        """
+        self._throttle()
+        try:
+            raw = self._client.get(
+                "/account/activities/FILL", data={"page_size": int(limit)}
+            )
+            self._last_fills_ok = True
+            self._note(True, health=True)
+        except Exception as exc:  # noqa: BLE001
+            self._last_fills_ok = False
+            self._note(False, health=True)
+            print(f"[broker] list_recent_fills failed: {exc}")
+            return []
+        return self._normalize_fill_activities(raw)
+
+    def fetch_truth_bundle(self, *, fill_limit: int = 100) -> BrokerTruthBundle:
+        """Fetch account, positions, open orders, and fills atomically per pass.
+
+        Never fabricates ``0.0``, ``[]``, or ``{}`` on upstream failure: if ANY
+        required endpoint fails or returns incomplete/non-finite data, returns
+        :class:`BrokerTruthUnavailable` so downstream portfolio/risk layers never
+        confuse an outage with a flat or zero-equity account.
+        """
+        now = datetime.now(timezone.utc)
+
+        # 1. Account (equity + cash + cached account id)
+        self._throttle()
+        try:
+            acct = self._client.get_account()
+            equity = _finite_float(getattr(acct, "equity", None))
+            cash = _finite_float(getattr(acct, "cash", None))
+            if equity is None or equity <= 0.0:
+                raise ValueError(f"invalid account equity: {getattr(acct, 'equity', None)!r}")
+            if cash is None:
+                raise ValueError(f"invalid account cash: {getattr(acct, 'cash', None)!r}")
+            for id_field in ("id", "account_id", "account_number"):
+                raw_id = getattr(acct, id_field, None)
+                if raw_id is not None and str(raw_id).strip():
+                    self._cached_account_id = str(raw_id).strip()
+                    break
+            self._last_account_ok = True
+            self._note(True, health=True)
+        except Exception as exc:  # noqa: BLE001
+            self._last_account_ok = False
+            self._note(False, health=True)
+            return BrokerTruthUnavailable(
+                fetched_at=now,
+                failed_stage="account",
+                error_type=type(exc).__name__,
+                detail=str(exc),
+            )
+
+        # 2. Open positions
+        self._throttle()
+        try:
+            positions = tuple(self._client.get_all_positions())
+            self._last_positions_ok = True
+            self._note(True, health=True)
+        except Exception as exc:  # noqa: BLE001
+            self._last_positions_ok = False
+            self._note(False, health=True)
+            return BrokerTruthUnavailable(
+                fetched_at=now,
+                failed_stage="positions",
+                error_type=type(exc).__name__,
+                detail=str(exc),
+            )
+
+        # 3. Open orders (complete pagination required)
+        open_orders = list(self.list_open_orders())
+        if not self.last_open_orders_ok():
+            return BrokerTruthUnavailable(
+                fetched_at=now,
+                failed_stage="open_orders",
+                error_type="IncompleteOpenOrdersError",
+                detail="list_open_orders failed or pagination incomplete",
+            )
+
+        # 4. Recent fills
+        self._throttle()
+        try:
+            raw_fills = self._client.get(
+                "/account/activities/FILL", data={"page_size": int(fill_limit)}
+            )
+            fills = tuple(self._normalize_fill_activities(raw_fills))
+            self._last_fills_ok = True
+            self._note(True, health=True)
+        except Exception as exc:  # noqa: BLE001
+            self._last_fills_ok = False
+            self._note(False, health=True)
+            return BrokerTruthUnavailable(
+                fetched_at=now,
+                failed_stage="fills",
+                error_type=type(exc).__name__,
+                detail=str(exc),
+            )
+
+        return BrokerTruthOk(
+            fetched_at=datetime.now(timezone.utc),
+            equity=float(equity),
+            cash=float(cash),
+            positions=positions,
+            open_orders=tuple(open_orders),
+            recent_fills=fills,
+            account_id=self._cached_account_id,
+        )
 
     def submit_market_order(self, symbol: str, qty: float, side: str) -> bool:
         """

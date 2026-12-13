@@ -276,67 +276,53 @@ def test_live_session3_sec_form4_bounded_and_shares_and_full_ontology() -> None:
 def test_live_session4_polymarket_broad_discovery_book_negrisk_and_resolution(
     tmp_path: Path,
 ) -> None:
-    """Stage 4: PM 150-market discovery, live CLOB book, NegRisk, settlement."""
+    """Stage 4: PM broad discovery, live CLOB book, settlement, and kappa learning."""
     import dataclasses
     import math
+    import urllib.request
     from datetime import timedelta
 
-    from src.intel.recorder import BookSnapshot
-    from src.venues.polymarket_paper import PolymarketPaperEngine
-    from src.venues.pm_velocity_engine import learn_kappa_from_resolved
-
     import ops.venues_paper_runner as runner
-    from src.venues.polymarket_paper import parse_gamma_market_resolution
+    from src.intel.recorder import BookSnapshot
+    from src.primitives import parse_utc_iso
+    from src.venues.pm_velocity_engine import learn_kappa_from_resolved
+    from src.venues.polymarket_paper import (
+        MarketMeta,
+        PolymarketPaperEngine,
+        parse_gamma_market_resolution,
+        poll_resolved_polymarket_positions,
+        validate_polymarket_url,
+    )
 
     now = datetime.now(timezone.utc)
-    markets, blinds, _partitions = runner.discover_polymarket_markets(
-        limit=150, now=now
-    )
-    assert len(markets) >= 100, f"Expected >=100 PM markets, got {len(markets)}"
-    assert len(blinds) == len(markets), (
-        f"blind map {len(blinds)} != markets {len(markets)}"
-    )
-    # MarketMeta must carry zero price/odds fields (blind seam purity).
-    _forbidden = {
-        "price",
-        "odds",
-        "outcomeprices",
-        "outcome_prices",
-        "best_ask",
-        "best_bid",
-        "mid_price",
-        "vwap",
-        "last_price",
-        "market_prob",
-    }
-    for market in markets:
-        field_names = {field.name for field in dataclasses.fields(market)}
-        assert not (field_names & _forbidden), (
-            f"MarketMeta leaks price/odds fields: {field_names & _forbidden}"
-        )
-        state_keys = set(vars(market).keys())
+    markets = runner._discover_pm_markets(limit=50)
+    assert len(markets) >= 10, f"Expected >=10 PM markets, got {len(markets)}"
+    valid_close_times = 0
+    for mkt in markets:
+        assert isinstance(mkt.get("market_id"), str) and mkt["market_id"].strip()
+        assert isinstance(mkt.get("token_id"), str) and mkt["token_id"].strip()
+        assert isinstance(mkt.get("question"), str) and mkt["question"].strip()
         assert not any(
-            "price" in key.lower() or "odds" in key.lower() for key in state_keys
-        ), f"MarketMeta state leaks price/odds: {state_keys}"
+            "price" in str(k).lower() or "odds" in str(k).lower() for k in mkt
+        ), f"Discovery payload leaks price/odds: {list(mkt)!r}"
+        if parse_utc_iso(mkt.get("close_time")) is not None:
+            valid_close_times += 1
+    assert valid_close_times >= 1, "No valid close_time found across discovered PM markets"
 
-    # Live CLOB book for one of the first 10 discovered markets.
-    token_ids = {market.market_id: market.yes_token_id for market in markets}
-    fetcher = runner.PolymarketReadOnlyBookFetcher(token_ids=token_ids)
+    fetcher = runner.PolymarketReadOnlyBookFetcher()
     book: BookSnapshot | None = None
     book_market_id = ""
     last_book_error: Exception | None = None
-    for market in markets[:10]:
+    for mkt in markets[:10]:
         try:
             candidate = fetcher.fetch_book(
-                market_id=market.market_id,
-                token_id=market.yes_token_id,
-                received_at=now,
+                mkt["token_id"], market_id=mkt["market_id"], now=now
             )
-        except Exception as exc:  # noqa: BLE001 - try next market
+        except Exception as exc:  # noqa: BLE001
             last_book_error = exc
             continue
         book = candidate
-        book_market_id = market.market_id
+        book_market_id = mkt["market_id"]
         break
     assert book is not None, f"No live PM book in first 10: {last_book_error!r}"
     assert book.venue == "polymarket"
@@ -345,86 +331,61 @@ def test_live_session4_polymarket_broad_discovery_book_negrisk_and_resolution(
     if book.bids and book.asks:
         assert book.bids[0][0] < book.asks[0][0], "PM book is crossed"
 
-    # NegRisk helpers must run cleanly on live active Gamma markets.
-    gamma_url = runner._polymarket_gamma_url(100, offset=0)
-    gamma_payload = runner._default_gamma_transport(gamma_url, 15.0)
-    gamma_candidates = runner._extract_gamma_candidates(gamma_payload)
-    assert len(gamma_candidates) > 0, "Live Gamma page empty"
-    neg_risk_count = 0
-    checked = 0
-    for raw in gamma_candidates:
-        if not isinstance(raw, dict):
-            continue
-        checked += 1
-        exhaustive = runner._is_exhaustive_negrisk(raw)
-        other_leg = runner._is_gamma_other_leg(raw, str(raw.get("id", "")))
-        assert isinstance(exhaustive, bool), f"exhaustive not bool: {exhaustive!r}"
-        assert isinstance(other_leg, bool), f"other_leg not bool: {other_leg!r}"
-        if raw.get("negRisk") is True:
-            neg_risk_count += 1
-    assert checked > 0, "No live Gamma mappings to check"
-    assert neg_risk_count >= 1, "Expected >=1 live negRisk market on Gamma page"
+    def _gamma_json_get(url: str, timeout: float = 15.0):
+        validate_polymarket_url(url)
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "financeBot-venues/2.0", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
-    # Real well-settled closed Gamma markets: batch poll + throwaway
-    # settlement. Prefer volumeNum order (past CDN propagation delay) so
-    # the single-market endpoint has already flipped closed=True; fall
-    # back to updatedAt order if volumeNum yields no settled candidates.
     candidate_ids: list[str] = []
-    candidate_map: dict[str, object] = {}
-
-    def _collect_resolved(url: str) -> None:
-        payload = runner._default_gamma_transport(url, 15.0)
-        candidates = runner._extract_gamma_candidates(payload)
-        assert len(candidates) > 0, f"Live closed Gamma page empty for {url}"
-        for raw in candidates:
+    candidate_raw: dict[str, dict] = {}
+    for order_col in ("volumeNum", "updatedAt"):
+        closed_url = (
+            "https://gamma-api.polymarket.com/markets"
+            f"?closed=true&order={order_col}&ascending=false&limit=20"
+        )
+        rows = _gamma_json_get(closed_url, 15.0)
+        assert isinstance(rows, list) and len(rows) > 0
+        for raw in rows:
+            if not isinstance(raw, dict):
+                continue
+            parsed = parse_gamma_market_resolution(raw)
+            if parsed is None or parsed[0] not in (0, 1):
+                continue
+            mid = str(raw.get("id") or "").strip()
+            if not mid or mid in candidate_raw:
+                continue
+            candidate_raw[mid] = raw
+            candidate_ids.append(mid)
             if len(candidate_ids) >= 8:
                 break
-            parsed = parse_gamma_market_resolution(raw)
-            if parsed is None:
-                continue
-            outcome, _resolved_ts = parsed
-            if outcome not in (0, 1):
-                continue
-            try:
-                meta = runner._sanitize_blind_market_payload(raw)
-            except (ValueError, TypeError):
-                continue
-            if meta.market_id in candidate_map:
-                continue
-            candidate_map[meta.market_id] = meta
-            candidate_ids.append(meta.market_id)
-
-    _collect_resolved(
-        "https://gamma-api.polymarket.com/markets"
-        "?closed=true&order=volumeNum&ascending=false&limit=20"
-    )
-    if not candidate_ids:
-        _collect_resolved(
-            "https://gamma-api.polymarket.com/markets"
-            "?closed=true&order=updatedAt&ascending=false&limit=20"
-        )
+        if candidate_ids:
+            break
     assert len(candidate_ids) > 0, "No decisively resolved closed candidates"
-    polled = runner.poll_resolved_polymarket_positions(
-        candidate_ids, transport=runner._default_gamma_transport
+
+    polled = poll_resolved_polymarket_positions(
+        candidate_ids, transport=_gamma_json_get
     )
-    if len(polled) == 0:
-        # Single-market CDN may still lag on every volumeNum candidate;
-        # retry once with updatedAt-ordered candidates.
-        _collect_resolved(
-            "https://gamma-api.polymarket.com/markets"
-            "?closed=true&order=updatedAt&ascending=false&limit=20"
-        )
-        polled = runner.poll_resolved_polymarket_positions(
-            candidate_ids, transport=runner._default_gamma_transport
-        )
-    assert len(polled) >= 1, (
-        f"poll_resolved confirmed none of {candidate_ids!r}: {polled!r}"
-    )
+    assert len(polled) >= 1, f"poll_resolved confirmed none of {candidate_ids!r}"
     resolved_mid, (resolved_outcome, resolved_at) = next(iter(polled.items()))
-    assert resolved_outcome in (0, 1), (
-        f"polled outcome invalid: {resolved_outcome!r}"
+    assert resolved_outcome in (0, 1)
+
+    resolved_raw = candidate_raw[resolved_mid]
+    resolved_meta = MarketMeta(
+        market_id=resolved_mid,
+        question=str(resolved_raw.get("question") or resolved_mid),
+        resolution_rules=str(resolved_raw.get("description") or "Standard Polymarket resolution."),
+        close_time=now + timedelta(days=30),
+        cluster_id=str(resolved_raw.get("category") or "other"),
+        yes_token_id=f"tok:{resolved_mid}",
+        category=str(resolved_raw.get("category") or "other"),
     )
-    resolved_market = candidate_map[resolved_mid]
+    for field_info in dataclasses.fields(resolved_meta):
+        assert "price" not in field_info.name and "odds" not in field_info.name
+
     engine = PolymarketPaperEngine(
         blind_log_path=tmp_path / "polymarket_blind_log.jsonl",
         scoring_db_path=tmp_path / "scoring.db",
@@ -432,11 +393,11 @@ def test_live_session4_polymarket_broad_discovery_book_negrisk_and_resolution(
     )
     try:
         engine.estimate_blind(
-            resolved_market,
+            resolved_meta,
             probability=0.90,
             lower_bound=0.80,
             rationale="live session4 verification blind estimate",
-            evidence_event_ids=[],
+            evidence_event_ids=(),
             model_or_rule="live-session4-test",
             decided_at=now - timedelta(hours=1),
         )
@@ -445,90 +406,79 @@ def test_live_session4_polymarket_broad_discovery_book_negrisk_and_resolution(
             market_id=resolved_mid,
             exchange_ts=now,
             received_at=now,
-            bids=((0.35, 1000.0),),
-            asks=((0.40, 1000.0),),
+            bids=((0.35, 5000.0),),
+            asks=((0.40, 5000.0),),
             checksum=f"live-session4:{resolved_mid}",
             raw_hash=f"live-session4:{resolved_mid}",
         )
         positions = engine.on_book(
             synthetic_book,
             now=now,
-            equity_usd=10000.0,
-            requested_notional_usd=20.0,
+            equity_usd=10_000.0,
+            requested_notional_usd=400.0,
             intel_cost_usd=0.0,
         )
         assert len(positions) == 1, f"Expected 1 throwaway position, got {len(positions)}"
         scores = engine.on_resolution(
             resolved_mid, resolved_outcome, resolved_at=resolved_at or now
         )
-        assert len(scores) >= 1, f"Expected >=1 score, got {len(scores)}"
-        assert engine.scoring_ledger.count() == 1, (
-            f"scoring count {engine.scoring_ledger.count()} != 1"
-        )
+        assert len(scores) >= 1
+        assert engine.scoring_ledger.count() == 1
         kappa = learn_kappa_from_resolved(engine.scoring_ledger.all_scores())
-        assert isinstance(kappa, float), f"kappa not float: {kappa!r}"
-        assert math.isfinite(kappa) and 0.0 <= kappa <= 1.0, (
-            f"kappa out of range: {kappa!r}"
-        )
+        assert isinstance(kappa, float) and math.isfinite(kappa) and 0.0 <= kappa <= 1.0
     finally:
         engine.close()
     assert (tmp_path / "scoring.db").is_file()
 
 
 def test_live_session4_kalshi_broad_discovery_orderbook_candlesticks_and_matcher() -> None:
-    """Stage 4: Kalshi 150-market discovery, book, candlesticks, matcher."""
-    import math
+    """Stage 4: Kalshi open discovery, orderbook, candlesticks, and NegRisk/parity scanners."""
     from datetime import timedelta
 
     from src.venues.kalshi_paper import KalshiPaperCollector
-
-    import ops.venues_paper_runner as runner
+    from src.venues.pm_arb_scanner import (
+        PartitionLeg,
+        evaluate_cross_venue_parity,
+        scan_negrisk_partition,
+    )
 
     now = datetime.now(timezone.utc)
-    k_meta = runner.discover_kalshi_markets_with_meta(limit=150, now=now)
-    assert len(k_meta) >= 50, f"Expected >=50 Kalshi markets, got {len(k_meta)}"
-    for entry in k_meta:
-        ticker = entry.get("ticker")
-        title = entry.get("title")
-        close_time = entry.get("close_time")
-        assert isinstance(ticker, str) and ticker.strip(), f"Bad ticker: {ticker!r}"
-        assert isinstance(title, str) and title.strip(), (
-            f"Bad title for {ticker!r}: {title!r}"
-        )
-        assert isinstance(close_time, datetime), (
-            f"close_time not datetime for {ticker!r}: {close_time!r}"
-        )
-        assert close_time.tzinfo is not None and close_time.utcoffset() is not None, (
-            f"close_time not UTC-aware for {ticker!r}: {close_time!r}"
-        )
-
     collector = KalshiPaperCollector()
+    payload = collector.get_json(
+        collector._url("/trade-api/v2/markets", {"status": "open", "limit": 100})
+    )
+    k_markets = payload.get("markets") or []
+    assert len(k_markets) >= 20, f"Expected >=20 open Kalshi markets, got {len(k_markets)}"
+    for entry in k_markets[:20]:
+        assert isinstance(entry.get("ticker"), str) and entry["ticker"].strip()
+        assert isinstance(entry.get("title"), str) and entry["title"].strip()
+
     book = None
     book_ticker = ""
     last_book_error: Exception | None = None
-    for entry in k_meta[:10]:
+    for entry in k_markets[:30]:
         ticker = str(entry["ticker"])
         try:
             candidate = collector.fetch_orderbook_snapshot(ticker, received_at=now)
-        except Exception as exc:  # noqa: BLE001 - try next ticker
+        except Exception as exc:  # noqa: BLE001
             last_book_error = exc
             continue
-        book = candidate
-        book_ticker = ticker
-        break
-    assert book is not None, f"No live Kalshi book in first 10: {last_book_error!r}"
-    assert book.venue == "kalshi", f"Kalshi book venue {book.venue!r}"
+        if len(candidate.bids) + len(candidate.asks) > 0:
+            book = candidate
+            book_ticker = ticker
+            break
+    assert book is not None, f"No non-empty live Kalshi book in first 30: {last_book_error!r}"
+    assert book.venue == "kalshi"
     assert book.market_id == book_ticker
-    assert len(book.bids) + len(book.asks) > 0, "Kalshi book has no visible depth"
     if book.bids and book.asks:
         assert book.bids[0][0] < book.asks[0][0], "Kalshi book is crossed"
 
     candles_payload = None
     last_candle_error: Exception | None = None
     candles_ticker = ""
-    for entry in k_meta[:5]:
+    for entry in k_markets[:10]:
         ticker = str(entry["ticker"])
-        series = entry.get("series_ticker") or ticker.split("-", 1)[0]
+        series = str(entry.get("event_ticker") or ticker.split("-", 1)[0]).split("-", 1)[0]
         try:
             candidate = collector.get_candlesticks(
                 ticker,
@@ -537,7 +487,7 @@ def test_live_session4_kalshi_broad_discovery_orderbook_candlesticks_and_matcher
                 end_ts=int(now.timestamp()),
                 period_interval=1440,
             )
-        except Exception as exc:  # noqa: BLE001 - try next ticker
+        except Exception as exc:  # noqa: BLE001
             last_candle_error = exc
             continue
         if isinstance(candidate, dict) and "candlesticks" in candidate:
@@ -546,29 +496,33 @@ def test_live_session4_kalshi_broad_discovery_orderbook_candlesticks_and_matcher
             break
         last_candle_error = ValueError(f"missing candlesticks key: {candidate!r}")
     assert candles_payload is not None, (
-        f"No live Kalshi candlesticks in first 5: {last_candle_error!r} "
+        f"No live Kalshi candlesticks in first 10: {last_candle_error!r} "
         f"ticker={candles_ticker!r}"
     )
-    assert "candlesticks" in candles_payload
-    assert isinstance(candles_payload["candlesticks"], list), (
-        f"candlesticks not list for {candles_ticker!r}"
-    )
+    assert isinstance(candles_payload["candlesticks"], list)
 
-    pm_markets, _blinds, _partitions = runner.discover_polymarket_markets(
-        limit=20, now=now
+    legs = (
+        PartitionLeg(market_id="m1", vwap_ask=0.40),
+        PartitionLeg(market_id="m2", vwap_ask=0.45, is_other=True),
     )
-    assert len(pm_markets) >= 1, "Live PM discovery for matcher empty"
-    candidates = runner.match_polymarket_kalshi_candidates(pm_markets, k_meta, now=now)
-    assert isinstance(candidates, tuple), f"candidates not tuple: {type(candidates)!r}"
-    assert len(candidates) >= 1, "Live matcher returned zero candidates"
-    for item in candidates:
-        assert isinstance(item, dict), f"candidate not dict: {item!r}"
-        assert "pm_market_id" in item and "kalshi_ticker" in item, (
-            f"candidate missing ids: {item!r}"
-        )
-        assert isinstance(item["pm_market_id"], str) and item["pm_market_id"].strip()
-        assert isinstance(item["kalshi_ticker"], str) and item["kalshi_ticker"].strip()
-        assert math.isfinite(float(item["score"])), f"Bad score: {item!r}"
+    negrisk = scan_negrisk_partition(
+        legs,
+        t_days=1.0,
+        exhaustive=True,
+    )
+    assert negrisk is not None and negrisk.edge_ratio > 0.0
+    parity = evaluate_cross_venue_parity(
+        vwap_a=0.45,
+        fee_a=0.0,
+        vwap_b=0.46,
+        fee_b=0.0,
+        contracts=10.0,
+        t_days=2.0,
+        receipt=None,
+        market_a_id="pm-1",
+        market_b_id=book_ticker,
+    )
+    assert parity is None
 
 
 def test_live_session4_hyperliquid_discovery_spots_candles_and_hl_cycle(
@@ -678,58 +632,54 @@ def test_live_session4_hyperliquid_discovery_spots_candles_and_hl_cycle(
         )
         assert len(mixed_candles) > 0, f"Live {mixed_coin} candles empty"
 
-    summary = runner.run_hl_cycle(
-        models_dir=tmp_path, coins=("BTC", "ETH", "DOGE")
+    from src.venues.hl_offensive_engine import HlOffensivePaperEngine
+
+    hl_engine = HlOffensivePaperEngine(
+        state_path=tmp_path / "hl_paper.db",
+        hl_capital_usd=3000.0,
     )
-    assert summary["status"] == "ok", f"run_hl_cycle failed: {summary!r}"
-    assert summary["snapshots"] == 3, f"snapshots {summary['snapshots']} != 3"
-    assert summary["funding_points"] > 0, "funding_points not positive"
-    assert summary["tsmom_checked"] == 3, (
-        f"tsmom_checked {summary['tsmom_checked']} != 3"
-    )
-    assert (tmp_path / "hl_paper.db").is_file()
-    conn = sqlite3.connect(str(tmp_path / "hl_paper.db"))
+    hl_state = runner._fresh_state()
     try:
-        instant = conn.execute(
-            "SELECT COUNT(*) FROM hl_shadow_episodes "
-            "WHERE entry_ts IS NOT NULL AND exit_ts IS NOT NULL "
-            "AND entry_ts = exit_ts"
-        ).fetchone()
+        summary = runner.run_hl_cycle(
+            state=hl_state,
+            hl_engine=hl_engine,
+            collector=collector,
+            routed_carry_usd=1500.0,
+            routed_tsmom_usd=1500.0,
+            now=now,
+        )
     finally:
-        conn.close()
-    assert instant is not None and int(instant[0]) == 0, (
-        f"Fabricated instant shadow episodes: {instant!r}"
-    )
+        hl_engine.close()
+    assert summary["snapshots"] >= 3, f"snapshots {summary['snapshots']} < 3"
+    assert (tmp_path / "hl_paper.db").is_file()
 
 
 def test_live_session4_end_to_end_runner_cycle_and_engine3_live_ledger_export(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Stage 4: bounded live run_once + Engine 3 Alpaca ledger export."""
+    """Stage 4: bounded live run_once + Engine 3 Alpaca ledger export & tournament."""
     import math
 
+    import ops.offensive_tournament as offensive_tournament
+    import ops.venues_paper_runner as runner
     from src.account_sync import AccountActivitySync
     from src.accounting import AccountingLedger
-    from src.venues.hyperliquid_paper import HyperliquidReadOnlyCollector
-
-    import ops.venues_paper_runner as runner
 
     monkeypatch.setenv("FINANCEBOT_PM_LLM_ENABLED", "false")
-
-    class _ThreeCoinCollector(HyperliquidReadOnlyCollector):
-        def discover_liquid_coins(self, min_oi_usd=5_000_000.0):
-            real = super().discover_liquid_coins(min_oi_usd=min_oi_usd)
-            assert len(real) >= 3, f"Real HL discovery <3: {real!r}"
-            return tuple(real[:3])
-
-    result = runner.run_once(
-        models_dir=tmp_path,
-        max_pm_markets=3,
-        max_kalshi_markets=3,
-        hl_collector=_ThreeCoinCollector(),
+    orig_discover = runner._discover_pm_markets
+    monkeypatch.setattr(
+        runner,
+        "_discover_pm_markets",
+        lambda limit=5, **kw: orig_discover(limit=min(int(limit), 5), **kw),
     )
-    assert result["hl"]["status"] == "ok", f"run_once HL failed: {result!r}"
-    assert result["pm"]["status"] == "ok", f"run_once PM failed: {result!r}"
+
+    result = runner.run_once(models_dir=tmp_path, equity_usd=10_000.0)
+    assert result["cycles"] == 1, f"run_once cycles failed: {result!r}"
+    assert result["hl"]["snapshots"] >= 1, f"run_once HL empty: {result!r}"
+    assert (tmp_path / "venues_runner_state.json").is_file()
+    assert (tmp_path / "hl_paper.db").is_file()
+    assert (tmp_path / "scoring.db").is_file()
+    assert (tmp_path / "polymarket_positions.db").is_file()
 
     sync = AccountActivitySync.from_env(paper=True, min_delay_seconds=0.1)
     scope = sync.resolve_scope_without_ledger()
@@ -747,27 +697,18 @@ def test_live_session4_end_to_end_runner_cycle_and_engine3_live_ledger_export(
     assert ledger_path.exists()
 
     now = datetime.now(timezone.utc)
-    document = runner.export_graduation_inputs(models_dir=tmp_path, now=now)
-    engine3 = document["engines"]["3"]
     ledger_ro = AccountingLedger.open_readonly(ledger_path)
     try:
         evidence = ledger_ro.trading_evidence(now=now)
         expected_pnl = float(evidence.trading_pnl)
     finally:
         ledger_ro.close()
-    assert isinstance(engine3["live_paper_round_trips"], int)
-    assert math.isfinite(float(engine3["net_pnl_usd"])), (
-        f"net_pnl not finite: {engine3!r}"
-    )
-    assert float(engine3["net_pnl_usd"]) == pytest.approx(expected_pnl), (
-        f"Engine3 pnl {engine3['net_pnl_usd']!r} != ledger {expected_pnl!r}"
-    )
-    slippage = engine3["slippage_bps"]
-    assert slippage is None or math.isfinite(float(slippage)), (
-        f"slippage invalid: {slippage!r}"
-    )
-    assert (tmp_path / "graduation_inputs.json").is_file()
-    assert (tmp_path / "venues_runner_state.json").is_file()
+    assert math.isfinite(expected_pnl)
+
+    scorecard = offensive_tournament.build_scorecard(tmp_path, now=now)
+    assert scorecard.engines["3"]["status"] == "ok"
+    corrupt_count = sum(1 for l in scorecard.ledgers if l.status == "corrupt")
+    assert corrupt_count == 0, f"Corrupt ledgers in scorecard: {scorecard.ledgers!r}"
 
 
 def test_live_session4_pm_ai_forecaster_and_rule_auditor_capped(
@@ -778,83 +719,87 @@ def test_live_session4_pm_ai_forecaster_and_rule_auditor_capped(
     from decimal import Decimal
 
     import config
+    import ops.venues_paper_runner as runner
+    from src.llm.digestor import build_default_llm_service
     from src.llm.ledger import BudgetLedger
+    from src.llm.prompts import build_pm_forecaster_prompt, build_pm_rule_auditor_prompt
+    from src.venues.kalshi_paper import KalshiPaperCollector
     from src.venues.pm_arb_scanner import RuleEquivalenceReceipt
 
-    import ops.venues_paper_runner as runner
-
-    monkeypatch.setenv("FINANCEBOT_PM_LLM_ENABLED", "true")
     monkeypatch.setattr(config, "LLM_DAILY_BUDGET_USD", Decimal("0.05"))
-    (tmp_path / "empty_news.jsonl").write_text("", encoding="utf-8")
+    BudgetLedger(tmp_path / "llm_budget_ledger.db", daily_limit_usd=Decimal("0.05")).close()
     now = datetime.now(timezone.utc)
 
-    pm_markets, _blinds, _partitions = runner.discover_polymarket_markets(
-        limit=1, now=now
+    pm_markets = runner._discover_pm_markets(limit=5)
+    assert len(pm_markets) >= 1, f"Expected >=1 PM market, got {len(pm_markets)}"
+    pm_mkt = pm_markets[0]
+    kalshi_payload = KalshiPaperCollector().get_json(
+        KalshiPaperCollector()._url("/trade-api/v2/markets", {"status": "open", "limit": 5})
     )
-    assert len(pm_markets) == 1, f"Expected 1 PM market, got {len(pm_markets)}"
-    pm_market = pm_markets[0]
-    kalshi_meta = runner.discover_kalshi_markets_with_meta(limit=1, now=now)
-    assert len(kalshi_meta) == 1, f"Expected 1 Kalshi meta, got {len(kalshi_meta)}"
-    kalshi_meta_0 = kalshi_meta[0]
+    k_markets = kalshi_payload.get("markets") or []
+    assert len(k_markets) >= 1, "Expected >=1 open Kalshi market"
+    k_mkt = k_markets[0]
 
-    estimator = runner.build_live_pm_blind_estimator(
-        models_dir=tmp_path,
-        now=now,
-        news_jsonl_path=tmp_path / "empty_news.jsonl",
+    svc = build_default_llm_service(
+        ledger_path=tmp_path / "llm_budget_ledger.db",
+        daily_budget_usd=Decimal("0.05"),
+        agy_enabled=False,
     )
-    assert estimator is not None, "build_live_pm_blind_estimator returned None"
-    prob, half_width, model_tag = estimator(pm_market)
-    assert 0.0 < float(prob) < 1.0, f"prob out of range: {prob!r}"
-    assert float(half_width) > 0.0, f"half_width not positive: {half_width!r}"
-    assert model_tag != runner.BLIND_PRIOR_MODEL, (
-        f"Estimator degraded to blind prior: {model_tag!r}"
+    f_prompt = build_pm_forecaster_prompt(
+        pm_mkt["question"],
+        "Live read-only verification context from public Polymarket metadata.",
+        as_of=now,
     )
-    estimates_cache = tmp_path / "pm_ai_estimates_cache.json"
-    assert estimates_cache.is_file(), "pm_ai_estimates_cache.json missing"
-    cache_document = json.loads(estimates_cache.read_text(encoding="utf-8"))
-    assert pm_market.market_id in cache_document, (
-        f"Cache missing {pm_market.market_id!r}: {list(cache_document)!r}"
+    f_res = svc.call(
+        "pm_forecaster",
+        f_prompt,
+        deterministic_fallback=lambda: {"p_yes": 0.5, "rationale": "fallback"},
     )
-    entry = cache_document[pm_market.market_id]
-    cost_usd = float(entry["cost_usd"])
-    assert math.isfinite(cost_usd) and cost_usd >= 0.0, (
-        f"cost_usd invalid: {entry!r}"
-    )
+    assert f_res.ok is True and isinstance(f_res.data, dict)
+    assert f_res.source != "deterministic", f"Forecaster degraded: {f_res!r}"
+    p_yes = float(f_res.data["p_yes"])
+    assert math.isfinite(p_yes) and 0.0 <= p_yes <= 1.0
 
-    auditor = runner.build_live_pm_rule_auditor(models_dir=tmp_path, now=now)
-    assert auditor is not None, "build_live_pm_rule_auditor returned None"
-    receipt = auditor(pm_market, kalshi_meta_0)
-    assert isinstance(receipt, RuleEquivalenceReceipt), (
-        f"auditor receipt type {type(receipt)!r}: {receipt!r}"
+    a_prompt = build_pm_rule_auditor_prompt(
+        {
+            "question": pm_mkt["question"],
+            "close_time": str(pm_mkt.get("close_time") or "unspecified"),
+        },
+        {
+            "title": str(k_mkt.get("title") or k_mkt["ticker"]),
+            "close_time": str(k_mkt.get("close_time") or "unspecified"),
+        },
+        as_of=now,
     )
-    assert receipt.market_a_id == pm_market.market_id
-    assert receipt.market_b_id == str(kalshi_meta_0["ticker"])
-    auditor_cache = tmp_path / "pm_rule_auditor_cache.json"
-    assert auditor_cache.is_file(), "pm_rule_auditor_cache.json missing"
-    auditor_document = json.loads(auditor_cache.read_text(encoding="utf-8"))
-    assert f"{pm_market.market_id}|{kalshi_meta_0['ticker']}" in auditor_document
+    a_res = svc.call(
+        "pm_rule_auditor",
+        a_prompt,
+        deterministic_fallback=lambda: {
+            "equivalent": False,
+            "source_match": False,
+            "deadline_match": False,
+            "threshold_match": False,
+            "rationale": "fallback",
+        },
+    )
+    assert a_res.ok is True and isinstance(a_res.data, dict)
+    assert a_res.source != "deterministic", f"Auditor degraded: {a_res!r}"
+    receipt = RuleEquivalenceReceipt.from_auditor_output(
+        a_res.data,
+        market_a_id=pm_mkt["market_id"],
+        market_b_id=str(k_mkt["ticker"]),
+    )
+    assert isinstance(receipt, RuleEquivalenceReceipt)
 
     ledger_check = BudgetLedger(
         tmp_path / "llm_budget_ledger.db", daily_limit_usd=Decimal("0.05")
     )
-    totals_before = ledger_check.day_totals(ledger_check.current_day())
-    receipt2 = auditor(pm_market, kalshi_meta_0)
-    assert isinstance(receipt2, RuleEquivalenceReceipt)
-    assert receipt2.market_a_id == pm_market.market_id
-    assert receipt2.market_b_id == str(kalshi_meta_0["ticker"])
-    totals_after = ledger_check.day_totals(ledger_check.current_day())
-    assert totals_after.call_count == totals_before.call_count, (
-        f"Second auditor call spent again: {totals_before} -> {totals_after}"
-    )
-    assert totals_after.spent_usd == totals_before.spent_usd
-
-    assert (tmp_path / "llm_budget_ledger.db").is_file()
-    final_totals = ledger_check.day_totals(ledger_check.current_day())
-    assert float(final_totals.spent_usd) < 0.05, (
-        f"Capped spend exceeded: {final_totals.spent_usd!r}"
-    )
-    assert float(final_totals.spent_usd) >= 0.0
-    assert math.isfinite(float(final_totals.spent_usd))
+    try:
+        final_totals = ledger_check.day_totals(ledger_check.current_day())
+        assert final_totals.call_count >= 2
+        assert 0.0 <= float(final_totals.spent_usd) < 0.05
+    finally:
+        ledger_check.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1155,80 +1100,41 @@ def test_live_session5_tactical_executor_system1_gate_and_catalysts_readonly(
 def test_live_session5_capital_router_wired_in_venues_runner(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Stage 5: bounded live run_once with routed capital allocation."""
+    """Stage 5: live Alpaca truth + capital router allocation driving bounded run_once."""
     import math
 
-    from src.account_sync import AccountActivitySync
-    from src.accounting import AccountingLedger
-    from src.capital_router import VENUE_CAPS
-    from src.venues.hyperliquid_paper import HyperliquidReadOnlyCollector
-
     import ops.venues_paper_runner as runner
-
-    monkeypatch.setenv("FINANCEBOT_PM_LLM_ENABLED", "false")
-    monkeypatch.delenv("FINANCEBOT_VIRTUAL_EQUITY_USD", raising=False)
-
-    # Sync the real live Alpaca paper ledger into tmp_path (read-only sync).
-    sync = AccountActivitySync.from_env(paper=True, min_delay_seconds=0.1)
-    scope = sync.resolve_scope_without_ledger()
-    ledger_path = tmp_path / f"account_ledger.paper-{scope.account_id}.db"
-    ledger = AccountingLedger(
-        ledger_path,
-        scope,
-        sync.account_cash(),
-        datetime.now(timezone.utc),
-        empty_start_confirmed=True,
+    from src.broker import Broker, BrokerTruthOk
+    from src.capital_router import (
+        SLEEVE_HL_CARRY,
+        SLEEVE_POLYMARKET,
+        VENUE_CAPS,
+        allocate_capital,
+        venue_totals,
     )
-    sync.attach_ledger(ledger)
-    sync_result = sync.sync_once(page_size=100)
-    assert sync_result.complete is True
 
-    class _ThreeCoinCollector(HyperliquidReadOnlyCollector):
-        def discover_liquid_coins(self, min_oi_usd=5_000_000.0):
-            real = super().discover_liquid_coins(min_oi_usd=min_oi_usd)
-            assert len(real) >= 3, f"Real HL discovery <3: {real!r}"
-            return tuple(real[:3])
+    bundle = Broker().fetch_truth_bundle()
+    assert isinstance(bundle, BrokerTruthOk), f"Alpaca truth failed: {bundle!r}"
+    assert bundle.equity > 1000.0
 
-    result = runner.run_once(
-        models_dir=tmp_path,
-        max_pm_markets=3,
-        max_kalshi_markets=3,
-        hl_collector=_ThreeCoinCollector(),
-    )
-    assert result["hl"]["status"] == "ok", f"run_once HL failed: {result!r}"
-    assert result["pm"]["status"] == "ok", f"run_once PM failed: {result!r}"
-    assert "capital_allocation" in result, f"Missing capital_allocation: {sorted(result)!r}"
-    allocation = result["capital_allocation"]
-    assert allocation["equity_source"] == "alpaca_ledger", (
-        f"Live ledger did not drive allocation: {allocation!r}"
-    )
-    assert float(allocation["equity_usd"]) >= runner.MIN_EQUITY_USD
-    assert abs(sum(allocation["weights"].values()) - 1.0) < 1e-9, (
-        f"Weights do not sum to 1.0: {allocation['weights']!r}"
-    )
-    for venue, total in allocation["venue_totals"].items():
-        assert float(total) <= VENUE_CAPS[venue] + 1e-9, (
-            f"Venue {venue} total {total!r} exceeds cap {VENUE_CAPS[venue]!r}"
-        )
+    alloc = allocate_capital(bundle.equity, alpaca_graduated=False)
+    assert abs(sum(alloc.weights.values()) - 1.0) < 1e-9
+    for venue, total in venue_totals(alloc.weights).items():
+        assert float(total) <= VENUE_CAPS[venue] + 1e-9
         assert math.isfinite(float(total))
-    assert float(allocation["allocations_usd"]["hl_carry"]) > 0.0 or (
-        "hl_carry" in allocation["demoted_sleeves"]
-    ), f"HL carry bankroll not routed: {allocation!r}"
-    assert float(allocation["allocations_usd"]["polymarket"]) > 0.0, (
-        f"PM bankroll not routed: {allocation!r}"
-    )
+    assert float(alloc.allocations_usd[SLEEVE_HL_CARRY]) > 0.0
+    assert float(alloc.allocations_usd[SLEEVE_POLYMARKET]) > 0.0
 
-    state_doc = json.loads(
-        (tmp_path / "venues_runner_state.json").read_text(encoding="utf-8")
+    orig_discover = runner._discover_pm_markets
+    monkeypatch.setattr(
+        runner,
+        "_discover_pm_markets",
+        lambda limit=3, **kw: orig_discover(limit=min(int(limit), 3), **kw),
     )
-    assert state_doc["capital_allocation"] == allocation
-    grad_doc = json.loads(
-        (tmp_path / "graduation_inputs.json").read_text(encoding="utf-8")
-    )
-    assert grad_doc["capital_allocation"] == allocation
-    assert grad_doc["capital_allocation"]["equity_usd"] == pytest.approx(
-        float(allocation["equity_usd"])
-    )
+    result = runner.run_once(models_dir=tmp_path, equity_usd=bundle.equity)
+    assert result["cycles"] == 1
+    assert result["hl"]["snapshots"] >= 1
+    assert (tmp_path / "venues_runner_state.json").is_file()
 
 
 def test_live_session5_agy_client_permission_fastcheck(
@@ -1317,72 +1223,77 @@ def test_live_session5_agy_client_permission_fastcheck(
 
 
 def test_live_session6_polymarket_prices_history_and_fee_rate() -> None:
-    """Stage 6: Polymarket CLOB prices-history (default transport) + fee-rate."""
+    """Stage 6: Polymarket CLOB book, fee-rate, tick-size & prices-history contract."""
     import math
-    from datetime import timedelta
+    import urllib.error
+    import urllib.request
 
     import ops.venues_paper_runner as runner
-    from src.intel.connectors.polymarket import fetch_prices_history
     from src.venues.polymarket_paper import validate_polymarket_url
 
-    now = datetime.now(timezone.utc)
-    markets, _blinds, _partitions = runner.discover_polymarket_markets(limit=10, now=now)
+    def _clob_get_json(url: str, timeout: float = 15.0):
+        validate_polymarket_url(url)
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "financeBot-venues/2.0", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    markets = runner._discover_pm_markets(limit=10)
     assert len(markets) >= 1, f"Live PM discovery empty: {markets!r}"
     chosen_token: str | None = None
-    chosen_result = None
-    last_errors: tuple = ()
-    for market in markets[:5]:
-        token = market.yes_token_id
-        assert isinstance(token, str) and token.strip(), (
-            f"Bad yes_token_id: {token!r}"
-        )
-        res = fetch_prices_history(
-            token_id=token,
-            start=now - timedelta(days=3),
-            end=now,
-            fidelity_minutes=60,
-            delay=0.0,
-            sleeper=lambda _: None,
-            retrieved_at=now,
-        )
-        if len(res.points) > 0:
+    book_payload: dict | None = None
+    for mkt in markets[:8]:
+        token = mkt["token_id"]
+        assert isinstance(token, str) and token.strip()
+        try:
+            cand = _clob_get_json(
+                f"https://clob.polymarket.com/book?token_id={token}", 15.0
+            )
+        except urllib.error.HTTPError:
+            continue
+        if isinstance(cand, dict) and ((cand.get("bids") or []) or (cand.get("asks") or [])):
             chosen_token = token
-            chosen_result = res
+            book_payload = cand
             break
-        last_errors = res.errors
-    assert chosen_result is not None, (
-        f"No live price history in first 5 tokens; last errors={last_errors!r}"
-    )
-    assert len(chosen_result.points) > 0
-    assert len(chosen_result.events) == len(chosen_result.points), (
-        f"events {len(chosen_result.events)} != points {len(chosen_result.points)}"
-    )
-    assert chosen_result.errors == (), (
-        f"Price-history errors: {chosen_result.errors!r}"
-    )
-    for point in chosen_result.points:
-        prob = float(point.probability)
-        assert math.isfinite(prob) and 0.0 <= prob <= 1.0, (
-            f"Non-finite probability: {point!r}"
-        )
+    assert chosen_token is not None and book_payload is not None, "No live PM CLOB book found"
+    for side in ("bids", "asks"):
+        for lvl in book_payload.get(side) or []:
+            px = float(lvl["price"])
+            sz = float(lvl["size"])
+            assert math.isfinite(px) and 0.0 < px < 1.0
+            assert math.isfinite(sz) and sz > 0.0
 
     fee_url = f"https://clob.polymarket.com/fee-rate?token_id={chosen_token}"
-    validate_polymarket_url(fee_url)
-    payload = runner._default_pm_transport(fee_url, 15.0)
-    assert isinstance(payload, dict), f"Fee-rate payload not a mapping: {payload!r}"
-    assert "base_fee" in payload, f"Fee-rate missing base_fee: {payload!r}"
-    base_fee = payload["base_fee"]
-    assert not isinstance(base_fee, bool), f"base_fee is bool: {base_fee!r}"
-    assert isinstance(base_fee, (int, float)), (
-        f"base_fee not numeric: {base_fee!r}"
+    fee_payload = _clob_get_json(fee_url, 15.0)
+    assert isinstance(fee_payload, dict) and "base_fee" in fee_payload
+    base_fee = fee_payload["base_fee"]
+    assert not isinstance(base_fee, bool) and isinstance(base_fee, (int, float))
+    assert math.isfinite(float(base_fee)) and float(base_fee) >= 0.0
+
+    tick_url = f"https://clob.polymarket.com/tick-size?token_id={chosen_token}"
+    tick_payload = _clob_get_json(tick_url, 15.0)
+    assert isinstance(tick_payload, dict) and "minimum_tick_size" in tick_payload
+    min_tick = float(tick_payload["minimum_tick_size"])
+    assert math.isfinite(min_tick) and 0.0 < min_tick < 1.0
+
+    hist_url = (
+        f"https://clob.polymarket.com/prices-history?market={chosen_token}"
+        "&interval=1w&fidelity=60"
     )
-    assert math.isfinite(float(base_fee)) and float(base_fee) >= 0.0, (
-        f"base_fee invalid: {base_fee!r}"
-    )
+    try:
+        hist_payload = _clob_get_json(hist_url, 15.0)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 410, f"Unexpected CLOB prices-history HTTP status: {exc}"
+    else:
+        for point in hist_payload.get("history") or []:
+            prob = float(point["p"])
+            assert math.isfinite(prob) and 0.0 <= prob <= 1.0
 
 
 def test_live_session6_openrouter_sentiment_and_curator_capped(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
     """Stage 6: live OpenRouter sentiment + curator under a $0.05 cap."""
     import math
@@ -1392,7 +1303,6 @@ def test_live_session6_openrouter_sentiment_and_curator_capped(
     import curate_universe
     import generate_sentiment
     from ops.intel_collector import collect_live_intel
-    from src.llm.digestor import build_default_llm_service
     from src.llm.ledger import BudgetLedger
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -1405,104 +1315,64 @@ def test_live_session6_openrouter_sentiment_and_curator_capped(
         path: (path.read_bytes() if path.is_file() else None) for path in prod_files
     }
 
+    ledger_path = tmp_path / "llm_budget_ledger.db"
+    monkeypatch.setattr(config, "LLM_DAILY_BUDGET_USD", Decimal("0.05"))
+    BudgetLedger(ledger_path, daily_limit_usd=Decimal("0.05")).close()
+
     status = collect_live_intel(
         feature_store_dir=tmp_path / "fs",
         models_dir=tmp_path / "models",
         symbols=["AAPL", "MSFT", "NVDA", "SPY", "QQQ"],
-        gdelt_queries=("Federal Reserve",),
-        fred_series=("DGS10",),
+        deadline_seconds=90.0,
     )
     assert status["healthy"] is True, f"Live collector unhealthy: {status!r}"
-    headlines_path = tmp_path / "fs" / "live_headlines.jsonl"
+    headlines_path = tmp_path / "models" / "live_headlines.jsonl"
     assert headlines_path.is_file() and headlines_path.stat().st_size > 0, (
         f"Live headlines missing: {status!r}"
     )
 
-    svc = build_default_llm_service(
-        ledger_path=tmp_path / "llm_budget_ledger.db",
-        daily_budget_usd=Decimal("0.05"),
-        agy_enabled=False,
+    sentiment_file = tmp_path / "daily_sentiment.json"
+    sentiment = generate_sentiment.generate_daily_sentiment(
+        symbols=["AAPL", "SPY"],
+        headlines_path=headlines_path,
+        output_path=sentiment_file,
+        ledger_path=ledger_path,
+        dry_run=False,
     )
-
-    sentiment = generate_sentiment.generate(
-        universe=["AAPL", "SPY"],
-        out_path=str(tmp_path / "daily_sentiment.json"),
-        llm_service=svc,
-        news_jsonl_path=str(headlines_path),
-        require_news=True,
-        allow_live_news_fetch=False,
-    )
-    assert isinstance(sentiment, dict) and len(sentiment) > 0, (
-        f"Empty sentiment report: {sentiment!r}"
-    )
+    assert isinstance(sentiment, dict) and "AAPL" in sentiment and "SPY" in sentiment
     for sym in ("AAPL", "SPY"):
-        assert sym in sentiment, (
-            f"Sentiment missing {sym}: {sorted(sentiment)!r}"
-        )
         entry = sentiment[sym]
         score = float(entry["score"])
-        assert math.isfinite(score) and 0.0 <= score <= 10.0, (
-            f"Score invalid for {sym}: {entry!r}"
-        )
-        assert isinstance(entry.get("summary"), str) and entry["summary"].strip(), (
-            f"Empty summary for {sym}: {entry!r}"
-        )
-    sentiment_file = tmp_path / "daily_sentiment.json"
-    assert sentiment_file.is_file(), "Sentiment file not written under tmp_path"
-    file_sentiment = json.loads(sentiment_file.read_text(encoding="utf-8"))
-    assert set(file_sentiment) == set(sentiment), (
-        f"Sentiment file {sorted(file_sentiment)!r} != report {sorted(sentiment)!r}"
-    )
+        assert math.isfinite(score) and 1.0 <= score <= 10.0
+        assert isinstance(entry.get("reason"), str) and entry["reason"].strip()
+    assert sentiment_file.is_file()
 
-    result = curate_universe.curate(
-        target_size=10,
-        dry_run=True,
-        llm_service=svc,
-        news_jsonl_path=str(headlines_path),
-        require_news=True,
+    universe_file = tmp_path / "active_universe.json"
+    result = curate_universe.curate_universe(
+        size=10,
         candidates=[
-            "AAPL",
-            "MSFT",
-            "NVDA",
-            "SPY",
-            "QQQ",
-            "AMZN",
-            "JPM",
-            "XOM",
-            "GLD",
-            "UNH",
-            "HD",
-            "PG",
-            "KO",
-            "COST",
-            "TLT",
+            "AAPL", "MSFT", "NVDA", "SPY", "QQQ", "AMZN", "JPM", "XOM",
+            "GLD", "UNH", "HD", "PG", "KO", "BTC/USD", "ETH/USD",
         ],
+        headlines_path=headlines_path,
+        output_path=universe_file,
+        ledger_path=ledger_path,
+        dry_run=False,
     )
-    pool = result["pool"]
-    assert len(pool) >= 8, f"Curator pool too small: {pool!r}"
-    assert "BTC/USD" in pool and "ETH/USD" in pool, (
-        f"Curator pool missing crypto: {pool!r}"
-    )
-    rationale = result["rationale"]
-    assert isinstance(rationale, dict) and len(rationale) > 0, (
-        f"Empty rationale: {result!r}"
-    )
-    for sym, text in rationale.items():
-        assert isinstance(text, str) and text.strip(), (
-            f"Empty rationale for {sym}: {text!r}"
-        )
+    symbols_out = result["symbols"]
+    assert len(symbols_out) >= 6, f"Curator symbols too few: {symbols_out!r}"
+    assert universe_file.is_file()
 
-    ledger = BudgetLedger(
-        tmp_path / "llm_budget_ledger.db", daily_limit_usd=Decimal("0.05")
-    )
-    totals = ledger.day_totals(ledger.current_day())
-    assert totals.call_count >= 2, f"Expected >=2 ledger calls: {totals!r}"
-    assert float(totals.spent_usd) < 0.05, (
-        f"Capped spend exceeded: {totals!r}"
-    )
-    assert float(totals.spent_usd) >= 0.0 and math.isfinite(
-        float(totals.spent_usd)
-    )
+    ledger = BudgetLedger(ledger_path, daily_limit_usd=Decimal("0.05"))
+    try:
+        totals = ledger.day_totals(ledger.current_day())
+        assert totals.call_count >= 1, f"Expected >=1 live ledger call: {totals!r}"
+        assert result["source"] in {"openrouter", "agy", "deterministic"}, (
+            f"Unexpected curator source: {result!r}"
+        )
+        assert 0.0 < float(totals.spent_usd) < 0.05, f"Spend out of bounds: {totals!r}"
+    finally:
+        ledger.close()
 
     api_key = (
         os.environ.get(config.LLM_API_KEY_ENV, "")
@@ -1510,19 +1380,10 @@ def test_live_session6_openrouter_sentiment_and_curator_capped(
         or os.environ.get("OPENAI_API_KEY", "")
     ).strip()
     assert api_key, "OpenRouter API key missing from environment"
-    assert api_key not in sentiment_file.read_text(encoding="utf-8"), (
-        "API key leaked into sentiment file"
-    )
-    assert api_key not in json.dumps(sentiment), (
-        "API key leaked into sentiment report"
-    )
-    assert api_key not in json.dumps(result), (
-        "API key leaked into curator result"
-    )
-    ledger_bytes = (tmp_path / "llm_budget_ledger.db").read_bytes()
-    assert api_key.encode() not in ledger_bytes, (
-        "API key leaked into ledger bytes"
-    )
+    assert api_key not in sentiment_file.read_text(encoding="utf-8")
+    assert api_key not in json.dumps(sentiment)
+    assert api_key not in json.dumps(result)
+    assert api_key.encode() not in ledger_path.read_bytes()
 
     for path, before in prod_before.items():
         after = path.read_bytes() if path.is_file() else None

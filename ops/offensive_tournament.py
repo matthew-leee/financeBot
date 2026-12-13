@@ -155,6 +155,8 @@ def _has_ledger_rows(path: Path) -> bool:
 
 def discover_ledgers(
     models_dir: Path | str = DEFAULT_MODELS_DIR,
+    *,
+    paper_mode: bool | None = None,
 ) -> list[tuple[str, Path]]:
     """Map ledger keys to candidate paths (stable order, SPEC-W7-06j).
 
@@ -162,13 +164,31 @@ def discover_ledgers(
     `system1_budget_ledger.db`, populated scoped `account_ledger.paper-*.db`)
     while preserving legacy filename fallbacks (`llm_budget.db`,
     `system1_budget.db`, `account_ledger.paper.db`) for existing fixtures.
+
+    In paper mode, uncreated live/legacy DBs (`account_ledger.live.db`,
+    unscoped `account_ledger.db`, retired `positions.db`) are omitted unless
+    those files already exist on disk, preventing chronic `ledgers_missing`
+    noise on live paper nodes.
     """
+    if paper_mode is None:
+        try:
+            import config as _config
+
+            paper_mode = bool(getattr(_config, "PAPER", True))
+        except Exception:
+            paper_mode = True
     models = Path(models_dir)
     resolved: list[tuple[str, Path]] = []
     for key, filename, _ in _LEDGER_SPECS:
         default_path = models / filename
         chosen = default_path
-        if key == "llm_budget":
+        if key == "account_ledger_live":
+            if paper_mode and not default_path.is_file():
+                continue
+        elif key in ("account_ledger", "positions"):
+            if not default_path.is_file():
+                continue
+        elif key == "llm_budget":
             preferred = models / "llm_budget_ledger.db"
             if preferred.is_file():
                 chosen = preferred
@@ -434,7 +454,8 @@ class TournamentScorecard:
             return "missing"
 
         hl_breakdown: dict[str, int] = {}
-        hl_pnl = 0.0
+        hl_2a_pnl = 0.0
+        hl_2b_pnl = 0.0
         for ledger in self.ledgers:
             if ledger.key == "hl_paper" and ledger.status == "ok":
                 breakdown = ledger.extra.get("hl_positions_breakdown")
@@ -442,11 +463,12 @@ class TournamentScorecard:
                     hl_breakdown = dict(breakdown)
                 sleeves = ledger.extra.get("hl_sleeves")
                 if isinstance(sleeves, Mapping):
-                    hl_pnl = sum(
-                        float(v.get("realized_pnl_usd", 0.0))
-                        for v in sleeves.values()
-                        if isinstance(v, Mapping)
-                    )
+                    s2a = sleeves.get("2A")
+                    if isinstance(s2a, Mapping):
+                        hl_2a_pnl = float(s2a.get("realized_pnl_usd", 0.0) or 0.0)
+                    s2b = sleeves.get("2B")
+                    if isinstance(s2b, Mapping):
+                        hl_2b_pnl = float(s2b.get("realized_pnl_usd", 0.0) or 0.0)
         return {
             "1A": {
                 "observations": observations("polymarket_positions")
@@ -461,12 +483,13 @@ class TournamentScorecard:
                 "observations": hl_breakdown.get("2A:CLOSED", 0)
                 + hl_breakdown.get("2A:OPEN", 0),
                 "status": status("hl_paper"),
-                "realized_pnl_usd": hl_pnl,
+                "realized_pnl_usd": hl_2a_pnl,
             },
             "2B": {
                 "observations": hl_breakdown.get("2B:CLOSED", 0)
                 + hl_breakdown.get("2B:OPEN", 0),
                 "status": status("hl_paper"),
+                "realized_pnl_usd": hl_2b_pnl,
             },
             "3": {
                 "observations": observations("account_ledger_paper")
